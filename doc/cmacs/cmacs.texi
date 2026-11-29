@@ -3074,6 +3074,62 @@ goes through @code{gowl-run-command} and the module's
 (@code{RunCommand}) and MCP reach too.  The schema and lifecycle are in
 @file{deps/gowl/docs/input-remap.org}.
 
+@section Staged Windows
+@anchor{gowl Stage}
+@cindex staged windows
+@cindex hidden windows, for agents
+
+A @dfn{staged} window runs in this session but on no screen.  It keeps
+drawing, an agent can capture it, click it and type into it without
+your pointer or focus moving, and when the agent says it is done you
+are told and decide when to look.  Presenting moves it onto the focused
+monitor's current tag and focuses it.
+
+gowl gives each staged window a headless output of its own, sized to
+the window, that is never in the output layout and is never a monitor:
+the cursor cannot reach it and nothing else draws on it, but it sends
+the window frame callbacks, so the program does not stall the way one
+on a hidden tag does, and a capture renders it whole.  A dialog of a
+staged window is staged too.  Fullscreen requests and client-initiated
+drags are refused.  See @file{deps/gowl/docs/stage.org}.
+
+@table @kbd
+@item M-x cmacs-gowl-stage-spawn
+Run a command with its first window staged.
+@item M-x cmacs-gowl-stage-window
+Stage the focused window (with @kbd{C-u}, hand it to the MCP client).
+@item M-x cmacs-gowl-stage-present
+Present the newest ready window (with @kbd{C-u}, choose one).
+@item M-x cmacs-gowl-stage-peek
+A live picture of a staged window, without presenting it.
+@item M-x cmacs-gowl-staged
+The list: @kbd{RET} present, @kbd{v} peek, @kbd{k} close, @kbd{o}
+give to another owner, @kbd{s} spawn.
+@end table
+
+While anything is staged a bar slot shows the count; a left click
+presents the newest ready window.  A ready window also raises a toast
+with the agent's note.
+
+The @code{stage_*} tools (@code{stage_spawn}, @code{stage_windows},
+@code{stage_screenshot}, @code{stage_click}, @code{stage_drag},
+@code{stage_scroll}, @code{stage_hover}, @code{stage_key},
+@code{stage_type}, @code{stage_resize}, @code{stage_ready},
+@code{stage_close}) reach brigade agents, CLI agents over the MCP
+relay, and external MCP clients.  Every staged window has an owner --
+the brigade task that opened it, @samp{mcp}, or @samp{user} -- and an
+agent sees and drives only its own; the owner is taken from who the
+brigade says is calling, never from the arguments.  No tool presents a
+window.  Screenshots respect @code{cmacs-redact}.
+
+From Lisp: @code{gowl-stage-spawn}, @code{gowl-stage-client},
+@code{gowl-present-client}, @code{gowl-staged-clients},
+@code{gowl-stage-info}, @code{gowl-stage-pointer},
+@code{gowl-stage-ready}, @code{gowl-client-type-text} and
+@code{gowl-client-send-key}; the hook
+@code{cmacs-gowl-stage-changed-functions} runs with @var{client},
+@var{what} and @var{note}.
+
 @section Input Broadcasting
 @anchor{gowl Broadcast}
 @cindex input broadcasting

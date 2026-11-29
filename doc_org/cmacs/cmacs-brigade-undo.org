@@ -341,6 +341,17 @@ src/emacs --batch -Q -L lisp/cmacs -l cmacs-brigade-tools \
 | =set_buffer_content= | buffer | inverse | Restore the buffer's text (its own undo list, else a snapshot). |
 | =speech_set= | audio | irreversible | the previous speech setting is not kept |
 | =split_window= | window | inverse | Put the window layout back, unless it was changed again since. |
+| =stage_click= | stage | irreversible | a click reaches the program and cannot be taken back |
+| =stage_close= | stage | irreversible | a closed program cannot be reopened as it was |
+| =stage_drag= | stage | irreversible | a drag reaches the program and cannot be taken back |
+| =stage_hover= | stage | irreversible | pointer motion reaches the program and cannot be taken back |
+| =stage_key= | stage | irreversible | a key reaches the program and cannot be taken back |
+| =stage_resize= | stage | inverse | (cmacs-gowl-stage-tools--capture-resize id)
+
+(fn ID WIDTH HEIGHT) |
+| =stage_scroll= | stage | irreversible | scrolling reaches the program and cannot be taken back |
+| =stage_spawn= | stage | inverse | Close the staged windows of the process `stage_spawn' started. |
+| =stage_type= | stage | irreversible | typed text reaches the program and cannot be taken back |
 | =switch_to_buffer= | buffer | inverse | Put the window layout back, and kill the buffer if the call created it. |
 | =synthesize_speech= | audio | irreversible | spoken audio cannot be taken back |
 | =vidstudio_add_audio= | vidstudio | irreversible | the vidstudio project model has no undo |

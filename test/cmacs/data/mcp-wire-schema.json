@@ -5343,6 +5343,305 @@
       }
     },
     {
+      "name": "stage_click",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Click in one of your staged windows, at a pixel of its picture.  The person's own pointer does not move.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id"
+          },
+          "x": {
+            "type": "integer",
+            "description": "Pixels from the left edge of the picture"
+          },
+          "y": {
+            "type": "integer",
+            "description": "Pixels from the top edge of the picture"
+          },
+          "button": {
+            "type": "string",
+            "description": "Which button"
+          },
+          "count": {
+            "type": "integer",
+            "description": "2 for a double click, 3 for a triple"
+          }
+        },
+        "required": ["id", "x", "y"]
+      }
+    },
+    {
+      "name": "stage_close",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Close one of your staged windows, as its close button would.  The program may ask to save first; take a picture to see.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id"
+          }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "stage_drag",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Press at one point of a staged window, move to another and let go -- one drag the program sees whole (selecting text, moving a slider, dragging a file).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id"
+          },
+          "x1": {
+            "type": "integer",
+            "description": "Where the press starts, from the left"
+          },
+          "y1": {
+            "type": "integer",
+            "description": "Where the press starts, from the top"
+          },
+          "x2": {
+            "type": "integer",
+            "description": "Where it is let go, from the left"
+          },
+          "y2": {
+            "type": "integer",
+            "description": "Where it is let go, from the top"
+          },
+          "button": {
+            "type": "string",
+            "description": "Which button"
+          }
+        },
+        "required": ["id", "x1", "y1", "x2", "y2"]
+      }
+    },
+    {
+      "name": "stage_hover",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Move the pointer over a pixel of one of your staged windows without clicking (to show a tooltip or open a hover menu).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id"
+          },
+          "x": {
+            "type": "integer",
+            "description": "Pixels from the left edge"
+          },
+          "y": {
+            "type": "integer",
+            "description": "Pixels from the top edge"
+          }
+        },
+        "required": ["id", "x", "y"]
+      }
+    },
+    {
+      "name": "stage_key",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Press one key or key combination in one of your staged windows.  Keys are XKB names: Return, Escape, Tab, BackSpace, space, F5, a.  Combinations join with +: Ctrl+s, Alt+F4, Ctrl+Shift+t.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id"
+          },
+          "key": {
+            "type": "string",
+            "description": "The key or combination"
+          }
+        },
+        "required": ["id", "key"]
+      }
+    },
+    {
+      "name": "stage_ready",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Say one of your staged windows is ready for the person to see, with a sentence about what is in it.  Nothing moves: they get a notification and decide when to look.  Call it once, when the work is really done.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id"
+          },
+          "note": {
+            "type": "string",
+            "description": "What is ready, in one sentence, for the person"
+          }
+        },
+        "required": ["id", "note"]
+      }
+    },
+    {
+      "name": "stage_resize",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Resize one of your staged windows (64..4000 pixels each way).  Take a new picture afterwards: the program lays itself out again.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id"
+          },
+          "width": {
+            "type": "integer",
+            "description": "New width"
+          },
+          "height": {
+            "type": "integer",
+            "description": "New height"
+          }
+        },
+        "required": ["id", "width", "height"]
+      }
+    },
+    {
+      "name": "stage_screenshot",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Take a picture of one of your staged windows.  Returns the path of a PNG file and its size; the coordinates stage_click and the other stage tools take are pixels in that picture, 0,0 at its top-left.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id, from stage_windows"
+          }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "stage_scroll",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Scroll the wheel at a pixel of one of your staged windows.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id"
+          },
+          "x": {
+            "type": "integer",
+            "description": "Pixels from the left edge"
+          },
+          "y": {
+            "type": "integer",
+            "description": "Pixels from the top edge"
+          },
+          "direction": {
+            "type": "string",
+            "description": "Which way"
+          },
+          "amount": {
+            "type": "integer",
+            "description": "How many notches"
+          }
+        },
+        "required": ["id", "x", "y", "direction"]
+      }
+    },
+    {
+      "name": "stage_spawn",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Start a GUI program on a stage: it runs in the person's session (their files, clipboard, logins) but on no screen, so you can work in it without taking their pointer or focus.  Returns its pid; its window appears in stage_windows a moment later.  When you are done, call stage_ready -- the person decides when to look.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "The command line to run, e.g. \"librewolf https://example.org\""
+          },
+          "width": {
+            "type": "integer",
+            "description": "Stage width in pixels (64..4000, default 1280)"
+          },
+          "height": {
+            "type": "integer",
+            "description": "Stage height in pixels (64..4000, default 800)"
+          }
+        },
+        "required": ["command"]
+      }
+    },
+    {
+      "name": "stage_type",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Type text into one of your staged windows, as if at its keyboard.  Click the field you mean first.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The staged window's id"
+          },
+          "text": {
+            "type": "string",
+            "description": "The text to type"
+          }
+        },
+        "required": ["id", "text"]
+      }
+    },
+    {
+      "name": "stage_windows",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "List your staged windows as JSON: id, program, title, stage size, whether you marked it ready, and your note.  Only windows you opened (or were given) are listed.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
       "name": "switch_to_buffer",
       "source": "cmacs-mcp-tools-buffer.c",
       "order": 6,

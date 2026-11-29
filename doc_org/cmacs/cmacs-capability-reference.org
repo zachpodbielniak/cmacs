@@ -5,7 +5,7 @@
 #   admin/cmacs-capability-audit.sh --write-docs
 # test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-314 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
+326 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
 
 * action
 
@@ -3978,6 +3978,181 @@ Who spoke when in an audio or video file: a speaker-labelled transcript.
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
 | =path= | string | yes | The audio or video file |
+
+* stage
+
+** stage_click
+
+Click in one of your staged windows, at a pixel of its picture. The person's own pointer does not move.
+
+- CLI :: =emacsctl tool stage click=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id |
+| =x= | integer | yes | Pixels from the left edge of the picture |
+| =y= | integer | yes | Pixels from the top edge of the picture |
+| =button= | string | no | Which button One of: left, right, middle. Default: left. |
+| =count= | integer | no | 2 for a double click, 3 for a triple Default: 1. |
+
+** stage_close
+
+Close one of your staged windows, as its close button would. The program may ask to save first; take a picture to see.
+
+- CLI :: =emacsctl tool stage close=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id |
+
+** stage_drag
+
+Press at one point of a staged window, move to another and let go -- one drag the program sees whole (selecting text, moving a slider, dragging a file).
+
+- CLI :: =emacsctl tool stage drag=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id |
+| =x1= | integer | yes | Where the press starts, from the left |
+| =y1= | integer | yes | Where the press starts, from the top |
+| =x2= | integer | yes | Where it is let go, from the left |
+| =y2= | integer | yes | Where it is let go, from the top |
+| =button= | string | no | Which button One of: left, right, middle. Default: left. |
+
+** stage_hover
+
+Move the pointer over a pixel of one of your staged windows without clicking (to show a tooltip or open a hover menu).
+
+- CLI :: =emacsctl tool stage hover=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id |
+| =x= | integer | yes | Pixels from the left edge |
+| =y= | integer | yes | Pixels from the top edge |
+
+** stage_key
+
+Press one key or key combination in one of your staged windows. Keys are XKB names: Return, Escape, Tab, BackSpace, space, F5, a. Combinations join with +: Ctrl+s, Alt+F4, Ctrl+Shift+t.
+
+- CLI :: =emacsctl tool stage key=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id |
+| =key= | string | yes | The key or combination |
+
+** stage_ready
+
+Say one of your staged windows is ready for the person to see, with a sentence about what is in it. Nothing moves: they get a notification and decide when to look. Call it once, when the work is really done.
+
+- CLI :: =emacsctl tool stage ready=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id |
+| =note= | string | yes | What is ready, in one sentence, for the person |
+
+** stage_resize
+
+Resize one of your staged windows (64..4000 pixels each way). Take a new picture afterwards: the program lays itself out again.
+
+- CLI :: =emacsctl tool stage resize=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id |
+| =width= | integer | yes | New width |
+| =height= | integer | yes | New height |
+
+** stage_screenshot
+
+Take a picture of one of your staged windows. Returns the path of a PNG file and its size; the coordinates stage_click and the other stage tools take are pixels in that picture, 0,0 at its top-left.
+
+- CLI :: =emacsctl tool stage screenshot=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id, from stage_windows |
+
+** stage_scroll
+
+Scroll the wheel at a pixel of one of your staged windows.
+
+- CLI :: =emacsctl tool stage scroll=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id |
+| =x= | integer | yes | Pixels from the left edge |
+| =y= | integer | yes | Pixels from the top edge |
+| =direction= | string | yes | Which way One of: up, down, left, right. |
+| =amount= | integer | no | How many notches Default: 3. |
+
+** stage_spawn
+
+Start a GUI program on a stage: it runs in the person's session (their files, clipboard, logins) but on no screen, so you can work in it without taking their pointer or focus. Returns its pid; its window appears in stage_windows a moment later. When you are done, call stage_ready -- the person decides when to look.
+
+- CLI :: =emacsctl tool stage spawn=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =command= | string | yes | The command line to run, e.g. "librewolf https://example.org" |
+| =width= | integer | no | Stage width in pixels (64..4000, default 1280) |
+| =height= | integer | no | Stage height in pixels (64..4000, default 800) |
+
+** stage_type
+
+Type text into one of your staged windows, as if at its keyboard. Click the field you mean first.
+
+- CLI :: =emacsctl tool stage type=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | The staged window's id |
+| =text= | string | yes | The text to type |
+
+** stage_windows
+
+List your staged windows as JSON: id, program, title, stage size, whether you marked it ready, and your note. Only windows you opened (or were given) are listed.
+
+- CLI :: =emacsctl tool stage windows=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+
+Takes no arguments.
 
 * video
 

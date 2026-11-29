@@ -2121,6 +2121,10 @@ thread is running and applies configuration."
   ;; compositor has none of them, so they are pushed again.
   (when (require 'cmacs-gowl-bar-slots nil t)
     (cmacs-gowl-bar-slots--on-start))
+  ;; Staged windows (cmacs-gowl-stage.el): its handler on
+  ;; `cmacs-gowl-stage-changed-functions' has to be there before an
+  ;; agent's first window is staged, or the ready toast never comes.
+  (require 'cmacs-gowl-stage nil t)
   ;; How the screen locks, and whether a suspend does it.
   (cmacs-gowl--apply-lock)
   ;; Whether power saver is holding the effects off.  Before the
@@ -3477,6 +3481,13 @@ happened (\"on eq\", \"off panic\") -- the same text IPC subscribers
 see as `EVENT MODULE TEXT'.  The compositor's `module-event' signal,
 for modules that use gowl_compositor_emit_module_event().")
 
+(defvar cmacs-gowl-stage-changed-functions nil
+  "Functions run when a window goes onto a stage, off it, or is marked ready.
+Each gets CLIENT, WHAT -- \"staged\", \"presented\", \"ready\" or
+\"closed\" -- and NOTE, the sentence the program driving it gave with
+`gowl-stage-ready' (nil otherwise).  A staged window runs on no screen;
+see `cmacs-gowl-stage' and gowl's docs/stage.org.")
+
 (defvar cmacs-gowl-tag-changed-functions nil
   "Functions run with a monitor when the tags it views change.")
 
@@ -3538,7 +3549,9 @@ this runs from `cmacs-gowl-monitor-added-functions' as well."
                       ("pointer-confine-changed"
                        . cmacs-gowl-pointer-confine-changed-functions)
                       ("module-event"
-                       . cmacs-gowl-module-event-functions)))
+                       . cmacs-gowl-module-event-functions)
+                      ("stage-changed"
+                       . cmacs-gowl-stage-changed-functions)))
         (condition-case nil
             (push (cons comp (gobject-connect comp (car pair)
                                               (cmacs-gowl--bridge (cdr pair))))

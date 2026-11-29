@@ -867,6 +867,9 @@ subsystem's tools, and the next full build would then call it stale."
     ;; (the frozen wire schema records that flag), which is why this is
     ;; not IS-CMACS-SCREENSAVER.
     (cmacs-screensaver-tools . IS-CMACS-GOWL)
+    ;; Staged windows (cmacs-gowl-stage.el): new with gowl 0.6, a
+    ;; registry family from the start, so no C twin was ever deleted.
+    (cmacs-gowl-stage-tools . IS-CMACS-GOWL)
     (cmacs-podomation-tools . IS-CMACS-PODOMATION)
     (cmacs-video-tools . IS-CMACS-VIDEO)
     ;; After cmacs-secondbrain-tools: three files, one C family.

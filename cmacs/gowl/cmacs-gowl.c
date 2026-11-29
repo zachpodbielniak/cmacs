@@ -30,6 +30,7 @@
 #include "../dbus/cmacs-dbus-internal.h"
 #include <gowl.h>
 #include <unistd.h>
+#include <linux/input-event-codes.h>
 #include <wayland-server-core.h>
 #include <wayland-client-core.h>
 #include <wlr/backend.h>
@@ -11318,6 +11319,455 @@ of RGBA pixel data, or nil on failure. */)
   }
 }
 
+/* ══════════════════════════════════════════════════════════════════════
+ * Staged windows (deps/gowl/src/core/gowl-stage.c, docs/stage.org)
+ *
+ * A staged window runs in this session on no screen: it keeps drawing,
+ * can be captured and driven without touching the person's pointer or
+ * focus, and is presented onto a monitor when it is ready.  Every DEFUN
+ * here reaches the compositor and takes the gowl lock first.
+ * ══════════════════════════════════════════════════════════════════════ */
+
+/* A stage dimension argument: nil for "the default", else a fixnum. */
+static gint
+cmacs_gowl_stage_dim (Lisp_Object v)
+{
+  if (NILP (v))
+    return 0;
+  CHECK_FIXNAT (v);
+  return (gint) XFIXNAT (v);
+}
+
+/* Signal `gowl-error' with ERR's message, consuming it. */
+static AVOID
+cmacs_gowl_signal_gerror (GError *err)
+{
+  Lisp_Object msg = build_string (err != NULL ? err->message
+                                              : "gowl: failed");
+  if (err != NULL)
+    g_error_free (err);
+  xsignal1 (Qgowl_error, msg);
+}
+
+DEFUN ("gowl-stage-available-p", Fgowl_stage_available_p,
+       Sgowl_stage_available_p, 0, 0, 0,
+       doc: /* Return t when windows can be staged in this session.
+A staged window runs on no screen; see `gowl-stage-client'. */)
+  (void)
+{
+  specpdl_ref count = cmacs_gowl_lock_scoped ();
+
+  if (cmacs_gowl_compositor == NULL)
+    return unbind_to (count, Qnil);
+  return unbind_to (count,
+                    gowl_compositor_stage_available (cmacs_gowl_compositor)
+                    ? Qt : Qnil);
+}
+
+DEFUN ("gowl-stage-spawn", Fgowl_stage_spawn, Sgowl_stage_spawn, 1, 3, 0,
+       doc: /* Launch COMMAND with its first window staged; return its PID.
+The window maps on no screen, never takes the focus, and can be driven
+with `gowl-stage-pointer', `gowl-client-type-text' and
+`gowl-client-send-key', captured with `gowl-screenshot-client', and
+shown with `gowl-present-client'.  WIDTH and HEIGHT size the stage
+\(64..4000); nil for 1280x800.  A dialog the program opens is staged
+too.  A window the program hands to an already-running instance maps
+under another pid and is not staged. */)
+  (Lisp_Object command, Lisp_Object width, Lisp_Object height)
+{
+  specpdl_ref count;
+  GError *err = NULL;
+  GPid child_pid = 0;
+  gint w, h;
+
+  CHECK_STRING (command);
+  w = cmacs_gowl_stage_dim (width);
+  h = cmacs_gowl_stage_dim (height);
+  count = cmacs_gowl_lock_scoped ();
+  GOWL_CHECK_RUNNING ();
+  if (!gowl_compositor_stage_available (cmacs_gowl_compositor))
+    xsignal1 (Qgowl_error,
+              build_string ("staging is not available in this session"));
+
+  /* The lock is held from the spawn to the registration, so the window
+     cannot map in between: mapping happens on the dispatch thread,
+     which needs this lock. */
+  if (!cmacs_gowl_spawn_command (SSDATA (command), &child_pid, &err))
+    cmacs_gowl_signal_gerror (err);
+  gowl_compositor_stage_pid (cmacs_gowl_compositor, child_pid, w, h);
+  return unbind_to (count, make_fixnum ((EMACS_INT) child_pid));
+}
+
+DEFUN ("gowl-stage-pid", Fgowl_stage_pid, Sgowl_stage_pid, 1, 3, 0,
+       doc: /* Stage the next window PID (or a descendant of it) maps.
+WIDTH and HEIGHT size the stage; nil for the default.  For a program
+started some other way than `gowl-stage-spawn'. */)
+  (Lisp_Object pid, Lisp_Object width, Lisp_Object height)
+{
+  specpdl_ref count;
+  gint w, h;
+
+  CHECK_FIXNAT (pid);
+  w = cmacs_gowl_stage_dim (width);
+  h = cmacs_gowl_stage_dim (height);
+  count = cmacs_gowl_lock_scoped ();
+  GOWL_CHECK_RUNNING ();
+  gowl_compositor_stage_pid (cmacs_gowl_compositor, (pid_t) XFIXNAT (pid),
+                             w, h);
+  return unbind_to (count, Qt);
+}
+
+DEFUN ("gowl-stage-client", Fgowl_stage_client, Sgowl_stage_client, 1, 3, 0,
+       doc: /* Take CLIENT off the screen and onto a stage of its own.
+It keeps running and drawing and can be captured and driven, but no
+monitor shows it; its tile closes and its focus passes on.  WIDTH and
+HEIGHT size the stage; nil keeps the window's size.  Signals
+`gowl-error' for an embedded, overlay or already staged window. */)
+  (Lisp_Object client, Lisp_Object width, Lisp_Object height)
+{
+  specpdl_ref count;
+  GError *err = NULL;
+  GowlClient *c;
+  gint w, h;
+
+  w = cmacs_gowl_stage_dim (width);
+  h = cmacs_gowl_stage_dim (height);
+  count = cmacs_gowl_lock_scoped ();
+  GOWL_CHECK_RUNNING ();
+  c = gowl_resolve_client (client);
+  if (!gowl_compositor_stage_client (cmacs_gowl_compositor, c, w, h, &err))
+    cmacs_gowl_signal_gerror (err);
+  return unbind_to (count, Qt);
+}
+
+DEFUN ("gowl-present-client", Fgowl_present_client, Sgowl_present_client,
+       1, 2, 0,
+       doc: /* Put staged CLIENT on MONITOR's current tags and focus it.
+MONITOR nil means the focused output.  The focus is not taken while a
+launcher, a popup or the lock screen holds the keyboard.  Return t, or
+nil when CLIENT was not staged. */)
+  (Lisp_Object client, Lisp_Object monitor)
+{
+  specpdl_ref count = cmacs_gowl_lock_scoped ();
+  GowlClient *c;
+  GowlMonitor *m = NULL;
+
+  GOWL_CHECK_RUNNING ();
+  c = gowl_resolve_client (client);
+  if (!NILP (monitor))
+    m = gowl_resolve_monitor (monitor);
+  return unbind_to (count,
+                    gowl_compositor_present_client (cmacs_gowl_compositor,
+                                                    c, m)
+                    ? Qt : Qnil);
+}
+
+DEFUN ("gowl-staged-clients", Fgowl_staged_clients, Sgowl_staged_clients,
+       0, 0, 0,
+       doc: /* Return the staged clients, oldest first. */)
+  (void)
+{
+  specpdl_ref count = cmacs_gowl_lock_scoped ();
+  Lisp_Object result = Qnil;
+  GList *staged, *l;
+
+  if (cmacs_gowl_compositor == NULL)
+    return unbind_to (count, Qnil);
+  staged = gowl_compositor_get_staged_clients (cmacs_gowl_compositor);
+  for (l = g_list_last (staged); l != NULL; l = l->prev)
+    result = Fcons (cmacs_gobject_wrap (G_OBJECT (l->data)), result);
+  g_list_free (staged);
+  return unbind_to (count, result);
+}
+
+DEFUN ("gowl-client-staged-p", Fgowl_client_staged_p, Sgowl_client_staged_p,
+       1, 1, 0,
+       doc: /* Return t when CLIENT is on a stage. */)
+  (Lisp_Object client)
+{
+  specpdl_ref count = cmacs_gowl_lock_scoped ();
+
+  GOWL_CHECK_RUNNING ();
+  return unbind_to (count,
+                    gowl_compositor_client_is_staged (
+                      cmacs_gowl_compositor, gowl_resolve_client (client))
+                    ? Qt : Qnil);
+}
+
+DEFUN ("gowl-stage-info", Fgowl_stage_info, Sgowl_stage_info, 1, 1, 0,
+       doc: /* Return staged CLIENT's stage as a plist, or nil.
+The plist is (:width W :height H :ready READY :note NOTE): READY is t
+once the program driving it called `gowl-stage-ready', NOTE is the
+sentence it gave, or nil. */)
+  (Lisp_Object client)
+{
+  specpdl_ref count = cmacs_gowl_lock_scoped ();
+  const gchar *note = NULL;
+  gboolean ready = FALSE;
+  gint w = 0, h = 0;
+
+  GOWL_CHECK_RUNNING ();
+  if (!gowl_compositor_get_stage_info (cmacs_gowl_compositor,
+                                       gowl_resolve_client (client),
+                                       &w, &h, &ready, &note))
+    return unbind_to (count, Qnil);
+  return unbind_to (count,
+                    list (QCwidth, make_fixnum (w),
+                          QCheight, make_fixnum (h),
+                          intern_c_string (":ready"), ready ? Qt : Qnil,
+                          intern_c_string (":note"),
+                          note != NULL ? build_string (note) : Qnil));
+}
+
+DEFUN ("gowl-stage-resize", Fgowl_stage_resize, Sgowl_stage_resize, 3, 3, 0,
+       doc: /* Resize staged CLIENT, and its stage, to WIDTH x HEIGHT. */)
+  (Lisp_Object client, Lisp_Object width, Lisp_Object height)
+{
+  specpdl_ref count;
+  gint w, h;
+
+  CHECK_FIXNAT (width);
+  CHECK_FIXNAT (height);
+  w = (gint) XFIXNAT (width);
+  h = (gint) XFIXNAT (height);
+  count = cmacs_gowl_lock_scoped ();
+  GOWL_CHECK_RUNNING ();
+  return unbind_to (count,
+                    gowl_compositor_resize_staged (cmacs_gowl_compositor,
+                                                   gowl_resolve_client (client),
+                                                   w, h)
+                    ? Qt : Qnil);
+}
+
+DEFUN ("gowl-stage-ready", Fgowl_stage_ready, Sgowl_stage_ready, 1, 2, 0,
+       doc: /* Say staged CLIENT is ready to be shown, with NOTE.
+Nothing moves.  The compositor's \"stage-changed\" signal fires with
+\"ready\" (see `cmacs-gowl-stage-changed-functions'), and whoever shows
+notifications offers to present it. */)
+  (Lisp_Object client, Lisp_Object note)
+{
+  specpdl_ref count;
+
+  if (!NILP (note))
+    CHECK_STRING (note);
+  count = cmacs_gowl_lock_scoped ();
+  GOWL_CHECK_RUNNING ();
+  return unbind_to (count,
+                    gowl_compositor_stage_ready (cmacs_gowl_compositor,
+                                                 gowl_resolve_client (client),
+                                                 NILP (note) ? NULL
+                                                 : SSDATA (note))
+                    ? Qt : Qnil);
+}
+
+/* Free a GArray from the specpdl. */
+static void
+cmacs_gowl_free_garray (void *array)
+{
+  g_array_unref ((GArray *) array);
+}
+
+/* One element of `gowl-stage-pointer''s STEPS into EVENTS; signals on
+   a malformed step. */
+static void
+cmacs_gowl_stage_step (Lisp_Object step, GArray *events)
+{
+  GowlStagePointerEvent ev;
+  Lisp_Object type, x, y, button, count_obj, dx, dy;
+  guint32 code = BTN_LEFT;
+  EMACS_INT n, i;
+
+  if (!CONSP (step))
+    error ("gowl-stage-pointer: each step is a plist, not %s",
+           SDATA (Fprin1_to_string (step, Qnil, Qnil)));
+  type = plist_get (step, QCtype);
+  x = plist_get (step, intern_c_string (":x"));
+  y = plist_get (step, intern_c_string (":y"));
+  button = plist_get (step, QCbutton);
+  count_obj = plist_get (step, intern_c_string (":count"));
+  dx = plist_get (step, intern_c_string (":dx"));
+  dy = plist_get (step, intern_c_string (":dy"));
+
+  memset (&ev, 0, sizeof ev);
+  if (!NILP (button))
+    {
+      if (EQ (button, intern_c_string ("right")))
+        code = BTN_RIGHT;
+      else if (EQ (button, intern_c_string ("middle")))
+        code = BTN_MIDDLE;
+      else if (!EQ (button, intern_c_string ("left")))
+        error ("gowl-stage-pointer: :button is left, right or middle");
+    }
+
+  /* A step naming a point moves there first. */
+  if (NUMBERP (x) && NUMBERP (y))
+    {
+      ev.kind = GOWL_STAGE_POINTER_MOTION;
+      ev.x = XFLOATINT (x);
+      ev.y = XFLOATINT (y);
+      g_array_append_val (events, ev);
+    }
+
+  if (EQ (type, intern_c_string ("move")))
+    {
+      if (!(NUMBERP (x) && NUMBERP (y)))
+        error ("gowl-stage-pointer: a move needs :x and :y");
+    }
+  else if (EQ (type, intern_c_string ("down"))
+           || EQ (type, intern_c_string ("up"))
+           || EQ (type, intern_c_string ("click")))
+    {
+      gboolean down = !EQ (type, intern_c_string ("up"));
+      gboolean up = !EQ (type, intern_c_string ("down"));
+
+      n = FIXNUMP (count_obj) ? XFIXNUM (count_obj) : 1;
+      n = n < 1 ? 1 : n > 3 ? 3 : n;
+      ev.kind = GOWL_STAGE_POINTER_BUTTON;
+      ev.button = code;
+      for (i = 0; i < n; i++)
+        {
+          if (down)
+            {
+              ev.pressed = TRUE;
+              g_array_append_val (events, ev);
+            }
+          if (up)
+            {
+              ev.pressed = FALSE;
+              g_array_append_val (events, ev);
+            }
+        }
+    }
+  else if (EQ (type, intern_c_string ("scroll")))
+    {
+      double sdx = NUMBERP (dx) ? XFLOATINT (dx) : 0.0;
+      double sdy = NUMBERP (dy) ? XFLOATINT (dy) : 0.0;
+
+      ev.kind = GOWL_STAGE_POINTER_AXIS;
+      if (sdy != 0.0)
+        {
+          ev.horizontal = FALSE;
+          ev.value = sdy * 15.0;
+          ev.value120 = (gint32) (sdy * 120.0);
+          g_array_append_val (events, ev);
+        }
+      if (sdx != 0.0)
+        {
+          ev.horizontal = TRUE;
+          ev.value = sdx * 15.0;
+          ev.value120 = (gint32) (sdx * 120.0);
+          g_array_append_val (events, ev);
+        }
+    }
+  else
+    error ("gowl-stage-pointer: :type is move, down, up, click or scroll");
+}
+
+DEFUN ("gowl-stage-pointer", Fgowl_stage_pointer, Sgowl_stage_pointer,
+       2, 2, 0,
+       doc: /* Play pointer STEPS into staged CLIENT as one gesture.
+STEPS is a list of plists, in window pixels (0,0 is the top-left of
+what `gowl-screenshot-client' shows):
+
+  (:type move :x X :y Y)
+  (:type click :x X :y Y :button left :count 2)   ; :button right/middle
+  (:type down :x X :y Y) (:type up)
+  (:type scroll :x X :y Y :dy 3 :dx 0)            ; wheel notches
+
+All of one call happen inside one pointer focus, so a down, some moves
+and an up in one call are a drag the program sees whole.  The real
+cursor does not move and the seat's pointer goes back where it was.
+Return t, or nil when it could not be delivered (not staged, locked). */)
+  (Lisp_Object client, Lisp_Object steps)
+{
+  specpdl_ref count = SPECPDL_INDEX ();
+  GArray *events;
+  GowlClient *c;
+  Lisp_Object tail;
+  gboolean ok;
+
+  CHECK_LIST (steps);
+  /* Freed through the specpdl: a malformed step signals, and `error'
+     longjmps past any cleanup written after it. */
+  events = g_array_new (FALSE, TRUE, sizeof (GowlStagePointerEvent));
+  record_unwind_protect_ptr (cmacs_gowl_free_garray, events);
+  /* Parse before the lock: nothing of the compositor's is touched
+     until every step has been read. */
+  for (tail = steps; CONSP (tail); tail = XCDR (tail))
+    cmacs_gowl_stage_step (XCAR (tail), events);
+  if (events->len == 0 || events->len > 1024)
+    error ("gowl-stage-pointer: 1..1024 events, not %u", events->len);
+
+  cmacs_gowl_lock_scoped ();
+  GOWL_CHECK_RUNNING ();
+  c = gowl_resolve_client (client);
+  ok = gowl_compositor_stage_pointer (cmacs_gowl_compositor, c,
+                                      (const GowlStagePointerEvent *)
+                                      (gpointer) events->data,
+                                      events->len);
+  if (ok)
+    wl_display_flush_clients (gowl_compositor_get_wl_display (
+                                cmacs_gowl_compositor));
+  return unbind_to (count, ok ? Qt : Qnil);
+}
+
+DEFUN ("gowl-client-type-text", Fgowl_client_type_text,
+       Sgowl_client_type_text, 2, 2, 0,
+       doc: /* Type TEXT into CLIENT, staged or not, without moving focus.
+The seat's keyboard focus is lent to CLIENT for the length of the text
+and handed back with the real keyboard's held keys and modifiers.
+Return the number of characters typed, or nil when refused (locked, or
+a launcher or popup holds the keyboard). */)
+  (Lisp_Object client, Lisp_Object text)
+{
+  specpdl_ref count;
+  gint sent;
+
+  CHECK_STRING (text);
+  count = cmacs_gowl_lock_scoped ();
+  GOWL_CHECK_RUNNING ();
+  sent = gowl_compositor_send_text_to_client (cmacs_gowl_compositor,
+                                              gowl_resolve_client (client),
+                                              SSDATA (text));
+  wl_display_flush_clients (gowl_compositor_get_wl_display (
+                              cmacs_gowl_compositor));
+  return unbind_to (count, sent < 0 ? Qnil : make_fixnum (sent));
+}
+
+DEFUN ("gowl-client-send-key", Fgowl_client_send_key, Sgowl_client_send_key,
+       2, 2, 0,
+       doc: /* Send the chord KEY ("Ctrl+c", "Return") to CLIENT.
+Like `gowl-client-type-text', the focus is lent and given back.
+Return t, or nil when it could not be delivered. */)
+  (Lisp_Object client, Lisp_Object key)
+{
+  specpdl_ref count;
+  guint mods = 0, sym = 0;
+  guint32 code;
+  gboolean shift = FALSE, ok;
+
+  CHECK_STRING (key);
+  if (!gowl_keybind_parse (SSDATA (key), &mods, &sym))
+    error ("gowl-client-send-key: cannot read %s (write Ctrl+c, Return ...)",
+           SDATA (key));
+  count = cmacs_gowl_lock_scoped ();
+  GOWL_CHECK_RUNNING ();
+  code = gowl_compositor_keysym_to_keycode (cmacs_gowl_compositor, sym,
+                                            &shift);
+  if (code == 0)
+    xsignal1 (Qgowl_error,
+              CALLN (Fformat, build_string ("no key in the keymap types %s"),
+                     key));
+  if (shift)
+    mods |= WLR_MODIFIER_SHIFT;
+  ok = gowl_compositor_send_key_to_client (cmacs_gowl_compositor,
+                                           gowl_resolve_client (client),
+                                           code, mods);
+  wl_display_flush_clients (gowl_compositor_get_wl_display (
+                              cmacs_gowl_compositor));
+  return unbind_to (count, ok ? Qt : Qnil);
+}
+
 DEFUN ("gowl-screenshot-region", Fgowl_screenshot_region,
        Sgowl_screenshot_region, 4, 5, 0,
        doc: /* Capture a region of the desktop.
@@ -13643,6 +14093,19 @@ The elisp layer uses this to auto-enable `cmacs-gowl-mode'. */);
   /* Screenshots */
   defsubr (&Sgowl_screenshot_monitor);
   defsubr (&Sgowl_screenshot_client);
+  defsubr (&Sgowl_stage_available_p);
+  defsubr (&Sgowl_stage_spawn);
+  defsubr (&Sgowl_stage_pid);
+  defsubr (&Sgowl_stage_client);
+  defsubr (&Sgowl_present_client);
+  defsubr (&Sgowl_staged_clients);
+  defsubr (&Sgowl_client_staged_p);
+  defsubr (&Sgowl_stage_info);
+  defsubr (&Sgowl_stage_resize);
+  defsubr (&Sgowl_stage_ready);
+  defsubr (&Sgowl_stage_pointer);
+  defsubr (&Sgowl_client_type_text);
+  defsubr (&Sgowl_client_send_key);
   defsubr (&Sgowl_screenshot_region);
 
   /* Clipboard */

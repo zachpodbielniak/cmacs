@@ -1783,6 +1783,49 @@ gowl_hotkey_script_init(void)
 
 The YAML form needs nothing from Emacs and survives an Emacs that is busy; the Elisp one can do anything Emacs can; the script runs in the compositor, under its fault guard, and needs no Lisp at all.
 
+** Staged windows
+:PROPERTIES:
+:CUSTOM_ID: gowl-stage
+:END:
+A /staged/ window runs in this session -- its files, clipboard, logins, fonts, portals and GPU are yours -- but on no screen.  It keeps drawing, an agent can look at it, click it and type into it without your pointer or keyboard focus moving, and when the agent says it is done you get a notification and decide when to look.  Presenting moves it onto your focused monitor's current tag and focuses it.
+
+The point is to hand an agent a GUI job ("fill in this form in the browser", "export the slides as PDF") and keep working while it does it.
+
+*** How it is invisible and still alive
+gowl gives each staged window a headless output of its own, sized to the window, that is never in the output layout and is never a monitor.  The cursor cannot reach it, no bar or wallpaper is drawn on it, desktop screenshots leave it out, and it is on no tag and never focused -- but it sends the window frame callbacks like any output, so the program does not stall the way a window on a hidden tag does, and a capture renders it whole (popups, subsurfaces, GPU buffers).  A dialog the staged program opens is staged too, so nothing lands on your screen by surprise.  Fullscreen requests and client-initiated drags are refused for a staged window.  The compositor side is =deps/gowl/docs/stage.org=.
+
+*** From Emacs
+| Command | What it does |
+|---------+--------------|
+| =M-x cmacs-gowl-stage-spawn= | run a command with its first window staged |
+| =M-x cmacs-gowl-stage-window= | stage the focused window (=C-u=: hand it to the MCP client) |
+| =M-x cmacs-gowl-stage-present= | present the newest ready window (=C-u=: choose one) |
+| =M-x cmacs-gowl-stage-peek= | a live picture of a staged window in a buffer, without presenting it |
+| =M-x cmacs-gowl-stage-discard= | ask a staged window to close |
+| =M-x cmacs-gowl-stage-give= | change who may drive a staged window |
+| =M-x cmacs-gowl-staged= | the list: =RET= present, =v= peek, =k= close, =o= give, =s= spawn |
+
+While anything is staged a bar slot shows the count ("2 staged", "1 ready"); a left click presents the newest ready window, any other button opens the list.  A ready window also raises a toast with the agent's note (=cmacs-gowl-stage-notify=).  Options: =cmacs-gowl-stage-default-size=, =cmacs-gowl-stage-bar-slot=, =cmacs-gowl-stage-peek-interval=, =cmacs-gowl-stage-shot-directory= (default =$XDG_RUNTIME_DIR/cmacs/stage=, 0700).
+
+*** For agents
+The =stage_*= tools (=lisp/cmacs/cmacs-gowl-stage-tools.el=) reach in-process brigade agents, CLI agents such as Claude Code over the MCP relay, and external MCP clients:
+
+| Tool | Does |
+|------+------|
+| =stage_spawn= | start a program staged; returns its pid |
+| =stage_windows= | the caller's staged windows, as JSON |
+| =stage_screenshot= | a PNG of one, and its size; tool coordinates are pixels in it |
+| =stage_click=, =stage_drag=, =stage_scroll=, =stage_hover= | pointer input at a pixel; one call is one gesture |
+| =stage_key=, =stage_type= | a chord, or text |
+| =stage_resize= | the stage's size |
+| =stage_ready= | "this is done", with a sentence for you; nothing moves |
+| =stage_close= | ask it to close |
+
+*Ownership is the invariant.*  Every staged window has an owner: the brigade task that opened it, "mcp" for an MCP client that is no brigade task, or "user" for one you staged.  An agent sees and drives only its own; an id it does not own is answered exactly as one that does not exist, and the owner is taken from who the brigade says is calling, never from the arguments.  *No tool presents a window* -- only you do.  Screenshots respect =cmacs-redact= (a window your rules exclude is refused), and every acting tool declares an undo decision (=stage_spawn= closes what it opened, =stage_resize= restores the size, input is irreversible).
+
+*** From Lisp and C
+DEFUNs: =gowl-stage-available-p=, =gowl-stage-spawn=, =gowl-stage-pid=, =gowl-stage-client=, =gowl-present-client=, =gowl-staged-clients=, =gowl-client-staged-p=, =gowl-stage-info=, =gowl-stage-resize=, =gowl-stage-ready=, =gowl-stage-pointer= (a list of =(:type click :x X :y Y)= steps), and =gowl-client-type-text= / =gowl-client-send-key=, which work on any window without moving focus.  =gowl-screenshot-client= renders a staged window's own output.  The hook =cmacs-gowl-stage-changed-functions= runs with =(CLIENT WHAT NOTE)= for "staged", "presented", "ready" and "closed".  The IPC socket has =stage.list=, =window.stage=, =window.present=, =window.stage_ready=, =window.stage_resize=, =window.pointer= and =spawn {stage: true}=.
+
 ** Floating desktop
 :PROPERTIES:
 :CUSTOM_ID: gowl-floatdesk

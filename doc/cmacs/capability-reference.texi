@@ -2,7 +2,7 @@
 @c   admin/cmacs-capability-audit.sh --write-docs
 @c test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-314 tools.  Each is reachable by its wire name over MCP and
+326 tools.  Each is reachable by its wire name over MCP and
 @code{org.cmacs.Editor1.Tools.Call}, and by the CLI words shown, on the
 surfaces listed.
 
@@ -4574,6 +4574,207 @@ Who spoke when in an audio or video file: a speaker-labelled transcript.
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{path} @tab string @tab yes @tab The audio or video file
 @end multitable
+
+@end table
+
+@subheading stage
+
+@table @code
+@item stage_click
+Click in one of your staged windows, at a pixel of its picture. The person's own pointer does not move.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage click}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id
+@item @code{x} @tab integer @tab yes @tab Pixels from the left edge of the picture
+@item @code{y} @tab integer @tab yes @tab Pixels from the top edge of the picture
+@item @code{button} @tab string @tab no @tab Which button One of: left, right, middle. Default: left.
+@item @code{count} @tab integer @tab no @tab 2 for a double click, 3 for a triple Default: 1.
+@end multitable
+
+@item stage_close
+Close one of your staged windows, as its close button would. The program may ask to save first; take a picture to see.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage close}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id
+@end multitable
+
+@item stage_drag
+Press at one point of a staged window, move to another and let go -- one drag the program sees whole (selecting text, moving a slider, dragging a file).
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage drag}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id
+@item @code{x1} @tab integer @tab yes @tab Where the press starts, from the left
+@item @code{y1} @tab integer @tab yes @tab Where the press starts, from the top
+@item @code{x2} @tab integer @tab yes @tab Where it is let go, from the left
+@item @code{y2} @tab integer @tab yes @tab Where it is let go, from the top
+@item @code{button} @tab string @tab no @tab Which button One of: left, right, middle. Default: left.
+@end multitable
+
+@item stage_hover
+Move the pointer over a pixel of one of your staged windows without clicking (to show a tooltip or open a hover menu).
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage hover}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id
+@item @code{x} @tab integer @tab yes @tab Pixels from the left edge
+@item @code{y} @tab integer @tab yes @tab Pixels from the top edge
+@end multitable
+
+@item stage_key
+Press one key or key combination in one of your staged windows. Keys are XKB names: Return, Escape, Tab, BackSpace, space, F5, a. Combinations join with +: Ctrl+s, Alt+F4, Ctrl+Shift+t.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage key}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id
+@item @code{key} @tab string @tab yes @tab The key or combination
+@end multitable
+
+@item stage_ready
+Say one of your staged windows is ready for the person to see, with a sentence about what is in it. Nothing moves: they get a notification and decide when to look. Call it once, when the work is really done.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage ready}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id
+@item @code{note} @tab string @tab yes @tab What is ready, in one sentence, for the person
+@end multitable
+
+@item stage_resize
+Resize one of your staged windows (64..4000 pixels each way). Take a new picture afterwards: the program lays itself out again.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage resize}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id
+@item @code{width} @tab integer @tab yes @tab New width
+@item @code{height} @tab integer @tab yes @tab New height
+@end multitable
+
+@item stage_screenshot
+Take a picture of one of your staged windows. Returns the path of a PNG file and its size; the coordinates stage_click and the other stage tools take are pixels in that picture, 0,0 at its top-left.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage screenshot}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id, from stage_windows
+@end multitable
+
+@item stage_scroll
+Scroll the wheel at a pixel of one of your staged windows.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage scroll}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id
+@item @code{x} @tab integer @tab yes @tab Pixels from the left edge
+@item @code{y} @tab integer @tab yes @tab Pixels from the top edge
+@item @code{direction} @tab string @tab yes @tab Which way One of: up, down, left, right.
+@item @code{amount} @tab integer @tab no @tab How many notches Default: 3.
+@end multitable
+
+@item stage_spawn
+Start a GUI program on a stage: it runs in the person's session (their files, clipboard, logins) but on no screen, so you can work in it without taking their pointer or focus. Returns its pid; its window appears in stage_windows a moment later. When you are done, call stage_ready -- the person decides when to look.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage spawn}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{command} @tab string @tab yes @tab The command line to run, e.g. "librewolf https://example.org"
+@item @code{width} @tab integer @tab no @tab Stage width in pixels (64..4000, default 1280)
+@item @code{height} @tab integer @tab no @tab Stage height in pixels (64..4000, default 800)
+@end multitable
+
+@item stage_type
+Type text into one of your staged windows, as if at its keyboard. Click the field you mean first.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage type}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab The staged window's id
+@item @code{text} @tab string @tab yes @tab The text to type
+@end multitable
+
+@item stage_windows
+List your staged windows as JSON: id, program, title, stage size, whether you marked it ready, and your note. Only windows you opened (or were given) are listed.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stage windows}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@end itemize
+
+Takes no arguments.
 
 @end table
 

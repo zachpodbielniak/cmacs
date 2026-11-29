@@ -411,6 +411,17 @@ tool has none, and when this table is stale; regenerate it with
 @item @code{set_buffer_content} @tab buffer @tab inverse @tab Restore the buffer's text (its own undo list, else a snapshot).
 @item @code{speech_set} @tab audio @tab irreversible @tab the previous speech setting is not kept
 @item @code{split_window} @tab window @tab inverse @tab Put the window layout back, unless it was changed again since.
+@item @code{stage_click} @tab stage @tab irreversible @tab a click reaches the program and cannot be taken back
+@item @code{stage_close} @tab stage @tab irreversible @tab a closed program cannot be reopened as it was
+@item @code{stage_drag} @tab stage @tab irreversible @tab a drag reaches the program and cannot be taken back
+@item @code{stage_hover} @tab stage @tab irreversible @tab pointer motion reaches the program and cannot be taken back
+@item @code{stage_key} @tab stage @tab irreversible @tab a key reaches the program and cannot be taken back
+@item @code{stage_resize} @tab stage @tab inverse @tab (cmacs-gowl-stage-tools--capture-resize id)
+
+(fn ID WIDTH HEIGHT)
+@item @code{stage_scroll} @tab stage @tab irreversible @tab scrolling reaches the program and cannot be taken back
+@item @code{stage_spawn} @tab stage @tab inverse @tab Close the staged windows of the process `stage_spawn' started.
+@item @code{stage_type} @tab stage @tab irreversible @tab typed text reaches the program and cannot be taken back
 @item @code{switch_to_buffer} @tab buffer @tab inverse @tab Put the window layout back, and kill the buffer if the call created it.
 @item @code{synthesize_speech} @tab audio @tab irreversible @tab spoken audio cannot be taken back
 @item @code{vidstudio_add_audio} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
