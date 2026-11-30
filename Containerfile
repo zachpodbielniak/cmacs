@@ -185,7 +185,7 @@ RUN set -eux; \
             libzip-devel libxml2-devel \
             libzstd-devel xz-devel bzip2-devel systemd-devel libffi-devel \
             gdk-pixbuf2-devel \
-            libsoup3-devel readline-devel \
+            libsoup3-devel nettle-devel readline-devel \
             libetpan-devel sqlite-devel libpq-devel \
             cmark-devel \
             opencascade-devel \
@@ -242,7 +242,7 @@ RUN set -eux; \
             libocct-foundation-dev libocct-modeling-data-dev \
             libocct-modeling-algorithms-dev libocct-data-exchange-dev \
             libeigen3-dev \
-            libssh2-1-dev libvirt-dev libpam0g-dev \
+            libssh2-1-dev libvirt-dev libpam0g-dev nettle-dev \
             libdw-dev libelf-dev libdebuginfod-dev binutils-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
@@ -304,7 +304,7 @@ RUN set -eux; \
             libzip libxml2 \
             zstd xz bzip2 systemd-libs libffi \
             gdk-pixbuf2 \
-            libsoup3 readline \
+            libsoup3 nettle readline \
             libetpan sqlite postgresql-libs \
             cmark \
             opencascade eigen \

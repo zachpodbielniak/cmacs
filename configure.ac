@@ -1050,6 +1050,14 @@ if test "$with_cmacs_clawtilla" != "no"; then
   PKG_CHECK_EXISTS([poppler-glib cairo],
     [CMACS_CLAWTILLA_LIBS="$CMACS_CLAWTILLA_LIBS `$PKG_CONFIG --libs poppler-glib cairo`"],
     [AC_MSG_NOTICE([poppler-glib not found -- clawtilla shows no PDF thumbnails])])
+  # clawtilla >= 0.66 seals its federation envelopes with nettle and
+  # hogweed, and lists both among its required libraries -- unlike the
+  # two above there is no building without them, so say which package is
+  # missing here rather than at an #include inside deps/clawtilla.
+  PKG_CHECK_MODULES([CMACS_CLAWTILLA_NETTLE], [nettle hogweed], [],
+    [AC_MSG_ERROR([--with-cmacs-clawtilla requires nettle and hogweed (Fedora nettle-devel, Debian/Ubuntu nettle-dev, Arch nettle)])])
+  CMACS_CLAWTILLA_CFLAGS="$CMACS_CLAWTILLA_CFLAGS $CMACS_CLAWTILLA_NETTLE_CFLAGS"
+  CMACS_CLAWTILLA_LIBS="$CMACS_CLAWTILLA_LIBS $CMACS_CLAWTILLA_NETTLE_LIBS"
   # Handed to clawtilla's sub-make in src/Makefile.in.  clawtilla derives
   # its LR_* paths from its own deps/libreclaw, which reaches for the
   # nested copies of crispy, yaml-glib, mcp-glib and podomation that

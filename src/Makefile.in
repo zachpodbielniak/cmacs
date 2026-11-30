@@ -1166,7 +1166,9 @@ CMACS_PODOMATION_AI_GLIB_OVERRIDES = BACON_DIR=$(abs_top_srcdir)/deps/bacon \
   MCP_GLIB_DIR=$(CMACS_CANON_MCP_GLIB)
 endif
 
-$(CMACS_PODOMATION_STATIC_LIB):
+## FORCE: without it the rule only asked whether the archive EXISTS, so a
+## moved pin kept linking the old one against the new headers.
+$(CMACS_PODOMATION_STATIC_LIB): FORCE
 	$(MAKE) $(CMACS_DEP_MAKEFLAGS) -C $(srcdir)/../deps/podomation \
 	  $(CMACS_PODOMATION_AI_GLIB_OVERRIDES) \
 	  lib-static
@@ -1338,7 +1340,8 @@ CMACS_LIBRECLAW_POD_DIR = PODOMATION_DIR=$(abs_top_srcdir)/deps/podomation
 CMACS_LIBRECLAW_POD_ORDER = cmacs-podomation-modules
 endif
 
-$(CMACS_LIBRECLAW_STATIC_LIB): $(CMACS_AI_GLIB_STATIC_LIB) \
+## FORCE for the reason podomation has it: libreclaw's own make decides.
+$(CMACS_LIBRECLAW_STATIC_LIB): $(CMACS_AI_GLIB_STATIC_LIB) FORCE \
   | cmacs-canonical-deps $(CMACS_LIBRECLAW_POD_ORDER)
 	$(MAKE) $(CMACS_DEP_MAKEFLAGS) -C $(CMACS_LIBRECLAW_DIR) \
 	  AI_GLIB_DIR=$(abs_top_srcdir)/deps/ai-glib \

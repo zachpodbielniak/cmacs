@@ -309,6 +309,12 @@ sqlite-devel libetpan-devel libpq-devel libyaml-devel=.
 On Debian/Ubuntu: =libsoup-3.0-dev libjson-glib-dev libcmark-dev
 libsqlite3-dev libetpan-dev libpq-dev libyaml-dev=.
 
+** Clawtilla dependencies
+
+libclawt (=deps/clawtilla/=) seals the messages between federated fleets with =nettle= and =hogweed=, and lists both as required since 0.66. =configure= stops with the package name when they are missing: =nettle-devel= (Fedora), =nettle-dev= (Debian/Ubuntu), =nettle= (Arch, FreeBSD, Homebrew). Two more libraries are optional and probed on both sides, so the link line matches the archive: =libqrencode= (the pairing QR code) and =poppler-glib= (a PDF's first page as a thumbnail).
+
+Clawtilla, libreclaw and ai-glib move together. libreclaw pins the ai-glib it was tested with, and libclawt calls ai-glib's media clients directly, so a newer clawtilla against an older ai-glib does not link.
+
 ** libcmacs-api.so
 
 The CMacs API shared library is always built from =cmacs/api/=.  It
