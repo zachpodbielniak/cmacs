@@ -46,6 +46,8 @@
 (declare-function gowl-running-p "cmacs-gowl.c")
 (declare-function gowl-stage-available-p "cmacs-gowl.c")
 (declare-function gowl-stage-spawn "cmacs-gowl.c")
+(declare-function gowl-stage-pid "cmacs-gowl.c")
+(declare-function gowl-stage-forget-pid "cmacs-gowl.c")
 (declare-function gowl-stage-client "cmacs-gowl.c")
 (declare-function gowl-present-client "cmacs-gowl.c")
 (declare-function gowl-staged-clients "cmacs-gowl.c")
@@ -101,6 +103,15 @@ can show anything."
 (defvar cmacs-gowl-stage--pending (make-hash-table :test 'eql)
   "Pid -> owner, for programs spawned staged whose window has not mapped.")
 
+(defvar cmacs-gowl-stage--expected (make-hash-table :test 'eql)
+  "Pid -> t, for programs every window of which is staged.")
+
+(defvar cmacs-gowl-stage--ready-notes (make-hash-table :test 'eql)
+  "Pid -> note, for programs whose windows are ready the moment they map.
+A program moved in from an agent's desktop (`cmacs-gowl-stage-expect')
+arrives finished: its windows are marked ready, with this note, as they
+are staged.")
+
 (defvar cmacs-gowl-stage--ready nil
   "Client ids marked ready and not yet presented or closed, newest first.")
 
@@ -141,8 +152,21 @@ can show anything."
   (let ((pid (ignore-errors (gowl-client-pid client))))
     (cl-loop for p in (and (integerp pid) (cmacs-gowl-stage--ancestors pid))
              for owner = (gethash p cmacs-gowl-stage--pending)
-             when owner return (progn (remhash p cmacs-gowl-stage--pending)
-                                      owner))))
+             when owner
+             return (progn
+                      ;; A program staged by `cmacs-gowl-stage-expect'
+                      ;; keeps its owner for the windows still to come.
+                      (unless (gethash p cmacs-gowl-stage--expected)
+                        (remhash p cmacs-gowl-stage--pending))
+                      owner))))
+
+(defun cmacs-gowl-stage--claim-note (client)
+  "Return the ready note recorded for CLIENT's process tree, or nil.
+Not removed: every window of the program is ready, not only the first."
+  (let ((pid (ignore-errors (gowl-client-pid client))))
+    (cl-loop for p in (and (integerp pid) (cmacs-gowl-stage--ancestors pid))
+             for note = (gethash p cmacs-gowl-stage--ready-notes)
+             when note return note)))
 
 (defun cmacs-gowl-stage-owner (client)
   "Return the owner of staged CLIENT: a string, or nil when not staged."
@@ -181,6 +205,31 @@ PLIST keys: :width and :height size the stage (default
     (when (called-interactively-p 'interactive)
       (message "Started %s staged (pid %d)" command pid))
     pid))
+
+(defun cmacs-gowl-stage-expect (pid owner &rest plist)
+  "Stage every window PID is about to map, for OWNER.
+For a program arriving from elsewhere -- gowl-hop moving it in from an
+agent's desktop -- rather than started here.  PLIST keys: :width and
+:height size the stage; :note, when given, marks each window ready with
+it as it arrives, which raises the toast.  Undo with
+`cmacs-gowl-stage-forget'."
+  (unless (cmacs-gowl-stage-available-p)
+    (error "Staging needs a running gowl that supports it"))
+  (gowl-stage-pid pid (plist-get plist :width) (plist-get plist :height) t)
+  (puthash pid owner cmacs-gowl-stage--pending)
+  (puthash pid t cmacs-gowl-stage--expected)
+  (if (plist-get plist :note)
+      (puthash pid (plist-get plist :note) cmacs-gowl-stage--ready-notes)
+    (remhash pid cmacs-gowl-stage--ready-notes))
+  pid)
+
+(defun cmacs-gowl-stage-forget (pid)
+  "Take back `cmacs-gowl-stage-expect' for PID, as when the move failed."
+  (remhash pid cmacs-gowl-stage--pending)
+  (remhash pid cmacs-gowl-stage--expected)
+  (remhash pid cmacs-gowl-stage--ready-notes)
+  (when (cmacs-gowl-stage-available-p)
+    (ignore-errors (gowl-stage-forget-pid pid))))
 
 ;;;###autoload
 (defun cmacs-gowl-stage-window (&optional client owner)
@@ -491,11 +540,24 @@ FILE defaults to stage-ID.png in `cmacs-gowl-stage-shot-directory'."
       ("staged"
        (unless (gethash id cmacs-gowl-stage--owners)
          (puthash id (or (cmacs-gowl-stage--claim-owner client) "user")
-                  cmacs-gowl-stage--owners)))
+                  cmacs-gowl-stage--owners))
+       (when-let* ((note (cmacs-gowl-stage--claim-note client)))
+         (run-at-time 0 nil
+                      (lambda ()
+                        (ignore-errors (gowl-stage-ready client note))))))
       ("ready"
        (setq cmacs-gowl-stage--ready (cons id (delq id cmacs-gowl-stage--ready)))
        (run-at-time 0 nil #'cmacs-gowl-stage--notify-ready client note))
       ((or "presented" "closed")
+       ;; Presenting a window presents its program: gowl has taken its
+       ;; every-window entry back, so the records of it go too.
+       (when (equal what "presented")
+         (let ((pid (ignore-errors (gowl-client-pid client))))
+           (dolist (p (and (integerp pid) (cmacs-gowl-stage--ancestors pid)))
+             (when (gethash p cmacs-gowl-stage--expected)
+               (remhash p cmacs-gowl-stage--expected)
+               (remhash p cmacs-gowl-stage--pending)
+               (remhash p cmacs-gowl-stage--ready-notes)))))
        (remhash id cmacs-gowl-stage--owners)
        (setq cmacs-gowl-stage--ready (delq id cmacs-gowl-stage--ready))))
     (cmacs-gowl-stage--schedule-refresh)))

@@ -225,6 +225,7 @@ src/emacs --batch -Q -L lisp/cmacs -l cmacs-brigade-tools \
 | =desktop_click= | desktop | irreversible | input delivered to another program cannot be taken back |
 | =desktop_key= | desktop | irreversible | input delivered to another program cannot be taken back |
 | =desktop_launch= | desktop | irreversible | a started program is not stopped by undo; close its window |
+| =desktop_present= | desktop | irreversible | the person has been told it is ready; a person moves it back with M-x cmacs-brigade-desktop-hand-back |
 | =desktop_scroll= | desktop | irreversible | input delivered to another program cannot be taken back |
 | =desktop_type= | desktop | irreversible | input delivered to another program cannot be taken back |
 | =edit_buffer= | edit | inverse | Restore the buffer's text (its own undo list, else a snapshot). |

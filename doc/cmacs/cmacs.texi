@@ -3128,7 +3128,15 @@ From Lisp: @code{gowl-stage-spawn}, @code{gowl-stage-client},
 @code{gowl-stage-ready}, @code{gowl-client-type-text} and
 @code{gowl-client-send-key}; the hook
 @code{cmacs-gowl-stage-changed-functions} runs with @var{client},
-@var{what} and @var{note}.
+@var{what} and @var{note}.  @code{gowl-stage-pid} with @var{every}
+stages every window a pid maps until one is presented;
+@code{gowl-stage-forget-pid} takes it back.
+
+A program an agent ran on its own desktop reaches you through the same
+toast (@pxref{Agent Desktop Present}): it runs under gowl-hop, and
+@code{desktop_present} moves it into this session as staged windows that
+are already ready, owned by the agent's task.
+@kbd{M-x cmacs-brigade-desktop-hand-back} sends it back.
 
 @section Input Broadcasting
 @anchor{gowl Broadcast}

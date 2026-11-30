@@ -190,7 +190,7 @@ Three grants, clawtilla's split:
 | Grant | gowl's tools | The brigade's tools |
 |-------+--------------+---------------------|
 | =look= | =list_clients=, =list_monitors=, =get_tag_state=, =get_config=, =list_keybinds=, =list_modules=, =get_focused_client=, =describe_desktop=, =find_window=, =get_client_process_info=, =screenshot_client=, =screenshot_monitor=, =screenshot_region=, =screen_text=, =pick_color= | =desktop_screenshot=, =desktop_windows=, =desktop_text= |
-| =act= | =focus_client=, =close_client=, =move_client_to_tag=, =set_client_state=, =resize_client=, =move_client=, =swap_clients=, =zoom_client=, =view_tag=, =toggle_tag_view=, =set_client_tags=, =set_mfact=, =set_nmaster=, =send_key=, =send_text=, =send_mouse=, =send_mouse_move=, =send_scroll= | =desktop_key=, =desktop_type=, =desktop_click=, =desktop_scroll= |
+| =act= | =focus_client=, =close_client=, =move_client_to_tag=, =set_client_state=, =resize_client=, =move_client=, =swap_clients=, =zoom_client=, =view_tag=, =toggle_tag_view=, =set_client_tags=, =set_mfact=, =set_nmaster=, =send_key=, =send_text=, =send_mouse=, =send_mouse_move=, =send_scroll= | =desktop_key=, =desktop_type=, =desktop_click=, =desktop_scroll=, =desktop_present= |
 | =spawn= | =spawn= | =desktop_launch= |
 | never | =start_recording=, =drain_recording=, =stop_recording=, =recording_status=, =macro_record= | |
 
@@ -214,6 +214,7 @@ Defined with =cmacs-brigade-deftool=, group =desktop=, all asynchronous. The act
 | =desktop_type= | type =text= into the focused window | =act= |
 | =desktop_click= | click =button= at =x=, =y= | =act= |
 | =desktop_scroll= | scroll =direction= by =amount= at =x=, =y= | =act= |
+| =desktop_present= | hand =program= (h1, h2, ...) to the person, with a =note=: see [[*Handing a program to the person][below]] | =act= |
 
 *None of them takes a desktop.* The desktop is the calling task's, and the task is what the brigade says it is, not what the model writes. An agent that could name a desktop could name another agent's; one that could name a socket could name the session's. A call from no task (a chat buffer, an external MCP client) and a task with no desktop are both refused in a sentence.
 
@@ -226,6 +227,18 @@ How each reaches gowl:
 - A click is =send_mouse_move= then =send_mouse=; a scroll is a move then =send_scroll=. gowl's tools act where the pointer already is.
 - One key is the MCP =send_key=, which takes exactly one XKB key name. A combination goes to the IPC socket's =window.send_key=, the one that understands modifiers.
 - =desktop_launch= is the IPC socket's =spawn= (it returns the pid), falling back to the MCP =spawn= tool.
+
+* Handing a program to the person
+
+An agent works on a screen nobody looks at; when it has finished, the program it worked in -- the same process, with everything it has open -- should reach you, and nothing an agent calls may put a window on your screen.  =cmacs-brigade-desktop-hop.el= does this with gowl-hop (=deps/gowl/docs/hop.org=), the proxy that moves a running program to another compositor, and staged windows (=deps/gowl/docs/stage.org=).
+
+1. *Launching.*  With =cmacs-brigade-desktop-hop= on (the default) and a gowl-hop found (=cmacs-brigade-desktop-hop-program=, else the in-tree build, else beside Emacs's helpers in =exec-directory=, else =PATH=), =desktop_launch= runs =gowl-hop run --display DESKTOP --name hN --orphan-timeout 0 --compat SESSION -- /bin/sh -c COMMAND=.  The answer names the program (=h1=, =h2=, ...).  =--compat= offers it only the protocols your session has too, so a later move cannot be refused for one it came to depend on.  =--orphan-timeout 0=: when the desktop stops, the programs still on it go with it, as they did before.
+2. *Presenting.*  =desktop_present= (an =act= tool, refused while you hold the desktop) asks the program's gowl-hop for its pid, tells gowl to stage *every* window that pid maps, owned by the agent's task and already marked ready with the agent's note (=cmacs-gowl-stage-expect=), and then asks gowl-hop to move it into your session.  The windows arrive on no screen, the ready toast is raised, and you decide when to look; the agent can keep working in them with the =stage_*= tools.  A move that fails takes the stage entry back and leaves the program on the desktop as it was.
+3. *Handing back.*  =M-x cmacs-brigade-desktop-hand-back= moves a program you were shown back onto its desktop.  Yours only: there is no tool for it.
+
+A program you were shown is connected to your session, so it outlives its desktop.  Its control socket was in the desktop's runtime directory and goes with the desktop, so it can no longer be handed back -- there is nothing to hand it back to.
+
+The desktop's headless seat has no keyboard or pointer; your session's has both.  gowl-hop asks each target's seat what it has and leaves missing devices out of the rebuild, so a move works both ways.  An X11 program moves too: gowl-hop gives every program an X display of its own, served by =xwayland-satellite= behind the proxy and started only when the program first uses X, so the X server moves with it.  That needs =xwayland-satellite= installed; without it a hopped program has no =DISPLAY=.
 
 * The relay
 
@@ -316,6 +329,8 @@ The agent's =cmacs= server is a *scoped socket* (=cmacs-brigade-scope-open=). Th
 * Tests
 
 =make -C test check-cmacs= runs =test/cmacs/cmacs-brigade-desktop-tests.el=. All but one test run against a stand-in for gowl, a unix socket server in the test's own Emacs: the exact config text, both environments, the socket-path refusal, grants, the takeover, coordinate mapping, the JSON-RPC client (handshake, lines that answer nothing, =isError=, errors, a dead socket, a timeout, ids answered as strings), the relay end to end, the tools reaching only the caller's desktop, and the binary search passing over a gowl with no MCP module. For CLI agents: the provider's own =:mcp-servers= provisioned through every registered config dialect, a tool call made by a plain MCP client on a scoped socket resolving to the scope's task (and to no other, whatever its arguments claim, including a task id written to break out of its string), a scope for a task with no desktop, a scope for no task, and the unscoped socket refused.
+
+=test/cmacs/cmacs-brigade-desktop-hop-tests.el= covers handing programs over: the launch line (gowl-hop on the desktop's socket, =--compat=, =--orphan-timeout 0=, the command through a shell, and the plain command when gowl-hop is off, missing, or its socket path too long), every refusal of =desktop_present=, a failed move taking the stage entry back, and the grant class and undo decision.  Its end-to-end case runs in a second cmacs on gowl's headless backend: a real agent desktop starts a program under gowl-hop, =desktop_present= moves it into the session staged, ready and the task's, with gowl-hop's pid and a non-empty picture; it is handed back, moved again (the same process), shown and focused; and after the desktop stops it is still there.
 
 =cmacs-brigade-desktop-test-real-start-and-stop= starts a real headless gowl in a temporary directory, takes a picture, lists its tools through the relay and stops it. It runs only with =CMACS_TEST_DESKTOP= set and a gowl present:
 

@@ -295,6 +295,7 @@ tool has none, and when this table is stale; regenerate it with
 @item @code{desktop_click} @tab desktop @tab irreversible @tab input delivered to another program cannot be taken back
 @item @code{desktop_key} @tab desktop @tab irreversible @tab input delivered to another program cannot be taken back
 @item @code{desktop_launch} @tab desktop @tab irreversible @tab a started program is not stopped by undo; close its window
+@item @code{desktop_present} @tab desktop @tab irreversible @tab the person has been told it is ready; a person moves it back with M-x cmacs-brigade-desktop-hand-back
 @item @code{desktop_scroll} @tab desktop @tab irreversible @tab input delivered to another program cannot be taken back
 @item @code{desktop_type} @tab desktop @tab irreversible @tab input delivered to another program cannot be taken back
 @item @code{edit_buffer} @tab edit @tab inverse @tab Restore the buffer's text (its own undo list, else a snapshot).

@@ -1128,6 +1128,13 @@ cmacs-gowl-dep-tools: $(CMACS_GOWL_STATIC_LIB)
 	-$(MAKE) $(CMACS_DEP_MAKEFLAGS) -C $(srcdir)/../deps/gowl \
 	  CRISPY_DIR=$(CMACS_CANON_CRISPY) \
 	  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) gowl-lock
+## gowl-hop: the proxy an agent desktop's programs run under, so that
+## `desktop_present' can move one into the session (see
+## cmacs-brigade-desktop-hop.el).  Best-effort like gowl-lock: without
+## it programs start as before and cannot be moved.
+	-$(MAKE) $(CMACS_DEP_MAKEFLAGS) -C $(srcdir)/../deps/gowl \
+	  CRISPY_DIR=$(CMACS_CANON_CRISPY) \
+	  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) gowl-hop
 
 ## --gowl must have its required module even when building just src/emacs.
 emacs$(EXEEXT) temacs$(EXEEXT): | cmacs-gowl-dep-modules cmacs-gowl-dep-tools

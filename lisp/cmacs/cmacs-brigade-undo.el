@@ -255,6 +255,7 @@ calling agent's name and against its task id."
     ("desktop_click" . "input delivered to another program cannot be taken back")
     ("desktop_key" . "input delivered to another program cannot be taken back")
     ("desktop_launch" . "a started program is not stopped by undo; close its window")
+    ("desktop_present" . "the person has been told it is ready; a person moves it back with M-x cmacs-brigade-desktop-hand-back")
     ("desktop_scroll" . "input delivered to another program cannot be taken back")
     ("desktop_type" . "input delivered to another program cannot be taken back")
     ;; cmacs-imgedit-ai.el

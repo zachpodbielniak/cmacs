@@ -36,6 +36,7 @@ blocked Emacs is a frozen desktop.
 * Agent Desktop Isolation::
 * Agent Desktop Grants::
 * Agent Desktop Tools::
+* Agent Desktop Present::
 * Agent Desktop Relay::
 * Agent Desktop Viewer::
 * Agent Desktop Security::
@@ -365,7 +366,7 @@ gowl's @code{focus_client}, @code{close_client},
 @code{set_mfact}, @code{set_nmaster}, @code{send_key}, @code{send_text},
 @code{send_mouse}, @code{send_mouse_move}, @code{send_scroll}; the
 brigade's @code{desktop_key}, @code{desktop_type}, @code{desktop_click},
-@code{desktop_scroll}.
+@code{desktop_scroll}, @code{desktop_present}.
 @item spawn
 gowl's @code{spawn}; the brigade's @code{desktop_launch}.
 @item @r{never}
@@ -411,6 +412,9 @@ Click @code{button} at @code{x}, @code{y}.  Needs @code{act}.
 @item desktop_scroll
 Scroll @code{direction} by @code{amount} at @code{x}, @code{y}.  Needs
 @code{act}.
+@item desktop_present
+Hand @code{program} (@code{h1}, @code{h2}, @dots{}) to the person, with
+a @code{note} (@pxref{Agent Desktop Present}).  Needs @code{act}.
 @end table
 
 @strong{None of them takes a desktop.}  The desktop is the calling
@@ -446,6 +450,55 @@ the one that understands modifiers.
 @code{desktop_launch} is the IPC socket's @code{spawn} (it returns the
 pid), falling back to the MCP @code{spawn} tool.
 @end itemize
+
+@node Agent Desktop Present
+@section Handing a program to the person
+
+An agent works on a screen nobody looks at; when it has finished, the
+program it worked in---the same process, with everything it has
+open---should reach you, and nothing an agent calls may put a window on
+your screen.  @file{cmacs-brigade-desktop-hop.el} does this with
+gowl-hop (@file{deps/gowl/docs/hop.org}), the proxy that moves a running
+program to another compositor, and staged windows (@pxref{Staged
+Windows}).
+
+@enumerate
+@item
+@emph{Launching.}  With @code{cmacs-brigade-desktop-hop} on (the
+default) and a gowl-hop found (@code{cmacs-brigade-desktop-hop-program},
+else the in-tree build, else beside Emacs's helpers in
+@code{exec-directory}, else @env{PATH}), @code{desktop_launch} runs
+@code{gowl-hop run --display @var{desktop} --name h@var{n}
+--orphan-timeout 0 --compat @var{session} -- /bin/sh -c
+@var{command}}.  The answer names the program.  @code{--compat} offers
+it only the protocols your session has too, so a later move cannot be
+refused for one it came to depend on; @code{--orphan-timeout 0} makes
+the programs still on a desktop go with it when it stops.
+@item
+@emph{Presenting.}  @code{desktop_present} (an @code{act} tool, refused
+while you hold the desktop) asks the program's gowl-hop for its pid,
+tells gowl to stage every window that pid maps, owned by the agent's
+task and already marked ready with the agent's note
+(@code{cmacs-gowl-stage-expect}), and asks gowl-hop to move it into your
+session.  The windows arrive on no screen, the ready toast is raised,
+and you decide when to look; the agent can keep working in them with the
+@code{stage_*} tools.  A move that fails takes the stage entry back and
+leaves the program on the desktop as it was.
+@item
+@emph{Handing back.}  @kbd{M-x cmacs-brigade-desktop-hand-back} moves a
+program you were shown back onto its desktop.  There is no tool for it.
+@end enumerate
+
+A program you were shown is connected to your session, so it outlives
+its desktop; its control socket goes with the desktop, so it can no
+longer be handed back.  The desktop's headless seat has no keyboard or
+pointer and your session's has both: gowl-hop asks each target's seat
+what it has and leaves missing devices out of the rebuild, so a move
+works both ways.  An X11 program moves too: gowl-hop gives every
+program an X display of its own, served by @command{xwayland-satellite}
+behind the proxy and started only when the program first uses X, so
+the X server moves with it.  That needs @command{xwayland-satellite}
+installed; without it a hopped program has no @env{DISPLAY}.
 
 @node Agent Desktop Relay
 @section The relay
@@ -668,6 +721,15 @@ the scope's task (and to no other, whatever its arguments claim,
 including a task id written to break out of its string), a scope for a
 task with no desktop, a scope for no task, and the unscoped socket
 refused.
+
+@file{test/cmacs/cmacs-brigade-desktop-hop-tests.el} covers handing
+programs over: the launch line, every refusal of @code{desktop_present},
+a failed move taking the stage entry back, and the grant class and undo
+decision.  Its end-to-end case runs in a second cmacs on gowl's headless
+backend: a real agent desktop starts a program under gowl-hop,
+@code{desktop_present} moves it into the session staged, ready and the
+task's; it is handed back, moved again (the same process), shown, and
+still there after the desktop stops.
 
 @code{cmacs-brigade-desktop-test-real-start-and-stop} starts a real
 headless gowl in a temporary directory, takes a picture, lists its

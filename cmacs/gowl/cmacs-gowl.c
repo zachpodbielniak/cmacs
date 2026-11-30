@@ -11398,11 +11398,17 @@ under another pid and is not staged. */)
   return unbind_to (count, make_fixnum ((EMACS_INT) child_pid));
 }
 
-DEFUN ("gowl-stage-pid", Fgowl_stage_pid, Sgowl_stage_pid, 1, 3, 0,
+DEFUN ("gowl-stage-pid", Fgowl_stage_pid, Sgowl_stage_pid, 1, 4, 0,
        doc: /* Stage the next window PID (or a descendant of it) maps.
 WIDTH and HEIGHT size the stage; nil for the default.  For a program
-started some other way than `gowl-stage-spawn'. */)
-  (Lisp_Object pid, Lisp_Object width, Lisp_Object height)
+started some other way than `gowl-stage-spawn'.
+
+With EVERY non-nil, stage every window PID maps, not only the first --
+for a program moved in from another compositor, whose windows all map
+at once -- until one of them is presented, its last staged window goes
+away, or `gowl-stage-forget-pid' takes it back. */)
+  (Lisp_Object pid, Lisp_Object width, Lisp_Object height,
+   Lisp_Object every)
 {
   specpdl_ref count;
   gint w, h;
@@ -11412,9 +11418,28 @@ started some other way than `gowl-stage-spawn'. */)
   h = cmacs_gowl_stage_dim (height);
   count = cmacs_gowl_lock_scoped ();
   GOWL_CHECK_RUNNING ();
-  gowl_compositor_stage_pid (cmacs_gowl_compositor, (pid_t) XFIXNAT (pid),
-                             w, h);
+  gowl_compositor_stage_pid_full (cmacs_gowl_compositor,
+                                  (pid_t) XFIXNAT (pid), w, h,
+                                  !NILP (every));
   return unbind_to (count, Qt);
+}
+
+DEFUN ("gowl-stage-forget-pid", Fgowl_stage_forget_pid,
+       Sgowl_stage_forget_pid, 1, 1, 0,
+       doc: /* Take back what `gowl-stage-pid' asked for PID.
+Windows PID maps from now on are shown as usual; windows already staged
+stay staged.  Return t when there was something to take back. */)
+  (Lisp_Object pid)
+{
+  specpdl_ref count;
+  gboolean removed;
+
+  CHECK_FIXNAT (pid);
+  count = cmacs_gowl_lock_scoped ();
+  GOWL_CHECK_RUNNING ();
+  removed = gowl_compositor_forget_stage_pid (cmacs_gowl_compositor,
+                                              (pid_t) XFIXNAT (pid));
+  return unbind_to (count, removed ? Qt : Qnil);
 }
 
 DEFUN ("gowl-stage-client", Fgowl_stage_client, Sgowl_stage_client, 1, 3, 0,
@@ -14096,6 +14121,7 @@ The elisp layer uses this to auto-enable `cmacs-gowl-mode'. */);
   defsubr (&Sgowl_stage_available_p);
   defsubr (&Sgowl_stage_spawn);
   defsubr (&Sgowl_stage_pid);
+  defsubr (&Sgowl_stage_forget_pid);
   defsubr (&Sgowl_stage_client);
   defsubr (&Sgowl_present_client);
   defsubr (&Sgowl_staged_clients);

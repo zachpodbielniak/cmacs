@@ -1382,6 +1382,27 @@
       }
     },
     {
+      "name": "desktop_present",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Hand a program you worked in on your own desktop to the person: it moves, live and as it is, into their session, on no screen, and they are told it is ready.  They decide when to look at it; nothing you call shows it.  Afterwards keep working in it, if you need to, with the stage_* tools.  Only programs started with desktop_launch can be moved.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "program": {
+            "type": "string",
+            "description": "Which program: the name desktop_launch gave it (h1, h2, ...).  May be left out when only one is running."
+          },
+          "note": {
+            "type": "string",
+            "description": "One sentence for the person: what is ready and what to look at."
+          }
+        },
+        "required": []
+      }
+    },
+    {
       "name": "edit_buffer",
       "source": "cmacs-mcp-tools-edit.c",
       "order": 3,

@@ -78,6 +78,12 @@
                   (name))
 (defvar cmacs-brigade-isolation-podman-extra-args)
 (defvar cmacs-brigade--runs)
+(declare-function cmacs-brigade-desktop-hop--wrap "cmacs-brigade-desktop-hop"
+                  (desktop command))
+(declare-function cmacs-brigade-desktop-hop--record "cmacs-brigade-desktop-hop"
+                  (id hop command))
+(declare-function cmacs-brigade-desktop-hop-newest "cmacs-brigade-desktop-hop"
+                  (id))
 
 (define-error 'cmacs-brigade-desktop-error
   "Agent desktop error" 'cmacs-brigade-error)
@@ -355,7 +361,8 @@ finished starting; `cmacs-brigade-desktop--poll' checks the guess."
          "set_mfact" "set_nmaster"
          "send_key" "send_text" "send_mouse" "send_mouse_move"
          "send_scroll"
-         "desktop_key" "desktop_type" "desktop_click" "desktop_scroll")
+         "desktop_key" "desktop_type" "desktop_click" "desktop_scroll"
+         "desktop_present")
     (spawn "spawn" "desktop_launch")
     (recording "start_recording" "drain_recording" "stop_recording"
                "recording_status" "macro_record"))
@@ -1206,28 +1213,43 @@ Through gowl's own spawn, so the program inherits the display of the
 nested gowl's XWayland too, which nothing outside gowl knows.  The IPC
 socket's `spawn' is tried first, for the pid it returns; a gowl without
 the wire protocol is asked through its MCP `spawn' tool, which starts
-the program and says nothing of its pid.  CALLBACK gets (t PID-OR-NIL)."
+the program and says nothing of its pid.  CALLBACK gets (t PID-OR-NIL).
+
+When gowl-hop is there (cmacs-brigade-desktop-hop.el), the program runs
+under it, so that `desktop_present' can move it to your session later;
+`cmacs-brigade-desktop-hop-newest' names it once CALLBACK runs."
   (cmacs-brigade-desktop--do
    id "spawn" who callback
    (lambda (desktop)
      (if (string-empty-p (string-trim (or command "")))
          (funcall callback nil "launch what? the command is empty")
-       (cmacs-brigade-desktop--ipc-call
-        (cmacs-brigade-desktop--ipc-socket desktop) "spawn"
-        (list :command command
-              :cwd (expand-file-name "~")
-              :env (list :GDK_BACKEND "wayland" :QT_QPA_PLATFORM "wayland"))
-        (lambda (ok value)
-          (if ok
-              (funcall callback t (and (consp value) (alist-get 'pid value)))
-            (cmacs-brigade-desktop--mcp
-             desktop "spawn" (list :command command)
-             (lambda (ok2 value2)
-               (if ok2
-                   (funcall callback t nil)
-                 (funcall callback nil
-                          (format "gowl would not start it: %s (and over its IPC: %s)"
-                                  value2 value))))))))))))
+       (let* ((hop (and (fboundp 'cmacs-brigade-desktop-hop--wrap)
+                        (cmacs-brigade-desktop-hop--wrap desktop command)))
+              (line (if hop (car hop) command))
+              (started (lambda ()
+                         (when hop
+                           (cmacs-brigade-desktop-hop--record
+                            id hop command)))))
+         (cmacs-brigade-desktop--ipc-call
+          (cmacs-brigade-desktop--ipc-socket desktop) "spawn"
+          (list :command line
+                :cwd (expand-file-name "~")
+                :env (list :GDK_BACKEND "wayland" :QT_QPA_PLATFORM "wayland"))
+          (lambda (ok value)
+            (if ok
+                (progn
+                  (funcall started)
+                  (funcall callback t
+                           (and (consp value) (alist-get 'pid value))))
+              (cmacs-brigade-desktop--mcp
+               desktop "spawn" (list :command line)
+               (lambda (ok2 value2)
+                 (if ok2
+                     (progn (funcall started)
+                            (funcall callback t nil))
+                   (funcall callback nil
+                            (format "gowl would not start it: %s (and over its IPC: %s)"
+                                    value2 value)))))))))))))
 
 (defun cmacs-brigade-desktop-key (id key callback &optional who)
   "Send KEY to the focused window of the desktop ID.
@@ -1842,8 +1864,13 @@ results are text, so a picture reaches a model as a path it can open."
       (lambda (ok value)
         (funcall callback ok
                  (if ok
-                     (format "Started%s.  It may take a moment to draw its window."
-                             (if value (format " (pid %s)" value) ""))
+                     (format "Started%s.  It may take a moment to draw its window.%s"
+                             (if value (format " (pid %s)" value) "")
+                             (if-let* ((name (and (fboundp 'cmacs-brigade-desktop-hop-newest)
+                                                  (cmacs-brigade-desktop-hop-newest id))))
+                                 (format "  It is program %s: when the person should see it, desktop_present with program %s hands it to them."
+                                         name name)
+                               ""))
                    value)))))))
 
 (cmacs-brigade-deftool desktop-key
@@ -1934,5 +1961,9 @@ results are text, so a picture reaches a model as a path it can open."
   "Watch an agent's desktop, and take it over." t)
 
 (provide 'cmacs-brigade-desktop)
+
+;; Programs under gowl-hop, and `desktop_present'.  After the provide:
+;; that file requires this one.
+(require 'cmacs-brigade-desktop-hop nil t)
 
 ;;; cmacs-brigade-desktop.el ends here

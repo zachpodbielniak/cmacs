@@ -5,7 +5,7 @@
 #   admin/cmacs-capability-audit.sh --write-docs
 # test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-326 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
+327 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
 
 * action
 
@@ -1240,6 +1240,20 @@ Start a program on your own desktop. Returns at once; the program may take a mom
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
 | =command= | string | yes | The command line to run, e.g. "gedit /tmp/notes.txt" |
+
+** desktop_present
+
+Hand a program you worked in on your own desktop to the person: it moves, live and as it is, into their session, on no screen, and they are told it is ready. They decide when to look at it; nothing you call shows it. Afterwards keep working in it, if you need to, with the stage_* tools. Only programs started with desktop_launch can be moved.
+
+- CLI :: =emacsctl tool desktop present=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive, async (timeout 120s)
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =program= | string | no | Which program: the name desktop_launch gave it (h1, h2, ...). May be left out when only one is running. |
+| =note= | string | no | One sentence for the person: what is ready and what to look at. |
 
 ** desktop_screenshot
 
