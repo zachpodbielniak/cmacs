@@ -290,6 +290,9 @@ has no such agent and never folds."
          (start-run (eq t (alist-get 'start boundary)))
          (new-day (eq t (alist-get 'new-day boundary)))
          (marks (cmacs-clawtilla-chat--marks message))
+         (change (and (alist-get 'change message)
+                      (cmacs-clawtilla-ask-parsed
+                       "change-note" :change (alist-get 'change message))))
          (start (point)))
     ;; The divider, and whether there should be one, are both the
     ;; library's answer.  A client that decided for itself would draw
@@ -315,10 +318,11 @@ has no such agent and never folds."
       (setq cmacs-clawtilla-chat--last-round round)
       (when-let* ((label (cmacs-clawtilla-ask "round-label" :round round)))
         (insert (cmacs-clawtilla-dim (format "· %s ·" label)) "\n")))
-    (when (or start-run (not (string-empty-p marks)))
+    (when (and (null change) (or start-run (not (string-empty-p marks))))
       (insert (propertize
                (truncate-string-to-width
-                sender cmacs-clawtilla-chat-sender-width nil ?\s)
+                (or (cmacs-clawtilla-ask "fed-sender" :sender sender) sender)
+                cmacs-clawtilla-chat-sender-width nil ?\s)
                'face (if (equal sender "user")
                          'cmacs-clawtilla-chat-self
                        'cmacs-clawtilla-agent))
@@ -326,7 +330,29 @@ has no such agent and never folds."
               (cmacs-clawtilla-dim (or (cmacs-clawtilla--time-label ts) ""))
               (if (string-empty-p marks) "" (concat "  " marks))
               "\n"))
-    (cmacs-clawtilla-chat--insert-body sender body)
+    (if change
+        ;; Nobody said this: an agent's configuration was changed, and
+        ;; the note says what and by whom.  Drawn apart from what was
+        ;; said, or the daemon appears to be talking.
+        (insert (cmacs-clawtilla-dim
+                 (format "  %s %s%s  %s" (or (alist-get 'label change) "")
+                         (string-replace "\n" " · " body)
+                         (if (member (alist-get 'change_actor message) '(nil ""))
+                             ""
+                           (format " (%s)" (alist-get 'change_actor message)))
+                         (or (cmacs-clawtilla--time-label ts) "")))
+                "\n")
+      (cmacs-clawtilla-chat--insert-body sender body)
+      (when-let* ((state (alist-get 'delivery message))
+                  (label (cmacs-clawtilla-ask "fed-delivery" :state state)))
+        (insert "    "
+                (cmacs-clawtilla-dim
+                 (concat label
+                         (if (member (alist-get 'delivery_detail message)
+                                     '(nil ""))
+                             ""
+                           (format ": %s" (alist-get 'delivery_detail message)))))
+                "\n")))
     (cmacs-clawtilla-chat--insert-notes message)
     (put-text-property start (point) 'cmacs-clawtilla-section
                        (list :type 'message :value message
@@ -799,6 +825,23 @@ background has shown nobody anything."
           (setq cmacs-clawtilla-chat--read-sent upto)
           (cmacs-clawtilla-mark-read cmacs-clawtilla-chat--room conn upto))))))
 
+(defun cmacs-clawtilla-chat--banner (conn)
+  "Say above a conversation with another fleet whose it is, on CONN."
+  (let* ((room cmacs-clawtilla-chat--room)
+         (view (and (stringp room)
+                    (cmacs-clawtilla-ask-parsed
+                     "fed-room" :room room
+                     :fleets (cons :json
+                                   (or (cmacs-clawtilla-connection-fleets-json
+                                        conn)
+                                       "[]"))))))
+    (setq header-line-format
+          (and view
+               (concat " " (propertize (or (alist-get 'title view) "")
+                                       'face 'cmacs-clawtilla-team)
+                       "  " (cmacs-clawtilla-dim
+                             (or (alist-get 'banner view) "")))))))
+
 (defun cmacs-clawtilla-chat--load (&optional buffer)
   "Fetch history and steps for BUFFER."
   (let* ((buffer (or buffer (current-buffer)))
@@ -816,6 +859,7 @@ background has shown nobody anything."
              ;; to name the same thing the daemon named back.
              (setq cmacs-clawtilla-chat--room
                    (or (cmacs-clawtilla-get data 'room) room))
+             (cmacs-clawtilla-chat--banner conn)
              (cmacs-clawtilla-chat--place-rule data text)
              (cmacs-clawtilla-chat--append-messages
               (cmacs-clawtilla-get data 'messages))
@@ -1066,6 +1110,10 @@ Only the buffer.  What was said is the daemon's and is still there; a
 client that could delete it from here would be one keystroke from
 losing a conversation."
   (interactive)
+  (cmacs-clawtilla-chat--forget-drawn))
+
+(defun cmacs-clawtilla-chat--forget-drawn ()
+  "Empty the transcript on screen, so a load draws all of it."
   (let ((inhibit-read-only t))
     (erase-buffer)
     (setq cmacs-clawtilla-chat--seen nil)
@@ -1596,6 +1644,18 @@ arrived, which is worse than saying nothing."
              ((and (string-prefix-p "turn.no_reply" kind)
                    (equal subject cmacs-clawtilla-chat--agent))
               (cmacs-clawtilla-chat--load-rescue buffer))))))))
+  ;; A message of ours to another fleet was delivered, or refused.  The
+  ;; tick belongs to a line already drawn, so the transcript is drawn
+  ;; again rather than appended to.
+  (when (equal kind "federation.delivery")
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (and (derived-mode-p 'cmacs-clawtilla-chat-mode)
+                   (eq cmacs-clawtilla-connection conn)
+                   (equal (cmacs-clawtilla-event-subject data)
+                          cmacs-clawtilla-chat--room))
+          (cmacs-clawtilla-chat--forget-drawn)
+          (cmacs-clawtilla-chat--load buffer)))))
   (when (string-match-p (rx bos (or "message" "turn." "agent.typing")) kind)
     (let ((subject (if (equal kind "turn.steered")
                        ;; A steer names its conversation in `detail'.

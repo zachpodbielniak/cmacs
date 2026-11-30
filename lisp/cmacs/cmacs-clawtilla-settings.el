@@ -558,6 +558,21 @@ minibuffer history."
    (list (cons 'id id) (cons 'name name))
    (cmacs-clawtilla-settings--reload)))
 
+(defun cmacs-clawtilla-settings--read-tags ()
+  "Read a team's tags: the jobs clawtilla knows a team can have."
+  (let* ((tags (cmacs-clawtilla-ask-parsed "team-tags"))
+         (completion-extra-properties
+          (list :annotation-function
+                (lambda (name)
+                  (concat "  " (alist-get
+                                'description
+                                (seq-find (lambda (tag)
+                                            (equal (alist-get 'name tag) name))
+                                          tags)))))))
+    (completing-read-multiple
+     "Tags (empty for none): "
+     (mapcar (lambda (tag) (alist-get 'name tag)) tags) nil t)))
+
 (defun cmacs-clawtilla-settings-team-set ()
   "Change the team at point.
 
@@ -567,12 +582,18 @@ to a team by it."
   (let* ((id (cmacs-clawtilla-settings--row-id))
          (field (completing-read "Change: "
                                  '("name" "description" "lead" "members"
-                                   "handles" "color")
+                                   "handles" "color" "tags")
                                  nil t))
-         (value (read-string (format "%s: " field))))
+         (value (if (equal field "tags")
+                    (cmacs-clawtilla-settings--read-tags)
+                  (read-string (format "%s: " field)))))
     (cmacs-clawtilla-request
      (cmacs-clawtilla-current) "team.set"
-     (list (cons 'id id) (cons field value))
+     ;; Tags go as a key and its values; the rest as their own member.
+     (if (equal field "tags")
+         (list (cons 'team id) (cons 'key "tags")
+               (cons 'values (vconcat value)))
+       (list (cons 'id id) (cons field value)))
      (cmacs-clawtilla-settings--reload))))
 
 (defun cmacs-clawtilla-settings-account-add (id provider config-dir description)

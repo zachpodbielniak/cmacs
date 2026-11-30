@@ -269,7 +269,10 @@ never counted whatever the daemon says."
                  (cmacs-clawtilla--unread-should-count
                   room (cmacs-clawtilla-viewing-room) from ts connected-at
                   (json-serialize
-                   (vconcat (cmacs-clawtilla-known-rooms conn)))))
+                   (vconcat (cmacs-clawtilla-known-rooms conn)))
+                  ;; Set on a note that a configuration changed, which
+                  ;; nobody wrote and the library counts differently.
+                  (cmacs-clawtilla-event-detail data 'change)))
         (puthash room (1+ (gethash room cmacs-clawtilla-unread 0))
                  cmacs-clawtilla-unread)
         (run-hooks 'cmacs-clawtilla-unread-changed-hook)))))

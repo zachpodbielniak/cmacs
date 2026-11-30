@@ -35,6 +35,8 @@
 (require 'cmacs-clawtilla-ui)
 (require 'cmacs-clawtilla-page)
 (require 'cmacs-clawtilla-alerts)
+(require 'cmacs-clawtilla-face)
+(require 'cmacs-clawtilla-federation)
 (require 'cmacs-clawtilla-fleet)
 (require 'cmacs-clawtilla-agent)
 (require 'cmacs-clawtilla-chat)
@@ -44,6 +46,7 @@
 (require 'cmacs-clawtilla-section)
 (require 'cmacs-clawtilla-devices)
 (require 'cmacs-clawtilla-pages)
+(require 'cmacs-clawtilla-mail)
 (require 'cmacs-clawtilla-events)
 (require 'cmacs-clawtilla-settings)
 (require 'cmacs-clawtilla-teach)
@@ -57,7 +60,10 @@
    [("w" "work: tasks, decisions, flow, activity, fleet" cmacs-clawtilla-work)
     ("u" "automation: routines, triggers" cmacs-clawtilla-automation)
     ("l" "library: skills, memory" cmacs-clawtilla-library)]
-   [("y" "recordings" cmacs-clawtilla-teach)
+   [("F" "linked fleets" cmacs-clawtilla-federation)
+    ("b" "somebody's board" cmacs-clawtilla-board)
+    ("e" "mail: agents' addresses" cmacs-clawtilla-mail)
+    ("y" "recordings" cmacs-clawtilla-teach)
     ("," "settings" cmacs-clawtilla-settings)
     ("m" "more: projects, ledger, history, devices…"
      cmacs-clawtilla-more-menu)]]

@@ -50,6 +50,8 @@
 (require 'transient)
 (require 'cmacs-clawtilla)
 (require 'cmacs-clawtilla-ui)
+(require 'cmacs-clawtilla-face)
+(require 'cmacs-clawtilla-board)
 
 (defvar cmacs-clawtilla-agent--draft nil
   "The token `design.agent' last answered with.
@@ -129,6 +131,7 @@ that is what `agent.set' parses back against the same schema.")
     (cmacs-clawtilla-agent--field "Browser session"
                                   (cmacs-clawtilla-agent--setting 'browser.use)
                                   'browser.use)
+    (cmacs-clawtilla-agent--draw-container)
     (cmacs-clawtilla-agent--field "Display"
                                   (cmacs-clawtilla-agent--setting
                                    'computer.display.resolution)
@@ -191,6 +194,42 @@ that is what `agent.set' parses back against the same schema.")
                    (cmacs-clawtilla-agent--field
                     (format "%s" (car pair))
                     (cmacs-clawtilla-dim (format "%s" (cdr pair)))))))))))
+
+(defvar-local cmacs-clawtilla-agent--json nil
+  "The agent as the daemon sent it, for the library to word.")
+
+(defun cmacs-clawtilla-agent--draw-container ()
+  "Draw this agent's container limits and what it is using.
+Left out on a shared machine, whose limits are the machine's own, and
+for an agent with no container."
+  (let ((limits (and cmacs-clawtilla-agent--json
+                     (cmacs-clawtilla-member-json cmacs-clawtilla-agent--json
+                                                  'container_limits)))
+        (agent cmacs-clawtilla-agent--data))
+    (when (and (equal (alist-get 'computer agent) "container")
+               (not (cmacs-clawtilla-agent--setting 'computer.use)))
+      (dolist (line (list (cmacs-clawtilla-ask
+                           "container-detail"
+                           :agent (cons :json cmacs-clawtilla-agent--json))
+                          (cmacs-clawtilla-ask
+                           "container-pressure"
+                           :id (alist-get 'id agent)
+                           :agent (cons :json cmacs-clawtilla-agent--json))))
+        (when line
+          (insert (format "  %-22s " "") (cmacs-clawtilla-dim line) "\n")))
+      (dolist (limit (cmacs-clawtilla-ask-parsed
+                      "container-limits"
+                      :limits (if limits (cons :json limits) nil)))
+        (let ((key (alist-get 'key limit)))
+          (cmacs-clawtilla-agent--field
+           (format "  %s" (string-replace "_" " " key))
+           ;; What it inherits, when it has none of its own: an empty
+           ;; line would read as "no limit", which is a different thing.
+           (cmacs-clawtilla-agent--setting
+            (intern (concat "computer.container." key))
+            (cmacs-clawtilla-dim (or (alist-get 'placeholder limit)
+                                     (alist-get 'inherit limit) "")))
+           (intern (concat "computer.container." key))))))))
 
 (defun cmacs-clawtilla-agent--setting (key &optional empty)
   "Return the agent's setting KEY, or EMPTY when it is unset or blank."
@@ -299,6 +338,8 @@ that is what `agent.set' parses back against the same schema.")
                    (or (cmacs-clawtilla-get data 'agent) data))
              (setq cmacs-clawtilla-agent--settings
                    (cmacs-clawtilla-get data 'settings))
+             (setq cmacs-clawtilla-agent--json
+                   (or (cmacs-clawtilla-member-json text 'agent) text))
              ;; The failover object as the daemon sent it, for the
              ;; library to word.
              (setq cmacs-clawtilla-agent--failover-json
@@ -381,6 +422,11 @@ agent reaches its files and not its session."
      (lambda (data err)
        (cond
         (err (message "clawtilla: %s" err))
+        ;; The machine has to be made again for it, and the daemon says
+        ;; which and why.
+        ((and (stringp (cmacs-clawtilla-get data 'recreate))
+              (not (string-empty-p (cmacs-clawtilla-get data 'recreate))))
+         (message "clawtilla: saved; %s" (cmacs-clawtilla-get data 'recreate)))
         ((eq t (cmacs-clawtilla-get data 'restart_required))
          (message "clawtilla: saved; it takes effect when %s restarts" agent))
         (t (message "clawtilla: saved %s" key)))
@@ -761,6 +807,11 @@ somebody to wait for it too."
 
 ;;;; The face an agent shows.
 
+(defun cmacs-clawtilla-agent-board ()
+  "Open this agent's board."
+  (interactive)
+  (cmacs-clawtilla-board cmacs-clawtilla-agent--id (cmacs-clawtilla-current)))
+
 (defun cmacs-clawtilla-agent-avatar ()
   "Show this agent's avatar."
   (interactive)
@@ -955,7 +1006,10 @@ well as a config: committing one builds a container or boots a VM."
 Answers `started' as well as created, because a computer is built at an
 agent's first start: one created and left alone is a configuration file
 and no machine, and a start that failed is reported without undoing the
-creation."
+creation.
+
+With a prefix argument its face is asked for; otherwise it gets a random
+one."
   (interactive)
   (let* ((conn (cmacs-clawtilla-current))
          (id (read-string "Agent id: "))
@@ -963,11 +1017,14 @@ creation."
          (computer (completing-read
                     "Computer: " (cmacs-clawtilla-enum-nicks "computer-type")
                     nil t nil nil "none"))
+         (face (and current-prefix-arg (cmacs-clawtilla-face-read)))
          (start (y-or-n-p "Start it now? ")))
     (cmacs-clawtilla-request
      conn "agent.create"
-     (list (cons 'id id) (cons 'model model) (cons 'computer computer)
-           (cons 'start (if start t :false)))
+     (append (list (cons 'id id) (cons 'model model) (cons 'computer computer)
+                   (cons 'start (if start t :false)))
+             ;; Left out, the daemon gives it a random face.
+             (and face (list (cons 'face face))))
      (lambda (data err)
        (cond
         (err (message "clawtilla: %s" err))
@@ -1060,6 +1117,10 @@ take a URL rather than a path is the library's answer too."
    [("RET" "change field" cmacs-clawtilla-agent-set)
     ("TAB" "next page" cmacs-clawtilla-agent-next-page)
     ("m" "pick a model" cmacs-clawtilla-agent-models)]
+   [("b" "board" cmacs-clawtilla-agent-board)
+    ("f" "face" cmacs-clawtilla-face-pick)
+    ("F" "random face" cmacs-clawtilla-face-shuffle)
+    ("M" "faces move or hold still" cmacs-clawtilla-face-toggle-animate)]
    [("v" "avatar" cmacs-clawtilla-agent-avatar)
     ("V" "set avatar" cmacs-clawtilla-agent-avatar-set)
     ("C" "clear avatar" cmacs-clawtilla-agent-avatar-clear)]

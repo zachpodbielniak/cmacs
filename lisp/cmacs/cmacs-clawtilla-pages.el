@@ -518,12 +518,19 @@ replies.  0 removes the cap."
    :enabled (if (eq t (cmacs-clawtilla-page-data 'broker 'enabled))
                 t :false)))
 
+(defun cmacs-clawtilla-broker--view ()
+  "Return where the dashboard is opened from here, and what Serve is doing."
+  (cmacs-clawtilla-ask-parsed
+   "broker-view"
+   :status (cons :json (cmacs-clawtilla-page-text 'broker))))
+
 (defun cmacs-clawtilla-broker--draw ()
   "Draw the broker page: the gateway, and how connectors are offered."
   (let* ((state (cmacs-clawtilla-broker--state))
          (enabled (eq t (cmacs-clawtilla-page-data 'broker 'enabled)))
          (detail (cmacs-clawtilla-page-data 'broker 'detail))
-         (url (cmacs-clawtilla-page-data 'broker 'dashboard_url)))
+         (view (cmacs-clawtilla-broker--view))
+         (url (alist-get 'open_url view)))
     (insert "  "
             (propertize (or (cmacs-clawtilla-page-data 'broker 'label)
                             "Integration broker")
@@ -549,10 +556,16 @@ replies.  0 removes the cap."
                           (and (eq t (alist-get 'stop state)) "S stops it")
                           (and (eq t (alist-get 'restart state))
                                "R restarts it")
+                          (and enabled "z publishes it over HTTPS, or stops")
                           (and (eq t (alist-get 'running state)) url
                                "o opens its dashboard")))
               " · "))
-            "\n\n")
+            "\n")
+    ;; Whether it is on the tailnet over HTTPS, in the library's words --
+    ;; including why it was refused, or that it has been taken back.
+    (when-let* ((caption (alist-get 'serve_caption view)))
+      (insert "    " (cmacs-clawtilla-dim caption) "\n"))
+    (insert "\n")
     (insert "  " (propertize "How connectors are offered"
                              'face 'cmacs-clawtilla-team)
             "  " (cmacs-clawtilla-dim "c changes these") "\n")
@@ -614,8 +627,21 @@ replies.  0 removes the cap."
 (defun cmacs-clawtilla-broker-dashboard ()
   "Open the broker's dashboard, which holds the SaaS sign-ins."
   (interactive)
-  (browse-url (or (cmacs-clawtilla-page-data 'broker 'dashboard_url)
+  (browse-url (or (alist-get 'open_url (cmacs-clawtilla-broker--view))
                   (user-error "The broker has no dashboard to open"))))
+
+(defun cmacs-clawtilla-broker-serve ()
+  "Publish the dashboard over HTTPS on the tailnet, or take it back.
+Uses Tailscale Serve.  Never Funnel: the daemon refuses to leave it
+reachable from the internet, and says so on this page if it finds it is."
+  (interactive)
+  (let ((on (eq t (cmacs-clawtilla-page-data 'broker 'serve 'enabled))))
+    (when (yes-or-no-p (if on "Stop publishing the dashboard? "
+                         "Publish the dashboard over HTTPS on your tailnet? "))
+      (message "clawtilla: asking Tailscale…")
+      (cmacs-clawtilla-page-send
+       "broker.serve" (list (cons 'enabled (if on :false t)))
+       (if on "no longer published" "published on the tailnet")))))
 
 (defun cmacs-clawtilla-broker-thresholds (tools chars bytes)
   "Set when an agent is given a directory of tools instead of every tool.
@@ -664,6 +690,7 @@ result."
            ("S" "stop" cmacs-clawtilla-broker-stop)
            ("R" "restart" cmacs-clawtilla-broker-restart)
            ("o" "open its dashboard" cmacs-clawtilla-broker-dashboard)
+           ("z" "publish it over HTTPS, or stop" cmacs-clawtilla-broker-serve)
            ("c" "directory thresholds" cmacs-clawtilla-broker-thresholds)
            ("d" "discover what a connector publishes"
             cmacs-clawtilla-broker-discover)))

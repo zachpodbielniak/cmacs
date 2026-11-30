@@ -58,6 +58,8 @@ ask_face (JsonObject *args)
 
   shape = clawt_face_resolve (id != NULL ? id : "", ask_str (args, "face"));
   pose.blink = ask_bool (args, "shut") ? 1.0 : 0.0;
+  /* Hundredths: the arguments are strings, integers and booleans.  */
+  pose.look_y = CLAMP (ask_int (args, "look"), -100, 100) / 100.0;
   ask_put (builder, "shape", shape >= 0 ? clawt_face_shape_name (shape) : NULL);
   ask_put (builder, "label",
            shape >= 0 ? clawt_face_shape_label (shape) : "Initials");

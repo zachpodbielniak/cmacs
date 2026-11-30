@@ -188,6 +188,67 @@ declare -A AFFORDANCES=(
     ["resolution choices"]="clawt_resolution_count|\"resolution\""
     ["steer levels"]="clawt_steer_policy_count|steer-policy"
     ["ack-check models"]="clawt_ack_check_model_count|ack-check-model"
+
+    # -- clawtilla 0.53 to 0.80: faces, allowances, federation, the office.
+    ["generated face"]="clawt_gtk_face_new|clawtilla-face-string"
+    ["face from the daemon"]="clawt_gtk_face_note|color_resolved"
+    ["eyes follow the pointer"]="clawt_gtk_face_track|face--look"
+    ["face picker"]="clawt_gtk_face_picker_new|clawtilla-face-pick"
+    ["face shuffle"]="clawt_gtk_face_picker_shuffle|clawtilla-face-shuffle"
+    ["still faces"]="clawt_gtk_faces_set_animate|face-toggle-animate"
+    ["team tags on the heading"]="clawt-team-tags|team-tags-label"
+    ["allowance meter level"]="clawt_usage_window_level|usage-login"
+    ["allowance reset label"]="clawt_usage_window_reset_label|'reset window"
+    ["allowance login status"]="clawt_usage_login_status_label|'status view"
+    ["allowance read again"]="on_limits_refresh|fleet-limits"
+    ["helper badge"]="clawt_ephemeral_badge_for|ephemeral-badge"
+    ["reap a helper"]="on_reap_agent|fleet-reap"
+    ["team tags field"]="clawt_team_tags_label|settings--read-tags"
+    ["federation peer line"]="clawt_fed_peer_summary|\"fed-peer\""
+    ["federation health dot"]="clawt-fed-health|'glyph view"
+    ["federation tier badge"]="clawt-fed-tier|tier_tone"
+    ["federation invite"]="clawt-fed-invite|federation-invite"
+    ["federation accept preview"]="federation.invite.inspect|federation.invite.inspect"
+    ["federation grant editor"]="clawt-fed-grant-editor|federation-set-field"
+    ["federation activity"]="clawt_fed_audit_line|fed-audit"
+    ["linked fleet sections"]="clawt-fed-section|federation-draw-fleets"
+    ["linked fleet chips"]="clawt_fed_filter_chips|fed-chips"
+    ["linked fleet filter"]="clawt_fed_filter_matches|fed-matches"
+    ["remote agent presence"]="clawt_fed_agent_presence|fed-agent"
+    ["open remote conversation"]="on_fed_agent_pressed|federation-open-agent"
+    ["remote chat banner"]="clawt_fed_room_banner|fed-room"
+    ["fleet weather"]="clawt_fed_traffic_spark|'spark view"
+    ["federation rules editor"]="clawt-fed-rule|federation-rules-save"
+    ["office.peers deprecation notice"]="clawt-fed-deprecated|'deprecated status"
+    ["message delivery ticks"]="clawt-fed-delivery|fed-delivery"
+    ["config change notes"]="clawt_gtk_append_change_note|change-note"
+    ["office roster"]="clawt_office_roster_line|office-roster"
+    ["office drawn"]="clawt_gtk_office_view_attach|clawtilla-office-view--open"
+    ["office on and world"]="on_enabled_changed|office-toggle"
+    ["office custodial team"]="on_install_custodians|office-custodians"
+    ["open on the office"]="opt_office|defun cmacs-clawtilla-office-view"
+    ["spending notes"]="clawt_usage_ledger_notes|'unpriced view"
+    ["broker dashboard"]="clawt_broker_status_open_url|'open_url"
+    ["broker serve caption"]="clawt_broker_serve_caption|serve_caption"
+
+    # -- the same releases' pages upstream declares no affordance for, and
+    #    which would otherwise only show as frame kinds.
+    ["agent board"]="clawt_lrg_board_parse|clawtilla-board--model"
+    ["board views"]="clawt_lrg_board_view_label|board-views"
+    ["board live steps"]="clawt_lrg_board_patch_step|board--on-event"
+    ["schedule calendar"]="clawt_lrg_schedule_rows|clawtilla-schedule--draw"
+    ["schedule marks"]="clawt_lrg_condition_marks|schedule--marks-on"
+    ["condition builder"]="clawt_lrg_condition_payload|condition-payload"
+    ["condition as YAML"]="clawt_lrg_condition_document_to_yaml|condition-from-yaml"
+    ["condition test"]="clawt_lrg_condition_test_lines|condition-test"
+    ["condition history"]="clawt_lrg_condition_history_lines|condition-history"
+    ["waiting row"]="clawt_lrg_fleet_waiting_text|\"waiting\""
+    ["container use"]="clawt_container_agent_detail|container-detail"
+    ["container limits"]="clawt_container_limits_field_placeholder|container-limits"
+    ["memory pressure"]="clawt_container_memory_pressure_text|container-pressure"
+    ["out of memory"]="clawt_container_oom_notice|container-oom"
+    ["agent inboxes"]="inbox.list|inbox.list"
+    ["mail server"]="mailserver.status|mailserver.status"
 )
 
 #
@@ -215,7 +276,10 @@ cat "${CLAWT}"/src/core/clawt-daemon.c "${CLAWT}"/src/core/daemon-*.c 2>/dev/nul
 grep -ohE '"[a-z_]+\.[a-z_.]+"' "${GTK_DIR}"/*.c "${GTK_DIR}"/*.h 2>/dev/null \
     | tr -d '"' | sort -u | comm -12 - "${work}/daemon" > "${work}/gtk"
 
-grep -ohE '"[a-z_]+\.[a-z_.]+"' "${LISP_DIR}"/cmacs-clawtilla*.el 2>/dev/null \
+# The C half counts too: the schedule's frame is named by the model
+# compiled into cmacs-clawtilla-models.c, which is where it is asked from.
+grep -ohE '"[a-z_]+\.[a-z_.]+"' "${LISP_DIR}"/cmacs-clawtilla*.el \
+    "${ROOT}"/cmacs/clawtilla/cmacs-clawtilla-models.c 2>/dev/null \
     | tr -d '"' | sort -u | comm -12 - "${work}/daemon" > "${work}/cmacs"
 
 comm -23 "${work}/gtk" "${work}/cmacs" > "${work}/missing"

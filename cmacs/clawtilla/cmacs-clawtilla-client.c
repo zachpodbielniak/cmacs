@@ -1321,6 +1321,15 @@ cmacs_clawt_last_save (const char *name, char **error)
      start is on the local daemon.  */
   ClawtConnection *found = cmacs_clawt_named_connection (name, &list);
 
+  /* The daemon this process is on now, beside the one it starts on
+     next: what `clawtilla-office' and other followers read.  Losing it
+     loses a convenience, so a failure is not this call's.  */
+  {
+    g_autoptr (GError) ignored = NULL;
+
+    clawt_connection_current_save (NULL, found, &ignored);
+  }
+
   if (clawt_connection_last_save (NULL, found, &local_error))
     return true;
 

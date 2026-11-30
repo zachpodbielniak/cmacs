@@ -46,6 +46,8 @@
 (require 'cmacs-clawtilla)
 (require 'cmacs-clawtilla-ui)
 (require 'cmacs-clawtilla-alerts)
+(require 'cmacs-clawtilla-face)
+(require 'cmacs-clawtilla-federation)
 
 (declare-function cmacs-clawtilla--activity-label "cmacs-clawtilla-defuns.c")
 (declare-function cmacs-clawtilla--team-tally "cmacs-clawtilla-defuns.c")
@@ -79,6 +81,10 @@ scroll rather than read."
 (defvar-local cmacs-clawtilla-fleet--teams nil)
 (defvar-local cmacs-clawtilla-fleet--rooms nil)
 (defvar-local cmacs-clawtilla-fleet--warnings nil)
+(defvar-local cmacs-clawtilla-fleet--teams-json nil
+  "The teams array exactly as the daemon sent it.")
+(defvar-local cmacs-clawtilla-fleet--fleets-json nil
+  "The linked fleets of `agent.list', exactly as the daemon sent them.")
 
 
 ;;;; Drawing.
@@ -95,13 +101,31 @@ scroll rather than read."
          (muted (cmacs-clawtilla-agent-muted-p cmacs-clawtilla-connection
                                                (alist-get 'id agent)))
          (failover (cmacs-clawtilla-fleet--failover-badge agent))
+         (raw (cmacs-clawtilla-fleet--agent-json agent))
+         (ephemeral (and raw (eq t (alist-get 'ephemeral agent))
+                         (cmacs-clawtilla-ask-parsed
+                          "ephemeral-badge" :agent (cons :json raw))))
+         (waiting (and raw (cmacs-clawtilla-ask
+                            "waiting" :agent (cons :json raw))))
+         (pressure (and raw (cmacs-clawtilla-ask
+                             "container-pressure"
+                             :id (alist-get 'id agent)
+                             :agent (cons :json raw))))
+         (face (cmacs-clawtilla-face-string agent))
          (activity (cmacs-clawtilla--activity-label busy peer))
          (parts nil))
     (when (eq t (alist-get 'chief_of_staff agent))
       (push (cmacs-clawtilla-badge "chief") parts))
     (when (equal (alist-get 'team_role agent) "lead")
       (push (cmacs-clawtilla-badge "lead") parts))
+    (when ephemeral
+      (push (propertize "ephemeral"
+                        'face (cmacs-clawtilla-page-tone-face
+                               (alist-get 'tone ephemeral))
+                        'help-echo (alist-get 'tooltip ephemeral))
+            parts))
     (concat
+     (and face (concat face " "))
      (propertize name 'face 'cmacs-clawtilla-agent)
      (when parts (concat " " (string-join (nreverse parts) " ")))
      "  "
@@ -113,6 +137,12 @@ scroll rather than read."
      ;; `peer' for as long as they existed, and the web client dropped
      ;; `peer' on the floor.
      (when activity (concat "  " (cmacs-clawtilla-dim activity)))
+     ;; Waiting on its own background work, which is neither working nor
+     ;; idle: what on, and since when.
+     (when waiting
+       (concat "  " (propertize waiting 'face 'cmacs-clawtilla-busy)))
+     (when pressure
+       (concat "  " (propertize pressure 'face 'cmacs-clawtilla-error)))
      ;; Running on a fallback model, in the library's words: the row
      ;; would otherwise say "running" about an agent that is not on the
      ;; model anybody chose for it.
@@ -134,20 +164,25 @@ scroll rather than read."
 `clawt_failover_sidebar_badge', given the agent's `failover' object as
 the daemon sent it -- so it is cut out of the raw listing rather than
 re-encoded from the parsed one."
-  (when (and (alist-get 'failover agent) cmacs-clawtilla-fleet--agents-json)
-    (let* ((faithful (or cmacs-clawtilla-fleet--agents-faithful
-                         (setq cmacs-clawtilla-fleet--agents-faithful
-                               (cmacs-clawtilla-faithful
-                                cmacs-clawtilla-fleet--agents-json))))
-           (raw (seq-find (lambda (entry)
-                            (equal (alist-get 'id entry)
-                                   (alist-get 'id agent)))
-                          faithful))
-           (text (cmacs-clawtilla-faithful-text (alist-get 'failover raw))))
+  (when (alist-get 'failover agent)
+    (let ((text (cmacs-clawtilla-fleet--agent-json agent 'failover)))
       (and text
            (alist-get 'sidebar
                       (cmacs-clawtilla-ask-parsed
                        "failover" :failover (cons :json text)))))))
+
+(defun cmacs-clawtilla-fleet--agent-json (agent &rest path)
+  "Return AGENT, or PATH within it, as the daemon sent it, or nil."
+  (when cmacs-clawtilla-fleet--agents-json
+    (let ((entry (seq-find (lambda (entry)
+                             (equal (alist-get 'id entry)
+                                    (alist-get 'id agent)))
+                           (or cmacs-clawtilla-fleet--agents-faithful
+                               (setq cmacs-clawtilla-fleet--agents-faithful
+                                     (cmacs-clawtilla-faithful
+                                      cmacs-clawtilla-fleet--agents-json))))))
+      (cmacs-clawtilla-faithful-text
+       (apply #'cmacs-clawtilla-faithful-get entry path)))))
 
 (defun cmacs-clawtilla-fleet--insert-agent (agent level)
   "Insert AGENT at LEVEL."
@@ -192,7 +227,23 @@ re-encoded from the parsed one."
       (if (zerop total)
           "empty"
         (format "%d/%d up%s" running total
-                (if (> busy 0) (format ", %d busy" busy) "")))))))
+                (if (> busy 0) (format ", %d busy" busy) ""))))
+     ;; The jobs the team's tags give it.
+     (let ((tags (cmacs-clawtilla-fleet--team-tags team)))
+       (if tags (concat "  " (cmacs-clawtilla-dim tags)) "")))))
+
+(defun cmacs-clawtilla-fleet--team-tags (team)
+  "Return TEAM's tags in the library's words, or nil."
+  (when (and (alist-get 'tags team) cmacs-clawtilla-fleet--teams-json)
+    (let* ((index (seq-position cmacs-clawtilla-fleet--teams team))
+           (json (and index
+                      (cmacs-clawtilla-faithful-text
+                       (cmacs-clawtilla-faithful-get
+                        (cmacs-clawtilla-faithful
+                         cmacs-clawtilla-fleet--teams-json)
+                        index)))))
+      (and json (cmacs-clawtilla-ask "team-tags-label"
+                                     :team (cons :json json))))))
 
 (defun cmacs-clawtilla-fleet--agents-in (team-id)
   "Return the agents whose team is TEAM-ID."
@@ -268,6 +319,10 @@ re-encoded from the parsed one."
           (emit-teams)
           (emit-loose)))
 
+      (when cmacs-clawtilla-fleet--fleets-json
+        (cmacs-clawtilla-federation-draw-fleets
+         cmacs-clawtilla-fleet--fleets-json))
+
       (when cmacs-clawtilla-fleet--rooms
         (cmacs-clawtilla-insert-section
          :type 'rooms :value "rooms" :level 0 :foldable t
@@ -327,13 +382,19 @@ re-encoded from the parsed one."
                ;; Kept as text for anything that goes back to C.
                (setq cmacs-clawtilla-fleet--agents-json
                      (cmacs-clawtilla-member-json json 'agents))
-               (setq cmacs-clawtilla-fleet--agents-faithful nil))
+               (setq cmacs-clawtilla-fleet--agents-faithful nil)
+               (setq cmacs-clawtilla-fleet--fleets-json
+                     (cmacs-clawtilla-member-json json 'fleets))
+               (setf (cmacs-clawtilla-connection-fleets-json conn)
+                     cmacs-clawtilla-fleet--fleets-json))
              (cmacs-clawtilla-fleet--draw))))))
-    (cmacs-clawtilla-request
+    (cmacs-clawtilla-request-both
      conn "team.list" nil
-     (lambda (data err)
+     (lambda (data text err)
        (when (and (buffer-live-p buffer) (not err))
          (with-current-buffer buffer
+           (setq cmacs-clawtilla-fleet--teams-json
+                 (cmacs-clawtilla-member-json text 'teams))
            (setq cmacs-clawtilla-fleet--teams
                  (cmacs-clawtilla-get data 'teams))
            (setq cmacs-clawtilla-fleet--warnings
@@ -480,7 +541,17 @@ interleave in a way nobody asked for."
                                     (plist-get section :value)))
       ('room (cmacs-clawtilla-chat (cmacs-clawtilla-current)
                                    nil (plist-get section :value)))
+      ('fed-agent (cmacs-clawtilla-federation-open-agent
+                   (cmacs-clawtilla-current) (plist-get section :value)))
       (_ (user-error "Nothing to open here")))))
+
+(declare-function cmacs-clawtilla-board "cmacs-clawtilla-board")
+
+(defun cmacs-clawtilla-fleet-board ()
+  "Open the board of the agent at point."
+  (interactive)
+  (cmacs-clawtilla-board (cmacs-clawtilla-fleet--agent-id)
+                         (cmacs-clawtilla-current)))
 
 (defun cmacs-clawtilla-fleet-describe ()
   "Open the agent at point's own page."
@@ -489,13 +560,34 @@ interleave in a way nobody asked for."
                          (cmacs-clawtilla-value-at-point 'agent)))
 
 
+(defun cmacs-clawtilla-fleet-filter ()
+  "Filter the linked fleets drawn here: by health, tier, owner or tag."
+  (interactive)
+  (unless cmacs-clawtilla-fleet--fleets-json
+    (user-error "No fleet is linked with this one"))
+  (when (cmacs-clawtilla-federation-filter cmacs-clawtilla-fleet--fleets-json)
+    (cmacs-clawtilla-fleet--draw)))
+
+(defun cmacs-clawtilla-fleet-reap (&optional force)
+  "End the ephemeral agent at point; with FORCE, dropping its open work."
+  (interactive "P")
+  (let ((agent (cmacs-clawtilla-value-at-point 'agent)))
+    (unless (eq t (alist-get 'ephemeral agent))
+      (user-error "Only an ephemeral agent is reaped; D removes any other"))
+    (cmacs-clawtilla-fleet--act
+     "agent.reap" (list (cons 'force (if force t :false)))
+     (if force "End %s now, dropping its open work? "
+       "End %s? "))))
+
+
 ;;;; The menu.
 
 (transient-define-prefix cmacs-clawtilla-fleet-menu ()
   "Everything the fleet buffer can do."
   ["Agent at point"
    [("RET" "open chat" cmacs-clawtilla-fleet-visit)
-    ("o" "agent page" cmacs-clawtilla-fleet-describe)]
+    ("o" "agent page" cmacs-clawtilla-fleet-describe)
+    ("b" "their board" cmacs-clawtilla-fleet-board)]
    [("s" "start" cmacs-clawtilla-fleet-start)
     ("S" "stop" cmacs-clawtilla-fleet-stop)
     ("R" "restart" cmacs-clawtilla-fleet-restart)]
@@ -504,7 +596,9 @@ interleave in a way nobody asked for."
     ("D" "remove" cmacs-clawtilla-fleet-remove)]
    [("m" "mark as read" cmacs-clawtilla-fleet-mark-read)
     ("A" "mark everything read" cmacs-clawtilla-fleet-mark-all-read)
-    ("z" "mute / unmute" cmacs-clawtilla-fleet-toggle-mute)]]
+    ("z" "mute / unmute" cmacs-clawtilla-fleet-toggle-mute)]
+   [("v" "face" cmacs-clawtilla-face-pick)
+    ("X" "end an ephemeral agent" cmacs-clawtilla-fleet-reap)]]
   ["Fleet"
    [("c" "create agent" cmacs-clawtilla-agent-create)
     ("I" "import agent" cmacs-clawtilla-agent-import)]
@@ -512,6 +606,8 @@ interleave in a way nobody asked for."
     ("H" "resume fleet" cmacs-clawtilla-fleet-resume)]
    [("M-p" "move up" cmacs-clawtilla-fleet-move-up)
     ("M-n" "move down" cmacs-clawtilla-fleet-move-down)]
+   [("P" "linked fleets" cmacs-clawtilla-federation)
+    ("p" "filter them" cmacs-clawtilla-fleet-filter)]
    [("gr" "refresh" cmacs-clawtilla-refresh)
     ("q" "quit" quit-window)]])
 
@@ -589,6 +685,10 @@ state, and the label read back is the thing now offered to undo."
     (define-key map (kbd "z") #'cmacs-clawtilla-fleet-toggle-mute)
     (define-key map (kbd "M-p") #'cmacs-clawtilla-fleet-move-up)
     (define-key map (kbd "M-n") #'cmacs-clawtilla-fleet-move-down)
+    (define-key map (kbd "v") #'cmacs-clawtilla-face-pick)
+    (define-key map (kbd "X") #'cmacs-clawtilla-fleet-reap)
+    (define-key map (kbd "P") #'cmacs-clawtilla-federation)
+    (define-key map (kbd "p") #'cmacs-clawtilla-fleet-filter)
     (define-key map (kbd "?") #'cmacs-clawtilla-fleet-menu)
     map)
   "Keymap for `cmacs-clawtilla-fleet-mode'.")
@@ -598,6 +698,7 @@ state, and the label read back is the thing now offered to undo."
   :group 'cmacs-clawtilla
   (setq-local cmacs-clawtilla-refresh-function
               (lambda () (cmacs-clawtilla-fleet--load (current-buffer))))
+  (cmacs-clawtilla-face-mode 1)
   (setq-local truncate-lines t))
 
 ;;;###autoload
@@ -627,7 +728,9 @@ state, and the label read back is the thing now offered to undo."
   ;; its activity AND its queue depth, so all three move it.
   (when (string-match-p
          (rx bos (or "agent" "team" "room" "control" "fleet" "message"
-                     "mailbox" "daemon" "turn"))
+                     "mailbox" "daemon" "turn" "federation.peer"
+                     "federation.roster" "federation.presence"
+                     "wait.changed"))
          kind)
     (dolist (buffer (buffer-list))
       (with-current-buffer buffer

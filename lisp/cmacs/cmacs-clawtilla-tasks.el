@@ -108,13 +108,14 @@ An alist of `tone', `cancellable' and `retryable'."
                 (setq pending (1- pending))
                 (when (and (zerop pending) (buffer-live-p buffer))
                   (with-current-buffer buffer
-                    (setq cmacs-clawtilla-section--reply
-                          (list (cons 'tasks tasks)
-                                (cons 'tasks-text tasks-text)
-                                (cons 'incidents incidents)))
-                    (setq cmacs-clawtilla-section--rows
-                          (cmacs-clawtilla-get tasks 'tasks))
-                    (cmacs-clawtilla-section--draw)))))
+                    (when (equal cmacs-clawtilla-section--page "tasks")
+                      (setq cmacs-clawtilla-section--reply
+                            (list (cons 'tasks tasks)
+                                  (cons 'tasks-text tasks-text)
+                                  (cons 'incidents incidents)))
+                      (setq cmacs-clawtilla-section--rows
+                            (cmacs-clawtilla-get tasks 'tasks))
+                      (cmacs-clawtilla-section--draw))))))
       (cmacs-clawtilla-request-both
        conn "task.list" nil
        (lambda (data text err)
@@ -217,6 +218,12 @@ reads `waiting_on' from."
              "task-waiting"
              :waiting_on (cons :json (cmacs-clawtilla-faithful-text waiting)))
             lines))
+     ;; Declared by the assignee: who they wait on, and what they asked.
+     ((and (stringp waiting) (not (string-empty-p waiting)))
+      (push (concat "waiting on " waiting
+                    (if (alist-get 'question task)
+                        (format ": %s" (alist-get 'question task)) ""))
+            lines))
      ((alist-get 'progress_note task)
       (push (alist-get 'progress_note task) lines))
      ((eq t (alist-get 'result_inferred task))
@@ -255,7 +262,7 @@ reads `waiting_on' from."
     (cmacs-clawtilla-tasks--draw-incidents (alist-get 'incidents reply))
     (insert "  " (propertize "Tasks" 'face 'cmacs-clawtilla-team) "  "
             (cmacs-clawtilla-dim
-             "i new · RET details · a assign · r retry · D cancel")
+             "i new · RET details · a assign · r retry · D cancel · v board")
             "\n")
     (if (null cmacs-clawtilla-section--rows)
         (insert "    " (propertize "No tasks yet" 'face 'bold) "\n    "

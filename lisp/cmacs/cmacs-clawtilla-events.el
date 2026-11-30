@@ -67,6 +67,18 @@
     ("agent.failover"     :sections ("fleet") :agent t :say failover)
     ;; The integration broker started, stopped or failed.
     ("broker.changed"     :pages ("broker") :settings ("connectors"))
+    ;; An agent started or finished waiting on its own background work.
+    ("agent.activity"     :sections ("fleet") :agent t)
+    ("wait.changed"       :sections ("fleet") :pages ("waits"))
+    ;; What is left of the plans moved.  Re-read, never refreshed.
+    ("usage.providers_changed" :sections ("fleet"))
+    ;; A service agents depend on stopped answering, or answers again.
+    ("integration.health" :settings ("integrations") :say integration)
+    ("mailserver.changed" :pages ("mail"))
+    ("inbox.arrived"      :pages ("mail"))
+    ;; A message to another fleet was delivered, or was refused: the
+    ;; transcript it is in, which listens for itself.
+    ("federation.delivery")
     ;; A decision was asked or deleted: the inbox, and the transcript it
     ;; was asked in (which listens for itself).
     ("decision.asked"     :sections ("decisions") :pages ("skill-proposals"))
@@ -133,6 +145,12 @@ emptied by `image.finished'.  The Settings images panel draws it.")
          (message "clawtilla: routine %s: %s" (or subject "?") note)))
       ('idle-stopped
        (message "clawtilla: %s was stopped for sitting idle" (or subject "?")))
+      ('integration
+       (message "clawtilla: %s is %s%s" (or subject "an integration")
+                (if (equal (cmacs-clawtilla-event-detail data 'state) "up")
+                    "answering again" "not answering")
+                (let ((why (cmacs-clawtilla-event-detail data 'message)))
+                  (if (member why '(nil "")) "" (format ": %s" why)))))
       ('failover
        ;; What it is running on now is on its row, worded by libclawt
        ;; from the listing; the event only says which way it went.

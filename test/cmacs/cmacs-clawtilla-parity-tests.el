@@ -164,12 +164,20 @@ not fail, it quietly draws less.  Checked against the sources."
          (known nil)
          (unknown nil))
     (skip-unless (and render (file-exists-p render)))
-    (with-temp-buffer
-      (insert-file-contents render)
-      (goto-char (point-min))
-      (while (re-search-forward "^  { \"\\([a-z-]+\\)\", +ask_[a-z_]+ }" nil t)
-        (push (match-string 1) known)))
-    (should (> (length known) 40))
+    ;; Three tables: what was there first, the pages since 0.53, and the
+    ;; models upstream keeps in its clients.
+    (dolist (file '("render" "view" "models"))
+      (with-temp-buffer
+        (insert-file-contents
+         (expand-file-name (format "cmacs-clawtilla-%s.c" file)
+                           (file-name-directory render)))
+        (goto-char (point-min))
+        (while (re-search-forward "^  { \"\\([a-z-]+\\)\", +ask_[a-z_]+ }" nil t)
+          (push (match-string 1) known))))
+    (should (> (length known) 90))
+    ;; One name, one answer: the tables are searched in order, so a
+    ;; second entry would never be reached.
+    (should (= (length known) (length (delete-dups (copy-sequence known)))))
     (dolist (file (directory-files dir t "\\`cmacs-clawtilla.*\\.el\\'"))
       (with-temp-buffer
         (insert-file-contents file)
@@ -182,6 +190,160 @@ not fail, it quietly draws less.  Checked against the sources."
                           (match-string 1))
                   unknown)))))
     (should (null unknown))))
+
+(ert-deftest cmacs-clawtilla-parity-new-questions-answer ()
+  "The questions added for 0.53 and later answer, from the library itself."
+  (skip-unless (and (cmacs-clawtilla-parity-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  ;; A face is a picture, and the same one every time.
+  (let ((face (cmacs-clawtilla-ask-parsed "face" :id "ada" :face "star"
+                                          :color "#89b4fa" :size 32)))
+    (should (equal "star" (alist-get 'shape face)))
+    (should (string-prefix-p "<svg" (alist-get 'svg face)))
+    (should (equal face (cmacs-clawtilla-ask-parsed
+                         "face" :id "ada" :face "star" :color "#89b4fa"
+                         :size 32))))
+  ;; Initials are not drawn, and a colour is needed to draw at all.
+  (should-not (alist-get 'svg (cmacs-clawtilla-ask-parsed
+                               "face" :id "ada" :face "initials"
+                               :color "#89b4fa")))
+  (should-not (alist-get 'svg (cmacs-clawtilla-ask-parsed
+                               "face" :id "ada" :face "star")))
+  (should (> (length (cmacs-clawtilla-ask-parsed "face-shapes")) 5))
+  (should (equal '("owned" "trusted" "limited" "untrusted")
+                 (mapcar (lambda (tier) (alist-get 'nick tier))
+                         (cmacs-clawtilla-ask-parsed "fed-tiers"))))
+  ;; AGENT@ALIAS is two parts; a plain id is nobody's of another fleet.
+  (should (equal "studio" (alist-get 'alias (cmacs-clawtilla-ask-parsed
+                                             "fed-ref" :ref "mary@studio"))))
+  (should-not (cmacs-clawtilla-ask "fed-ref" :ref "mary"))
+  (should-not (cmacs-clawtilla-ask "change-note" :change "no-such-change"))
+  ;; An answer for nothing is nothing, never a crash.
+  (dolist (question '("ephemeral-badge" "usage-login" "container-detail"
+                      "container-oom" "office-roster" "fed-peer" "fed-agent"
+                      "board" "schedule" "waiting" "condition-history"))
+    (should-not (cmacs-clawtilla-ask question))))
+
+(ert-deftest cmacs-clawtilla-parity-condition-edits ()
+  "A condition is edited through its JSON, which holds all of its state."
+  (skip-unless (and (cmacs-clawtilla-parity-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (cl-flet ((edit (when &rest args)
+              (let ((text (apply #'cmacs-clawtilla-ask "condition"
+                                 :when (and when (cons :json when)) args)))
+                (cons (cmacs-clawtilla-member-json text 'when)
+                      (cmacs-clawtilla--parse text)))))
+    (let* ((one (car (edit nil)))
+           (two (edit one :op "alongside" :path ""))
+           (rows (alist-get 'rows (cdr two))))
+      (should (equal '("" "0" "1") (mapcar (lambda (r) (alist-get 'path r)) rows)))
+      (should (equal "all" (alist-get 'shape (car rows))))
+      ;; A field, read back.
+      (let* ((set (edit (car two) :op "field" :path "1" :field "command"
+                        :text "test -e /tmp/x"))
+             (row (nth 2 (alist-get 'rows (cdr set)))))
+        (should-not (alist-get 'refused (cdr set)))
+        (should (equal "test -e /tmp/x"
+                       (alist-get 'text
+                                  (seq-find (lambda (f) (equal "command" (alist-get 'name f)))
+                                            (alist-get 'fields row))))))
+      ;; Not, and not again, is where it began.
+      (let* ((not1 (edit (car two) :op "not" :path "0"))
+             (shape (alist-get 'shape (nth 1 (alist-get 'rows (cdr not1))))))
+        (should (equal "not" shape))
+        (should (equal (car two) (car (edit (car not1) :op "not" :path "0")))))
+      ;; What cannot be done is said, and changes nothing.
+      (let ((gone (edit (car two) :op "remove" :path "7")))
+        (should (stringp (alist-get 'refused (cdr gone))))
+        (should (equal (car two) (car gone))))
+      (should (stringp (alist-get 'refused (cdr (edit one :op "remove" :path "")))))
+      (should (stringp (alist-get 'refused
+                                  (cdr (edit one :op "field" :path ""
+                                             :field "nope" :text "x"))))))))
+
+(ert-deftest cmacs-clawtilla-parity-condition-yaml-round-trips ()
+  "A routine written as YAML and read back keeps its condition."
+  (skip-unless (and (cmacs-clawtilla-parity-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (let* ((form (json-serialize '((creating . t) (id . "gate") (agent . "ada")
+                                 (instructions . "Look.") (every . "10m")
+                                 (fire . "on_change") (enabled . t)
+                                 (max_failures . 3))))
+         (text (cmacs-clawtilla-ask
+                "condition-payload" :form (cons :json form)
+                :when '(:json . "{\"kind\":\"command\",\"command\":\"true\"}")))
+         (data (cmacs-clawtilla--parse text)))
+    (should-not (alist-get 'error data))
+    (should (stringp (alist-get 'yaml data)))
+    (let ((back (cmacs-clawtilla-ask-parsed "condition-from-yaml"
+                                            :yaml (alist-get 'yaml data))))
+      (should-not (alist-get 'error back))
+      (should (equal "gate" (alist-get 'id (alist-get 'document back))))
+      (should (equal "command" (alist-get 'kind
+                                          (alist-get 'when
+                                                     (alist-get 'document back))))))
+    ;; Not YAML is an error in words.
+    (should (stringp (alist-get 'error (cmacs-clawtilla-ask-parsed
+                                        "condition-from-yaml" :yaml ": ["))))))
+
+(ert-deftest cmacs-clawtilla-parity-builder-keeps-what-it-does-not-show ()
+  "Saving a routine does not clear the fields the builder has no row for.
+The model writes every field each time, and an empty one clears."
+  (skip-unless (and (cmacs-clawtilla-parity-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (require 'cmacs-clawtilla-routine-builder)
+  (with-temp-buffer
+    (cmacs-clawtilla-routine-builder-mode)
+    (cmacs-clawtilla-routine-builder--adopt
+     "{\"id\":\"gate\",\"agent\":\"ada\",\"instructions\":\"Look.\",\"schedule\":\"daily\",\"at\":\"09:00\",\"weekday\":\"monday\",\"cron\":\"\",\"jitter_seconds\":45,\"every\":\"10m\",\"fire\":\"on_change\",\"enabled\":false,\"max_start_failures\":7,\"max_runs_per_day\":2,\"error_limit\":4,\"when\":{\"kind\":\"command\",\"command\":\"true\"}}")
+    (let* ((answer (cmacs-clawtilla-routine-builder--payload))
+           (payload (json-parse-string (car answer) :object-type 'alist
+                                       :false-object :false)))
+      (should-not (nth 1 answer))
+      (dolist (pair '((schedule . "daily") (at . "09:00") (weekday . "monday")
+                      (jitter_seconds . 45) (max_start_failures . 7)
+                      (max_runs_per_day . 2) (error_limit . 4)
+                      (every . "10m") (enabled . :false)))
+        (should (equal (cdr pair) (alist-get (car pair) payload)))))))
+
+(ert-deftest cmacs-clawtilla-parity-late-reply-is-not-another-page ()
+  "A list that arrives after the page was changed is not drawn on the new one."
+  (skip-unless (cmacs-clawtilla-parity-tests--available-p))
+  (require 'cmacs-clawtilla-section)
+  (with-temp-buffer
+    (cmacs-clawtilla-section-mode)
+    (let ((callback nil) (drawn 0))
+      (setq cmacs-clawtilla-section--nick "automation"
+            cmacs-clawtilla-section--page "routines")
+      (cl-letf (((symbol-function 'cmacs-clawtilla-request)
+                 (lambda (_conn _kind &optional _payload fn) (setq callback fn)))
+                ((symbol-function 'cmacs-clawtilla-section--draw)
+                 (lambda (&rest _) (setq drawn (1+ drawn)))))
+        (cmacs-clawtilla-section--load)
+        (setq cmacs-clawtilla-section--page "schedule")
+        (funcall callback '((routines . (((id . "a"))))) nil)
+        (should (= drawn 0))
+        (should-not cmacs-clawtilla-section--rows)
+        (setq cmacs-clawtilla-section--page "routines")
+        (funcall callback '((routines . (((id . "a"))))) nil)
+        (should (= drawn 1))))))
+
+(ert-deftest cmacs-clawtilla-parity-conditional-is-not-edited-plainly ()
+  "A routine with a condition goes to the builder, never the plain editor."
+  (skip-unless (and (cmacs-clawtilla-parity-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (require 'cmacs-clawtilla-section)
+  (should (cmacs-clawtilla-section--conditional-p '((kind . "conditional"))))
+  (should-not (cmacs-clawtilla-section--conditional-p '((kind . "simple")))))
+
+(ert-deftest cmacs-clawtilla-parity-tones-have-faces ()
+  "Both spellings of a tone are drawn: the badge's and federation's."
+  (skip-unless (cmacs-clawtilla-parity-tests--available-p))
+  (dolist (pair '(("good" . "success") ("warn" . "warning") ("bad" . "error")))
+    (should (eq (cmacs-clawtilla-page-tone-face (car pair))
+                (cmacs-clawtilla-page-tone-face (cdr pair))))
+    (should-not (eq 'cmacs-clawtilla-dim
+                    (cmacs-clawtilla-page-tone-face (car pair))))))
 
 (ert-deftest cmacs-clawtilla-parity-the-library-answers ()
   "The answers are libclawt's, asked through the one primitive."

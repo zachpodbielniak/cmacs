@@ -52,6 +52,10 @@
 (require 'cmacs-clawtilla-ui)
 (require 'cmacs-clawtilla-grok)
 (require 'cmacs-clawtilla-tasks)
+(require 'cmacs-clawtilla-board)
+(require 'cmacs-clawtilla-schedule)
+(require 'cmacs-clawtilla-routine-builder)
+(require 'cmacs-clawtilla-office)
 (require 'cmacs-clawtilla-page)
 
 (declare-function cmacs-clawtilla--time-label "cmacs-clawtilla-defuns.c")
@@ -147,7 +151,21 @@ daemon's \"which agent?\" back at somebody who never chose."
                          "")
                        (if (eq t (alist-get 'read_only row)) " · read-only" "")
                        (if (eq t (alist-get 'proactive row)) " · proactive" "")
-                       (if (eq t (alist-get 'locked row)) " · locked" ""))))))
+                       (if (eq t (alist-get 'locked row)) " · locked" "")
+                       ;; Runs when something is true rather than at a
+                       ;; time; RET opens its condition.
+                       (if (equal (alist-get 'kind row) "conditional")
+                           (format " · when its condition holds, checked every %s"
+                                   (or (alist-get 'every row) "?"))
+                         ""))))))
+    ("schedule"
+     :list "routine.occurrences" :type sched-row
+     :load ,#'cmacs-clawtilla-schedule--load
+     :draw ,#'cmacs-clawtilla-schedule--draw)
+    ("office"
+     :list "office.snapshot" :type office-person
+     :load ,#'cmacs-clawtilla-office--load
+     :draw ,#'cmacs-clawtilla-office--draw)
     ("triggers"
      :list "trigger.list" :rows triggers :type trigger
      :row ,(lambda (row)
@@ -337,12 +355,17 @@ nothing, in the buffer.")
          (lambda (data err)
            (when (buffer-live-p buffer)
              (with-current-buffer buffer
-               (if err
-                   (message "clawtilla: %s" err)
+               ;; The reply is for the page that asked.  Somebody who
+               ;; has moved on since is looking at another, and drawing
+               ;; this one's rows there is drawing the wrong thing.
+               (cond
+                ((not (equal page cmacs-clawtilla-section--page)))
+                (err (message "clawtilla: %s" err))
+                (t
                  (setq cmacs-clawtilla-section--reply data)
                  (setq cmacs-clawtilla-section--rows
                        (cmacs-clawtilla-get data (plist-get spec :rows)))
-                 (cmacs-clawtilla-section--draw))))))))))
+                 (cmacs-clawtilla-section--draw)))))))))))
 
 
 ;;;; Acting.
@@ -469,8 +492,18 @@ other row is shown field by field."
   (interactive)
   (let ((row (cmacs-clawtilla-value-at-point)))
     (unless row (user-error "Nothing at point"))
-    (if (cmacs-clawtilla-value-at-point 'task)
-        (cmacs-clawtilla-task (alist-get 'id row) (cmacs-clawtilla-current))
+    (cond
+     ((cmacs-clawtilla-value-at-point 'task)
+      (cmacs-clawtilla-task (alist-get 'id row) (cmacs-clawtilla-current)))
+     ((cmacs-clawtilla-value-at-point 'sched-row)
+      (cmacs-clawtilla-schedule-visit row))
+     ((cmacs-clawtilla-value-at-point 'office-person)
+      (cmacs-clawtilla-office-visit row))
+     ((and (cmacs-clawtilla-value-at-point 'routine)
+           (cmacs-clawtilla-section--conditional-p row))
+      (cmacs-clawtilla-routine-builder (alist-get 'id row)
+                                       (cmacs-clawtilla-current)))
+     (t
       (let ((buffer (get-buffer-create "*clawtilla detail*")))
         (with-current-buffer buffer
           (let ((inhibit-read-only t))
@@ -481,7 +514,33 @@ other row is shown field by field."
                       (format "%s" (cdr pair)) "\n"))
             (goto-char (point-min))
             (special-mode)))
-        (cmacs-clawtilla-display buffer)))))
+        (cmacs-clawtilla-display buffer))))))
+
+(defun cmacs-clawtilla-section--conditional-p (routine)
+  "Return non-nil if ROUTINE runs when a condition holds.
+Only its kind and whether it has a condition are looked at, so the row
+as drawn is enough for the library to answer."
+  (cmacs-clawtilla-ask
+   "condition-p"
+   :routine (cons :json (json-serialize
+                         (list (cons 'kind (or (alist-get 'kind routine) "")))))))
+
+(defun cmacs-clawtilla-section-view ()
+  "Show this page's next view: Schedule's, or the board of an agent's Tasks."
+  (interactive)
+  (pcase cmacs-clawtilla-section--page
+    ("schedule" (cmacs-clawtilla-schedule-next-view))
+    ("tasks" (cmacs-clawtilla-board
+              (or cmacs-clawtilla-section--agent
+                  (alist-get 'assignee (cmacs-clawtilla-value-at-point 'task))
+                  (cmacs-clawtilla-read-agent "Whose board? "))
+              cmacs-clawtilla-connection))
+    (_ (user-error "This page has one view"))))
+
+(defun cmacs-clawtilla-section-new-conditional ()
+  "Build a routine that runs when something is true."
+  (interactive)
+  (cmacs-clawtilla-routine-builder nil (cmacs-clawtilla-current)))
 
 (defun cmacs-clawtilla-section-new ()
   "Start the new thing this page is a list of.
@@ -793,6 +852,7 @@ daemon's order (most expensive first), so they are zipped by position."
 
 (defun cmacs-clawtilla-section--load-fleet (buffer conn)
   "Fetch `usage.summary' on CONN into BUFFER for the Fleet page."
+  (cmacs-clawtilla-section--load-fleet-around buffer conn)
   (cmacs-clawtilla-request-raw
    conn "usage.summary"
    ;; The payload is the library's: the period's `since', the days and
@@ -803,13 +863,140 @@ daemon's order (most expensive first), so they are zipped by position."
    (lambda (json err)
      (when (buffer-live-p buffer)
        (with-current-buffer buffer
-         (if err
-             (message "clawtilla: %s" err)
+         (cond
+          ((not (equal cmacs-clawtilla-section--page "fleet")))
+          (err (message "clawtilla: %s" err))
+          (t
            (setq cmacs-clawtilla-section--reply
                  (cmacs-clawtilla-section--fleet-merge json))
            (setq cmacs-clawtilla-section--rows
                  (alist-get 'agents cmacs-clawtilla-section--reply))
-           (cmacs-clawtilla-section--draw)))))))
+           (cmacs-clawtilla-section--draw))))))))
+
+(defvar-local cmacs-clawtilla-section--around nil
+  "What the Fleet page draws beside its figures, an alist of frame to reply.
+Each is (DATA . TEXT).  Kept apart from the page's own reply because the
+figures are the page: a daemon that answers none of these still has one.")
+
+(defun cmacs-clawtilla-section--load-fleet-around (buffer conn)
+  "Fetch what the Fleet page on CONN draws around its figures into BUFFER."
+  (dolist (frame '((limits . "usage.providers") (teams . "team.list")
+                   (incidents . "incident.list") (machines . "agent.list")))
+    (cmacs-clawtilla-request-both
+     conn (cdr frame) nil
+     (lambda (data text err)
+       (when (and (null err) (buffer-live-p buffer))
+         (with-current-buffer buffer
+           (setf (alist-get (car frame) cmacs-clawtilla-section--around)
+                 (cons data text))
+           (when (and (equal cmacs-clawtilla-section--page "fleet")
+                      cmacs-clawtilla-section--reply)
+             (cmacs-clawtilla-section--draw))))))))
+
+(defun cmacs-clawtilla-section--around-json (frame &rest path)
+  "Return PATH within what FRAME answered, as the daemon sent it."
+  (cmacs-clawtilla-faithful-text
+   (apply #'cmacs-clawtilla-faithful-get
+          (cmacs-clawtilla-faithful
+           (cdr (alist-get frame cmacs-clawtilla-section--around)))
+          path)))
+
+(defun cmacs-clawtilla-section--draw-fleet-warnings ()
+  "Draw what only the whole fleet shows: its warnings, and machines out of memory."
+  (let* ((around cmacs-clawtilla-section--around)
+         (warnings (cmacs-clawtilla-get (car (alist-get 'teams around))
+                                        'warnings))
+         (incidents (cmacs-clawtilla-get (car (alist-get 'incidents around))
+                                         'incidents)))
+    (dolist (warning warnings)
+      (insert "  " (propertize (format "! %s" warning)
+                               'face 'cmacs-clawtilla-error)
+              "\n"))
+    (seq-do-indexed
+     (lambda (incident index)
+       (when (equal (alist-get 'kind incident) "out-of-memory")
+         (when-let* ((text (cmacs-clawtilla-ask
+                            "container-oom"
+                            :incident
+                            (cons :json (cmacs-clawtilla-section--around-json
+                                         'incidents 'incidents index)))))
+           (insert "  " (propertize (format "! %s" text)
+                                    'face 'cmacs-clawtilla-error)
+                   "\n"))))
+     incidents)
+    (when warnings (insert "\n"))))
+
+(defun cmacs-clawtilla-section--draw-fleet-limits ()
+  "Draw what each provider login has left of its plan."
+  (let* ((data (car (alist-get 'limits cmacs-clawtilla-section--around)))
+         (logins (cmacs-clawtilla-get data 'logins)))
+    (when logins
+      (insert "\n  " (propertize "Plan allowances" 'face 'cmacs-clawtilla-team)
+              "  " (cmacs-clawtilla-dim "u asks the providers now") "\n")
+      (seq-do-indexed
+       (lambda (login index)
+         (let ((view (cmacs-clawtilla-ask-parsed
+                      "usage-login"
+                      :login (cons :json (cmacs-clawtilla-section--around-json
+                                          'limits 'logins index))
+                      :now (cmacs-clawtilla-get data 'now) :width 16)))
+           (cmacs-clawtilla-insert-section
+            :type 'login :value login :level 1
+            :heading (concat (propertize (or (alist-get 'title view) "?")
+                                         'face 'cmacs-clawtilla-agent)
+                             "  " (propertize
+                                   (or (alist-get 'status view) "")
+                                   'face (cmacs-clawtilla-section--tone-face
+                                          (alist-get 'tone view))))
+            :body (lambda ()
+                    (dolist (window (alist-get 'windows view))
+                      (insert "      "
+                              (format "%-18s " (or (alist-get 'label window) ""))
+                              (propertize
+                               (or (alist-get 'meter window) "")
+                               'face (cmacs-clawtilla-section--tone-face
+                                      (alist-get 'tone window)))
+                              " " (or (alist-get 'value window) "")
+                              "  " (cmacs-clawtilla-dim
+                                    (or (alist-get 'reset window) ""))
+                              "\n"))))))
+       logins))))
+
+(defun cmacs-clawtilla-section-fleet-limits ()
+  "Ask every provider what is left of its plan, now.
+Asked with `refresh', which costs a request to each; the event that
+follows re-reads without it, or the two would ask each other for ever."
+  (interactive)
+  (unless (equal cmacs-clawtilla-section--page "fleet")
+    (user-error "Not the Fleet page"))
+  (let ((buffer (current-buffer)))
+    (cmacs-clawtilla-request
+     (cmacs-clawtilla-current) "usage.providers" '((refresh . t))
+     (lambda (_data err)
+       (if err (message "clawtilla: %s" err)
+         (when (buffer-live-p buffer)
+           (cmacs-clawtilla-section--load buffer)))))))
+
+(defun cmacs-clawtilla-section--machine-line (id)
+  "Return what agent ID's machine is using, in the library's words, or nil."
+  (let* ((machines (cmacs-clawtilla-get
+                    (car (alist-get 'machines cmacs-clawtilla-section--around))
+                    'agents))
+         (index (seq-position machines id
+                              (lambda (agent id) (equal (alist-get 'id agent)
+                                                        id))))
+         (json (and index (cmacs-clawtilla-section--around-json
+                           'machines 'agents index))))
+    (when json
+      (let ((parts (delq nil
+                         (list (cmacs-clawtilla-ask "waiting"
+                                                    :agent (cons :json json))
+                               (cmacs-clawtilla-ask "container-detail"
+                                                    :agent (cons :json json))
+                               (cmacs-clawtilla-ask "container-pressure"
+                                                    :id id
+                                                    :agent (cons :json json))))))
+        (and parts (string-join parts " · "))))))
 
 (defun cmacs-clawtilla-section--tone-face (tone)
   "Return the face for a badge TONE the daemon sent (`idle_tone')."
@@ -863,6 +1050,7 @@ daemon's order (most expensive first), so they are zipped by position."
          (view (alist-get 'view model))
          (data (alist-get 'data model))
          (stoppable (or (alist-get 'stoppable view) 0)))
+    (cmacs-clawtilla-section--draw-fleet-warnings)
     (insert "  " (propertize (or (alist-get 'summary view) "")
                              'face 'cmacs-clawtilla-heading)
             "  " (cmacs-clawtilla-dim
@@ -903,7 +1091,11 @@ daemon's order (most expensive first), so they are zipped by position."
                                          (or (cmacs-clawtilla--time-label last)
                                              ""))
                                "")))
-                           "\n"))))))))
+                           "\n"))
+                 (when-let* ((machine (cmacs-clawtilla-section--machine-line
+                                       (alist-get 'id agent))))
+                   (insert "      " (cmacs-clawtilla-dim machine) "\n"))))))
+    (cmacs-clawtilla-section--draw-fleet-limits)))
 
 (defun cmacs-clawtilla-section-fleet-period (period)
   "Show the Fleet page over PERIOD, an index into the library's periods."
@@ -1042,7 +1234,12 @@ per event would be a request per step per open page."
           ((string-match-p (rx bos "skill.") kind) '("skills"))
           ((string-match-p (rx bos "trigger.") kind) '("triggers"))
           ((string-match-p (rx bos "memory.") kind) '("memory"))
-          ((string-match-p (rx bos "routine.") kind) '("routines")))))
+          ((string-match-p (rx bos (or "wait.changed" "usage.providers_changed"))
+                           kind)
+           '("fleet"))
+          ((string-match-p (rx bos "office.") kind) '("office"))
+          ((string-match-p (rx bos "routine.") kind)
+           '("routines" "schedule")))))
     (when pages
       (dolist (buffer (buffer-list))
         (with-current-buffer buffer
@@ -1193,6 +1390,16 @@ how many failed starts turn it off are asked for too."
 (defun cmacs-clawtilla-section-routine-update ()
   "Change one field of the routine at point."
   (interactive)
+  ;; This command knows a schedule and instructions.  Sending those for a
+  ;; conditional routine would leave it a routine whose condition nobody
+  ;; can see; the builder is its editor.
+  (if (cmacs-clawtilla-section--conditional-p (cmacs-clawtilla-value-at-point))
+      (cmacs-clawtilla-routine-builder (cmacs-clawtilla-section--row-id)
+                                       (cmacs-clawtilla-current))
+    (cmacs-clawtilla-section--routine-update)))
+
+(defun cmacs-clawtilla-section--routine-update ()
+  "Change one field of the plain routine at point."
   (let* ((id (cmacs-clawtilla-section--row-id))
          (row (cmacs-clawtilla-value-at-point))
          (field (completing-read
@@ -1493,6 +1700,17 @@ Reads the conditions to test; nothing is delivered."
   ["Fleet"
    [("p" "period" cmacs-clawtilla-section-fleet-period)
     ("X" "stop the idle ones" cmacs-clawtilla-section-fleet-stop-idle)]]
+  ["Plan allowances"
+   [("u" "ask the providers now" cmacs-clawtilla-section-fleet-limits)]]
+  ["Schedule, and views"
+   [("v" "next view, or an agent's board" cmacs-clawtilla-section-view)
+    ("=" "today" cmacs-clawtilla-schedule-today)]
+   [("-" "back" cmacs-clawtilla-schedule-previous)
+    ("+" "on" cmacs-clawtilla-schedule-next)]]
+  ["Office"
+   [("e" "open or close it" cmacs-clawtilla-office-toggle)
+    ("W" "its world" cmacs-clawtilla-office-world)
+    ("K" "who keeps it" cmacs-clawtilla-office-custodians)]]
   ["Grok"
    [("i" "hand a bot some work" cmacs-clawtilla-section-new)
     ("R" "routine prompt" cmacs-clawtilla-grok-routine-prompt)
@@ -1504,8 +1722,10 @@ Reads the conditions to test; nothing is delivered."
   ["Routines"
    [("A" "add a routine (C-u: model, flags)"
      cmacs-clawtilla-section-routine-add)
+    ("B" "build one that runs on a condition"
+     cmacs-clawtilla-section-new-conditional)
     ("U" "change it" cmacs-clawtilla-section-routine-update)
-    ("W" "turn it back on" cmacs-clawtilla-section-routine-turn-on)]]
+    ("Z" "turn it back on" cmacs-clawtilla-section-routine-turn-on)]]
   ["Triggers"
    [("T" "add a trigger" cmacs-clawtilla-section-trigger-add)
     ("E" "change it" cmacs-clawtilla-section-trigger-update)
@@ -1521,9 +1741,9 @@ Reads the conditions to test; nothing is delivered."
    [("M" "its commands" cmacs-clawtilla-section-skill-commands)
     ("L" "reload from disk" cmacs-clawtilla-section-skill-reload)]
    [("G" "give to an agent" cmacs-clawtilla-section-skill-assign)
-    ("K" "take it away" cmacs-clawtilla-section-skill-unassign)]
+    ("H" "take it away" cmacs-clawtilla-section-skill-unassign)]
    [("t" "its tests" cmacs-clawtilla-section-skill-tests)
-    ("u" "proposed by agents" cmacs-clawtilla-skill-proposals)]]
+    ("z" "proposed by agents" cmacs-clawtilla-skill-proposals)]]
   ["Memory"
    [("y" "review: journal, undo, suggestions"
      cmacs-clawtilla-section-memory-review)]])
@@ -1547,6 +1767,11 @@ Reads the conditions to test; nothing is delivered."
     (define-key map (kbd "i") #'cmacs-clawtilla-section-new)
     (define-key map (kbd "R") #'cmacs-clawtilla-grok-routine-prompt)
     (define-key map (kbd "Y") #'cmacs-clawtilla-grok-mint-key)
+    (define-key map (kbd "u") #'cmacs-clawtilla-section-fleet-limits)
+    (define-key map (kbd "v") #'cmacs-clawtilla-section-view)
+    (define-key map (kbd "-") #'cmacs-clawtilla-schedule-previous)
+    (define-key map (kbd "+") #'cmacs-clawtilla-schedule-next)
+    (define-key map (kbd "=") #'cmacs-clawtilla-schedule-today)
     (define-key map (kbd "?") #'cmacs-clawtilla-section-menu)
     map)
   "Keymap for `cmacs-clawtilla-section-mode'.")

@@ -203,9 +203,12 @@ so a verb run with point on the detail acts on the row."
 (defun cmacs-clawtilla-page-tone-face (tone)
   "Return the face for TONE, one of libclawt's badge tones."
   (pcase tone
-    ("good" 'cmacs-clawtilla-running)
-    ("warn" 'cmacs-clawtilla-busy)
-    ("bad" 'cmacs-clawtilla-error)
+    ;; The badge words, and the ones federation's JSON carries, which are
+    ;; libadwaita's class names for the same three.
+    ((or "good" "success") 'cmacs-clawtilla-running)
+    ((or "warn" "warning") 'cmacs-clawtilla-busy)
+    ((or "bad" "error") 'cmacs-clawtilla-error)
+    ("accent" 'cmacs-clawtilla-badge)
     (_ 'cmacs-clawtilla-dim)))
 
 (defun cmacs-clawtilla-page--title (&optional spec)

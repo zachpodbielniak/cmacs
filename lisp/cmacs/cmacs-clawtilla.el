@@ -173,6 +173,8 @@ without anybody remembering to make it."
   (connected-at 0)
   ;; Caches, refilled from the daemon rather than derived from events.
   (agents nil)
+  ;; The linked fleets of `agent.list', as the daemon sent them.
+  (fleets-json nil)
   (teams nil)
   (rooms nil)
   ;; The last `notice.list' payload, parsed, and the same payload as the
