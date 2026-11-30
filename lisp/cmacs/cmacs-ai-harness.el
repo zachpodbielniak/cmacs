@@ -66,6 +66,7 @@
 (declare-function cmacs-ai-harness-report-async "cmacs-ai-harness.c")
 (declare-function cmacs-ai-harness-process-timeout "cmacs-ai-harness.c")
 (declare-function cmacs-ai-harness-set-process-timeout "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-set-background-wait "cmacs-ai-harness.c")
 (declare-function cmacs-ai-harness-set-env "cmacs-ai-harness.c")
 (declare-function cmacs-brigade--codex-overlay "cmacs-brigade-run")
 (declare-function cmacs-ai-harness-executor "cmacs-ai-harness.c")
@@ -237,6 +238,20 @@ no subprocess to put a deadline on."
   :type '(choice (const :tag "ai-glib default (no deadline)" nil)
                  (const :tag "No deadline" 0)
                  integer)
+  :group 'cmacs-ai-harness)
+
+(defcustom cmacs-ai-harness-background-wait nil
+  "Milliseconds to wait for work a CLI left running after it answered.
+
+Claude Code can answer while a sub-agent or a background shell is still
+going, then answer again when it finishes.  Both answers belong to the
+one run, so the session stays busy between them.  nil is ai-glib's
+default of 30 minutes; 0 waits as long as the CLI runs.
+
+Ignored for providers that are not CLI wrappers."
+  :type '(choice (const :tag "ai-glib default (30 minutes)" nil)
+                 (const :tag "As long as the CLI runs" 0)
+                 natnum)
   :group 'cmacs-ai-harness)
 
 (defcustom cmacs-ai-harness-native-context-limit 65536
@@ -1080,7 +1095,12 @@ rather than in the buffer."
              (fboundp 'cmacs-ai-harness-set-process-timeout))
     (ignore-errors
       (cmacs-ai-harness-set-process-timeout
-       cmacs-ai-harness--handle cmacs-ai-harness-process-timeout))))
+       cmacs-ai-harness--handle cmacs-ai-harness-process-timeout)))
+  (when (and cmacs-ai-harness-background-wait
+             (fboundp 'cmacs-ai-harness-set-background-wait))
+    (ignore-errors
+      (cmacs-ai-harness-set-background-wait
+       cmacs-ai-harness--handle cmacs-ai-harness-background-wait))))
 
 (defun cmacs-ai-harness-switch-provider (provider &optional model)
   "Move this session onto PROVIDER, optionally pinning MODEL.

@@ -743,6 +743,24 @@ ai-glib has no deadline by default; one set here must take."
   (cmacs-ai-harness-tests--with-session
     (should-error (cmacs-ai-harness-process-timeout cmacs-ai-harness--handle))))
 
+(ert-deftest cmacs-ai-harness-test-background-wait-is-settable ()
+  "How long a CLI may run past its answer is reachable and settable.
+ai-glib waits 30 minutes by default; 0 waits as long as the CLI runs."
+  (skip-unless (fboundp 'cmacs-ai-harness-set-background-wait))
+  (let ((h (cmacs-ai-harness-new 'codex-cli nil temporary-file-directory)))
+    (unwind-protect
+        (progn
+          (should (= 1800000 (cmacs-ai-harness-background-wait h)))
+          (cmacs-ai-harness-set-background-wait h 0)
+          (should (= 0 (cmacs-ai-harness-background-wait h)))
+          (cmacs-ai-harness-set-background-wait h 5000)
+          (should (= 5000 (cmacs-ai-harness-background-wait h))))
+      (cmacs-ai-harness-free h)))
+  ;; An HTTP provider has no subprocess, and says so rather than
+  ;; pretending to have set something.
+  (cmacs-ai-harness-tests--with-session
+    (should-error (cmacs-ai-harness-background-wait cmacs-ai-harness--handle))))
+
 (ert-deftest cmacs-ai-harness-test-every-cli-provider-gets-tools ()
   "Every CLI provider ends up with tools, by whatever route it takes.
 

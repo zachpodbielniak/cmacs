@@ -432,6 +432,7 @@ positions shift when blocks are removed and ids do not.
 @item @code{cmacs-ai-harness-import-native-context} @tab carry a CLI's own history across a provider switch
 @item @code{cmacs-ai-harness-native-context-limit} @tab byte ceiling on what is carried
 @item @code{cmacs-ai-harness-process-timeout} @tab ms for one CLI run; 0 removes the deadline
+@item @code{cmacs-ai-harness-background-wait} @tab ms to wait for work a CLI left running after it answered; 0 waits as long as it runs
 @end multitable
 
 Faces are one per ai-glib style role.  The library's tags are

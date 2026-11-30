@@ -1589,6 +1589,51 @@ Signals an error when HANDLE is not a CLI session.  */)
   return milliseconds;
 }
 
+DEFUN ("cmacs-ai-harness-background-wait",
+       Fcmacs_ai_harness_background_wait,
+       Scmacs_ai_harness_background_wait, 1, 1, 0,
+       doc: /* Return how many milliseconds HANDLE waits for background work.
+
+0 means it waits as long as the CLI runs.  Signals an error when HANDLE
+is not a CLI session.  */)
+  (Lisp_Object handle)
+{
+  CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+
+  if (prov == NULL || !AI_IS_CLI_CLIENT (prov))
+    error ("cmacs-ai-harness: not a CLI session");
+
+  return make_int (ai_cli_client_get_background_wait_ms (AI_CLI_CLIENT (prov)));
+}
+
+DEFUN ("cmacs-ai-harness-set-background-wait",
+       Fcmacs_ai_harness_set_background_wait,
+       Scmacs_ai_harness_set_background_wait, 2, 2, 0,
+       doc: /* Let HANDLE's CLI run MILLISECONDS past an answer that left work open.
+
+Claude Code can answer while a sub-agent or a background shell it
+started is still going, and then answers again when that finishes.  This
+bounds the wait for the second answer; when it runs out the run ends
+with what it has.  0 waits as long as the CLI runs.
+
+Signals an error when HANDLE is not a CLI session.  */)
+  (Lisp_Object handle, Lisp_Object milliseconds)
+{
+  CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+
+  CHECK_FIXNAT (milliseconds);
+
+  if (prov == NULL || !AI_IS_CLI_CLIENT (prov))
+    error ("cmacs-ai-harness: not a CLI session");
+
+  ai_cli_client_set_background_wait_ms (AI_CLI_CLIENT (prov),
+                                        (gint) min (XFIXNAT (milliseconds),
+                                                    G_MAXINT));
+  return milliseconds;
+}
+
 DEFUN ("cmacs-ai-harness-reset", Fcmacs_ai_harness_reset,
        Scmacs_ai_harness_reset, 1, 1, 0,
        doc: /* Start a genuinely fresh session on HANDLE's current provider.
@@ -1835,6 +1880,8 @@ syms_of_cmacs_ai_harness (void)
   defsubr (&Scmacs_ai_harness_report_async);
   defsubr (&Scmacs_ai_harness_process_timeout);
   defsubr (&Scmacs_ai_harness_set_process_timeout);
+  defsubr (&Scmacs_ai_harness_background_wait);
+  defsubr (&Scmacs_ai_harness_set_background_wait);
   defsubr (&Scmacs_ai_harness_set_env);
 }
 

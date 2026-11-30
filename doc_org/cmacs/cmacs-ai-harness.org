@@ -103,6 +103,7 @@ Right-click (or =cmacs-ai-menu-pick=) offers a *Harness* group in these buffers:
 | =cmacs-ai-harness-import-native-context= | t | carry a CLI's own history across a provider switch |
 | =cmacs-ai-harness-native-context-limit= | 65536 | byte ceiling on what is carried |
 | =cmacs-ai-harness-process-timeout= | nil | ms for one CLI run; 0 removes the deadline |
+| =cmacs-ai-harness-background-wait= | nil | ms to wait for work a CLI left running after it answered; 0 waits as long as it runs (ai-glib default: 30 minutes) |
 
 Faces are one per ai-glib style role --- =cmacs-ai-harness-tool-name=, =cmacs-ai-harness-added=, and so on. The library's tags are *roles, not colours*: =added= says "this run is an addition" and says nothing about green, so the mapping is cmacs's and a theme can override any of it.
 
@@ -147,6 +148,8 @@ The answer arrives in its own buffer when the provider replies, and *not* as a r
 ** Deadlines
 
 A wrapped CLI has no deadline for one run, which is ai-glib's default since it dropped its thirty-minute one: a long agentic run legitimately outlives any deadline you would pick, and being killed mid-edit is worse than waiting. Set =cmacs-ai-harness-process-timeout= to a number of milliseconds to guard against a CLI wedged on a half-open socket.
+
+Claude Code can answer while a sub-agent or a background shell it started is still running, and answers again when that finishes. Both answers are one run: the second is appended to the first, and the session stays busy between them, up to =cmacs-ai-harness-background-wait=. When that runs out the run ends with what it has and says which work it left. A run the CLI itself marks failed (a dead login, a refused request) now stops with reason =error= instead of looking like an ordinary answer.
 
 * Tools
 
