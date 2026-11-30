@@ -1033,6 +1033,7 @@ if test "$with_cmacs_clawtilla" != "no"; then
   cmacs_clawtilla_dir="\$(srcdir)/../deps/clawtilla"
   cmacs_clawtilla_abs="\$(abs_top_srcdir)/deps/clawtilla"
   CMACS_CLAWTILLA_CFLAGS="-I$cmacs_clawtilla_dir/src \
+    -I$cmacs_clawtilla_dir/clients/lrg \
     -I$cmacs_clawtilla_dir/build/$cmacs_dep_buildtype \
     -DCLAWT_COMPILATION \
     $CMACS_LIBRECLAW_CFLAGS"
@@ -1072,7 +1073,10 @@ if test "$with_cmacs_clawtilla" != "no"; then
   AC_DEFINE([HAVE_CMACS_CLAWTILLA], 1,
             [CMacs clawtilla fleet client subsystem])
   CMACS_CLAWTILLA_OBJ="cmacs-clawtilla-init.o cmacs-clawtilla-defuns.o \
-    cmacs-clawtilla-client.o cmacs-clawtilla-render.o"
+    cmacs-clawtilla-client.o cmacs-clawtilla-render.o \
+    cmacs-clawtilla-view.o cmacs-clawtilla-models.o \
+    cmacs-clawtilla-lrg-board.o cmacs-clawtilla-lrg-schedule.o \
+    cmacs-clawtilla-lrg-condition.o cmacs-clawtilla-lrg-fleet.o"
   CMACS_CLAWTILLA_BUNDLED=yes
 fi
 if test "$with_cmacs_ai" != "no"; then

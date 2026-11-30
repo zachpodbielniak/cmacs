@@ -29,6 +29,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later  */
 #include <json-glib/json-glib.h>
 
 #include "cmacs-clawtilla.h"
+#include "cmacs-clawtilla-ask.h"
 
 /* ------------------------------------------------------------------
    Why any of this is here.
@@ -52,31 +53,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later  */
    into faces.  That is one markdown implementation for three clients
    instead of two plus a hand-rolled one.
    ------------------------------------------------------------------ */
-
-static char *
-cmacs_clawt_render_node_to_json (JsonNode *node)
-{
-  g_autoptr (JsonGenerator) generator = json_generator_new ();
-
-  json_generator_set_root (generator, node);
-  return json_generator_to_data (generator, NULL);
-}
-
-static JsonNode *
-cmacs_clawt_render_parse (const char *json)
-{
-  g_autoptr (JsonParser) parser = json_parser_new ();
-  JsonNode *root;
-
-  if (json == NULL || !json_parser_load_from_data (parser, json, -1, NULL))
-    return NULL;
-
-  /* An empty document parses fine and leaves a NULL root, and
-     json_node_copy() of that is a CRITICAL rather than NULL back.  */
-  root = json_parser_get_root (parser);
-
-  return root != NULL ? json_node_copy (root) : NULL;
-}
 
 char *
 cmacs_clawt_activity_label (bool busy, const char *peer)
@@ -109,7 +85,8 @@ cmacs_clawt_team_tally_json (const char *agents_json, const char *team_id)
 bool
 cmacs_clawt_unread_should_count (const char *room_id, const char *viewing,
                                  const char *from, int64_t event_ts,
-                                 int64_t connected_at, const char *rooms_json)
+                                 int64_t connected_at, const char *rooms_json,
+                                 const char *change)
 {
   g_autoptr (JsonNode) node = cmacs_clawt_render_parse (rooms_json);
   g_autoptr (GHashTable) rows = NULL;
@@ -137,8 +114,8 @@ cmacs_clawt_unread_should_count (const char *room_id, const char *viewing,
         }
     }
 
-  return clawt_unread_should_count (room_id, viewing, from, event_ts,
-                                    connected_at, rows)
+  return clawt_unread_should_count_message (room_id, viewing, from, change,
+                                            event_ts, connected_at, rows)
          ? true : false;
 }
 
@@ -711,107 +688,6 @@ cmacs_clawt_browser_session_line (const char *session_json)
    raw text spliced into the arguments object.
    ------------------------------------------------------------------ */
 
-static const gchar *
-ask_str (JsonObject *args, const char *key)
-{
-  JsonNode *node = args != NULL ? json_object_get_member (args, key) : NULL;
-
-  if (node == NULL || !JSON_NODE_HOLDS_VALUE (node)
-      || json_node_get_value_type (node) != G_TYPE_STRING)
-    return NULL;
-
-  return json_node_get_string (node);
-}
-
-static gint64
-ask_int (JsonObject *args, const char *key)
-{
-  JsonNode *node = args != NULL ? json_object_get_member (args, key) : NULL;
-
-  if (node == NULL || !JSON_NODE_HOLDS_VALUE (node))
-    return 0;
-
-  /* Lisp sends a float for anything past a fixnum's JSON range, and a
-     timestamp in microseconds is the one value here that might be.  */
-  if (json_node_get_value_type (node) == G_TYPE_DOUBLE)
-    return (gint64) json_node_get_double (node);
-
-  if (json_node_get_value_type (node) != G_TYPE_INT64)
-    return 0;
-
-  return json_node_get_int (node);
-}
-
-static gboolean
-ask_bool (JsonObject *args, const char *key)
-{
-  JsonNode *node = args != NULL ? json_object_get_member (args, key) : NULL;
-
-  if (node == NULL || !JSON_NODE_HOLDS_VALUE (node)
-      || json_node_get_value_type (node) != G_TYPE_BOOLEAN)
-    return FALSE;
-
-  return json_node_get_boolean (node);
-}
-
-static JsonObject *
-ask_obj (JsonObject *args, const char *key)
-{
-  JsonNode *node = args != NULL ? json_object_get_member (args, key) : NULL;
-
-  return (node != NULL && JSON_NODE_HOLDS_OBJECT (node))
-         ? json_node_get_object (node) : NULL;
-}
-
-static JsonArray *
-ask_arr (JsonObject *args, const char *key)
-{
-  JsonNode *node = args != NULL ? json_object_get_member (args, key) : NULL;
-
-  return (node != NULL && JSON_NODE_HOLDS_ARRAY (node))
-         ? json_node_get_array (node) : NULL;
-}
-
-static gint64
-ask_now_seconds (JsonObject *args)
-{
-  gint64 now = ask_int (args, "now");
-
-  return now > 0 ? now : g_get_real_time () / G_USEC_PER_SEC;
-}
-
-static char *
-ask_number (gint64 value)
-{
-  return g_strdup_printf ("%" G_GINT64_FORMAT, value);
-}
-
-static char *
-ask_finish (JsonBuilder *builder)
-{
-  g_autoptr (JsonNode) root = json_builder_get_root (builder);
-
-  return cmacs_clawt_render_node_to_json (root);
-}
-
-static void
-ask_put (JsonBuilder *builder, const char *name, const gchar *value)
-{
-  json_builder_set_member_name (builder, name);
-
-  if (value != NULL)
-    json_builder_add_string_value (builder, value);
-  else
-    json_builder_add_null_value (builder);
-}
-
-static void
-ask_put_bool (JsonBuilder *builder, const char *name, gboolean value)
-{
-  json_builder_set_member_name (builder, name);
-  json_builder_add_boolean_value (builder, value);
-}
-
 /* A JSON array of strings as the set the unread helpers take.  The
    keys borrow from the array, which the caller keeps alive.  */
 static GHashTable *
@@ -1077,7 +953,7 @@ ask_ledger_view (JsonObject *args)
   {
     g_autofree gchar *cost
       = total != NULL ? clawt_usage_ledger_cost_label (total) : NULL;
-    g_autofree gchar *unpriced = clawt_usage_ledger_unpriced_line (reply);
+    g_autofree gchar *unpriced = clawt_usage_ledger_notes (reply);
     g_autofree gchar *name
       = clawt_usage_ledger_csv_name (reply, ask_now_seconds (args));
 
@@ -1648,13 +1524,7 @@ ask_qr_terminal (JsonObject *args)
                                    ask_bool (args, "light"), NULL);
 }
 
-typedef char *(*CmacsClawtAskFn) (JsonObject *args);
-
-static const struct
-{
-  const char      *name;
-  CmacsClawtAskFn  answer;
-} cmacs_clawt_questions[] = {
+static const CmacsClawtQuestion cmacs_clawt_questions[] = {
   { "notice-badge",          ask_notice_badge },
   { "notice-mutes",          ask_notice_mutes },
   { "unread-seed",           ask_unread_seed },
@@ -1713,6 +1583,15 @@ static const struct
   { "open-target",           ask_open_target },
   { "qr",                    ask_qr },
   { "qr-terminal",           ask_qr_terminal },
+  { NULL, NULL },
+};
+
+/* Every table there is.  -view.c answers the pages clawtilla grew since
+   0.53, -models.c the ones whose logic upstream keeps in its clients.  */
+static const CmacsClawtQuestion *const cmacs_clawt_tables[] = {
+  cmacs_clawt_questions,
+  cmacs_clawt_view_questions,
+  cmacs_clawt_model_questions,
 };
 
 char *
@@ -1721,14 +1600,16 @@ cmacs_clawt_ask (const char *what, const char *args_json)
   g_autoptr (JsonNode) node = cmacs_clawt_render_parse (args_json);
   JsonObject *args = (node != NULL && JSON_NODE_HOLDS_OBJECT (node))
                      ? json_node_get_object (node) : NULL;
-  gsize i;
+  gsize t;
+  const CmacsClawtQuestion *q;
 
   if (what == NULL)
     return NULL;
 
-  for (i = 0; i < G_N_ELEMENTS (cmacs_clawt_questions); i++)
-    if (g_str_equal (cmacs_clawt_questions[i].name, what))
-      return cmacs_clawt_questions[i].answer (args);
+  for (t = 0; t < G_N_ELEMENTS (cmacs_clawt_tables); t++)
+    for (q = cmacs_clawt_tables[t]; q->name != NULL; q++)
+      if (g_str_equal (q->name, what))
+        return q->answer (args);
 
   return NULL;
 }
@@ -1739,12 +1620,14 @@ char *
 cmacs_clawt_ask_names (void)
 {
   g_autoptr (JsonBuilder) builder = json_builder_new ();
-  gsize i;
+  gsize t;
+  const CmacsClawtQuestion *q;
 
   json_builder_begin_array (builder);
 
-  for (i = 0; i < G_N_ELEMENTS (cmacs_clawt_questions); i++)
-    json_builder_add_string_value (builder, cmacs_clawt_questions[i].name);
+  for (t = 0; t < G_N_ELEMENTS (cmacs_clawt_tables); t++)
+    for (q = cmacs_clawt_tables[t]; q->name != NULL; q++)
+      json_builder_add_string_value (builder, q->name);
 
   json_builder_end_array (builder);
   return ask_finish (builder);

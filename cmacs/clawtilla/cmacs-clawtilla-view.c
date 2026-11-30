@@ -1,0 +1,619 @@
+/* Clawtilla fleet client for CMacs -- questions behind the pages added since 0.53.
+
+Copyright (C) 2026 Zach Podbielniak
+
+This file is part of CMacs.
+
+CMacs is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the
+Free Software Foundation, either version 3 of the License, or (at your
+option) any later version.
+
+CMacs is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for
+more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with CMacs.  If not, see <https://www.gnu.org/licenses/>.
+
+SPDX-License-Identifier: AGPL-3.0-or-later  */
+
+#include <config.h>
+
+#ifdef HAVE_CMACS_CLAWTILLA
+
+/* Sees <clawtilla.h>, never lisp.h.  See cmacs-clawtilla.h.  */
+#include <clawtilla.h>
+#include <glib.h>
+#include <json-glib/json-glib.h>
+
+#include "cmacs-clawtilla.h"
+#include "cmacs-clawtilla-ask.h"
+
+/* Every function here is one question (see cmacs-clawtilla-render.c):
+   values in, and whatever libclawt says about them out.  */
+
+#define ASK_OBJECT(builder)                                     \
+  g_autoptr (JsonBuilder) builder = json_builder_new ();        \
+  json_builder_begin_object (builder)
+
+#define ASK_ANSWER(builder)                     \
+  json_builder_end_object (builder);            \
+  return ask_finish (builder)
+
+/* -- Faces (clawt-face.h).  -- */
+
+/* An agent's face: its shape, colour and picture as SVG text.  SIZE is
+   in pixels.  "initials" has no shape, and then no svg.  */
+static char *
+ask_face (JsonObject *args)
+{
+  const gchar *id = ask_str (args, "id");
+  const gchar *color = ask_str (args, "color");
+  gint64 size = CLAMP (ask_int (args, "size"), 8, 512);
+  ClawtFacePose pose = { 0, 0, 0 };
+  gint shape;
+  ASK_OBJECT (builder);
+
+  shape = clawt_face_resolve (id != NULL ? id : "", ask_str (args, "face"));
+  pose.blink = ask_bool (args, "shut") ? 1.0 : 0.0;
+  ask_put (builder, "shape", shape >= 0 ? clawt_face_shape_name (shape) : NULL);
+  ask_put (builder, "label",
+           shape >= 0 ? clawt_face_shape_label (shape) : "Initials");
+
+  if (shape >= 0 && color != NULL && *color != '\0')
+    {
+      /* Not animated: librsvg draws one frame, and the animation is
+         CSS.  A blink is drawn as a second picture instead.  */
+      g_autofree gchar *svg
+        = clawt_face_svg (shape, color, (guint) size, &pose,
+                          clawt_face_seed (id != NULL ? id : ""), FALSE);
+
+      ask_put (builder, "svg", svg);
+    }
+  else
+    ask_put (builder, "svg", NULL);
+
+  ASK_ANSWER (builder);
+}
+
+/* Every shape, with its name and label.  */
+static char *
+ask_face_shapes (JsonObject *args)
+{
+  g_autoptr (JsonBuilder) builder = json_builder_new ();
+  guint i;
+
+  (void) args;
+  json_builder_begin_array (builder);
+
+  for (i = 0; i < clawt_face_shape_count (); i++)
+    {
+      json_builder_begin_object (builder);
+      ask_put (builder, "name", clawt_face_shape_name ((gint) i));
+      ask_put (builder, "label", clawt_face_shape_label ((gint) i));
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  return ask_finish (builder);
+}
+
+static char *
+ask_face_random (JsonObject *args)
+{
+  gint shape = 0;
+  const gchar *color = NULL;
+  ASK_OBJECT (builder);
+
+  (void) args;
+  clawt_face_pick_random (&shape, &color);
+  ask_put (builder, "face", clawt_face_shape_name (shape));
+  ask_put (builder, "color", color);
+  ASK_ANSWER (builder);
+}
+
+/* How many milliseconds from T until this agent next blinks.  */
+static char *
+ask_face_next_blink (JsonObject *args)
+{
+  const gchar *id = ask_str (args, "id");
+  gint64 now = ask_int (args, "t");
+
+  return ask_number (clawt_face_next_blink
+                     (clawt_face_seed (id != NULL ? id : ""), now) - now);
+}
+
+/* -- Agents and teams (clawt-team.h, clawt-board.h).  -- */
+
+static char *
+ask_ephemeral_badge (JsonObject *args)
+{
+  const gchar *tone = NULL;
+  g_autofree gchar *tooltip = NULL;
+  JsonObject *agent = ask_obj (args, "agent");
+  ASK_OBJECT (builder);
+
+  if (agent == NULL || !clawt_ephemeral_badge_for (agent, &tone, &tooltip))
+    return NULL;
+
+  ask_put (builder, "tone", tone);
+  ask_put (builder, "tooltip", tooltip);
+  ASK_ANSWER (builder);
+}
+
+static char *
+ask_team_tags_label (JsonObject *args)
+{
+  JsonObject *team = ask_obj (args, "team");
+
+  return team != NULL ? clawt_team_tags_label (team) : NULL;
+}
+
+static char *
+ask_team_tags (JsonObject *args)
+{
+  g_autoptr (JsonBuilder) builder = json_builder_new ();
+  guint i;
+
+  (void) args;
+  json_builder_begin_array (builder);
+
+  for (i = 0; i < clawt_team_tag_count (); i++)
+    {
+      const ClawtTeamTagInfo *tag = clawt_team_tag_nth (i);
+
+      json_builder_begin_object (builder);
+      ask_put (builder, "name", tag->name);
+      ask_put (builder, "label", tag->label);
+      ask_put (builder, "description", tag->description);
+      ask_put_bool (builder, "unique", tag->unique);
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  return ask_finish (builder);
+}
+
+/* -- Plan allowances (clawt-provider-usage.h).  -- */
+
+static void
+ask_put_window (JsonBuilder *builder, JsonObject *window, gint64 now,
+                guint width)
+{
+  g_autofree gchar *value = clawt_usage_window_value_label (window);
+  g_autofree gchar *reset = clawt_usage_window_reset_label (window, now);
+  g_autofree gchar *meter = NULL;
+  gdouble remaining = 0;
+
+  json_builder_begin_object (builder);
+  ask_put (builder, "label",
+           json_object_get_string_member_with_default (window, "label", ""));
+  ask_put (builder, "value", value);
+  ask_put (builder, "reset", reset);
+  ask_put (builder, "tone",
+           clawt_allowance_level_tone (clawt_usage_window_level (window)));
+
+  if (clawt_usage_window_remaining (window, &remaining))
+    meter = clawt_usage_meter_text (remaining, width);
+
+  ask_put (builder, "meter", meter);
+  json_builder_end_object (builder);
+}
+
+/* One provider login and its windows, worded.  */
+static char *
+ask_usage_login (JsonObject *args)
+{
+  JsonObject *login = ask_obj (args, "login");
+  gint64 now = ask_now_seconds (args);
+  guint width = (guint) CLAMP (ask_int (args, "width"), 4, 60);
+  g_autofree gchar *title = NULL;
+  g_autofree gchar *status = NULL;
+  JsonArray *windows;
+  guint i;
+  ASK_OBJECT (builder);
+
+  if (login == NULL)
+    return NULL;
+
+  title = clawt_usage_login_title (login);
+  status = clawt_usage_login_status_label (login, now);
+  ask_put (builder, "title", title);
+  ask_put (builder, "status", status);
+  ask_put (builder, "tone",
+           clawt_allowance_level_tone (clawt_usage_login_level (login)));
+  json_builder_set_member_name (builder, "windows");
+  json_builder_begin_array (builder);
+  windows = ask_arr (login, "windows");
+
+  for (i = 0; windows != NULL && i < json_array_get_length (windows); i++)
+    {
+      JsonNode *node = json_array_get_element (windows, i);
+
+      if (JSON_NODE_HOLDS_OBJECT (node))
+        ask_put_window (builder, json_node_get_object (node), now, width);
+    }
+
+  json_builder_end_array (builder);
+  ASK_ANSWER (builder);
+}
+
+/* -- Container limits and use (clawt-container-usage.h).  -- */
+
+static char *
+ask_container_detail (JsonObject *args)
+{
+  JsonObject *agent = ask_obj (args, "agent");
+
+  return agent != NULL ? clawt_container_agent_detail (agent) : NULL;
+}
+
+static char *
+ask_container_pressure (JsonObject *args)
+{
+  JsonObject *agent = ask_obj (args, "agent");
+
+  return agent != NULL
+         ? clawt_container_memory_pressure_text (ask_str (args, "id"), agent)
+         : NULL;
+}
+
+static char *
+ask_container_oom (JsonObject *args)
+{
+  JsonObject *incident = ask_obj (args, "incident");
+
+  return incident != NULL ? clawt_container_oom_notice (incident) : NULL;
+}
+
+/* The limit keys, with what each says when left to inherit.  LIMITS is
+   an agent's `container_limits'.  */
+static char *
+ask_container_limits (JsonObject *args)
+{
+  JsonObject *limits = ask_obj (args, "limits");
+  g_autoptr (JsonBuilder) builder = json_builder_new ();
+  const gchar *key;
+  guint i;
+
+  json_builder_begin_array (builder);
+
+  for (i = 0; (key = clawt_container_limit_key_nth (i)) != NULL; i++)
+    {
+      g_autofree gchar *placeholder
+        = clawt_container_limits_field_placeholder (key, limits);
+      g_autofree gchar *inherit
+        = clawt_container_limits_inherit_for (limits, key);
+
+      json_builder_begin_object (builder);
+      ask_put (builder, "key", key);
+      ask_put (builder, "placeholder", placeholder);
+      ask_put (builder, "inherit", inherit);
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  return ask_finish (builder);
+}
+
+/* -- Notes of a changed configuration (clawt-change.h).  -- */
+
+static char *
+ask_change_note (JsonObject *args)
+{
+  ClawtChangeKind kind;
+  ASK_OBJECT (builder);
+
+  if (!clawt_change_kind_from_nick (ask_str (args, "change"), &kind))
+    return NULL;
+
+  ask_put (builder, "icon", clawt_change_kind_icon (kind));
+  ask_put (builder, "label", clawt_change_kind_label (kind));
+  ASK_ANSWER (builder);
+}
+
+/* -- The office (clawt-office-presence.h).  -- */
+
+static char *
+ask_office_roster (JsonObject *args)
+{
+  JsonObject *participant = ask_obj (args, "participant");
+  ClawtOfficeActivity activity;
+  g_autofree gchar *line = NULL;
+  ASK_OBJECT (builder);
+
+  if (participant == NULL)
+    return NULL;
+
+  line = clawt_office_roster_line (participant, ask_now_seconds (args));
+  ask_put (builder, "line", line);
+
+  if (clawt_office_activity_from_nick (ask_str (participant, "activity"),
+                                       &activity))
+    {
+      ask_put (builder, "activity", clawt_office_activity_label (activity));
+      ask_put (builder, "tone", clawt_office_activity_tone (activity));
+    }
+
+  ASK_ANSWER (builder);
+}
+
+/* -- The integration broker (clawt-broker.h).  -- */
+
+static char *
+ask_broker_view (JsonObject *args)
+{
+  JsonObject *status = ask_obj (args, "status");
+  g_autofree gchar *caption = NULL;
+  ASK_OBJECT (builder);
+
+  caption = clawt_broker_serve_caption (status);
+  ask_put (builder, "open_url", clawt_broker_status_open_url (status));
+  ask_put (builder, "serve_caption", caption);
+  ASK_ANSWER (builder);
+}
+
+/* -- Linked fleets (clawt-fed-view.h, clawt-fed-grant.h).  -- */
+
+static char *
+ask_fed_peer (JsonObject *args)
+{
+  JsonObject *peer = ask_obj (args, "peer");
+  g_autofree gchar *title = NULL;
+  g_autofree gchar *summary = NULL;
+  g_autofree gchar *weather = NULL;
+  g_autofree gchar *spark = NULL;
+  const gchar *tone;
+  ASK_OBJECT (builder);
+
+  if (peer == NULL)
+    return NULL;
+
+  title = clawt_fed_peer_title (peer);
+  summary = clawt_fed_peer_summary (peer);
+  weather = clawt_fed_weather_line (peer);
+  spark = clawt_fed_traffic_spark (peer);
+  tone = clawt_fed_badge_tone (ask_str (peer, "health_tone"));
+  ask_put (builder, "title", title);
+  ask_put (builder, "summary", summary);
+  ask_put (builder, "weather", weather);
+  ask_put (builder, "spark", spark);
+  ask_put (builder, "glyph", clawt_fed_health_glyph (ask_str (peer, "health")));
+  ask_put (builder, "tone", tone);
+  ASK_ANSWER (builder);
+}
+
+static char *
+ask_fed_audit (JsonObject *args)
+{
+  JsonObject *entry = ask_obj (args, "entry");
+
+  return entry != NULL
+         ? clawt_fed_audit_line (entry, ask_now_seconds (args)) : NULL;
+}
+
+static char *
+ask_fed_chips (JsonObject *args)
+{
+  g_autoptr (JsonBuilder) builder = json_builder_new ();
+  g_autoptr (GPtrArray) chips = NULL;
+  JsonArray *fleets = ask_arr (args, "fleets");
+  guint i;
+
+  json_builder_begin_array (builder);
+  chips = fleets != NULL ? clawt_fed_filter_chips (fleets) : NULL;
+
+  for (i = 0; chips != NULL && i < chips->len; i++)
+    {
+      const ClawtFedChip *chip = g_ptr_array_index (chips, i);
+
+      json_builder_begin_object (builder);
+      ask_put (builder, "kind", chip->kind);
+      ask_put (builder, "label", chip->label);
+      ask_put (builder, "term", chip->term);
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  return ask_finish (builder);
+}
+
+static char *
+ask_fed_matches (JsonObject *args)
+{
+  JsonObject *fleet = ask_obj (args, "fleet");
+  JsonArray *terms = ask_arr (args, "terms");
+  g_autoptr (GPtrArray) list = g_ptr_array_new ();
+  guint i;
+
+  if (fleet == NULL)
+    return NULL;
+
+  for (i = 0; terms != NULL && i < json_array_get_length (terms); i++)
+    {
+      JsonNode *node = json_array_get_element (terms, i);
+
+      if (JSON_NODE_HOLDS_VALUE (node)
+          && json_node_get_value_type (node) == G_TYPE_STRING)
+        g_ptr_array_add (list, (gpointer) json_node_get_string (node));
+    }
+
+  g_ptr_array_add (list, NULL);
+  return clawt_fed_filter_matches (fleet, (gchar **) list->pdata,
+                                   ask_bool (args, "hidden"))
+         ? g_strdup ("t") : NULL;
+}
+
+static char *
+ask_fed_agent (JsonObject *args)
+{
+  JsonObject *agent = ask_obj (args, "agent");
+  const gchar *tone = NULL;
+  const gchar *presence;
+  ASK_OBJECT (builder);
+
+  if (agent == NULL)
+    return NULL;
+
+  presence = clawt_fed_agent_presence (agent, &tone);
+  ask_put (builder, "presence", presence);
+  ask_put (builder, "tone", tone);
+  ASK_ANSWER (builder);
+}
+
+/* What a room or a sender of another fleet is called, NULL for ours.  */
+static char *
+ask_fed_room (JsonObject *args)
+{
+  const gchar *room = ask_str (args, "room");
+  g_autofree gchar *title = NULL;
+  g_autofree gchar *banner = NULL;
+  ASK_OBJECT (builder);
+
+  if (room == NULL)
+    return NULL;
+
+  title = clawt_fed_room_title (room);
+  banner = clawt_fed_room_banner (room, ask_arr (args, "fleets"));
+
+  if (title == NULL && banner == NULL)
+    return NULL;
+
+  ask_put (builder, "title", title);
+  ask_put (builder, "banner", banner);
+  ASK_ANSWER (builder);
+}
+
+static char *
+ask_fed_sender (JsonObject *args)
+{
+  const gchar *sender = ask_str (args, "sender");
+
+  return sender != NULL ? clawt_fed_sender_label (sender) : NULL;
+}
+
+static char *
+ask_fed_ref (JsonObject *args)
+{
+  const gchar *ref = ask_str (args, "ref");
+  g_autofree gchar *agent = NULL;
+  g_autofree gchar *alias = NULL;
+  ASK_OBJECT (builder);
+
+  if (ref == NULL || !clawt_fed_ref_parse (ref, &agent, &alias))
+    return NULL;
+
+  ask_put (builder, "agent", agent);
+  ask_put (builder, "alias", alias);
+  ASK_ANSWER (builder);
+}
+
+static char *
+ask_fed_delivery (JsonObject *args)
+{
+  return g_strdup (clawt_fed_delivery_label (ask_str (args, "state")));
+}
+
+static char *
+ask_fed_tiers (JsonObject *args)
+{
+  g_autoptr (JsonBuilder) builder = json_builder_new ();
+  guint i;
+
+  (void) args;
+  json_builder_begin_array (builder);
+
+  for (i = 0; i < clawt_fed_tier_count (); i++)
+    {
+      ClawtFedTier tier = clawt_fed_tier_nth (i);
+
+      json_builder_begin_object (builder);
+      ask_put (builder, "nick", clawt_fed_tier_nick (tier));
+      ask_put (builder, "label", clawt_fed_tier_label (tier));
+      ask_put (builder, "summary", clawt_fed_tier_summary (tier));
+      ask_put (builder, "tone", clawt_fed_tier_tone (tier));
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  return ask_finish (builder);
+}
+
+/* The fields of a grant: name, kind, help, and an enum's nicknames.  */
+static char *
+ask_fed_grant_fields (JsonObject *args)
+{
+  static const char *const kinds[] = { "bool", "int", "enum", "list" };
+  g_autoptr (JsonBuilder) builder = json_builder_new ();
+  guint i;
+
+  (void) args;
+  json_builder_begin_array (builder);
+
+  for (i = 0; i < clawt_fed_grant_field_count (); i++)
+    {
+      ClawtFedFieldKind kind = clawt_fed_grant_field_kind (i);
+
+      json_builder_begin_object (builder);
+      ask_put (builder, "name", clawt_fed_grant_field_name (i));
+      ask_put (builder, "kind",
+               (guint) kind < G_N_ELEMENTS (kinds) ? kinds[kind] : "list");
+      ask_put (builder, "doc", clawt_fed_grant_field_doc (i));
+
+      if (kind == CLAWT_FED_FIELD_ENUM)
+        {
+          g_autoptr (GTypeClass) klass
+            = g_type_class_ref (clawt_fed_grant_field_enum_type (i));
+          const GEnumClass *values = G_ENUM_CLASS (klass);
+          guint v;
+
+          json_builder_set_member_name (builder, "choices");
+          json_builder_begin_array (builder);
+
+          for (v = 0; v < values->n_values; v++)
+            json_builder_add_string_value (builder,
+                                           values->values[v].value_nick);
+
+          json_builder_end_array (builder);
+        }
+
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  return ask_finish (builder);
+}
+
+const CmacsClawtQuestion cmacs_clawt_view_questions[] = {
+  { "face",                ask_face },
+  { "face-shapes",         ask_face_shapes },
+  { "face-random",         ask_face_random },
+  { "face-next-blink",     ask_face_next_blink },
+  { "ephemeral-badge",     ask_ephemeral_badge },
+  { "team-tags-label",     ask_team_tags_label },
+  { "team-tags",           ask_team_tags },
+  { "usage-login",         ask_usage_login },
+  { "container-detail",    ask_container_detail },
+  { "container-pressure",  ask_container_pressure },
+  { "container-oom",       ask_container_oom },
+  { "container-limits",    ask_container_limits },
+  { "change-note",         ask_change_note },
+  { "office-roster",       ask_office_roster },
+  { "broker-view",         ask_broker_view },
+  { "fed-peer",            ask_fed_peer },
+  { "fed-audit",           ask_fed_audit },
+  { "fed-chips",           ask_fed_chips },
+  { "fed-matches",         ask_fed_matches },
+  { "fed-agent",           ask_fed_agent },
+  { "fed-room",            ask_fed_room },
+  { "fed-sender",          ask_fed_sender },
+  { "fed-ref",             ask_fed_ref },
+  { "fed-delivery",        ask_fed_delivery },
+  { "fed-tiers",           ask_fed_tiers },
+  { "fed-grant-fields",    ask_fed_grant_fields },
+  { NULL, NULL },
+};
+
+#endif /* HAVE_CMACS_CLAWTILLA */
