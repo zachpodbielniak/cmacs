@@ -102,6 +102,11 @@ of the mouse."
   (cmacs-lql-chart--make
    :id id :finalizer (make-finalizer (lambda () (cmacs-lql--chart-free id)))))
 
+(defun cmacs-lql-chart-release (chart)
+  "Give CHART's rows back now, and not when a collection gets to it.
+Its rows are C memory, which a collection does not count."
+  (cmacs-lql--chart-free (cmacs-lql-chart-id chart)))
+
 (defun cmacs-lql-chart--spec-json (spec)
   "SPEC, a plist of chart settings, as the JSON the C half reads.
 Values are strings, numbers, t, nil (\"not given\"), or lists of these;

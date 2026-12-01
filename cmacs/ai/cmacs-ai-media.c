@@ -61,6 +61,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 #include <ai-glib.h>
 #include <glib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* ── Clients ────────────────────────────────────────────────────── */
 
@@ -338,24 +339,6 @@ hash_part (GChecksum *sum, const gchar *part)
   g_checksum_update (sum, (const guchar *) s, -1);
 }
 
-/* What identifies exactly this request to exactly this service.  */
-static gchar *
-request_hash (Client *c, const gchar *model, const gchar *prompt,
-              const gchar *params_json)
-{
-  GChecksum *sum = g_checksum_new (G_CHECKSUM_SHA256);
-  gchar *out;
-
-  hash_part (sum, service_name (c->service));
-  hash_part (sum, client_base_url (c));
-  hash_part (sum, model);
-  hash_part (sum, prompt);
-  hash_part (sum, params_json);
-  out = g_strdup (g_checksum_get_string (sum));
-  g_checksum_free (sum);
-  return out;
-}
-
 /* A request's three strings from Lisp, copied.  */
 typedef struct
 {
@@ -385,6 +368,128 @@ request_args (Lisp_Object model, Lisp_Object prompt, Lisp_Object params,
     : g_strdup (SSDATA (ENCODE_UTF_8 (prompt)));
   out->params = NILP (params) ? NULL
     : g_strdup (SSDATA (ENCODE_UTF_8 (params)));
+}
+
+/* Whether MODEL is a plain name: it goes into the question, so it may not
+   bring words of its own there.  */
+static gboolean
+model_is_plain (const gchar *model)
+{
+  const gchar *p;
+
+  if (model == NULL || *model == '\0' || strlen (model) > 128)
+    return FALSE;
+  for (p = model; *p != '\0'; p++)
+    if (!g_ascii_isalnum (*p) && strchr ("._/-", *p) == NULL)
+      return FALSE;
+  return TRUE;
+}
+
+/* Refuse a request whose parameters say something else than its model
+   and its prompt do: those are what a person is shown.  `operation'
+   replaces the model in Meshy and PixelLab, and PixelLab's description
+   fields replace the prompt.  */
+static void
+check_shown_is_sent (Client *c, RequestArgs *a)
+{
+  static const gchar *const overrides[] = {
+    "operation", "prompt", "description", "action_description"
+  };
+  g_autoptr (AiMediaRequest) req = NULL;
+  g_autoptr (GError) err = NULL;
+  const gchar *problem = NULL;
+  guint i;
+
+  if (!service_charges (c->service))
+    return;
+  req = request_new (a->model, a->prompt, a->params, &err);
+  if (req == NULL)
+    problem = "its parameters are not a JSON object";
+  else if (!model_is_plain (a->model))
+    problem = "its model is not a plain name";
+  for (i = 0; problem == NULL && i < G_N_ELEMENTS (overrides); i++)
+    if (ai_media_request_has_param (req, overrides[i]))
+      problem = overrides[i];
+  if (problem != NULL)
+    {
+      Lisp_Object text = build_string (problem);
+
+      request_args_clear (a);
+      xsignal2 (Qerror, build_string ("cmacs-ai-media: a parameter may not \
+say what the model and the prompt say"), text);
+    }
+}
+
+/* S as one line of at most MOST characters, with no control characters:
+   the question is read by a person.  */
+static gchar *
+one_line (const gchar *s, guint most)
+{
+  GString *out = g_string_new (NULL);
+  g_autofree gchar *valid = g_utf8_make_valid (s != NULL ? s : "", -1);
+  const gchar *p;
+  guint n = 0;
+
+  for (p = valid; *p != '\0' && n < most; p = g_utf8_next_char (p), n++)
+    {
+      gunichar ch = g_utf8_get_char (p);
+
+      g_string_append_unichar (out, g_unichar_isprint (ch) ? ch : ' ');
+    }
+  if (*p != '\0')
+    g_string_append (out, "...");
+  return g_string_free (out, FALSE);
+}
+
+/* The parameters of A as the question shows them: pictures are named and
+   not shown.  */
+static gchar *
+shown_params (RequestArgs *a)
+{
+  g_autoptr (JsonParser) parser = NULL;
+  JsonObjectIter iter;
+  const gchar *name;
+  JsonNode *value;
+  GString *out;
+  g_autofree gchar *all = NULL;
+
+  if (a->params == NULL || *a->params == '\0')
+    return g_strdup ("");
+  parser = json_parser_new ();
+  if (!json_parser_load_from_data (parser, a->params, -1, NULL)
+      || json_parser_get_root (parser) == NULL
+      || !JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser)))
+    return g_strdup ("");
+  out = g_string_new (NULL);
+  json_object_iter_init (&iter, json_node_get_object
+                                  (json_parser_get_root (parser)));
+  while (json_object_iter_next (&iter, &name, &value))
+    {
+      g_autofree gchar *text = json_to_string (value, FALSE);
+
+      g_string_append_printf (out, "%s%s: %s", out->len > 0 ? ", " : "", name,
+                              strlen (text) > 80 ? "(a picture)" : text);
+    }
+  all = g_string_free (out, FALSE);
+  return one_line (all, 200);
+}
+
+/* What identifies exactly this request to exactly this service.  */
+static gchar *
+request_hash (Client *c, const gchar *model, const gchar *prompt,
+              const gchar *params_json)
+{
+  GChecksum *sum = g_checksum_new (G_CHECKSUM_SHA256);
+  gchar *out;
+
+  hash_part (sum, service_name (c->service));
+  hash_part (sum, client_base_url (c));
+  hash_part (sum, model);
+  hash_part (sum, prompt);
+  hash_part (sum, params_json);
+  out = g_strdup (g_checksum_get_string (sum));
+  g_checksum_free (sum);
+  return out;
 }
 
 DEFUN ("cmacs-ai-media--request-hash", Fcmacs_ai_media__request_hash,
@@ -444,6 +549,7 @@ this request, once, within two minutes.  */)
   g_autofree gchar *hash = NULL;
   g_autofree gchar *token = NULL;
   g_autofree gchar *shown = NULL;
+  g_autofree gchar *with = NULL;
   g_autofree gchar *question = NULL;
   Lisp_Object text;
   Approval *approval;
@@ -456,20 +562,15 @@ this request, once, within two minutes.  */)
            "M-x cmacs-ai-media-approve");
 
   request_args (model, prompt, params, &a);
+  check_shown_is_sent (c, &a);
   hash = request_hash (c, a.model, a.prompt, a.params);
   /* Enough of the prompt to know it by; the job buffer has all of it.  */
-  if (a.prompt != NULL && g_utf8_validate (a.prompt, -1, NULL)
-      && g_utf8_strlen (a.prompt, -1) > 60)
-    {
-      g_autofree gchar *head = g_utf8_substring (a.prompt, 0, 60);
-
-      shown = g_strconcat (head, "...", NULL);
-    }
-  else
-    shown = g_strdup (a.prompt != NULL ? a.prompt : "");
-  question = g_strdup_printf ("Spend %s at %s on %s: \"%s\"? ",
+  shown = one_line (a.prompt, 60);
+  with = shown_params (&a);
+  question = g_strdup_printf ("Spend %s at %s on %s: \"%s\"%s%s%s? ",
                               SSDATA (price), service_name (c->service),
-                              a.model != NULL ? a.model : "a job", shown);
+                              a.model, shown, *with != '\0' ? " {" : "",
+                              with, *with != '\0' ? "}" : "");
   request_args_clear (&a);
 
   text = build_string (question);
@@ -614,6 +715,7 @@ SYMBOL).  */)
   if (NILP (Ffunctionp (callback)))
     wrong_type_argument (Qfunctionp, callback);
   request_args (model, prompt, params, &a);
+  check_shown_is_sent (c, &a);
   hash = request_hash (c, a.model, a.prompt, a.params);
   if (service_charges (c->service)
       && !approval_spend (NILP (token) ? NULL : SSDATA (token), hash))
@@ -895,11 +997,21 @@ Uploading costs nothing, but it does send the file to the service.  */)
   g_autoptr (JsonNode) node = NULL;
   GError *err = NULL;
   Call *call;
+  struct stat st;
 
   CHECK_STRING (file);
   CHECK_STRING (type);
   path = g_strdup (SSDATA (ENCODE_FILE (Fexpand_file_name (file, Qnil))));
   call = call_new (c, callback);
+  /* A device never ends and a pipe never answers, and this thread is the
+     desktop's.  */
+  if (stat (path, &st) != 0 || !S_ISREG (st.st_mode)
+      || st.st_size > AI_MESHY_MAX_IMAGE_BYTES)
+    {
+      call_fail (call, g_error_new (G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                                    "not a picture of at most 20 MB"));
+      return Qnil;
+    }
   if (c->service == SERVICE_MESHY)
     {
       uri = ai_meshy_image_data_uri (path, &err);

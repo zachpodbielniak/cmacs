@@ -187,6 +187,46 @@ does: not knowing the price is not knowing that there is none."
   "The value of JOB's SLOT, a symbol."
   (cl-struct-slot-value 'cmacs-ai-media-job slot job))
 
+(defvar cmacs-ai-media--dropped nil "Ids taken off the list in this session.")
+
+(defun cmacs-ai-media--read-list ()
+  "The jobs in the state file, as they are there."
+  (mapcar
+   (lambda (entry)
+     (let ((job (cmacs-ai-media-job--make)))
+       (dolist (slot cmacs-ai-media--kept job)
+         (let ((v (alist-get slot entry)))
+           (setf (cl-struct-slot-value 'cmacs-ai-media-job slot job)
+                 (pcase slot
+                   ((or 'service 'state) (and v (intern v)))
+                   ((or 'results 'files)
+                    (mapcar (lambda (p) (cons (car p) (cadr p))) v))
+                   (_ v)))))))
+   (with-temp-buffer
+     (insert-file-contents cmacs-ai-media-state-file)
+     (json-parse-buffer :object-type 'alist :array-type 'list :null-object nil))))
+
+(defun cmacs-ai-media--merge (jobs)
+  "JOBS with what another Emacs has written since, whichever is newer.
+One writing its own older copy would lose the other's job ids: a paid job
+nobody could find, and a row that looks unsent."
+  (condition-case nil
+      (when (file-readable-p cmacs-ai-media-state-file)
+        (dolist (theirs (cmacs-ai-media--read-list))
+          (let ((ours (cl-find (cmacs-ai-media-job-id theirs) jobs
+                               :key #'cmacs-ai-media-job-id :test #'equal)))
+            (cond ((member (cmacs-ai-media-job-id theirs) cmacs-ai-media--dropped))
+                  ((null ours)
+                   (setq jobs (append jobs (list theirs))
+                         cmacs-ai-media--jobs (append cmacs-ai-media--jobs (list theirs))))
+                  ((> (or (cmacs-ai-media-job-updated theirs) 0)
+                      (+ 0.001 (or (cmacs-ai-media-job-updated ours) 0)))
+                   (dolist (slot cmacs-ai-media--kept)
+                     (setf (cl-struct-slot-value 'cmacs-ai-media-job slot ours)
+                           (cmacs-ai-media--slot theirs slot))))))))
+    (error nil))
+  jobs)
+
 (defun cmacs-ai-media--save ()
   "Keep the list."
   (when cmacs-ai-media--loaded
@@ -198,6 +238,7 @@ does: not knowing the price is not knowing that there is none."
                          (> (cl-incf finished) cmacs-ai-media-keep)))
                   cmacs-ai-media--jobs)))
       (setq cmacs-ai-media--jobs jobs)
+      (setq jobs (cmacs-ai-media--merge jobs))
       (condition-case err
           (let ((dir (file-name-directory cmacs-ai-media-state-file))
                 (coding-system-for-write 'utf-8-unix)
@@ -238,25 +279,13 @@ does: not knowing the price is not knowing that there is none."
     (setq cmacs-ai-media--loaded t)
     (when (file-readable-p cmacs-ai-media-state-file)
       (condition-case err
-          (let ((doc (with-temp-buffer
-                       (insert-file-contents cmacs-ai-media-state-file)
-                       (json-parse-buffer :object-type 'alist :array-type 'list
-                                          :null-object nil))))
-            (dolist (entry (reverse doc))
-              (let ((job (cmacs-ai-media-job--make)))
-                (dolist (slot cmacs-ai-media--kept)
-                  (let ((v (alist-get slot entry)))
-                    (setf (cl-struct-slot-value 'cmacs-ai-media-job slot job)
-                          (pcase slot
-                            ((or 'service 'state) (and v (intern v)))
-                            ((or 'results 'files)
-                             (mapcar (lambda (p) (cons (car p) (cadr p))) v))
-                            (_ v)))))
-                ;; A submit this Emacs was in the middle of when it went.
-                (when (eq (cmacs-ai-media-job-state job) 'submitting)
-                  (cmacs-ai-media--unknown job "Emacs stopped before the answer came"))
-                (setf (cmacs-ai-media-job-due job) (float-time))
-                (push job cmacs-ai-media--jobs))))
+          (dolist (job (reverse (cmacs-ai-media--read-list)))
+            ;; A submit this Emacs was in the middle of when it went.
+            (when (and (eq (cmacs-ai-media-job-state job) 'submitting)
+                       (not (cmacs-ai-media--sender-lives-p job)))
+              (cmacs-ai-media--unknown job "Emacs stopped before the answer came"))
+            (setf (cmacs-ai-media-job-due job) (float-time))
+            (push job cmacs-ai-media--jobs))
         (error (message "cmacs-ai-media: the job list could not be read: %s"
                         (error-message-string err))
                ;; Whatever is in it is not to be written over.
@@ -381,6 +410,34 @@ Run this after changing a credential, a URL or the ComfyUI workflow."
 (defvar cmacs-brigade-current-call)
 (defvar cmacs-journal--in-tool-call)
 
+(defun cmacs-ai-media--one-charge (service model json)
+  "The parameters JSON of a job of SERVICE and MODEL, made to charge once.
+Meshy's text-to-3d without a mode is two paid jobs under one id, and the
+second is submitted by a poll.  A poll whose answer is lost would submit
+it again, and nobody would have been asked.  So it is asked for as a
+preview, and `cmacs-ai-media-refine' asks for the other half."
+  (if (not (and (eq service 'meshy) (equal model "text-to-3d")))
+      json
+    (let ((params (if json (json-parse-string json)
+                    (make-hash-table :test #'equal))))
+      (unless (gethash "mode" params)
+        (puthash "mode" "preview" params))
+      (json-serialize params))))
+
+(defun cmacs-ai-media-refine (id)
+  "Ask for the textured half of the finished Meshy preview ID.
+It is a job of its own, with its own price and its own approval."
+  (interactive (list (cmacs-ai-media--id-at-point "Refine: " 'done)))
+  (let* ((job (or (cmacs-ai-media-get id) (user-error "No job %s" id)))
+         (task (and (equal "text-to-3d" (cmacs-ai-media-job-model job))
+                    (eq 'done (cmacs-ai-media-job-state job))
+                    (string-match "\\`text-to-3d\\.step:\\(.+\\)\\'"
+                                  (or (cmacs-ai-media-job-job-id job) ""))
+                    (match-string 1 (cmacs-ai-media-job-job-id job)))))
+    (unless task (user-error "%s is not a finished Meshy preview" id))
+    (cmacs-ai-media-create 'meshy "text-to-3d" nil
+                           :params `((mode . "refine") (preview_task_id . ,task)))))
+
 (cl-defun cmacs-ai-media-create (service model prompt &key params image owner)
   "Make a job of SERVICE: MODEL, PROMPT, and PARAMS, an alist or a JSON object.
 IMAGE is a picture to start from, a file name.  OWNER is who asked, nil
@@ -406,6 +463,7 @@ for you.  A ComfyUI job is submitted; one that can cost money waits for
                         (unless (hash-table-p v) (user-error "PARAMS is a JSON object"))
                         params))
                      (t (json-serialize params))))
+         (json (cmacs-ai-media--one-charge service model json))
          (job (cmacs-ai-media-job--make
                :id (format "m%s-%d" (format-time-string "%y%m%d%H%M%S")
                            (cl-incf cmacs-ai-media--sequence))
@@ -413,19 +471,46 @@ for you.  A ComfyUI job is submitted; one that can cost money waits for
                :prompt prompt :params json
                :image (and image (expand-file-name image)) :owner owner
                :created (float-time) :updated (float-time))))
-    (when (and image (not (file-readable-p image)))
-      (user-error "No such picture: %s" image))
+    (when image
+      (cmacs-ai-media--check-picture (expand-file-name image)
+                                     (and owner (eq service 'comfyui))))
     (push job cmacs-ai-media--jobs)
     (cmacs-ai-media--save)
     (if (cmacs-ai-media-charges-p service)
         (progn
-          (cmacs-ai-media--ask-price job)
+          ;; Meshy's table is local; asking Higgsfield sends it the prompt,
+          ;; so somebody else's job is priced when you look at it.
+          (unless (and owner (eq service 'higgsfield))
+            (cmacs-ai-media--ask-price job))
           (message "cmacs-ai-media: %s is waiting for your approval (M-x cmacs-ai-media)"
                    (cmacs-ai-media-job-id job)))
       (cmacs-ai-media--with-picture
        job (lambda () (cmacs-ai-media--send job nil))))
     (cmacs-ai-media--redraw)
     job))
+
+(defun cmacs-ai-media--check-picture (file local-only)
+  "Signal unless FILE is a picture on this machine, by what is in it.
+LOCAL-ONLY, for a file somebody else named, also wants ComfyUI to be on
+this machine: otherwise naming a file is a way to send it out."
+  (when (file-remote-p file) (user-error "A picture is a file on this machine"))
+  (let ((attributes (file-attributes (file-truename file))))
+    (unless (and attributes (null (file-attribute-type attributes))
+                 (eq ?- (aref (file-attribute-modes attributes) 0))
+                 (<= (file-attribute-size attributes) (* 20 1024 1024))
+                 (file-readable-p file))
+      (user-error "Not a picture of at most 20 MB: %s" file)))
+  (unless (string-match-p "\\`\\(?:\211PNG\\|\377\330\377\\|GIF8\\|RIFF....WEBP\\)"
+                          (with-temp-buffer
+                            (set-buffer-multibyte nil)
+                            (insert-file-contents-literally file nil 0 16)
+                            (buffer-string)))
+    (user-error "Not a PNG, JPEG, GIF or WebP: %s" file))
+  (when (and local-only
+             (not (string-match-p
+                   "\\`http://\\(?:127\\.0\\.0\\.1\\|localhost\\|\\[::1\\]\\)\\(?::\\|/\\|\\'\\)"
+                   cmacs-ai-media-comfyui-url)))
+    (user-error "ComfyUI is on another machine; only the user may send it a file")))
 
 (defun cmacs-ai-media--mime (file)
   "The MIME type of the picture FILE."
@@ -452,8 +537,12 @@ For Higgsfield and ComfyUI that uploads the file."
            (cmacs-ai-media--client-for (cmacs-ai-media-job-service job))
            file (cmacs-ai-media--mime file)
            (lambda (answer)
-             (if (plist-get answer :error)
-                 (cmacs-ai-media--changed job 'failed (plist-get answer :error))
+             (cond
+              ;; Withdrawn while the picture was on its way.
+              ((not (eq 'pending (cmacs-ai-media-job-state job))))
+              ((plist-get answer :error)
+               (cmacs-ai-media--changed job 'failed (plist-get answer :error)))
+              (t
                (let ((params (if (cmacs-ai-media-job-params job)
                                  (json-parse-string (cmacs-ai-media-job-params job))
                                (make-hash-table :test #'equal))))
@@ -462,7 +551,7 @@ For Higgsfield and ComfyUI that uploads the file."
                  (setf (cmacs-ai-media-job-params job) (json-serialize params)
                        (cmacs-ai-media-job-image job) nil)
                  (cmacs-ai-media--save)
-                 (funcall then)))))
+                 (funcall then))))))
         (error (cmacs-ai-media--changed job 'failed (error-message-string err)))))))
 
 (defconst cmacs-ai-media--refusals
@@ -500,7 +589,8 @@ For Higgsfield and ComfyUI that uploads the file."
            (cmacs-ai-media--changed job 'unknown)
            (run-hook-with-args 'cmacs-ai-media-finished-functions job)))))
     (error
-     ;; Refused before anything was sent.
+     ;; Refused before anything was sent, so the claim was for nothing.
+     (ignore-errors (delete-file (cmacs-ai-media--claim-file job)))
      (cmacs-ai-media--changed job 'pending (error-message-string err))
      (signal (car err) (cdr err)))))
 
@@ -522,6 +612,10 @@ once; a job whose request changed afterwards has to be approved again."
     (user-error "Only you can approve a paid job"))
   (let ((job (or (cmacs-ai-media-get id) (user-error "No job %s" id))))
     (cmacs-ai-media--pending job)
+    (when (and (null (cmacs-ai-media-job-price job))
+               (eq 'higgsfield (cmacs-ai-media-job-service job)))
+      (cmacs-ai-media--ask-price job)
+      (user-error "Asking Higgsfield what it would cost; press again in a moment"))
     (if (cmacs-ai-media-job-image job)
         (when (yes-or-no-p (format "Send the picture %s to %s? (nothing is charged yet) "
                                    (abbreviate-file-name (cmacs-ai-media-job-image job))
@@ -545,9 +639,43 @@ once; a job whose request changed afterwards has to be approved again."
                 (cmacs-ai-media-job-model job) (cmacs-ai-media-job-prompt job)
                 (cmacs-ai-media-job-params job)
                 (or (cmacs-ai-media-job-price job) "an unknown amount"))))
-    (if token
-        (cmacs-ai-media--send job token)
-      (message "Not approved; nothing was sent"))))
+    (cond
+     ((null token) (message "Not approved; nothing was sent"))
+     ;; Everything goes on while a question is on the screen: the job can
+     ;; have been withdrawn, or approved from another frame or another
+     ;; Emacs.
+     ((not (eq 'pending (cmacs-ai-media-job-state job)))
+      (user-error "%s became %s while you were asked; nothing was sent"
+                  (cmacs-ai-media-job-id job) (cmacs-ai-media-job-state job)))
+     ((not (cmacs-ai-media--claim job))
+      (user-error "%s has been sent already, from another Emacs"
+                  (cmacs-ai-media-job-id job)))
+     (t (cmacs-ai-media--send job token)))))
+
+(defun cmacs-ai-media--claim-file (job)
+  "The file whose being there says that JOB has been sent."
+  (expand-file-name (concat "sent/" (cmacs-ai-media-job-id job))
+                    (file-name-directory cmacs-ai-media-state-file)))
+
+(defun cmacs-ai-media--claim (job)
+  "Claim the sending of JOB.  Non-nil the first time ever, in any Emacs.
+Made with O_EXCL, and never taken back: a paid job is sent once, whatever
+two Emacsen that share the list think its state is."
+  (let ((file (cmacs-ai-media--claim-file job)))
+    (make-directory (file-name-directory file) t)
+    (condition-case nil
+        (with-file-modes #o600
+          (write-region (number-to-string (emacs-pid)) nil file nil 'quiet nil 'excl)
+          t)
+      (file-already-exists nil))))
+
+(defun cmacs-ai-media--sender-lives-p (job)
+  "Non-nil when another Emacs that is still running is sending JOB."
+  (let* ((file (cmacs-ai-media--claim-file job))
+         (pid (and (file-readable-p file)
+                   (with-temp-buffer (insert-file-contents file)
+                                     (string-to-number (buffer-string))))))
+    (and pid (/= pid (emacs-pid)) (process-attributes pid) t)))
 
 (defun cmacs-ai-media-refuse (id)
   "Refuse the pending job ID.  Nothing is sent."
@@ -855,6 +983,7 @@ a JSON object.  ComfyUI's runs at once; one that can cost money waits in
   "r"   #'cmacs-ai-media-refuse
   "+"   #'cmacs-ai-media-submit
   "x"   #'cmacs-ai-media-cancel
+  "R"   #'cmacs-ai-media-refine
   "c"   #'cmacs-ai-media-check-at-point
   "d"   #'cmacs-ai-media-download
   "o"   #'cmacs-ai-media-open
@@ -981,6 +1110,7 @@ asks you and sends it, \\[cmacs-ai-media-refuse] refuses it.
       (user-error "It is %s" (cmacs-ai-media-job-state job)))
     (when (y-or-n-p (format "Take %s off the list (its files stay)? "
                             (cmacs-ai-media-job-id job)))
+      (push (cmacs-ai-media-job-id job) cmacs-ai-media--dropped)
       (setq cmacs-ai-media--jobs (delq job cmacs-ai-media--jobs))
       (cmacs-ai-media--save)
       (cmacs-ai-media--redraw))))

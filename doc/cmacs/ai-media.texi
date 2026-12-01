@@ -45,8 +45,13 @@ that charges.
 A submit whose answer never came may have been charged.  Its row says
 @code{UNKNOWN} and it is never sent again.
 
-This stops accidents, and every tool.  It is not a sandbox: an agent
-given @code{eval}, @code{send_keys} or the pointer acts as you.
+A parameter that would replace the model or the prompt shown is refused.
+Meshy's text-to-3d is asked for in halves, each with its own approval:
+@kbd{R} on a finished preview asks for the refine.
+
+This stops accidents, and every media tool.  It is not a sandbox: an
+agent given @code{eval}, @code{send_keys}, the pointer, a shell, or an
+LQL tool (LQL can run programs) acts as you.
 
 The agent tools are @code{media_submit}, @code{media_estimate},
 @code{media_list}, @code{media_status}, @code{media_fetch} and

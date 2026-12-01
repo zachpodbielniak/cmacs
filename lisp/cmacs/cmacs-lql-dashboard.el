@@ -95,8 +95,13 @@ One line each: a hash of the file's name and its queries."
 ;;;; Finding panels
 
 (defconst cmacs-lql-dashboard--block
-  "^[ \t]*#\\+begin_\\(lql\\|src[ \t]+lql\\)\\_>\\(.*\\)\n\\(\\(?:.*\n\\)*?\\)[ \t]*#\\+end_\\(?:lql\\|src\\)[ \t]*$"
-  "Regexp matching a panel's block.")
+  "^[ \t]*#\\+begin_\\(lql\\|src[ \t]+lql\\)\\_>\\(.*\\)$"
+  "Regexp matching the first line of a panel's block.")
+
+(defconst cmacs-lql-dashboard--max-query 8000
+  "Most characters a panel's query may have.
+Where its end is looked for, so that a block somebody is still writing
+does not have the rest of a large file searched on every tick.")
 
 (defun cmacs-lql-dashboard--seconds (s)
   "S, an interval like 30s, 5m or 1h, in seconds; nil when it is not one."
@@ -129,10 +134,18 @@ PLIST has :query :every :height :title and :kind.  Reads, runs nothing."
         (let ((case-fold-search t))
           (while (re-search-forward cmacs-lql-dashboard--block nil t)
             (let* ((src (string-prefix-p "src" (downcase (match-string 1))))
-                   (beg (match-beginning 0)) (end (match-end 0))
-                   (query (string-trim (match-string-no-properties 3)))
-                   (args (save-match-data
-                           (cmacs-lql-dashboard--args (match-string-no-properties 2))))
+                   (beg (match-beginning 0))
+                   (line (match-string-no-properties 2))
+                   (from (min (point-max) (1+ (match-end 0))))
+                   (found (re-search-forward
+                           "^[ \t]*#\\+end_\\(?:lql\\|src\\)[ \t]*$"
+                           (min (point-max) (+ from cmacs-lql-dashboard--max-query)) t))
+                   (end (or found from))
+                   (query (if found
+                              (string-trim (buffer-substring-no-properties
+                                            from (max from (match-beginning 0))))
+                            ""))
+                   (args (cmacs-lql-dashboard--args line))
                    (live (plist-get args :live))
                    (every (cmacs-lql-dashboard--seconds live)))
               (when (and (not (string-empty-p query)) (or every (not src)))
@@ -147,6 +160,12 @@ PLIST has :query :every :height :title and :kind.  Reads, runs nothing."
     (nreverse out)))
 
 ;;;; Trust
+
+;; A file cannot say of itself that it was read.
+(put 'cmacs-lql-dashboard--trusted 'risky-local-variable t)
+(put 'cmacs-lql-dashboard--panels 'risky-local-variable t)
+(put 'cmacs-lql-dashboard-trust-file 'risky-local-variable t)
+(put 'cmacs-lql-dashboard-auto 'risky-local-variable t)
 
 (defun cmacs-lql-dashboard--hash ()
   "What identifies this buffer's queries, in this file."
@@ -322,12 +341,18 @@ PLIST has :query :every :height :title and :kind.  Reads, runs nothing."
                (cmacs-lql-dashboard-panel-query panel)
                (lambda (payload)
                  (setf (cmacs-lql-dashboard-panel-running panel) nil)
-                 (when (buffer-live-p buffer)
-                   (with-current-buffer buffer
-                     (when (and cmacs-lql-dashboard-mode
-                                (memq panel cmacs-lql-dashboard--panels))
-                       (cmacs-lql-dashboard--take panel payload kind)
-                       (cmacs-lql-dashboard--arm)))))
+                 (if (and (buffer-live-p buffer)
+                          (buffer-local-value 'cmacs-lql-dashboard-mode buffer)
+                          (memq panel (buffer-local-value
+                                       'cmacs-lql-dashboard--panels buffer)))
+                     (with-current-buffer buffer
+                       (unwind-protect
+                           (cmacs-lql-dashboard--take panel payload kind)
+                         (cmacs-lql-dashboard--arm)))
+                   ;; Nobody wants it any more: its rows go back.
+                   (when-let* (((eq :ok (car payload)))
+                               (id (plist-get (cdr payload) :chart)))
+                     (cmacs-lql--chart-free id))))
                :chart t :max-rows 500))
       (error (setf (cmacs-lql-dashboard-panel-running panel) nil
                    (cmacs-lql-dashboard-panel-error panel) (error-message-string err))
@@ -398,8 +423,8 @@ PLIST has :query :every :height :title and :kind.  Reads, runs nothing."
             (if (and panel
                      (condition-case nil (progn (cmacs-lql--sources) t)
                        (cmacs-lql-busy nil)))
-                (cmacs-lql-dashboard--run panel)
-              (cmacs-lql-dashboard--arm)))))))))
+                (cmacs-lql-dashboard--run panel))
+            (cmacs-lql-dashboard--arm))))))))
 
 (defun cmacs-lql-dashboard--shown (window)
   "Start the panels of WINDOW's buffer again: somebody is looking."
@@ -421,6 +446,13 @@ PLIST has :query :every :height :title and :kind.  Reads, runs nothing."
         (dolist (p cmacs-lql-dashboard--panels) (cmacs-lql-dashboard--show p))))))
 
 ;;;; The mode
+
+(defun cmacs-lql-dashboard--cloned ()
+  "Forget the panels of the buffer this one was cloned from.
+They are its own: killing the clone must not take them down."
+  (setq cmacs-lql-dashboard--panels nil cmacs-lql-dashboard--timer nil
+        cmacs-lql-dashboard-mode nil)
+  (remove-hook 'kill-buffer-hook #'cmacs-lql-dashboard--stop t))
 
 (defun cmacs-lql-dashboard--stop ()
   "Take this buffer's panels down."
@@ -468,6 +500,7 @@ changed, you are shown them and asked."
         (add-hook 'window-buffer-change-functions #'cmacs-lql-dashboard--shown nil t)
         (add-hook 'window-size-change-functions #'cmacs-lql-dashboard--resized nil t)
         (add-hook 'kill-buffer-hook #'cmacs-lql-dashboard--stop nil t)
+        (add-hook 'clone-indirect-buffer-hook #'cmacs-lql-dashboard--cloned nil t)
         (add-hook 'change-major-mode-hook #'cmacs-lql-dashboard--stop nil t)
         (add-hook 'enable-theme-functions #'cmacs-lql-dashboard--theme-changed)
         (cmacs-lql-dashboard--start))

@@ -48,6 +48,7 @@ After changing a credential, a URL or the workflow, run =M-x cmacs-ai-media-forg
 | =a=   | Approve a =PENDING= job: you are asked, and a yes sends it              |
 | =r=   | Refuse it; nothing is sent                                              |
 | =+=   | A new job                                                               |
+| =R=   | Ask for the textured half of a finished Meshy preview, as a new job     |
 | =x=   | Withdraw a pending job, or ask the service to cancel one not started    |
 | =c=   | Ask the service where it is, now                                        |
 | =d=   | Download what is missing                                                |
@@ -76,10 +77,13 @@ A job that can cost money is never sent by asking for it. Whoever asks -- you, a
 The gate is in C (=cmacs/ai/cmacs-ai-media.c=), not in a setting. =:confirm= and =cmacs-brigade-auto-approve= have no part in it.
 
 1. The primitive that submits refuses a service that charges unless it is handed a one-time token.
-2. The only primitive that makes a token asks you first, in words it makes itself from the request: the price, the service, the model, the prompt.
+2. The only primitive that makes a token asks you first, in words it makes itself from the request: the price, the service, the model, the prompt and the parameters. What is shown is what is sent: a parameter that would replace the model or the prompt (=operation=, =prompt=, =description=) is refused, and so is a model that is not a plain name.
 3. It refuses to ask when nobody is there: in batch (and no Lisp binding of =noninteractive= changes its mind), in a tool call or anything else that binds =inhibit-interaction=, in a keyboard macro, or outside =M-x cmacs-ai-media-approve=.
 4. The token is for exactly that request. A SHA-256 covers the service, its address, the model, the prompt and every parameter; change any of them and it is refused, and gone.
 5. It works once, within two minutes.
+6. A job withdrawn while the question was up is not sent, and a job is sent once by any Emacs: the sending is claimed with a file made exclusively, so two that share the list cannot both send it.
+
+Every job is one charge. Meshy's text-to-3d is two paid jobs under one id, the second of which ai-glib submits from a poll; cmacs always asks for the =preview= alone, and =R= on a finished one asks for the refine as a job of its own, with its own price and its own yes.
 
 A picture to start from is sent only when you approve: =a= asks about the file first. For Higgsfield the upload takes a moment, and you press =a= again when it is there.
 
@@ -89,7 +93,7 @@ When a submit times out, the connection drops, or the answer makes no sense, the
 
 ** What this does not stop
 
-It stops accidents, and every tool. It is not a sandbox. An agent you have given =eval=, =send_keys= or control of the pointer acts as you: it can answer a question on your screen, or redefine =yes-or-no-p=. Those tools are privileged and withheld unless you grant them ([[file:cmacs-capability.org][cmacs-capability]]); do not grant them to an agent you would not give your card.
+It stops accidents, and every media tool. It is not a sandbox. Anything that can run Lisp or a program as you can answer the question for you, or read your credentials and skip cmacs altogether: =eval=, =send_keys=, control of the pointer, a shell tool -- *and an LQL query*. =lql_query= and =lql_chart= have every source the =lql= program has, and =exec= runs programs, so an agent holding either can do what one with a shell can. Some of those tools are privileged and withheld unless you grant them ([[file:cmacs-capability.org][cmacs-capability]]); the LQL tools are not. Do not give any of them to an agent you would not give your card.
 
 * Agent tools
 
@@ -101,7 +105,7 @@ It stops accidents, and every tool. It is not a sandbox. An agent you have given
 | =media_fetch=    | Where the files of a finished one are                                    |
 | =media_cancel=   | Withdraws a pending job, or cancels one that has not started             |
 
-An agent sees and cancels its own jobs only, and may have =cmacs-ai-media-max-pending-per-owner= (8) waiting. It may not name a picture for a service that is not your own machine, which would be a way to send one of your files out; nor one your privacy rules hide; nor hand ComfyUI a workflow, which is a program.
+An agent sees and cancels its own jobs only, and may have =cmacs-ai-media-max-pending-per-owner= (8) waiting. It may name a picture only for a ComfyUI on this machine (a regular local file of at most 20 MB that is an image by its bytes, and not one your privacy rules hide), since naming a file is otherwise a way to send it out; and it may not hand ComfyUI a workflow, which is a program. Pricing at Higgsfield sends the prompt, so an agent's job there is priced when you look at it.
 
 * From Lisp
 
@@ -121,7 +125,7 @@ An agent sees and cancels its own jobs only, and may have =cmacs-ai-media-max-pe
 
 Any parameter the service's documentation names can go in =:params=; it is passed on untouched. What each takes is in ai-glib's =docs/providers/= (=comfyui.org=, =higgsfield.org=, =meshy.org=, =pixellab.org=).
 
-Every request is asynchronous and a timer asks how the jobs are doing, from two seconds apart to thirty. Meshy's text-to-3d is two tasks one after the other, and its id changes half way; the newest is the one kept. If Emacs stops between the two, the refine's own parameters are lost, as ai-glib's documentation says, and the job reports that.
+Every request is asynchronous and a timer asks how the jobs are doing, from two seconds apart to thirty. Meshy's text-to-3d is two tasks one after the other, which is why it is asked for in halves (above); should an id change while a job runs, the newest is the one kept.
 
 * Tests
 

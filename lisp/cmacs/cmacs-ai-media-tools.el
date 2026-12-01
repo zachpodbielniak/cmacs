@@ -109,6 +109,9 @@ The same answer whether it is someone else's or does not exist."
       (unless (hash-table-p v) (error "params is a JSON object, as text"))
       (when (gethash "workflow" v)
         (error "A workflow is the user's to choose, not a parameter"))
+      (dolist (name '("operation" "prompt" "description" "action_description"))
+        (when (gethash name v)
+          (error "%s is said by model or prompt, not by a parameter" name)))
       text)))
 
 (cmacs-brigade-deftool media-submit
@@ -158,14 +161,19 @@ not say."
   :group 'media :async t
   (cmacs-ai-media-tools--ready)
   (let ((svc (cmacs-ai-media-tools--service service)))
-    (if (not (cmacs-ai-media-charges-p svc))
-        (funcall done "Nothing: it is the user's own server.")
+    (cond
+     ((not (cmacs-ai-media-charges-p svc))
+      (funcall done "Nothing: it is the user's own server."))
+     ((eq svc 'higgsfield)
+      ;; Pricing sends the prompt out, which is not an agent's to do.
+      (funcall done "Higgsfield is asked for its price when the user looks at the job."))
+     (t
       (cmacs-ai-media--estimate
        (cmacs-ai-media--client-for svc) model prompt
        (cmacs-ai-media-tools--params params)
        (lambda (answer)
          (funcall done (or (plist-get answer :error)
-                           (cmacs-ai-media--price answer))))))))
+                           (cmacs-ai-media--price answer)))))))))
 
 (cmacs-brigade-deftool media-list
   "The media jobs you asked for, newest first, and how each is doing."

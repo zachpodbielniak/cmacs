@@ -287,6 +287,9 @@ most a hundred steps and that a step has data in it."
   "TIME, a float, as ISO 8601."
   (format-time-string "%FT%T.%3NZ" time t))
 
+(defvar cmacs-lql-watch-predict--asking nil
+  "Non-nil while a prediction's own query is being submitted.")
+
 (defun cmacs-lql-watch-predict--snapshot (points)
   "Make POINTS, (TIME KEY VALUE), what a query reads as `watch_series'."
   (cmacs-lql-define-source
@@ -295,8 +298,18 @@ most a hundred steps and that a step has data in it."
                                         :k (or (nth 1 p) "")
                                         :v (float (nth 2 p))))
                       points))
-   "The series of the watch being predicted."
-   'none))
+   "The series of the watch being predicted; empty but for that."
+   ;; The points are of the user's watch, whatever it watches.  Nothing is
+   ;; shown to anybody but the run below, which asks from a callback where
+   ;; it looks like a model asking.
+   (lambda (rows) (and cmacs-lql-watch-predict--asking rows)))
+  (puthash "watch_series"
+           (let ((spec (gethash "watch_series" cmacs-lql--sources)))
+             (plist-put spec :function
+                        (let ((all (plist-get spec :function)))
+                          (lambda () (and cmacs-lql-watch-predict--asking
+                                          (funcall all))))))
+           cmacs-lql--sources))
 
 (defun cmacs-lql-watch-predict--run (name query callback)
   "Run QUERY for watch NAME; call CALLBACK with its rows, as alists."
@@ -304,6 +317,7 @@ most a hundred steps and that a step has data in it."
     (unless (cmacs-lql-watch-predict--state-pending state)
       (setf (cmacs-lql-watch-predict--state-pending state) t)
       (condition-case err
+         (let ((cmacs-lql-watch-predict--asking t))
           (cmacs-lql-run
            query
            (lambda (payload)
@@ -314,7 +328,7 @@ most a hundred steps and that a step has data in it."
                             (cmacs-lql-watch--rows (cmacs-lql-payload-table payload)))
                  (setf (cmacs-lql-watch-predict--state-quiet state)
                        (format "the prediction failed: %s" (or (cadr payload) "cancelled"))))))
-           :timeout cmacs-lql-watch-timeout :max-rows 20000)
+           :timeout cmacs-lql-watch-timeout :max-rows 20000))
         (error
          (setf (cmacs-lql-watch-predict--state-pending state) nil
                (cmacs-lql-watch-predict--state-quiet state)

@@ -60,13 +60,15 @@ as text starting \"error: \"."
   (condition-case err
       (let ((chart (cmacs-lql-chart-tools--run query))
             (theme (cmacs-lql-chart-tools--theme theme)))
+       (unwind-protect
         (if (equal format "svg")
             (car (cmacs-lql-chart-svg chart (if (> width 0) width 800)
                                       (if (> height 0) height 400) theme))
           (unless (member format '("" "text"))
             (error "a chart's format is text or svg"))
           (cmacs-lql-chart-text chart (if (> width 0) (min width 400) 80)
-                                (if (> height 0) (min height 200) nil) t)))
+                                (if (> height 0) (min height 200) nil) t))
+         (cmacs-lql-chart-release chart)))
     (error (concat "error: " (error-message-string err)))))
 
 (defun cmacs-lql-chart-mcp (query theme width height file)
@@ -75,10 +77,12 @@ Return \"ok: \" and what was drawn, or a string starting \"error: \"."
   (condition-case err
       (let* ((chart (cmacs-lql-chart-tools--run query))
              (what (cmacs-lql-chart-describe chart)))
-        (cmacs-lql-chart-png chart file
-                             (min (if (> width 0) width 900) 2000)
-                             (min (if (> height 0) height 450) 2000)
-                             (cmacs-lql-chart-tools--theme theme))
+        (unwind-protect
+            (cmacs-lql-chart-png chart file
+                                 (min (if (> width 0) width 900) 2000)
+                                 (min (if (> height 0) height 450) 2000)
+                                 (cmacs-lql-chart-tools--theme theme))
+          (cmacs-lql-chart-release chart))
         (format "ok: %s chart of %d rows: x %s, y %s%s"
                 (plist-get what :kind) (plist-get what :rows)
                 (or (plist-get what :x) "the row")

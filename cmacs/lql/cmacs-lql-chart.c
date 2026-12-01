@@ -457,6 +457,46 @@ cmacs_lql_chart_describe (guint id, GError **error)
 
 /* ── Drawing ────────────────────────────────────────────────────── */
 
+/* The most cells a heatmap may have.  The model makes one for every x
+   with every by:, seen together or not.  */
+#define MAX_HEATMAP_CELLS 250000
+
+/* Distinct values of FIELD in TABLE, as text; stops counting past MOST.  */
+static guint
+count_distinct (LqlTable *table, const gchar *field, guint most)
+{
+  g_autoptr (GHashTable) seen = NULL;
+  guint r, n = lql_table_get_n_rows (table);
+
+  if (field == NULL)
+    return 1;
+  seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  for (r = 0; r < n && g_hash_table_size (seen) <= most; r++)
+    {
+      LqlValue *v = lql_record_get (lql_table_get_row (table, r), field);
+
+      g_hash_table_add (seen, v != NULL ? lql_value_to_string (v)
+                                        : g_strdup (""));
+    }
+  return MAX (g_hash_table_size (seen), 1u);
+}
+
+/* Whether TABLE as CHART is a heatmap with more cells than can be made.
+   Asked before the model is: it makes them all, in memory, at once.  */
+static gboolean
+too_many_cells (LqlTable *table, LqlChart *chart)
+{
+  guint64 columns, rows;
+
+  if (lql_chart_get_kind (chart) != LQL_CHART_HEATMAP)
+    return FALSE;
+  columns = lql_chart_get_x (chart) != NULL
+    ? count_distinct (table, lql_chart_get_x (chart), MAX_HEATMAP_CELLS)
+    : lql_table_get_n_rows (table);
+  rows = count_distinct (table, lql_chart_get_by (chart), MAX_HEATMAP_CELLS);
+  return columns * rows > MAX_HEATMAP_CELLS;
+}
+
 static LqlChartModel *
 model_of (guint id, const CmacsLqlDraw *draw, GError **error)
 {
@@ -488,6 +528,14 @@ model_of (guint id, const CmacsLqlDraw *draw, GError **error)
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
                    "%u rows are too many marks to draw (at most %u): "
                    "summarize them first, e.g. by bin(time, 1h)", n, limit);
+      return NULL;
+    }
+  if (too_many_cells (e->table, e->chart))
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                   "that heatmap has too many cells to draw (at most %d): "
+                   "put x and by: in bins, or summarize them",
+                   MAX_HEATMAP_CELLS);
       return NULL;
     }
   return lql_chart_model_new (e->table, e->chart, error);

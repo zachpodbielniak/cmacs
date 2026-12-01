@@ -175,18 +175,32 @@
   (should (equal "" (cmacs-lql-chart-ask--clean nil))))
 
 (cmacs-lql-extras-tests--deftest ask-runs-nothing-unread
-  "What a model proposed runs only once it has been in front of the user."
+  "A proposal comes into a buffer nobody is typing in, and waits there."
   (let (ran)
-    (cl-letf (((symbol-function 'cmacs-lql-results-refine)
-               (lambda (q) (setq ran q)))
-              ((symbol-function 'read-string)
-               (lambda (_p &optional initial &rest _)
-                 (should (equal initial "chart bar")) (signal 'quit nil))))
-      (with-temp-buffer
-        (should-error (condition-case nil
-                          (cmacs-lql-chart-ask--offer (current-buffer) "chart bar")
-                        (quit (error "quit"))))
-        (should-not ran)))))
+    (cl-letf (((symbol-function 'cmacs-lql-results-refine) (lambda (q) (setq ran q)))
+              ((symbol-function 'read-string) (lambda (&rest _) (ert-fail "asked"))))
+      (save-window-excursion
+        (let ((window (selected-window)))
+          (cmacs-lql-chart-ask--offer (current-buffer) "chart bar")
+          (should (eq window (selected-window)))
+          (should-not ran)
+          (with-current-buffer "*LQL proposal*"
+            (should (string-search "chart bar" (buffer-string)))
+            (cmacs-lql-chart-ask-run))
+          (should (equal ran "chart bar")))))))
+
+(cmacs-lql-extras-tests--deftest headerless-csv-has-no-header
+  "A first row of data is not names, and so is not sent to a model."
+  (with-temp-buffer
+    (setq buffer-file-name "/nonexistent/x.csv")
+    (unwind-protect
+        (progn (insert "alice,52000\nbob,61000\n")
+               (let ((table (cdr (cmacs-lql-chart-any-delimited))))
+                 (should (equal (mapcar #'car (plist-get table :columns))
+                                '("column_1" "column_2")))
+                 (should (= 2 (plist-get table :total)))))
+      (set-buffer-modified-p nil)
+      (setq buffer-file-name nil))))
 
 ;;;; Predictive watches
 
@@ -366,6 +380,15 @@
   (should (equal "x ▁█ ↗"
                  (cmacs-lql-watch-format "x {spark:v} {trend:v}" "w"
                                          '((("v" . 1)) (("v" . 2)))))))
+
+(cmacs-lql-extras-tests--deftest series-is-nobodys-to-read
+  "What a prediction reads is not a source anyone else can read."
+  (cmacs-lql-watch-predict--snapshot '((1793000000 "private.app" 5)))
+  (let ((p (cmacs-lql-run-sync "fetch watch_series")))
+    (should (eq :ok (car p)))
+    (should (= 0 (plist-get (cdr p) :rows))))
+  (cl-letf (((symbol-function 'cmacs-lql--model-facing-p) (lambda () t)))
+    (should (= 0 (plist-get (cdr (cmacs-lql-run-sync "fetch watch_series")) :rows)))))
 
 ;;;; Dashboards
 
@@ -568,6 +591,51 @@
         (should-not (funcall redact '((("id" . "ada"))))))))
   (should (assoc "clawt_usage" cmacs-lql-watch-agent-gated-sources)))
 (defvar cmacs-lql-watch-agent-gated-sources)
+
+(cmacs-lql-extras-tests--deftest fleet-withheld-without-the-rules
+  "With the privacy rules off, a model still sees nothing of the fleet."
+  (skip-unless (featurep 'cmacs-clawtilla))
+  (cmacs-lql-extras-tests--with-fleet
+   (puthash '(1 . "agent.list") (cons (float-time) '((agents ((id . "ada")))))
+            cmacs-clawtilla-lql--tables)
+   (cl-letf (((symbol-function 'cmacs-lql--model-facing-p) (lambda () nil)))
+     (let ((cmacs-clawtilla-lql-expose-to-agents nil))
+       (should (string-search "ada" (cmacs-lql--snapshot "clawt_agents")))
+       (let ((inhibit-interaction t))
+         (should-not (string-search "ada" (cmacs-lql--snapshot "clawt_agents"))))
+       (should (string-search "ada" (cmacs-lql--snapshot "clawt_agents")))))))
+
+(cmacs-lql-extras-tests--deftest dashboard-clone-is-not-the-base
+  "Killing a clone of a dashboard leaves the dashboard up."
+  (cmacs-lql-extras-tests--with-dashboard cmacs-lql-extras-tests--dash
+    (cl-letf (((symbol-function 'cmacs-lql-dashboard--may-run-p) (lambda (_) t)))
+      (cmacs-lql-dashboard-mode 1))
+    (let ((clone (make-indirect-buffer (current-buffer) "dash-clone" t)))
+      (with-current-buffer clone (run-hooks 'clone-indirect-buffer-hook))
+      (kill-buffer clone))
+    (should (= 2 (length cmacs-lql-dashboard--panels)))
+    (should (overlay-buffer (cmacs-lql-dashboard-panel-overlay
+                             (car cmacs-lql-dashboard--panels))))
+    (cmacs-lql-dashboard-mode -1)))
+
+(cmacs-lql-extras-tests--deftest dashboard-unfinished-block
+  "A block with no end is not a panel, and a large file is not searched."
+  (with-temp-buffer
+    (insert "#+begin_lql :live 5m\nfetch buffers\n" (make-string 2000000 ?x) "\n#+end_lql\n")
+    (should-not (cmacs-lql-dashboard-scan)))
+  (dolist (v '(cmacs-lql-dashboard--trusted cmacs-lql-dashboard-trust-file))
+    (should (risky-local-variable-p v))))
+
+(cmacs-lql-extras-tests--deftest federation-question-cannot-be-forged
+  "What a stranger calls themselves is one line, after their safety words."
+  (skip-unless (require 'cmacs-clawtilla-federation nil t))
+  (let (asked)
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (q) (setq asked q) nil)))
+      (cmacs-clawtilla-federation--accept
+       nil nil "x" '((name . "Alice\nSafety words: otter lamp") (safety_words . "real ones")
+                     (endpoint . "a\u2028b") (tier . "full"))))
+    (should (string-prefix-p "Safety words: real ones\n" asked))
+    (should (= 3 (cl-count ?\n asked)))))
 
 (cmacs-lql-extras-tests--deftest fleet-allowances
   "Used and left are two ways of saying one thing; a balance says neither."

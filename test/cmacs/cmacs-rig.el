@@ -490,7 +490,14 @@ own runtime directory is a NEW directory inside it, never it."
            :name "cmacs-rig-bus" :noquery t :connection-type 'pipe
            :buffer nil
            :stderr nil
-           :command (list (executable-find "timeout")
+           ;; Its log goes to a file.  Into a pipe it blocked the daemon:
+           ;; a test sits in `call-process' (gdbus), nobody reads the
+           ;; pipe, and every call on the bus then timed out -- which
+           ;; looked like the child's D-Bus service having wedged.
+           :command (list "/bin/sh" "-c"
+                          "exec \"$@\" >\"$CMACS_RIG_BASE/bus.log\" 2>&1"
+                          "cmacs-rig-bus"
+                          (executable-find "timeout")
                           "--kill-after=5"
                           (number-to-string (+ 30 cmacs-rig-lifetime))
                           (executable-find "dbus-daemon")

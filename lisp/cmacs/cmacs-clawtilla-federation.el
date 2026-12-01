@@ -180,7 +180,8 @@
 ;;;; Invites.
 
 (defun cmacs-clawtilla-federation--show-invite (invite)
-  "Show INVITE, the reply to `federation.invite.create', and copy it."
+  "Show INVITE, the reply to `federation.invite.create'.
+It is a secret: \\`w' copies it, when you ask."
   (let ((buffer (get-buffer-create "*clawtilla invite*"))
         (paste (or (alist-get 'paste invite) "")))
     (with-current-buffer buffer
@@ -202,15 +203,18 @@
                        "\n")))
         (insert paste "\n\n"
                 (cmacs-clawtilla-dim
-                 (format "Reaches this fleet at %s.  Copied; paste it where you talk to them."
+                 (format "Reaches this fleet at %s.  Press w to copy it."
                          (or (alist-get 'endpoint invite) "?")))
                 "\n")
         (goto-char (point-min)))
       (special-mode)
+      (use-local-map (copy-keymap (current-local-map)))
+      (local-set-key (kbd "w") (lambda () (interactive)
+                                 (kill-new paste)
+                                 (message "Copied; paste it where you talk to them")))
       ;; A secret: never offered for saving, gone with the buffer.
       (setq-local buffer-offer-save nil)
       (setq-local truncate-lines nil))
-    (kill-new paste)
     (cmacs-clawtilla-display buffer)))
 
 (defun cmacs-clawtilla-federation-invite (tier confirm note endpoint)
@@ -240,8 +244,13 @@ overrides the address this fleet says it is reached at."
   "Look at INVITE, and link with the fleet that made it if you agree.
 What it says is shown before anything is sent to them: who it is from,
 their safety words, and what they would give this fleet."
-  (interactive (list (string-trim (read-string "Invite: "))))
-  (let ((conn (cmacs-clawtilla-current))
+  ;; Read here and not by `interactive', and into no history: it is a
+  ;; secret, and both are written to disk.
+  (interactive (list nil))
+  (let* ((invite (or invite
+                     (string-trim (let ((history-add-new-input nil))
+                                    (read-string "Invite: " nil t)))))
+         (conn (cmacs-clawtilla-current))
         (buffer (current-buffer)))
     (cmacs-clawtilla-request
      conn "federation.invite.inspect" (list (cons 'invite invite))
@@ -254,23 +263,37 @@ their safety words, and what they would give this fleet."
         (t (run-at-time 0 nil #'cmacs-clawtilla-federation--accept
                         conn buffer invite data)))))))
 
+(defun cmacs-clawtilla-federation--said (value)
+  "VALUE, what a stranger's invite says, as one short line of text.
+It stands in a question: a line break in it would put words there that
+this client did not."
+  (truncate-string-to-width
+   (string-trim (replace-regexp-in-string
+                 "[[:cntrl:]\u2028\u2029\u202a-\u202e\u2066-\u2069]+" " "
+                 (substring-no-properties (format "%s" (or value "?")))))
+   80 nil nil t))
+
 (defun cmacs-clawtilla-federation--accept (conn buffer invite details)
   "Ask about the INVITE that DETAILS describe, then link on CONN.
 Runs from a timer so the question is not asked inside a reply's callback,
 which is the editor's own event loop.  BUFFER is redrawn after."
   (when (yes-or-no-p
-         (format "From %s%s (%s)\nSafety words: %s\nThey give this fleet: %s\n%sLink with them? "
-                 (or (alist-get 'name details) "?")
+         ;; Their safety words first: nothing they call themselves can
+         ;; push them away or come before them.
+         (format "Safety words: %s\nFrom %s%s (%s)\nThey give this fleet: %s\n%sLink with them? "
+                 (cmacs-clawtilla-federation--said (alist-get 'safety_words details))
+                 (cmacs-clawtilla-federation--said (alist-get 'name details))
                  (if (alist-get 'owner details)
-                     (format ", %s's" (alist-get 'owner details)) "")
-                 (or (alist-get 'endpoint details) "no address")
-                 (or (alist-get 'safety_words details) "?")
-                 (or (alist-get 'tier_summary details)
-                     (alist-get 'tier details) "?")
+                     (format ", %s's" (cmacs-clawtilla-federation--said (alist-get 'owner details)))
+                   "")
+                 (cmacs-clawtilla-federation--said (or (alist-get 'endpoint details) "no address"))
+                 (cmacs-clawtilla-federation--said (or (alist-get 'tier_summary details)
+                             (alist-get 'tier details)))
                  (if (eq t (alist-get 'expired details)) "It has expired.\n" "")))
     (let ((tier (cmacs-clawtilla-federation-read-tier "You give them: "
                                                       "limited"))
-          (alias (read-string "Call them: " (alist-get 'name details))))
+          (alias (read-string "Call them: "
+                              (cmacs-clawtilla-federation--said (alist-get 'name details)))))
       (message "clawtilla: linking with %s…" alias)
       (cmacs-clawtilla-request
        conn "federation.invite.accept"

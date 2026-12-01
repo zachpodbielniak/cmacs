@@ -95,7 +95,7 @@ emacsctl lql chart 'fetch buffers | summarize n = count(), by: mode | sort n DES
 emacsctl lql chart 'fetch buffers | summarize n = count(), by: mode | chart hbar' svg nord > modes.svg
 #+end_src
 
-Each runs its own query, so what it draws is what a model may see ([[file:cmacs-redact.org][cmacs-redact]]). None of them draws a chart that is on your screen: those rows were read for you.
+LQL can run programs (=exec=), so =lql_chart= is not announced as read-only, and an agent holding it or =lql_query= can do what one with a shell can. Each runs its own query, so what it draws of the editor's sources is what a model may see ([[file:cmacs-redact.org][cmacs-redact]]). None of them draws a chart that is on your screen: those rows were read for you.
 
 * From Lisp
 
@@ -124,6 +124,7 @@ A chart keeps its rows in C and gives them back when nothing refers to it.
 * Limits
 
 - A kind that draws a mark per row refuses more than =cmacs-lql-chart-max-points= rows (20000), and tells you to summarize; a histogram, a heatmap or a box plot may have ten times as many. Building a chart cannot be interrupted, so it is refused rather than started.
+- A heatmap may have 250,000 cells, counted as distinct x times distinct =by:=: the model makes them all, in memory, at once.
 - Over =cmacs-lql-chart-max-hits= points (3000) a chart is a picture with no hover: Emacs looks hot spots up one by one on every movement of the mouse.
 - =cmacs-lql-max-bytes= bounds the bytes of strings and arrays a query may make (liblql's default is 256 MiB); one that makes more fails with an error. Rows only passed through are not counted.
 - There is no pie chart.

@@ -671,7 +671,17 @@ inside MCP and D-Bus dispatch.  Gives up after TIMEOUT seconds
         (cmacs-lql--cancel id)
         ;; It still finishes once; collect it so the C side forgets it.
         (run-with-timer 1 nil (lambda ()
-                                (ignore-errors (cmacs-lql--poll id))))))))
+                                (cmacs-lql--discard id)))))))
+
+(defun cmacs-lql--discard (id &optional tries)
+  "Collect request ID and drop what it made; look again while it runs."
+  (let ((payload (ignore-errors (cmacs-lql--poll id))))
+    (cond (payload
+           (when-let* ((chart (plist-get (cdr payload) :chart)))
+             (cmacs-lql--chart-free chart)))
+          ((< (or tries 0) 60)
+           (run-with-timer 5 nil #'cmacs-lql--discard id (1+ (or tries 0)))))))
+(declare-function cmacs-lql--chart-free "cmacs-lql-defuns.c" (id))
 
 (defun cmacs-lql-run-sync (query &rest options)
   "Run the LQL QUERY and return its payload (see `cmacs-lql-run').

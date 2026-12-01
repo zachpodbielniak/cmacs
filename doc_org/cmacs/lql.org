@@ -31,7 +31,7 @@ What you get:
 - *Dashboards, predictions, the fleet, any table*: Org files with live charts, watches that fire on what is coming, clawtilla as sources, and =M-x cmacs-lql-chart-this=.  See [[file:lql-dashboards.org][LQL dashboards]].
 - *Agent and CLI surfaces*: the =lql_query= / =lql_sources= tools (in-process agents, CLI agents and MCP clients), =org.cmacs.Editor1.Lql= on D-Bus, and =emacsctl lql=.
 
-Everything is read-only.  LQL has no statement that writes, and no cmacs source writes to the editor.
+LQL has no statement that writes, and no cmacs source writes to the editor.  It is not a sandbox: the =exec= command runs a program, with your rights, for whoever may run a query.
 
 ** Requirements
 

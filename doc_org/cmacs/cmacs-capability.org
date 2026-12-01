@@ -485,6 +485,7 @@ The registry is published by every build with an MCP server, so a migrated tool'
 | =gowl=    | 45 =gowl_*= and the 8 =screensaver_*= | =gowl_screenshot=, =gowl_hotkey_send= |
 | =cad=     | 17 | =cad_snapshot= |
 | =lrgterm= | 10 | =lrgterm_dump_screen= |
+| =lql=     | none: new | =lql_chart= |
 | =shell=   | 8 =podomation_*=, =video_list= | =bacon_eval=, =crispy_eval=, =podomation_eval_dsl=, =podomation_repl_eval=, =video_snapshot= |
 | =eval=    | 4 | =eval= |
 | =gi=      | 3 | =gi_call= |

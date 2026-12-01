@@ -106,7 +106,7 @@ cmacs_mcp_tools_lql_register (McpServer *server)
     "(chart line, x: time, y: requests, by: host; kinds: line, area, bar, "
     "stacked_bar, hbar, scatter, histogram, heatmap, sparkline, box); "
     "without one it is inferred.  forecast, anomalies and changepoints are "
-    "drawn with their intervals and marks.  Read-only.");
+    "drawn with their intervals and marks.");
 
   mcp_tool_set_input_schema (tool, cmacs_mcp_schema_from_string (
     "{\"type\":\"object\",\"properties\":{"
@@ -116,7 +116,7 @@ cmacs_mcp_tools_lql_register (McpServer *server)
     "\"width\":{\"type\":\"integer\",\"description\":\"Pixels (default 900)\"},"
     "\"height\":{\"type\":\"integer\",\"description\":\"Pixels (default 450)\"}"
     "},\"required\":[\"query\"]}"));
-  mcp_tool_set_read_only_hint (tool, TRUE);
+  /* No read-only hint: a query can run a program (exec).  */
   mcp_server_add_tool (server, tool, handle_lql_chart, NULL, NULL);
 }
 

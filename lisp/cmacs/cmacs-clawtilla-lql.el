@@ -172,6 +172,18 @@ Nil keeps them in memory only."
 
 ;;;; Rows
 
+(defun cmacs-clawtilla-lql--withheld-p ()
+  "Non-nil when whoever asks may not see the fleet.
+Asked here as well as by the redaction, which is only run while the
+privacy rules are on and cover tools: this does not depend on them."
+  (and (not cmacs-clawtilla-lql-expose-to-agents)
+       (or inhibit-interaction
+           (bound-and-true-p cmacs-journal--in-tool-call)
+           (bound-and-true-p cmacs-brigade-current-call))
+       t))
+(defvar cmacs-journal--in-tool-call)
+(defvar cmacs-brigade-current-call)
+
 (defun cmacs-clawtilla-lql--rows (frame member function)
   "The rows of FRAME from every fleet: FUNCTION of each entry of MEMBER.
 FUNCTION is called with the entry and the whole reply, and returns a row
@@ -435,7 +447,9 @@ A provider states either half; a balance states neither."
   "Define the fleet's tables as LQL sources."
   (pcase-dolist (`(,name ,function ,columns ,doc) cmacs-clawtilla-lql--sources)
     (cmacs-lql-define-source
-     name columns function doc
+     name columns (lambda () (unless (cmacs-clawtilla-lql--withheld-p)
+                               (funcall function)))
+     doc
      (cmacs-clawtilla-lql--redaction
       ;; Names of things and states are plain; what people wrote is text.
       (mapcar (lambda (c)
@@ -446,7 +460,9 @@ A provider states either half; a balance states neither."
      name (lambda ()
             ;; Asking counts as use, so a watch keeps its table alive; the
             ;; minute bounds how long an old copy is called the newest.
-            (list cmacs-clawtilla-lql--generation
+            (list (cmacs-clawtilla-lql--withheld-p)
+                  cmacs-clawtilla-lql-expose-to-agents
+                  cmacs-clawtilla-lql--generation
                   (floor (float-time) (max 1 cmacs-clawtilla-lql-max-age)))))))
 
 (with-eval-after-load 'cmacs-lql-watch

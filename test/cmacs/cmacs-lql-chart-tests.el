@@ -144,6 +144,18 @@
                                                  rows '(:kind "histogram" :y "n"))
                       60 10 t)))))
 
+(ert-deftest cmacs-lql-chart-test-heatmap-cells-refused ()
+  "A heatmap is refused by its cells, which its rows say nothing about.
+Two thousand rows on a diagonal are four million cells; the model makes
+every one of them before anything can stop it."
+  (skip-unless (fboundp 'cmacs-lql--chart-draw))
+  (let* ((rows (cl-loop for i below 2000 collect (vector (format "a%d" i) (format "b%d" i) 1)))
+         (c (cmacs-lql-chart-from-rows
+             '(("a" . "String") ("b" . "String") ("v" . "Int")) rows
+             '(:kind "heatmap" :x "a" :by "b" :y "v")))
+         (err (should-error (cmacs-lql-chart-text c) :type 'cmacs-lql-error)))
+    (should (string-match-p "cells" (cadr err)))))
+
 (ert-deftest cmacs-lql-chart-test-kinds-and-respec ()
   "Every kind draws, and changing a chart leaves the first alone."
   (skip-unless (fboundp 'cmacs-lql--chart-draw))

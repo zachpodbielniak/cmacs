@@ -1271,7 +1271,7 @@ change to them.  @code{eval}, @code{execute_command}, @code{send_keys},
 @code{cmacs.c.stack_trace}, @code{cmacs.c.patch_log}.
 @item Image content: the result is a PNG, and a registry tool returns text
 @code{gowl_screenshot}, @code{cad_snapshot},
-@code{lrgterm_dump_screen}, @code{video_snapshot}.
+@code{lrgterm_dump_screen}, @code{video_snapshot}, @code{lql_chart}.
 @end table
 
 @code{gowl_reload_config} was a fourth kind, waiting for a DEFUN that

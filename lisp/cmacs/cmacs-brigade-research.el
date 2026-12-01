@@ -103,6 +103,7 @@ Use it when the user asks to see or browse search results."
   (and (require 'cmacs-lql nil t) (cmacs-lql-available-p)))
 
 (declare-function cmacs-lql-chart-adopt "cmacs-lql-chart" (id))
+(declare-function cmacs-lql-chart-release "cmacs-lql-chart" (chart))
 (declare-function cmacs-lql-chart-text "cmacs-lql-chart"
                   (chart &optional width height plain))
 
@@ -113,8 +114,10 @@ Use it when the user asks to see or browse search results."
     (require 'cmacs-lql-chart)
     (let ((chart (cmacs-lql-chart-adopt id)))
       (condition-case err
-          (concat (cmacs-lql-chart-text chart 100 18 t) "\n")
-        (cmacs-lql-error (format "(no chart: %s)\n\n" (cadr err)))))))
+          (prog1 (concat (cmacs-lql-chart-text chart 100 18 t) "\n")
+            (cmacs-lql-chart-release chart))
+        (cmacs-lql-error (cmacs-lql-chart-release chart)
+                         (format "(no chart: %s)\n\n" (cadr err)))))))
 
 (cmacs-brigade-deftool lql-query
   "Run an LQL query inside the editor and return the rows as a text

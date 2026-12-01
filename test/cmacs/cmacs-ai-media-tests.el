@@ -229,7 +229,8 @@ changes its mind, so these run in an Emacs on a terminal:
     (let ((job (cmacs-ai-media-create 'meshy "text-to-3d" "a chair")))
       (accept-process-output nil 0.1)
       (should (eq 'pending (cmacs-ai-media-job-state job)))
-      (should (equal "30 credits" (cmacs-ai-media-job-price job)))
+      ;; A preview, which is one charge and not two.
+      (should (equal "20 credits" (cmacs-ai-media-job-price job)))
       (should-not cmacs-ai-media-tests--seen)
       (should-error (let ((noninteractive nil) (inhibit-interaction t))
                       (cmacs-ai-media-approve (cmacs-ai-media-job-id job))))
@@ -506,7 +507,8 @@ changes its mind, so these run in an Emacs on a terminal:
   "A picture for a service that is not yours, or a workflow, is refused."
   (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
     (let ((picture (expand-file-name "p.png" dir)))
-      (with-temp-file picture (insert "x"))
+      (with-temp-file picture (set-buffer-multibyte nil)
+                      (insert "\211PNG\r\n\032\n"))
       (dolist (args (list (list '(service . "meshy") '(prompt . "x")
                                 '(model . "image-to-3d") (cons 'image picture))
                           (list '(service . "comfyui") '(prompt . "x")
@@ -515,6 +517,111 @@ changes its mind, so these run in an Emacs on a terminal:
       (accept-process-output nil 0.1)
       (should-not cmacs-ai-media--jobs)
       (should-not cmacs-ai-media-tests--seen))))
+
+(cmacs-ai-media-tests--deftest text-to-3d-charges-once
+  "A job is one charge: the second half of Meshy's is asked for by itself."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
+    (let ((job (cmacs-ai-media-create 'meshy "text-to-3d" "a chair"
+                                      :params '((ai_model . "meshy-6")))))
+      (should (string-search "\"mode\":\"preview\"" (cmacs-ai-media-job-params job)))
+      (should (string-search "meshy-6" (cmacs-ai-media-job-params job)))
+      (should-error (cmacs-ai-media-refine (cmacs-ai-media-job-id job)))
+      (setf (cmacs-ai-media-job-state job) 'done
+            (cmacs-ai-media-job-job-id job) "text-to-3d.step:018a-task")
+      (let ((next (cmacs-ai-media-refine (cmacs-ai-media-job-id job))))
+        (should (eq 'pending (cmacs-ai-media-job-state next)))
+        (should (equal "10 credits" (cmacs-ai-media-job-price next)))
+        (should (string-search "018a-task" (cmacs-ai-media-job-params next))))
+      (should (zerop (cmacs-ai-media-tests--posts))))))
+
+(cmacs-ai-media-tests--deftest-live what-is-shown-is-what-is-sent
+  "A parameter that would change what the question names is refused."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
+    (dolist (bad '(("animate" "x" "{\"operation\":\"text-to-3d\"}")
+                   ("animate" "x" "{\"prompt\":\"another\"}")
+                   ("animate" "x" "{\"description\":\"another\"}")
+                   ("a free preview\n(0 credits)" "x" nil)
+                   (nil "x" nil)))
+      (let ((asked (cmacs-ai-media-tests--as-user t
+                     (should-error
+                      (apply #'cmacs-ai-media--approve
+                             (cmacs-ai-media--client-for 'meshy)
+                             (append bad '("3 credits")))))))
+        (should-not asked)))
+    ;; The parameters are in the question, and no line break is.
+    (let ((q (cmacs-ai-media-tests--as-user nil
+               (cmacs-ai-media--approve
+                (cmacs-ai-media--client-for 'meshy) "text-to-3d"
+                "a chair\nSpend nothing" "{\"ai_model\":\"meshy-7.1\",\"image\":\"data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}"
+                "20 credits"))))
+      (should (string-search "meshy-7.1" q))
+      (should (string-search "(a picture)" q))
+      (should-not (string-search "\n" q)))))
+
+(cmacs-ai-media-tests--deftest-live withdrawn-while-asked
+  "A job that was withdrawn while its question was up is not sent."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
+    (let ((job (cmacs-ai-media-create 'meshy "text-to-3d" "a chair")))
+      (should-error
+       (cmacs-ai-media-tests--as-user
+           (progn (cmacs-ai-media-cancel (cmacs-ai-media-job-id job)) t)
+         (cmacs-ai-media-approve (cmacs-ai-media-job-id job))))
+      (accept-process-output nil 0.1)
+      (should (eq 'refused (cmacs-ai-media-job-state job)))
+      (should (zerop (cmacs-ai-media-tests--posts))))))
+
+(cmacs-ai-media-tests--deftest-live sent-once-by-any-emacs
+  "A job another Emacs has sent is not sent again, whatever this one thinks."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
+    (let ((job (cmacs-ai-media-create 'meshy "text-to-3d" "a chair")))
+      (should (cmacs-ai-media--claim job))
+      (should-error (cmacs-ai-media-tests--as-user t
+                      (cmacs-ai-media-approve (cmacs-ai-media-job-id job))))
+      (should (zerop (cmacs-ai-media-tests--posts))))))
+
+(cmacs-ai-media-tests--deftest two-emacsen-share-a-list
+  "Saving keeps what another Emacs learned since, and its jobs."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
+    (let ((ours (cmacs-ai-media-create 'meshy "text-to-3d" "a chair")))
+      ;; The other one approved it, and made one of its own.
+      (let ((theirs (copy-sequence ours)))
+        (setf (cmacs-ai-media-job-state theirs) 'queued
+              (cmacs-ai-media-job-job-id theirs) "paid-id"
+              (cmacs-ai-media-job-updated theirs) (+ 10 (float-time)))
+        (let ((cmacs-ai-media--jobs (list theirs))) (cmacs-ai-media--save)))
+      (cmacs-ai-media--save)
+      (should (equal "paid-id" (cmacs-ai-media-job-job-id ours)))
+      (should (eq 'queued (cmacs-ai-media-job-state ours)))
+      (should (equal "paid-id" (cmacs-ai-media-job-job-id
+                                (car (cmacs-ai-media--read-list))))))))
+
+(cmacs-ai-media-tests--deftest pictures-are-pictures
+  "No device, pipe, key, remote file, or file for a server elsewhere."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
+    (let ((good (expand-file-name "p.png" dir)) (key (expand-file-name "id" dir)))
+      (with-temp-file good (set-buffer-multibyte nil) (insert "\211PNG\r\n\032\n"))
+      (with-temp-file key (insert "-----BEGIN OPENSSH PRIVATE KEY-----"))
+      (dolist (bad (list "/dev/zero" key dir "/ssh:nowhere:/x.png" "/nonexistent.png"))
+        (should-error (cmacs-ai-media--check-picture bad nil)))
+      (cmacs-ai-media--check-picture good t)
+      (let ((cmacs-ai-media-comfyui-url "http://gpu.example.net:8188"))
+        (should-error (cmacs-ai-media--check-picture good t))
+        (cmacs-ai-media--check-picture good nil))
+      (let ((cmacs-ai-media-comfyui-url "http://localhost.evil.example/"))
+        (should-error (cmacs-ai-media--check-picture good t)))
+      ;; And in C, whoever calls it.
+      (let (answer)
+        (cmacs-ai-media--picture (cmacs-ai-media--client-for 'comfyui) "/dev/zero"
+                                 "image/png" (lambda (a) (setq answer a)))
+        (should (plist-get answer :error))))))
+
+(cmacs-ai-media-tests--deftest agents-send-no-text-out
+  "Pricing an agent's Higgsfield job sends nothing until you look at it."
+  (cmacs-ai-media-tests--with-server (lambda (&rest _) '(200 . "{\"usd\":\"1\"}"))
+    (cmacs-ai-media-create 'higgsfield "higgsfield-ai/soul/v2/standard" "secret"
+                           :owner "t1")
+    (accept-process-output nil 0.1)
+    (should-not cmacs-ai-media-tests--seen)))
 
 ;;;; The buffer, and imgedit
 
@@ -528,7 +635,7 @@ changes its mind, so these run in an Emacs on a terminal:
       (cmacs-ai-media)
       (with-current-buffer "*Media jobs*"
         (should (string-search "PENDING" (buffer-string)))
-        (should (string-search "~30 credits" (buffer-string))))
+        (should (string-search "~20 credits" (buffer-string))))
       (kill-buffer "*Media jobs*"))))
 
 (cmacs-ai-media-tests--deftest no-evil-conflicts

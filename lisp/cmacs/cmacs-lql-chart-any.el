@@ -224,7 +224,15 @@ A bigger file is LQL's: read \"FILE\" reads it off the editor's thread."
                             lines))
         (when (cdr lines)
           (cons (buffer-name)
-                (cmacs-lql-chart-any-table (car lines) (cdr lines))))))))
+                ;; A first line with a number or a date in it is data: not
+                ;; every file has a header, and a header is sent to a model
+                ;; by `cmacs-lql-chart-ask'.
+                (if (cl-some (lambda (s)
+                               (memq (cmacs-lql-chart-any--cell-type (string-trim s))
+                                     '(int double timestamp)))
+                             (car lines))
+                    (cmacs-lql-chart-any-table nil lines)
+                  (cmacs-lql-chart-any-table (car lines) (cdr lines)))))))))
 
 (defun cmacs-lql-chart-any-tabulated ()
   "The rows of this `tabulated-list-mode' buffer."
@@ -414,17 +422,47 @@ press RET, over the rows already here."
           ;; from it nests a command loop inside it.
           (run-at-time 0 nil #'cmacs-lql-chart-ask--offer grid answer)))))))
 
+(defvar-local cmacs-lql-chart-ask--grid nil "The grid a proposal is for.")
+
+(defvar-keymap cmacs-lql-chart-ask-mode-map
+  :doc "Keymap of a proposed query."
+  "C-c C-c" #'cmacs-lql-chart-ask-run
+  "C-c C-k" #'quit-window)
+
+(define-derived-mode cmacs-lql-chart-ask-mode text-mode "LQL-Proposal"
+  "Major mode of a query a model proposed.  Read it, edit it, run it.")
+
 (defun cmacs-lql-chart-ask--offer (grid answer)
-  "Put a model's ANSWER in front of the user, and run what they accept."
+  "Show a model's ANSWER, a query for GRID, to be read and run or not.
+In a window that is not selected: it comes when it comes, and what is
+being typed at that moment must not run it."
   (let ((pipeline (cmacs-lql-chart-ask--clean answer)))
     (cond ((string-empty-p pipeline) (message "The model proposed nothing"))
           ((buffer-live-p grid)
-           (let ((text (read-string "Run (RET; C-g drops it): fetch results | "
-                                    pipeline)))
-             (unless (string-blank-p text)
-               (with-current-buffer grid
-                 (let ((display-buffer-overriding-action '(display-buffer-same-window)))
-                   (cmacs-lql-results-refine text)))))))))
+           (with-current-buffer (get-buffer-create "*LQL proposal*")
+             (cmacs-lql-chart-ask-mode)
+             (erase-buffer)
+             (insert pipeline "\n")
+             (goto-char (point-min))
+             (setq cmacs-lql-chart-ask--grid grid)
+             (setq header-line-format
+                   "Read it.  C-c C-c runs it over the rows; C-c C-k drops it.")
+             (display-buffer (current-buffer)
+                             '((display-buffer-below-selected)
+                               (window-height . 6))))
+           (message "The model proposed a query; it is in *LQL proposal*")))))
+
+(defun cmacs-lql-chart-ask-run ()
+  "Run the query in this buffer over the rows it was proposed for."
+  (interactive)
+  (let ((grid cmacs-lql-chart-ask--grid)
+        (text (string-trim (buffer-string))))
+    (unless (buffer-live-p grid) (user-error "The rows are gone"))
+    (when (string-empty-p text) (user-error "There is no query here"))
+    (quit-window)
+    (pop-to-buffer grid)
+    (let ((display-buffer-overriding-action '(display-buffer-same-window)))
+      (cmacs-lql-results-refine text))))
 
 (provide 'cmacs-lql-chart-any)
 
