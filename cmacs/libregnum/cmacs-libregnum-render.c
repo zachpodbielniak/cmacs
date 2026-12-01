@@ -1502,8 +1502,10 @@ ctx_render_guest (CmacsLibregnumRenderCtx *r, unsigned char *dst)
      cmacs's reach from a centimetre to twenty kilometres, for its globes
      and star fields, and a depth buffer spread over that has nothing left
      to tell a floor from the carpet on it: coplanar-ish faces came out as
-     stripes.  */
-  rlSetClipPlanes (RL_CULL_DISTANCE_NEAR, RL_CULL_DISTANCE_FAR);
+     stripes.  The near plane a little further out than raylib's: what a
+     depth buffer can tell apart far away grows with it, and from across
+     a whole office five centimetres still striped the floors.  */
+  rlSetClipPlanes (MAX (RL_CULL_DISTANCE_NEAR, 0.4), RL_CULL_DISTANCE_FAR);
   r->guest->frame (r->guest_data, r->width, r->height);
 
   BeginTextureMode (r->fbo);
