@@ -1,0 +1,298 @@
+#+title: CMacs LQL charts and forecasting
+#+description: Charting any query result in cmacs, forecasting it, marking its anomalies and finding its shifts, in the Emacs theme's colours: the grid's keys, the chart buffer, the REPL, Org blocks, agents, D-Bus and a cookbook whose queries the test suite runs
+#+authors: Zach Podbielniak
+#+categories: cmacs lql chart forecast anomalies org
+#+created: 2026-11-30T20:00:00-05:00
+#+updated: 2026-11-30T20:00:00-05:00
+#+version: 1.0
+
+* What there is
+
+End a query in =chart= and cmacs draws it: an SVG you can hover and click on a graphical frame, characters in a terminal, in your Emacs theme's colours either way. =forecast=, =anomalies= and =changepoints= are stages of the same language, so a forecast is a query like any other. And a grid of rows can be charted, forecast and searched for outliers with one key, without its query being run again.
+
+[[file:images/lql-forecast.png]]
+
+- *In the grid*: =C= charts the rows, =f= forecasts a column, =A= marks its anomalies, =P= finds where it changed.
+- *In the chart*: hover a point to see what it is, click it to go to its row, =?= changes what is drawn.
+- *Everywhere else*: the REPL (=:chart=, =:forecast=, =:watch=), =.lql= files, Org blocks, the =lql_query= and =lql_chart= tools, =org.cmacs.Editor1.Lql.Chart= and =emacsctl lql chart=.
+
+The language itself -- every parameter of every stage, how the methods work, when to trust an interval -- is documented with LQL: =deps/libre-query-language/docs/commands/= (=chart.org=, =forecast.org=, =anomalies.org=, =changepoints.org=) and =docs/language/= (=charts.org=, =forecasting-methods.org=). See also [[file:lql.org][LQL in cmacs]].
+
+* The grid's keys
+
+| Key | Command                         | Does                                                                |
+|-----+---------------------------------+---------------------------------------------------------------------|
+| =C= | =cmacs-lql-results-chart=        | Charts the rows shown. Kind, axes and series are inferred; hidden columns are left out |
+| =f= | =cmacs-lql-results-forecast=     | Forecasts a column                                                  |
+| =A= | =cmacs-lql-results-anomalies=    | Marks a column's anomalies                                          |
+| =P= | =cmacs-lql-results-changepoints= | Marks where a column's level changed                                |
+
+=f=, =A= and =P= work on the column at point when it holds numbers. They find the time column by type (or, in rows that came with no types, by its looking like one) and ask only when there is a choice. "One series per" is offered a default when a time appears twice in the rows, since that means there is more than one series.
+
+What they run is ordinary LQL over the rows shown, =fetch results | forecast requests, time: time, horizon: 67 | chart line=, in a grid of its own: =e= edits it, =g r= runs it again, =R= refines it further. Nothing is fetched twice. When the grid holds only some of the rows the query produced (=cmacs-lql-max-rows=), they say so; put the stage in the query itself to have it see all of them.
+
+A chart a query makes itself is drawn from *every* row, not from the rows shown.
+
+* The chart buffer
+
+| Key       | Does                                             |
+|-----------+--------------------------------------------------|
+| =mouse-1= | Goes to the row of the point clicked             |
+| =?=       | The menu of everything below                     |
+| =K=       | Draw as another kind                             |
+| =x= =y=   | Choose the x column; the y columns               |
+| =b=       | One series per value of a column                 |
+| =s=       | One small chart per value of a column            |
+| =L=       | Logarithmic y axis                               |
+| =B=       | How many bins a histogram has                    |
+| =R=       | A reference line: a threshold, a capacity        |
+| =t=       | A title                                          |
+| =T=       | A theme                                          |
+| =u=       | Back to what the query asked for                 |
+| =g r=     | Run the query again                              |
+| =E=       | Export as PNG, SVG or text                       |
+
+A change that cannot be drawn is refused and the chart stays as it was. The chart is redrawn at the size of its window when that changes.
+
+* Colours
+
+=cmacs-lql-chart-theme= is =emacs= by default: the background, the text and eight series colours are read from the current theme's faces (the ones =cmacs-gowl-palette-face-map= names), and a theme change redraws every chart on screen. A theme may leave a colour out, give two faces the same one, or choose one too near the background to see; those are replaced, so eight series are always eight colours you can tell apart.
+
+Set it to a name to use one of LQL's themes instead (=catppuccin-mocha=, =nord=, =gruvbox-dark=, =solarized-light=, =github-light=, ...; =M-: (cmacs-lql-chart-themes)= lists them). A query's own =theme:= wins over both.
+
+* The REPL
+
+| Command                             | Does                                                            |
+|-------------------------------------+-----------------------------------------------------------------|
+| a query ending in =chart=             | Prints the chart in place of the table                          |
+| =:chart [KIND]=                       | Draws the last result                                           |
+| =:forecast COLUMN, TIME, HORIZON[, BY]= | Forecasts the last result and draws it                        |
+| =:theme NAME=                         | The REPL's chart theme; =emacs= follows the Emacs theme           |
+| =:watch 30s=                          | Opens the last query in a grid and re-runs it every 30 s while the grid is on screen; =:watch off= stops |
+
+* Org blocks
+
+=ob-lql= runs the =lql= program, which knows nothing of this Emacs. cmacs runs a block itself when that is what it needs: when it names one of the editor's sources (=buffers=, =notes=, =activity=, =org_headings=, yours), or draws a chart into a file, so that the picture has your theme's colours. =cmacs-lql-babel-engine= is =auto=, =cmacs= or =program=, and a block's own =:engine= wins. Blocks with =:var=, =:files=, =:stdin=, =:source=, =:explain= or =:format= are always the program's.
+
+#+begin_example
+,#+begin_src lql :file buffers.svg :results file graphics :chart-size 90x18
+fetch buffers | filter size > 0 | summarize bytes = sum(size), by: mode
+| sort bytes DESC | limit 8 | chart hbar, x: mode, y: bytes
+,#+end_src
+#+end_example
+
+=:file= may end in =.svg= or =.png=. =:chart-size COLUMNSxROWS= is ten pixels a column and twenty a row; =:chart-theme= is a theme's name, or =emacs=.
+
+* Agents, D-Bus and the shell
+
+- =lql_query= takes =chart=: true puts a text chart above the table; a query that ends in =chart= gets one anyway.
+- =lql_chart= (MCP) returns the chart as a PNG the model can look at. Arguments: =query=, =theme=, =width=, =height=.
+- =org.cmacs.Editor1.Lql.Chart (query, format, theme, width, height)= returns the drawing as text or SVG.
+- =emacsctl lql chart 'QUERY' [text|svg] [theme] [width] [height]= prints it.
+
+#+begin_src sh :eval never
+emacsctl lql chart 'fetch buffers | summarize n = count(), by: mode | sort n DESC | chart hbar'
+emacsctl lql chart 'fetch buffers | summarize n = count(), by: mode | chart hbar' svg nord > modes.svg
+#+end_src
+
+Each runs its own query, so what it draws is what a model may see ([[file:cmacs-redact.org][cmacs-redact]]). None of them draws a chart that is on your screen: those rows were read for you.
+
+* From Lisp
+
+#+begin_src emacs-lisp
+;; Any rows.  Types are LQL's names; what the spec leaves out is inferred.
+(setq chart (cmacs-lql-chart-from-rows
+             '(("day" . "Timestamp") ("miles" . "Double"))
+             (list ["2026-11-01T00:00:00Z" 3.1] ["2026-11-02T00:00:00Z" 4.0])
+             '(:kind "bar" :title "Walked" :hlines ((3.5 . "goal")))))
+
+(cmacs-lql-chart-show chart "*walked*")          ; a buffer, with the keys above
+(insert (cmacs-lql-chart-string chart 60 12))    ; the image, or the text
+(cmacs-lql-chart-png chart "/tmp/walked.png" 800 400)
+(cmacs-lql-chart-with chart '(:kind "line"))     ; another chart of the same rows
+
+;; A query's chart, drawn from every row it produced.
+(cmacs-lql-run "fetch buffers | summarize n = count(), by: mode | chart hbar"
+               (lambda (payload)
+                 (let ((table (cmacs-lql-payload-table payload)))
+                   (cmacs-lql-chart-show (plist-get table :chart) "*modes*")))
+               :chart t)
+#+end_src
+
+A chart keeps its rows in C and gives them back when nothing refers to it.
+
+* Limits
+
+- A kind that draws a mark per row refuses more than =cmacs-lql-chart-max-points= rows (20000), and tells you to summarize; a histogram, a heatmap or a box plot may have ten times as many. Building a chart cannot be interrupted, so it is refused rather than started.
+- Over =cmacs-lql-chart-max-hits= points (3000) a chart is a picture with no hover: Emacs looks hot spots up one by one on every movement of the mouse.
+- =cmacs-lql-max-bytes= bounds the bytes of strings and arrays a query may make (liblql's default is 256 MiB); one that makes more fails with an error. Rows only passed through are not counted.
+- There is no pie chart.
+
+* Cookbook
+
+Every query here is run by the test suite, and every chart drawn. =metrics.jsonl= is =deps/libre-query-language/tests/fixtures/metrics.jsonl=: two hosts' requests, latency and errors, hourly, with one incident.
+
+** A line per host
+#+begin_src lql
+read "metrics.jsonl" | chart line, x: time, y: requests, by: host
+#+end_src
+
+** An area, and a day
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-2" and day(time) == 30
+| chart area, x: time, y: requests, title: "web-2 on 30 October"
+#+end_src
+
+** Bars side by side, and stacked
+#+begin_src lql
+read "metrics.jsonl"
+| summarize requests = sum(requests), by: {day = start_of_day(time), host}
+| chart bar, x: day, y: requests, by: host
+#+end_src
+
+#+begin_src lql
+read "metrics.jsonl"
+| summarize errors = sum(errors), by: {quarter = bin(time, 6h), host}
+| filter quarter >= timestamp("2026-10-29T00:00:00Z")
+| chart stacked_bar, x: quarter, y: errors, by: host
+#+end_src
+
+** A ranking
+#+begin_src lql
+fetch buffers | filter size > 0
+| summarize bytes = sum(size), by: mode | sort bytes DESC | limit 10
+| chart hbar, x: mode, y: bytes
+#+end_src
+
+** Two numbers against each other
+#+begin_src lql
+read "metrics.jsonl" | filter latency_ms < 100
+| chart scatter, x: requests, y: latency_ms, by: host
+#+end_src
+
+** A distribution, and one per host
+#+begin_src lql
+read "metrics.jsonl" | chart histogram, y: latency_ms, bins: 24
+#+end_src
+
+#+begin_src lql
+read "metrics.jsonl" | chart box, x: host, y: latency_ms
+#+end_src
+
+** A weekly pattern
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-1"
+| summarize requests = round(avg(requests)), by: {day = format_timestamp(time, "%u %a"), hour = hour(time)}
+| sort day | chart heatmap, x: hour, y: requests, by: day
+#+end_src
+
+** A sparkline per host
+#+begin_src lql
+read "metrics.jsonl" | chart sparkline, x: time, y: requests, by: host
+#+end_src
+
+** Small multiples, with a threshold
+#+begin_src lql
+read "metrics.jsonl"
+| chart line, x: time, y: requests, facet: host, hline: 1500, hline_label: "SLO"
+#+end_src
+
+** A forecast
+A day ahead, with the 95% interval:
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-1"
+| forecast requests, time: time, horizon: 1d | chart line
+#+end_src
+
+One per host, with 80% and 95% intervals, by a method of your choosing:
+#+begin_src lql
+read "metrics.jsonl"
+| forecast requests, time: time, horizon: 1d, by: host, method: "holt_winters", level: [80, 95]
+| chart line, x: time, y: requests, by: host
+#+end_src
+
+Every method, on the same series. =requests_method= says what was fitted and =requests_mase= how well it did on the end it was not shown (under 1 is better than repeating the last season):
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-2"
+| forecast requests, time: time, horizon: 12, method: "ets", holdout: 24
+| filter _kind == "forecast" | fields time, requests = round(requests), requests_method, requests_mase
+#+end_src
+
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-2"
+| forecast requests, time: time, horizon: 12, method: "arima" | chart line
+#+end_src
+
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-2"
+| forecast requests, time: time, horizon: 12, method: "holt_damped" | chart line
+#+end_src
+
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-2"
+| forecast requests, time: time, horizon: 12, method: "seasonal_naive" | chart line
+#+end_src
+
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-2"
+| forecast requests, time: time, horizon: 12, method: "linear" | chart line
+#+end_src
+
+** When will it reach a limit
+The first predicted hour past 1500 requests:
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-1"
+| forecast requests, time: time, horizon: 2d
+| filter _kind == "forecast" and requests > 1500
+| sort time | limit 1 | fields time, requests = round(requests), requests_upper = round(requests_upper)
+#+end_src
+
+** Anomalies
+The incident, with what was expected and how far off each point is:
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-1"
+| anomalies requests, time: time | chart line, x: time, y: requests
+#+end_src
+
+Only the spikes, against a rolling day, as rows:
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-1"
+| anomalies latency_ms, time: time, method: "mad", window: 24, direction: "up"
+| filter latency_ms_anomaly | fields time, latency_ms, latency_ms_expected, latency_ms_score
+#+end_src
+
+** Where it changed
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-1"
+| changepoints latency_ms, time: time, max: 4 | chart line, x: time, y: [latency_ms, latency_ms_level]
+#+end_src
+
+=max:= keeps the strongest; without it a daily cycle is a shift every few hours.
+
+** The editor as data
+#+begin_src lql
+fetch org_headings | filter is_not_null(todo)
+| summarize n = count(), by: todo | chart bar, x: todo, y: n
+#+end_src
+
+** A theme of its own
+#+begin_src lql
+read "metrics.jsonl" | filter host == "web-1"
+| chart line, x: time, y: requests, theme: "nord", title: "web-1"
+#+end_src
+
+* How it is put together
+
+| File                                  | Does                                                                  |
+|---------------------------------------+-----------------------------------------------------------------------|
+| =cmacs/lql/cmacs-lql-chart.c=           | Keeps tables by integer id; builds the model; draws SVG with its hits, or characters with their roles; SVG to PNG. Sees =<lql.h>=, never =lisp.h= |
+| =cmacs/lql/cmacs-lql-engine.h=          | What the two files that see =<lql.h>= share                             |
+| =lisp/cmacs/cmacs-lql-chart.el=         | The object, the palette, the image and its hot spots, the chart buffer |
+| =lisp/cmacs/cmacs-lql-chart-grid.el=    | The chart beside a grid and the grid's keys                           |
+| =lisp/cmacs/cmacs-lql-chart-tools.el=   | What MCP, D-Bus and =emacsctl= call                                     |
+| =lisp/cmacs/cmacs-lql-babel.el=         | Org blocks run in cmacs                                               |
+| =cmacs/mcp/cmacs-mcp-tools-lql.c=       | =lql_chart=, in C because a registry tool answers with text             |
+
+Drawing takes no environment lock and happens on the Lisp thread, so a chart is redrawn while a query runs. The id of a result's chart is made when the payload is collected, not on the worker: a payload nobody collects leaves no table behind. Hover works by Emacs's image =:map=, since librsvg draws an SVG's =<title>= elements as nothing.
+
+Two conversions had to be right for a chart of rows that have been through a grid: a =Timestamp= column's ISO text becomes a time again (=cmacs_lql_coerce_value=; as text it made a category axis, with a day's gap and a minute's drawn alike), and =:false= stays false (=cmacs-lql--json-value=; it became the string ":false", and every row was an anomaly). A =Duration= is microseconds in a result and seconds in a source's rows; =cmacs-lql--result-rows= converts.

@@ -85,6 +85,7 @@ typedef struct
   gchar  *text;         /* the table as aligned text, when asked for */
   guint   n_rows;       /* rows the query produced (before truncation) */
   gint64  elapsed_us;
+  struct _LqlTable *table;  /* every row, when it has a chart or was asked */
 } CmacsLqlResult;
 
 /* Environment (cmacs-lql-env.c).  */
@@ -100,6 +101,8 @@ extern gboolean cmacs_lql_env_run (const gchar *text,
                                    guint max_rows,
                                    guint text_width,
                                    gint64 timeout_ms,
+                                   gint64 max_bytes,
+                                   gboolean keep_table,
                                    GCancellable *cancellable,
                                    CmacsLqlResult *out,
                                    GError **error);
@@ -138,6 +141,64 @@ extern CmacsLqlStatus cmacs_lql_env_format (const gchar *text,
 extern gchar **cmacs_lql_env_list_sources (void);
 
 extern const gchar *cmacs_lql_version (void);
+
+/* Charts (cmacs-lql-chart.c).
+
+   A chart is an integer naming a table and what to draw of it, kept on
+   the Lisp thread until it is freed.  Drawing takes no environment lock:
+   a kept table is never written again, so a resize or a theme change
+   redraws while a query runs.  */
+
+typedef struct
+{
+  guint        width;        /* pixels (SVG) or columns (text) */
+  guint        height;       /* pixels or rows; 0: what suits the kind */
+  const gchar *theme;        /* a liblql theme's name, or NULL */
+  gboolean     have_colours; /* use the colours below instead */
+  gboolean     dark;
+  guint        colours[12];  /* bg fg muted grid, then the 8 series */
+  gboolean     unicode;      /* text: Braille and blocks, else ASCII */
+  guint        max_points;   /* refuse to draw more marks than this */
+  guint        max_hits;     /* more hits than this: give none */
+} CmacsLqlDraw;
+
+typedef struct
+{
+  gchar *text;               /* the SVG document, or the characters */
+  gchar *map;                /* SVG: the hits; text: the role runs (JSON) */
+  guint  width;              /* as drawn: facets may be taller than asked */
+  guint  height;
+} CmacsLqlDrawing;
+
+extern guint cmacs_lql_chart_keep (struct _LqlTable *table);
+
+extern guint cmacs_lql_chart_new (const gchar *columns_json,
+                                  const gchar *rows_json,
+                                  const gchar *spec_json,
+                                  GError **error);
+
+extern guint cmacs_lql_chart_respec (guint id,
+                                     const gchar *spec_json,
+                                     GError **error);
+
+extern gchar *cmacs_lql_chart_describe (guint id, GError **error);
+
+extern gboolean cmacs_lql_chart_svg (guint id, const CmacsLqlDraw *draw,
+                                     CmacsLqlDrawing *out, GError **error);
+
+extern gboolean cmacs_lql_chart_text (guint id, const CmacsLqlDraw *draw,
+                                      CmacsLqlDrawing *out, GError **error);
+
+extern void cmacs_lql_drawing_clear (CmacsLqlDrawing *drawing);
+
+extern void cmacs_lql_chart_free (guint id);
+
+extern guint cmacs_lql_chart_count (void);
+
+extern gchar **cmacs_lql_chart_themes (void);
+
+extern gboolean cmacs_lql_svg_to_png (const gchar *svg, const gchar *path,
+                                      GError **error);
 
 /* Per-TU registration hooks, called by cmacs-lql-init.c.
    syms_of_cmacs_lql / init_cmacs_lql themselves live in src/lisp.h.  */

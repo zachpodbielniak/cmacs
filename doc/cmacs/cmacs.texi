@@ -14744,6 +14744,7 @@ fetch buffers
 * LQL Quick Start::
 * LQL Architecture::
 * LQL Results Grid::
+* LQL Charts::
 * LQL REPL::
 * LQL Editor Sources::
 * LQL Notes::
@@ -14781,7 +14782,8 @@ registers.  One @code{LqlEnvironment} is built per process, on first use.
 Registration follows the program's order: built-ins, tool sources, SQL,
 then the user's aliases, then the Elisp sources as they are defined.
 
-The C side is three files.  @file{cmacs-lql-env.c} sees @file{lql.h} but
+The C side is four files.  @file{cmacs-lql-chart.c} keeps and draws
+charts.  @file{cmacs-lql-env.c} sees @file{lql.h} but
 never @file{lisp.h}.  @file{cmacs-lql-defuns.c} is the reverse.
 @file{cmacs-lql-init.c} holds the @code{syms_of_} hooks.  Only C strings
 cross between the two halves: JSON in, JSON out.
@@ -14804,7 +14806,7 @@ next holder of the lock.
 
 A payload is one of:
 @example
-(:ok :json JSON :text TEXT :rows N :elapsed SECONDS)
+(:ok :json JSON :text TEXT :rows N :elapsed SECONDS :chart ID)
 (:error MESSAGE)
 (:cancelled)
 @end example
@@ -14854,6 +14856,12 @@ Export as org, CSV or JSON, to the kill ring, a buffer or a file.
 Explain the plan.
 @item t
 Toggle the target (local/libresearch) and run again.
+@item C
+Chart the rows (@pxref{LQL Charts}).
+@item f
+@itemx A
+@itemx P
+Forecast a column; mark its anomalies; find its changepoints.
 @item C-c C-k
 Cancel the running query.
 @end table
@@ -14861,6 +14869,8 @@ Cancel the running query.
 No key is @kbd{/}, @kbd{n}, @kbd{j}, @kbd{k} or a bare @kbd{g}: the map
 is promoted above Evil's, so it leaves search, motion and the @kbd{g}
 prefix to Evil.
+
+@include lql-charts.texi
 
 @node LQL REPL
 @section The REPL
@@ -14872,7 +14882,8 @@ from liblql's own assist code (cmacs's sources included), and eldoc
 shows signatures.  Each table prints as text with a @samp{[grid]}
 button.  @kbd{C-c C-k} cancels.  The colon commands are @code{:help},
 @code{:sources}, @code{:explain Q}, @code{:format Q}, @code{:describe},
-@code{:target local|libresearch}, @code{:grid} and @code{:clear}.
+@code{:target local|libresearch}, @code{:grid}, @code{:chart},
+@code{:forecast}, @code{:theme}, @code{:watch} and @code{:clear}.
 
 @node LQL Editor Sources
 @section Editor Sources

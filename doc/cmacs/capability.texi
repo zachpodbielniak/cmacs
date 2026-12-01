@@ -925,7 +925,7 @@ admin/cmacs-capability-audit.sh --hand-written
 admin/cmacs-capability-audit.sh --remainder   # what stays in C, and why
 @end example
 
-As of this writing: 27 MCP tools in C, every one kept there on purpose
+As of this writing: 28 MCP tools in C, every one kept there on purpose
 (see ``What stays in C'' below), where there were 284 before 257 of
 them became registry tools and their handlers were deleted; 316 D-Bus
 methods (132 in the registry); 306 emacsctl verbs (117).  For D-Bus and the CLI, ``in the registry'' means a registered

@@ -35,7 +35,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
    Payloads:
 
-     (:ok :json JSON :text TEXT :rows N :elapsed SECONDS)
+     (:ok :json JSON :text TEXT :rows N :elapsed SECONDS :chart ID)
      (:error MESSAGE)
      (:cancelled)
 
@@ -69,6 +69,9 @@ typedef struct
   guint         max_rows;
   guint         text_width;
   gint64        timeout_ms;
+  gint64        max_bytes;
+  gboolean      want_chart;     /* a caller who will free the chart asked */
+  gboolean      keep_table;     /* ... even of a result with no chart */
   GCancellable *cancellable;
 
   /* Output, under LOCK.  */
@@ -134,14 +137,23 @@ job_payload (CmacsLqlJob *job)
   else if (job->error != NULL)
     out = list2 (QCerror, build_string (job->error));
   else
-    out = list (intern_c_string (":ok"),
+    {
+      Lisp_Object chart = Qnil;
+
+      /* The id is made here and not on the worker: a payload nobody
+         collects must not leave a table nobody can free.  */
+      if (job->want_chart && job->result.table != NULL)
+        chart = make_uint (cmacs_lql_chart_keep (job->result.table));
+      out = list (intern_c_string (":ok"),
                 QCjson, build_string (job->result.json != NULL
                                       ? job->result.json : "null"),
                 intern_c_string (":text"), (job->result.text != NULL
                          ? build_string (job->result.text) : Qnil),
                 QCrows, make_uint (job->result.n_rows),
                 QCelapsed, make_float ((double) job->result.elapsed_us
-                                       / 1e6));
+                                       / 1e6),
+                intern_c_string (":chart"), chart);
+    }
   g_mutex_unlock (&job->lock);
   return out;
 }
@@ -183,7 +195,7 @@ job_run (gpointer data, gpointer user_data)
   else
     ok = cmacs_lql_env_run (job->text, job->snapshots, job->max_rows,
                             job->text_width, job->timeout_ms,
-                            job->cancellable, &result, &err);
+                            job->max_bytes, job->keep_table, job->cancellable, &result, &err);
   g_main_context_pop_thread_default (ctx);
   g_main_context_unref (ctx);
 
@@ -288,9 +300,14 @@ OPTIONS is a plist:
   :max-rows   rows to put in the JSON result (default: all).
   :text-width when non-nil, also render the result as text this wide.
   :timeout    the run's time limit in milliseconds.
+  :max-bytes  the run's memory budget in bytes.
+  :chart      t: give the payload the id of the result's chart, if the
+              query made one; `always': make one whatever the query
+              did.  The receiver frees it with `cmacs-lql--chart-free'.
 
 When CALLBACK is non-nil it is called once, on the Lisp thread, with
-\(:ok :json JSON :text TEXT :rows N :elapsed SECONDS), (:error MESSAGE)
+\(:ok :json JSON :text TEXT :rows N :elapsed SECONDS :chart ID),
+(:error MESSAGE)
 or (:cancelled).  JSON is {"columns":[{"name","type"}],"rows":[[...]],
 "total":N}.  When CALLBACK is nil, collect the result with
 `cmacs-lql--poll'.  */)
@@ -313,6 +330,13 @@ or (:cancelled).  JSON is {"columns":[{"name","type"}],"rows":[[...]],
   job->max_rows = opt_nat (options, QCmax_rows, 0);
   job->text_width = opt_nat (options, QCtext_width, 0);
   job->timeout_ms = opt_nat (options, intern_c_string (":timeout"), 0);
+  job->max_bytes = opt_nat (options, intern_c_string (":max-bytes"), 0);
+  {
+    Lisp_Object want = opt (options, intern_c_string (":chart"));
+
+    job->want_chart = !NILP (want);
+    job->keep_table = !NILP (want) && !EQ (want, Qt);
+  }
 
   for (tail = opt (options, QCsnapshots); CONSP (tail); tail = XCDR (tail))
     {
@@ -570,6 +594,204 @@ Signals `cmacs-lql-busy' while a query holds the environment.  */)
   return out;
 }
 
+/* ── Charts ─────────────────────────────────────────────────────── */
+
+static AVOID
+signal_gerror (GError *error)
+{
+  Lisp_Object msg = build_string (error != NULL ? error->message
+                                                : "LQL chart error");
+  g_clear_error (&error);
+  xsignal1 (Qcmacs_lql_error, msg);
+}
+
+static guint
+chart_id (Lisp_Object id)
+{
+  CHECK_FIXNAT (id);
+  return (guint) min (XFIXNAT (id), G_MAXUINT);
+}
+
+/* OPTIONS of a drawing DEFUN.  OUT points into the strings, so the
+   caller keeps OPTIONS alive across the drawing.  */
+static void
+chart_draw_options (Lisp_Object options, CmacsLqlDraw *out)
+{
+  Lisp_Object theme = opt (options, intern_c_string (":theme"));
+
+  memset (out, 0, sizeof *out);
+  /* A drawing wider than any screen is a mistake, and one that costs
+     memory by the square.  */
+  out->width = min (opt_nat (options, QCwidth, 80), 8192);
+  out->height = min (opt_nat (options, QCheight, 0), 8192);
+  out->max_points = opt_nat (options, intern_c_string (":max-points"), 20000);
+  out->max_hits = opt_nat (options, intern_c_string (":max-hits"), 0);
+  out->unicode = NILP (opt (options, intern_c_string (":ascii")));
+  if (STRINGP (theme))
+    out->theme = SSDATA (theme);
+  else if (VECTORP (theme) && ASIZE (theme) == 13)
+    {
+      int i;
+
+      out->have_colours = true;
+      out->dark = !NILP (AREF (theme, 0));
+      for (i = 0; i < 12; i++)
+        {
+          CHECK_FIXNAT (AREF (theme, i + 1));
+          out->colours[i] = (guint) (XFIXNAT (AREF (theme, i + 1))
+                                     & 0xffffff);
+        }
+    }
+}
+
+DEFUN ("cmacs-lql--chart-new", Fcmacs_lql__chart_new, Scmacs_lql__chart_new,
+       2, 3, 0,
+       doc: /* Make an LQL chart of rows no query produced; return its id.
+
+COLUMNS is a JSON array of {"name","type"}, ROWS a JSON array of objects
+and SPEC a JSON object saying what to draw: kind, x, y (an array), by,
+band, title, x_label, y_label, y_min, y_max, log_y, bins, mark, hlines,
+facet, theme.  What SPEC leaves out is inferred.  */)
+  (Lisp_Object columns, Lisp_Object rows, Lisp_Object spec)
+{
+  GError *error = NULL;
+  guint id;
+
+  CHECK_STRING (columns);
+  CHECK_STRING (rows);
+  if (!NILP (spec))
+    CHECK_STRING (spec);
+  id = cmacs_lql_chart_new (SSDATA (ENCODE_UTF_8 (columns)),
+                            SSDATA (ENCODE_UTF_8 (rows)),
+                            NILP (spec) ? NULL : SSDATA (ENCODE_UTF_8 (spec)),
+                            &error);
+  if (id == 0)
+    signal_gerror (error);
+  return make_uint (id);
+}
+
+DEFUN ("cmacs-lql--chart-respec", Fcmacs_lql__chart_respec,
+       Scmacs_lql__chart_respec, 2, 2, 0,
+       doc: /* Make another chart of chart ID's rows, changed as SPEC says.
+SPEC is as for `cmacs-lql--chart-new'; an empty string unsets a field.
+Return the new chart's id.  ID is left as it was.  */)
+  (Lisp_Object id, Lisp_Object spec)
+{
+  GError *error = NULL;
+  guint made;
+
+  CHECK_STRING (spec);
+  made = cmacs_lql_chart_respec (chart_id (id), SSDATA (ENCODE_UTF_8 (spec)),
+                                 &error);
+  if (made == 0)
+    signal_gerror (error);
+  return make_uint (made);
+}
+
+DEFUN ("cmacs-lql--chart-describe", Fcmacs_lql__chart_describe,
+       Scmacs_lql__chart_describe, 1, 1, 0,
+       doc: /* What chart ID draws, as a JSON object.  */)
+  (Lisp_Object id)
+{
+  GError *error = NULL;
+  gchar *json = cmacs_lql_chart_describe (chart_id (id), &error);
+  Lisp_Object out;
+
+  if (json == NULL)
+    signal_gerror (error);
+  out = build_string (json);
+  g_free (json);
+  return out;
+}
+
+DEFUN ("cmacs-lql--chart-draw", Fcmacs_lql__chart_draw,
+       Scmacs_lql__chart_draw, 2, 3, 0,
+       doc: /* Draw chart ID as FORMAT, `svg' or `text'.
+
+Return (DRAWING MAP WIDTH HEIGHT).  MAP is JSON: for `svg' the hits, each
+[SHAPE X Y WIDTH HEIGHT ROW LABEL] in pixels, SHAPE 0 a point (WIDTH its
+radius) and 1 a rectangle, ROW the result's row or -1; for `text' the
+coloured runs, each [START LENGTH ROLE] in characters.
+
+OPTIONS is a plist: :width and :height (pixels, or columns and rows),
+:theme (a liblql theme's name, or a vector of DARK and twelve 0xRRGGBB
+colours: background, foreground, muted, grid and eight series),
+:max-points, :max-hits, and :ascii.  */)
+  (Lisp_Object id, Lisp_Object format, Lisp_Object options)
+{
+  CmacsLqlDraw draw;
+  CmacsLqlDrawing drawing;
+  GError *error = NULL;
+  Lisp_Object out;
+  gboolean ok;
+
+  chart_draw_options (options, &draw);
+  if (EQ (format, Qtext))
+    ok = cmacs_lql_chart_text (chart_id (id), &draw, &drawing, &error);
+  else
+    ok = cmacs_lql_chart_svg (chart_id (id), &draw, &drawing, &error);
+  if (!ok)
+    {
+      cmacs_lql_drawing_clear (&drawing);
+      signal_gerror (error);
+    }
+  out = list4 (build_string (drawing.text), build_string (drawing.map),
+               make_uint (drawing.width), make_uint (drawing.height));
+  cmacs_lql_drawing_clear (&drawing);
+  return out;
+}
+
+DEFUN ("cmacs-lql--chart-free", Fcmacs_lql__chart_free,
+       Scmacs_lql__chart_free, 1, 1, 0,
+       doc: /* Forget chart ID and the rows it keeps.  */)
+  (Lisp_Object id)
+{
+  cmacs_lql_chart_free (chart_id (id));
+  return Qnil;
+}
+
+DEFUN ("cmacs-lql--chart-count", Fcmacs_lql__chart_count,
+       Scmacs_lql__chart_count, 0, 0, 0,
+       doc: /* How many charts are kept.  */)
+  (void)
+{
+  return make_uint (cmacs_lql_chart_count ());
+}
+
+DEFUN ("cmacs-lql--chart-themes", Fcmacs_lql__chart_themes,
+       Scmacs_lql__chart_themes, 0, 0, 0,
+       doc: /* The names of liblql's chart themes.  */)
+  (void)
+{
+  gchar **names = cmacs_lql_chart_themes ();
+  Lisp_Object out = Qnil;
+  gint i;
+
+  for (i = (gint) g_strv_length (names) - 1; i >= 0; i--)
+    out = Fcons (build_string (names[i]), out);
+  g_strfreev (names);
+  return out;
+}
+
+DEFUN ("cmacs-lql-svg-to-png", Fcmacs_lql_svg_to_png, Scmacs_lql_svg_to_png,
+       2, 2, 0,
+       doc: /* Draw the SVG document in string SVG into the PNG file FILE.
+Return FILE.  Signals `cmacs-lql-error' when that fails, as it always
+does in a cmacs built without librsvg.  */)
+  (Lisp_Object svg, Lisp_Object file)
+{
+  GError *error = NULL;
+  Lisp_Object path;
+
+  CHECK_STRING (svg);
+  CHECK_STRING (file);
+  path = ENCODE_FILE (Fexpand_file_name (file, Qnil));
+  if (!cmacs_lql_svg_to_png (SSDATA (ENCODE_UTF_8 (svg)), SSDATA (path),
+                             &error))
+    signal_gerror (error);
+  return file;
+}
+
 DEFUN ("cmacs-lql--version", Fcmacs_lql__version, Scmacs_lql__version,
        0, 0, 0,
        doc: /* The version of liblql linked into this Emacs.  */)
@@ -617,6 +839,14 @@ syms_of_cmacs_lql_defuns (void)
   defsubr (&Scmacs_lql__format);
   defsubr (&Scmacs_lql__sources);
   defsubr (&Scmacs_lql__version);
+  defsubr (&Scmacs_lql__chart_new);
+  defsubr (&Scmacs_lql__chart_respec);
+  defsubr (&Scmacs_lql__chart_describe);
+  defsubr (&Scmacs_lql__chart_draw);
+  defsubr (&Scmacs_lql__chart_free);
+  defsubr (&Scmacs_lql__chart_count);
+  defsubr (&Scmacs_lql__chart_themes);
+  defsubr (&Scmacs_lql_svg_to_png);
 }
 
 #endif /* HAVE_CMACS_LQL */

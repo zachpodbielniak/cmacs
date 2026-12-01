@@ -37,6 +37,8 @@
 ;;   m u U mark, unmark, unmark all          w W  copy cell / row
 ;;   E     export (org table, CSV, JSON)     x  explain the plan
 ;;   t     switch target (local/libresearch) c  hide or show a column
+;;   C     chart the rows                    f  forecast a column
+;;   A     mark its anomalies                P  find its changepoints
 ;;
 ;; Derived modes (the libresearch results buffer) reuse all of it and
 ;; add their own keys.
@@ -53,6 +55,11 @@
 (declare-function cmacs-ai-research-payload-document "cmacs-ai-research" (payload))
 (declare-function cmacs-gsurf-open "cmacs-gsurf" (url &rest _))
 (declare-function org-id-goto "org-id" (id))
+
+(autoload 'cmacs-lql-results-chart "cmacs-lql-chart-grid" nil t)
+(autoload 'cmacs-lql-results-forecast "cmacs-lql-chart-grid" nil t)
+(autoload 'cmacs-lql-results-anomalies "cmacs-lql-chart-grid" nil t)
+(autoload 'cmacs-lql-results-changepoints "cmacs-lql-chart-grid" nil t)
 
 (defgroup cmacs-lql-results nil
   "Grid buffers for LQL query results."
@@ -256,6 +263,10 @@ value, not its text -- is found by the entry's id."
   "x"   #'cmacs-lql-results-explain
   "t"   #'cmacs-lql-results-toggle-target
   "c"   #'cmacs-lql-results-toggle-column
+  "C"   #'cmacs-lql-results-chart
+  "f"   #'cmacs-lql-results-forecast
+  "A"   #'cmacs-lql-results-anomalies
+  "P"   #'cmacs-lql-results-changepoints
   "C-c C-k" #'cmacs-lql-results-cancel)
 
 (define-derived-mode cmacs-lql-results-mode tabulated-list-mode "LQL"
@@ -318,7 +329,8 @@ value, not its text -- is found by the entry's id."
                                         (append (cmacs-lql-payload-table payload)
                                                 (list :elapsed (plist-get (cdr payload) :elapsed)))
                                       (if (eq (car payload) :error) payload
-                                        (list :error "cancelled"))))))))))
+                                        (list :error "cancelled")))))))
+                             :chart t)))
        ((eq target 'libresearch)
         (require 'cmacs-ai-research)
         (let ((started (float-time)))
@@ -360,7 +372,20 @@ value, not its text -- is found by the entry's id."
           cmacs-lql-results--elapsed (plist-get table :elapsed)
           cmacs-lql-results--marks nil)
     (cmacs-lql-results--render)
-    (goto-char (point-min))))
+    (goto-char (point-min))
+    (run-hook-with-args 'cmacs-lql-results-filled-functions table)))
+
+(defvar cmacs-lql-results-filled-functions '(cmacs-lql-results-auto-chart)
+  "Functions called with the table, in the results buffer, once it is filled.")
+
+(declare-function cmacs-lql-chart-grid-show "cmacs-lql-chart-grid"
+                  (chart &optional select))
+
+(defun cmacs-lql-results-auto-chart (table)
+  "Draw TABLE's chart beside the grid, when the query made one."
+  (when-let* ((chart (plist-get table :chart)))
+    (require 'cmacs-lql-chart-grid)
+    (cmacs-lql-chart-grid-show chart)))
 
 ;;;###autoload
 (cl-defun cmacs-lql-results--loading (query &key (target 'local) buffer mode parent)
@@ -534,15 +559,9 @@ Returns the buffer."
           (rows (cdr cmacs-lql-results--parent)))
       (cmacs-lql-define-source
        "results"
-       (mapcar (lambda (c)
-                 (list (car c)
-                       (or (car (rassoc (cdr c) cmacs-lql--types)) 'any)))
+       (mapcar (lambda (c) (list (car c) (cmacs-lql--type-symbol (cdr c))))
                cols)
-       (lambda ()
-         (mapcar (lambda (row)
-                   (cl-loop for c in cols for i from 0
-                            collect (cons (car c) (aref row i))))
-                 rows))
+       (lambda () (cmacs-lql--result-rows cols rows))
        "The rows of the results buffer being refined.")
       (cmacs-lql-results--start buffer))))
 

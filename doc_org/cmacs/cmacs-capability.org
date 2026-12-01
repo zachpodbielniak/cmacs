@@ -428,7 +428,7 @@ admin/cmacs-capability-audit.sh --hand-written
 admin/cmacs-capability-audit.sh --remainder   # what stays in C, and why
 #+end_src
 
-As of this writing: 27 MCP tools in C, every one kept there on purpose (see [[*What stays in C][What stays in C]]), where there were 284 before 257 of them became registry tools and their handlers were deleted; 316 D-Bus methods (132 in the registry); 306 emacsctl verbs (117).  For D-Bus and the CLI, "in the registry" means a registered tool of the corresponding name exists; a destructive one still needs =:surfaces= to be callable through =Tools.Call=.
+As of this writing: 28 MCP tools in C, every one kept there on purpose (see [[*What stays in C][What stays in C]]), where there were 284 before 257 of them became registry tools and their handlers were deleted; 316 D-Bus methods (132 in the registry); 306 emacsctl verbs (117).  For D-Bus and the CLI, "in the registry" means a registered tool of the corresponding name exists; a destructive one still needs =:surfaces= to be callable through =Tools.Call=.
 
 The audit has three statuses for an MCP tool: =registry= (a C handler whose tool the registry also provides: a leftover twin, which must not exist any more), =kept= (hand-written on purpose; =--remainder= prints each with its reason) and =hand-written= (in C, not in the registry, and with no reason recorded).  The first and last counts are zero, so the MCP row's total equals its =kept= column.  A tool added to a C file without a decision shows up as =hand-written=.
 

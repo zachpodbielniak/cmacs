@@ -102,6 +102,20 @@ Use it when the user asks to see or browse search results."
   "Non-nil when local LQL is built in and loadable."
   (and (require 'cmacs-lql nil t) (cmacs-lql-available-p)))
 
+(declare-function cmacs-lql-chart-adopt "cmacs-lql-chart" (id))
+(declare-function cmacs-lql-chart-text "cmacs-lql-chart"
+                  (chart &optional width height plain))
+
+(defun cmacs-brigade-research--chart-text (id)
+  "Chart ID as text to put above a table, or nothing."
+  (if (null id)
+      ""
+    (require 'cmacs-lql-chart)
+    (let ((chart (cmacs-lql-chart-adopt id)))
+      (condition-case err
+          (concat (cmacs-lql-chart-text chart 100 18 t) "\n")
+        (cmacs-lql-error (format "(no chart: %s)\n\n" (cadr err)))))))
+
 (cmacs-brigade-deftool lql-query
   "Run an LQL query inside the editor and return the rows as a text
 table.  LQL is a pipeline language: `fetch SOURCE | filter EXPR |
@@ -113,8 +127,13 @@ bookmarks, org_headings, and the user's org notes repository: notes
 (one row per file: para, scope, area, title, tags, created/updated,
 todos, backlinks), note_headings, note_links and note_properties.  NULL
 is three-valued: test presence with is_not_null(x), never x != null.
-Call lql_sources for the full list.  Read-only."
+Call lql_sources for the full list.  Also forecasts (forecast F, time:
+T, horizon: 6h), flags outliers (anomalies F, time: T) and finds shifts
+(changepoints F, time: T); with chart true, or a query that ends in a
+`chart' stage, the rows are drawn as a text chart above the table (for a
+picture, use lql_chart).  Read-only."
   ((query string "The LQL query")
+   (chart boolean "Draw the rows as a text chart too" :optional t)
    (max_rows integer "Most rows to return (default 100)" :optional t))
   :group 'data
   (if (not (cmacs-brigade-research--lql-available-p))
@@ -122,9 +141,11 @@ Call lql_sources for the full list.  Read-only."
     (let ((p (cmacs-lql-run-sync query
                                  :max-rows (if (and (integerp max_rows) (> max_rows 0))
                                                (min max_rows 2000) 100)
-                                 :text-width 160)))
+                                 :text-width 160
+                                 :chart (if (eq chart t) 'always t))))
       (pcase (car p)
-        (:ok (format "%s\n(%d rows, %.3fs)"
+        (:ok (format "%s%s\n(%d rows, %.3fs)"
+                     (cmacs-brigade-research--chart-text (plist-get (cdr p) :chart))
                      (or (plist-get (cdr p) :text) "")
                      (plist-get (cdr p) :rows) (plist-get (cdr p) :elapsed)))
         (:error (concat "Error: " (cadr p)))

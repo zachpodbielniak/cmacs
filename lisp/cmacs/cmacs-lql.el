@@ -69,6 +69,7 @@
 (declare-function cmacs-lql--version "cmacs-lql-defuns.c" ())
 (declare-function cmacs-lql-results-show "cmacs-lql-results" (query payload &rest props))
 (declare-function cmacs-lql-results--loading "cmacs-lql-results" (query &rest props))
+(declare-function cmacs-lql-chart-adopt "cmacs-lql-chart" (id))
 (declare-function cmacs-lsp-ensure "cmacs-lsp" ())
 (declare-function lql-mode "lql-mode" ())
 (declare-function eglot-current-server "eglot" ())
@@ -113,6 +114,14 @@ million-row grid helps nobody.  Nil means no limit."
 
 (defcustom cmacs-lql-timeout 120
   "Seconds before a query run from cmacs gives up.  Nil: liblql's own."
+  :type '(choice (const :tag "liblql's default" nil) natnum))
+
+(defcustom cmacs-lql-max-bytes nil
+  "Bytes of strings and arrays a query run from cmacs may make.
+Nil means liblql's own budget, 256 MiB.  A query that makes more fails
+with an error instead of taking the editor's memory with it.  Rows that
+are only passed through are not counted; `cmacs-lql-max-rows' is the
+bound on what comes back."
   :type '(choice (const :tag "liblql's default" nil) natnum))
 
 (defcustom cmacs-lql-org-max-files 200
@@ -211,6 +220,9 @@ always talks to the server it was built with."
   (cond
    ((and (null value) (eq type 'boolean)) :false)
    ((eq value t) t)
+   ;; A row that came out of a query and goes back in (a refinement, a
+   ;; chart of the rows shown) says false and null as the parser did.
+   ((memq value '(:false :null)) value)
    ((null value) :null)
    ((stringp value) (substring-no-properties value))
    ((numberp value) value)
@@ -246,6 +258,31 @@ always talks to the server it was built with."
               (let ((type (or (cdr (assoc (car p) columns)) 'any)))
                 (cons (intern (car p)) (cmacs-lql--json-value (cdr p) type))))
             pairs)))
+
+(defun cmacs-lql--type-symbol (name)
+  "The column type symbol for LQL's type NAME."
+  (or (car (rassoc name cmacs-lql--types)) 'any))
+
+(defun cmacs-lql--result-rows (columns rows)
+  "ROWS of a result (vectors, under COLUMNS) as rows of an Elisp source.
+Returns a list of alists.  A duration is microseconds in a result's JSON
+and seconds in a source's rows, so those columns are divided."
+  (let ((cols (mapcar (lambda (c) (cons (car c) (equal (cdr c) "Duration")))
+                      columns)))
+    (mapcar (lambda (row)
+              (cl-loop for c in cols for i from 0
+                       for v = (aref row i)
+                       collect (cons (car c)
+                                     (if (and (cdr c) (numberp v))
+                                         (/ v 1e6)
+                                       v))))
+            rows)))
+
+(defun cmacs-lql-quote-field (name)
+  "NAME as it is written in a query: in backquotes when it needs them."
+  (if (string-match-p "\\`[A-Za-z_][A-Za-z0-9_]*\\'" name)
+      name
+    (concat "`" (string-replace "`" "``" name) "`")))
 
 ;;;; The source registry
 
@@ -587,11 +624,15 @@ REDACTED non-nil means the rows are for a model."
 (defun cmacs-lql-run (query callback &rest options)
   "Run the LQL QUERY; call CALLBACK with its payload.  Return the id.
 
-The payload is (:ok :json JSON :text TEXT :rows N :elapsed SECS),
+The payload is (:ok :json JSON :text TEXT :rows N :elapsed SECS :chart ID),
 \(:error MESSAGE) or (:cancelled).  CALLBACK nil means collect it with
 `cmacs-lql-wait'.  OPTIONS: :max-rows (default `cmacs-lql-max-rows'),
 :text-width (also render the table as text), :timeout in seconds
-\(default `cmacs-lql-timeout')."
+\(default `cmacs-lql-timeout'), :max-bytes (default
+`cmacs-lql-max-bytes'), and :chart, t to be given the result's chart
+when it has one and `always' to be given one whatever the query did.  A
+caller that asks for the chart takes it with `cmacs-lql-chart-adopt',
+which is what frees it."
   (cmacs-lql--ensure)
   (let ((max-rows (if (plist-member options :max-rows)
                       (plist-get options :max-rows)
@@ -604,6 +645,12 @@ The payload is (:ok :json JSON :text TEXT :rows N :elapsed SECS),
                             (and max-rows (list :max-rows max-rows))
                             (and (plist-get options :text-width)
                                  (list :text-width (plist-get options :text-width)))
+                            (and (plist-get options :chart)
+                                 (list :chart (plist-get options :chart)))
+                            (when-let* ((bytes (if (plist-member options :max-bytes)
+                                                   (plist-get options :max-bytes)
+                                                 cmacs-lql-max-bytes)))
+                              (list :max-bytes bytes))
                             (and timeout (list :timeout (* 1000 timeout))))
                     callback)))
 
@@ -642,9 +689,14 @@ That is (:columns ((NAME . TYPE)...) :rows (VECTOR...) :total N)."
     (list :columns columns :rows rows :total (alist-get 'total doc))))
 
 (defun cmacs-lql-payload-table (payload)
-  "The parsed table of an :ok PAYLOAD, or nil."
+  "The parsed table of an :ok PAYLOAD, or nil.
+Its :chart, when the run was asked for one and there is one, is a
+`cmacs-lql-chart', freed when nothing refers to it."
   (when (eq (car payload) :ok)
-    (cmacs-lql-parse (plist-get (cdr payload) :json))))
+    (append (cmacs-lql-parse (plist-get (cdr payload) :json))
+            (when-let* ((id (plist-get (cdr payload) :chart)))
+              (require 'cmacs-lql-chart)
+              (list :chart (cmacs-lql-chart-adopt id))))))
 
 ;;;; Editor helpers that must never wait
 
@@ -865,15 +917,6 @@ on the libresearch server instead."
 ;;;###autoload
 (add-to-list 'auto-mode-alist '("\\.lql\\'" . cmacs-lql-mode-autoload))
 
-;; ob-lql runs the `lql' program; point it at the tree's build when
-;; there is one, so a dev build needs no PATH setup.
-(defvar ob-lql-program)
-(with-eval-after-load 'org
-  (when (cmacs-lql--load-lql-mode)
-    (when (require 'ob-lql nil t)
-      (when-let* ((lql (cmacs-lql-program "lql")))
-        (setq ob-lql-program lql)))))
-
 (declare-function cmacs-lql-repl "cmacs-lql-repl" ())
 
 ;;;; Shipped editor-state sources
@@ -1091,6 +1134,17 @@ may be perfectly showable."
   (cmacs-lql--define-shipped-sources))
 
 (provide 'cmacs-lql)
+
+;; ob-lql runs the `lql' program; point it at the tree's build when
+;; there is one, so a dev build needs no PATH setup.  After `provide':
+;; cmacs-lql-babel requires this file, and org may be loaded already.
+(defvar ob-lql-program)
+(with-eval-after-load 'org
+  (when (cmacs-lql--load-lql-mode)
+    (when (require 'ob-lql nil t)
+      (when-let* ((lql (cmacs-lql-program "lql")))
+        (setq ob-lql-program lql))
+      (require 'cmacs-lql-babel nil t))))
 
 ;; The notes sources (your PARA repo).  After `provide': cmacs-lql-notes
 ;; requires this file.

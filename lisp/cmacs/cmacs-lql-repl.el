@@ -51,6 +51,13 @@
 (declare-function cmacs-lql-results--libresearch-table "cmacs-lql-results" (payload))
 (declare-function cmacs-ai-research-request "cmacs-ai-research" (kind arg callback &rest options))
 
+(declare-function cmacs-lql-chart-string "cmacs-lql-chart" (chart &optional columns rows))
+(declare-function cmacs-lql-chart-with "cmacs-lql-chart" (chart spec))
+(declare-function cmacs-lql-chart-from-rows "cmacs-lql-chart" (columns rows &optional spec))
+(declare-function cmacs-lql-chart-themes "cmacs-lql-chart" ())
+(declare-function cmacs-lql-results-rerun "cmacs-lql-results" ())
+(defvar cmacs-lql-chart-theme)
+
 (defgroup cmacs-lql-repl nil
   "The LQL REPL."
   :group 'cmacs-lql
@@ -73,6 +80,7 @@
 
 (defvar-local cmacs-lql-repl--target 'local
   "Where the REPL runs queries: `local' or `libresearch'.")
+(defvar-local cmacs-lql-repl--theme nil "The REPL's chart theme, or nil.")
 (defvar-local cmacs-lql-repl--last nil
   "(QUERY . TABLE) of the last result, for :grid.")
 (defvar-local cmacs-lql-repl--pending nil
@@ -142,14 +150,89 @@
       (setq cmacs-lql-repl--last (cons query table)))
     (cmacs-lql-repl--send-output
      buffer
-     (concat (string-trim-right (or text (cmacs-lql-repl--text-table table cmacs-lql-repl-max-rows)))
-             "\n"
+     (concat (or (and (plist-get table :chart)
+                      (cmacs-lql-repl--chart buffer (plist-get table :chart)))
+                 (concat (string-trim-right (or text (cmacs-lql-repl--text-table table cmacs-lql-repl-max-rows)))
+                         "\n"))
              (propertize (format "(%d row%s%s%s) " total (if (= total 1) "" "s")
                                  (if (< shown total) (format ", %d shown" shown) "")
                                  (if elapsed (format ", %.3fs" elapsed) ""))
                          'face 'cmacs-lql-repl-meta)
              (cmacs-lql-repl--grid-button buffer query table)
              "\n"))))
+
+(defun cmacs-lql-repl--chart (buffer chart)
+  "CHART as text to print in REPL BUFFER, or nil when it cannot be drawn."
+  (require 'cmacs-lql-chart)
+  (condition-case err
+      (let* ((window (get-buffer-window buffer t))
+             (columns (max 40 (- (if window (window-width window) 100) 4)))
+             (cmacs-lql-chart-theme
+              (or (buffer-local-value 'cmacs-lql-repl--theme buffer)
+                  cmacs-lql-chart-theme))
+             (s (with-selected-frame (if window (window-frame window)
+                                       (selected-frame))
+                  (cmacs-lql-chart-string
+                   chart columns
+                   (max 8 (/ (if window (window-height window) 24) 2)))))
+             (pos 0))
+        ;; Comint's font-lock takes `face' away again.
+        (while (< pos (length s))
+          (let ((next (next-single-property-change pos 'face s (length s)))
+                (face (get-text-property pos 'face s)))
+            (when face (put-text-property pos next 'font-lock-face face s))
+            (setq pos next)))
+        (concat (string-trim-right s "\n") "\n"))
+    (cmacs-lql-error
+     (message "LQL chart: %s" (cadr err))
+     nil)))
+
+(defun cmacs-lql-repl--last-chart (buffer &optional kind)
+  "A chart of the last result of REPL BUFFER, drawn as KIND."
+  (require 'cmacs-lql-chart)
+  (let ((table (cdr (or (buffer-local-value 'cmacs-lql-repl--last buffer)
+                        (user-error "no result yet"))))
+        (spec (and kind (not (string-empty-p kind)) (list :kind kind))))
+    (if-let* ((chart (plist-get table :chart)))
+        (if spec (cmacs-lql-chart-with chart spec) chart)
+      (cmacs-lql-chart-from-rows (plist-get table :columns)
+                                 (plist-get table :rows) spec))))
+
+(defvar-local cmacs-lql-repl--watch nil "Timer re-running the last query.")
+
+(defun cmacs-lql-repl--watch (buffer interval)
+  "Re-run REPL BUFFER's last query every INTERVAL, in a grid; or stop.
+INTERVAL is seconds, a duration like 30s or 5m, or \"off\"."
+  (with-current-buffer buffer
+    (when (timerp cmacs-lql-repl--watch)
+      (cancel-timer cmacs-lql-repl--watch)
+      (setq cmacs-lql-repl--watch nil))
+    (if (member interval '("" "off"))
+        "not watching"
+      (unless cmacs-lql-repl--last (user-error "no result yet"))
+      (unless (string-match "\\`\\([0-9]+\\)\\([smh]?\\)\\'" interval)
+        (user-error "an interval is like 10s, 5m or 1h"))
+      (require 'cmacs-lql-results)
+      (let* ((seconds (max 2 (* (string-to-number (match-string 1 interval))
+                                (pcase (match-string 2 interval)
+                                  ("m" 60) ("h" 3600) (_ 1)))))
+             (last cmacs-lql-repl--last)
+             (grid (cmacs-lql-results-show (car last) (cdr last)))
+             timer)
+        (setq timer
+              (run-with-timer
+               seconds seconds
+               (lambda ()
+                 (cond ((not (and (buffer-live-p grid) (buffer-live-p buffer)))
+                        (cancel-timer timer))
+                       ;; Not while a run is out, and not for nobody.
+                       ((and (get-buffer-window grid 'visible)
+                             (not (buffer-local-value
+                                   'cmacs-lql-results--request grid)))
+                        (with-current-buffer grid
+                          (cmacs-lql-results-rerun)))))))
+        (setq cmacs-lql-repl--watch timer)
+        (format "watching every %ds (:watch off stops)" seconds)))))
 
 ;;;; Evaluation
 
@@ -190,7 +273,7 @@
                             buffer (propertize (format "error: %s" (cadr payload))
                                                'face 'error)))
                    (_ (cmacs-lql-repl--send-output buffer "cancelled"))))
-               :text-width width))))))
+               :text-width width :chart t))))))
 
 ;;;; Colon commands
 
@@ -202,6 +285,10 @@
     (":describe" "write the environment file the language server reads")
     (":target" "local|libresearch -- where queries run")
     (":grid" "open the last result in a results grid")
+    (":chart" "[KIND] -- draw the last result")
+    (":forecast" "COLUMN, TIME, HORIZON[, BY] -- forecast the last result")
+    (":theme" "NAME -- the chart theme; emacs follows the Emacs theme")
+    (":watch" "INTERVAL|off -- re-run the last query in a grid every INTERVAL")
     (":clear" "clear the buffer"))
   "The REPL's colon commands.")
 
@@ -231,6 +318,19 @@
              (require 'cmacs-lql-results)
              (cmacs-lql-results-show (car last) (cdr last))
              ""))
+          (":chart"
+           (or (cmacs-lql-repl--chart
+                buffer (cmacs-lql-repl--last-chart buffer arg))
+               (propertize "that cannot be drawn" 'face 'error)))
+          (":theme"
+           (require 'cmacs-lql-chart)
+           (unless (member arg (cons "emacs" (cmacs-lql-chart-themes)))
+             (user-error "themes: emacs %s"
+                         (string-join (cmacs-lql-chart-themes) " ")))
+           (with-current-buffer buffer
+             (setq cmacs-lql-repl--theme (if (equal arg "emacs") 'emacs arg)))
+           (format "chart theme: %s" arg))
+          (":watch" (cmacs-lql-repl--watch buffer arg))
           (":clear"
            (with-current-buffer buffer
              (let ((inhibit-read-only t)) (erase-buffer)))
@@ -239,12 +339,36 @@
       (cmacs-lql-busy "busy: a query is running")
       (error (propertize (format "error: %s" (error-message-string err)) 'face 'error)))))
 
+(defun cmacs-lql-repl--forecast (buffer arg)
+  "Forecast REPL BUFFER's last result as ARG says, and draw it."
+  (let ((parts (mapcar #'string-trim (split-string arg ",")))
+        (last (buffer-local-value 'cmacs-lql-repl--last buffer)))
+    (cond
+     ((null last) (cmacs-lql-repl--send-output buffer "no result yet"))
+     ((not (memq (length parts) '(3 4)))
+      (cmacs-lql-repl--send-output buffer ":forecast COLUMN, TIME, HORIZON[, BY]"))
+     (t
+      (require 'cmacs-lql-chart-grid)
+      (cmacs-lql-chart-define-results (plist-get (cdr last) :columns)
+                                      (plist-get (cdr last) :rows))
+      (cmacs-lql-repl--eval
+       buffer
+       (format "fetch results | forecast %s, time: %s, horizon: %s%s | chart line"
+               (cmacs-lql-quote-field (nth 0 parts))
+               (cmacs-lql-quote-field (nth 1 parts))
+               (nth 2 parts)
+               (cmacs-lql-chart-grid--by (nth 3 parts))))))))
+(declare-function cmacs-lql-chart-grid--by "cmacs-lql-chart-grid" (by))
+(declare-function cmacs-lql-chart-define-results "cmacs-lql-chart-grid" (columns rows))
+
 (defun cmacs-lql-repl--input-sender (proc input)
   "Evaluate INPUT for the REPL whose dummy process is PROC."
   (let ((buffer (process-buffer proc))
         (input (string-trim input)))
     (cond
      ((string-empty-p input) (cmacs-lql-repl--send-output buffer ""))
+     ((string-match "\\`:forecast[ \t]+\\(.+\\)\\'" input)
+      (cmacs-lql-repl--forecast buffer (match-string 1 input)))
      ((string-prefix-p ":" input)
       (cmacs-lql-repl--send-output buffer (cmacs-lql-repl--command buffer input)))
      (t (cmacs-lql-repl--eval buffer input)))))

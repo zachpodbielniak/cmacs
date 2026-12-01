@@ -1,0 +1,96 @@
+@c LQL charts and forecasting.  Included by cmacs.texi.
+@c The full manual is doc_org/cmacs/lql-charts.org.
+
+@node LQL Charts
+@section Charts and Forecasting
+
+@cindex charts, LQL
+@cindex forecasting
+@cindex anomalies
+@cindex changepoints
+
+End a query in @code{chart} and cmacs draws it: an SVG you can hover and
+click on a graphical frame, characters in a terminal, in the Emacs
+theme's colours either way.  @code{forecast}, @code{anomalies} and
+@code{changepoints} are stages of the language, so a forecast is a query
+like any other.  The manual with a cookbook of every kind of chart is
+@file{doc_org/cmacs/lql-charts.org}; the stages themselves are documented
+under @file{deps/libre-query-language/docs}.
+
+@example
+read "metrics.jsonl" | filter host == "web-1"
+| forecast requests, time: time, horizon: 1d | chart line
+@end example
+
+@subheading In the results grid
+
+@table @kbd
+@item C
+Chart the rows shown.  The kind, the axes and the series are inferred.
+@item f
+Forecast a column, some steps or a duration ahead.
+@item A
+Mark a column's anomalies.
+@item P
+Mark where a column's level changed.
+@end table
+
+The last three run ordinary LQL over the rows shown, in a grid of their
+own whose query can be read, edited and run again.  A chart a query
+makes itself is drawn from every row it produced, not only those shown.
+
+@subheading In the chart
+
+@kbd{mouse-1} on a point goes to its row.  @kbd{?} opens a menu of the
+rest: @kbd{K} the kind, @kbd{x} and @kbd{y} the columns, @kbd{b} one
+series per value, @kbd{s} small multiples, @kbd{L} a logarithmic axis,
+@kbd{B} a histogram's bins, @kbd{R} a reference line, @kbd{t} a title,
+@kbd{T} a theme, @kbd{u} back to what the query asked for, @kbd{g r} run
+it again, @kbd{E} export as PNG, SVG or text.
+
+@vindex cmacs-lql-chart-theme
+@code{cmacs-lql-chart-theme} is @code{emacs}, which reads the colours
+from the current theme's faces and redraws when it changes, or the name
+of one of LQL's themes.  A query's own @code{theme:} wins.
+
+@subheading In the REPL
+
+@code{:chart [KIND]} draws the last result, @code{:forecast COLUMN, TIME,
+HORIZON[, BY]} forecasts it, @code{:theme NAME} chooses the colours, and
+@code{:watch 30s} re-runs the last query in a grid while the grid is on
+screen.
+
+@subheading In Org blocks
+
+@vindex cmacs-lql-babel-engine
+A block that names one of the editor's sources, or draws into a file, is
+run by cmacs rather than by the @command{lql} program, so it can read
+them and has the theme's colours.  @code{cmacs-lql-babel-engine} is
+@code{auto}, @code{cmacs} or @code{program}; a block's @code{:engine}
+wins.
+
+@example
+#+begin_src lql :file modes.svg :results file graphics
+fetch buffers | summarize bytes = sum(size), by: mode
+| sort bytes DESC | limit 8 | chart hbar
+#+end_src
+@end example
+
+@subheading For agents, D-Bus and the shell
+
+@code{lql_query} draws a text chart above its table when @code{chart} is
+true or the query ends in @code{chart}.  @code{lql_chart} answers with a
+PNG.  @code{org.cmacs.Editor1.Lql.Chart} and @command{emacsctl lql chart}
+give the drawing as text or SVG.  Each runs its own query, so it draws
+what a model may see; none draws a chart that is on your screen.
+
+@subheading Limits
+
+@vindex cmacs-lql-chart-max-points
+@vindex cmacs-lql-chart-max-hits
+@vindex cmacs-lql-max-bytes
+A kind that draws a mark per row refuses more than
+@code{cmacs-lql-chart-max-points} rows and says to summarize; building a
+chart cannot be interrupted.  Over @code{cmacs-lql-chart-max-hits} points
+it is a picture without hover.  @code{cmacs-lql-max-bytes} bounds the
+bytes of strings and arrays a query may make.

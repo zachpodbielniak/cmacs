@@ -590,6 +590,8 @@ static const CtlKeptVerb kept_verbs[] = {
   { "lql query", "lql_query renders at 160 columns and defaults to "
     "100 rows; the verb renders at 200 with the method's own clamp" },
   { "lql json", KEPT_NO_TOOL },
+  { "lql chart", "lql_chart answers with a picture; this prints the "
+                 "drawing as text or SVG" },
   { "lql explain", KEPT_NO_TOOL },
   { "lql sources", "lql_sources prints two comma-joined lines; the "
     "verb prints one source per line" },

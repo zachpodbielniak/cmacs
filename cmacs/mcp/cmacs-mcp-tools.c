@@ -83,7 +83,7 @@ cmacs_mcp_register_c_tools (McpServer *server)
 {
   /* The tools that are still hand-written C, and only those: the
      privileged set (eval, send_keys, gi_call, the *_eval tools, ...),
-     the C introspection family, and the four that return an image.
+     the C introspection family, and the five that return an image.
      `admin/cmacs-capability-audit.sh --remainder' lists them with the
      reason each stays.  Their order here is the order they have always
      been registered in.
@@ -115,6 +115,10 @@ cmacs_mcp_register_c_tools (McpServer *server)
 
 #ifdef HAVE_CMACS_LRGTERM
   cmacs_mcp_tools_lrgterm_register (server);
+#endif
+
+#ifdef HAVE_CMACS_LQL
+  cmacs_mcp_tools_lql_register (server);
 #endif
 }
 

@@ -1554,7 +1554,7 @@ if test "$with_cmacs_lql" != "no"; then
     \$(abs_top_srcdir)/deps/yaml-glib/build/release/libyaml-glib-1.0.a \
     $CMACS_LQL_OPT_LIBS $CMACS_LQL_DEPS_LIBS"
   AC_DEFINE([HAVE_CMACS_LQL], 1, [CMacs LQL query language subsystem])
-  CMACS_LQL_OBJ="cmacs-lql-init.o cmacs-lql-env.o cmacs-lql-defuns.o"
+  CMACS_LQL_OBJ="cmacs-lql-init.o cmacs-lql-env.o cmacs-lql-chart.o cmacs-lql-defuns.o"
   dnl org.cmacs.Editor1.Lql (emacsctl lql): an iface module, so it lives
   dnl in CMACS_GLIB_OBJ with the rest; cmacs-glib is required above.
   CMACS_GLIB_OBJ="$CMACS_GLIB_OBJ cmacs-dbus-iface-lql.o"
@@ -1943,6 +1943,9 @@ if test "$with_cmacs_mcp" != "no"; then
   fi
   if test "$with_cmacs_lrgterm" != "no"; then
     CMACS_MCP_OBJ="$CMACS_MCP_OBJ cmacs-mcp-tools-lrgterm.o"
+  fi
+  if test "$with_cmacs_lql" != "no"; then
+    CMACS_MCP_OBJ="$CMACS_MCP_OBJ cmacs-mcp-tools-lql.o"
   fi
 fi
 # CMACS Print: pure-Elisp + shell-script subsystem (no C build artefacts).

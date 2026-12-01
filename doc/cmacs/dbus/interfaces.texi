@@ -144,6 +144,7 @@ tools, plus the mailbox @code{Send}/@code{Inbox}/@code{Drop}/@code{Log}/
 @code{.Lrg}; @code{.Calc}
 (@file{cmacs-dbus-iface-calculator.c}, the @code{calc_*} tools);
 @code{.Lql} (@file{cmacs-dbus-iface-lql.c}: @code{Query}, @code{QueryJson},
+@code{Chart},
 @code{Explain}, @code{Sources}; @pxref{LQL Surfaces});
 @code{.Instance} (identity: pid, version, features[]);
 and @code{.Log} (@code{RecentMessages} plus the live

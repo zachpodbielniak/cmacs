@@ -47,6 +47,7 @@ void cmacs_mcp_tools_cad_register (McpServer *server);
 #endif
 
 #ifdef HAVE_CMACS_LRGTERM
+void cmacs_mcp_tools_lql_register (McpServer *server);
 void cmacs_mcp_tools_lrgterm_register (McpServer *server);
 #endif
 

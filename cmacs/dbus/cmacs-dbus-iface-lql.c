@@ -39,6 +39,14 @@ static const gchar *iface_xml =
   "      <arg type='i' name='max_rows' direction='in'/>"
   "      <arg type='s' name='json' direction='out'/>"
   "    </method>"
+  "    <method name='Chart'>"
+  "      <arg type='s' name='query' direction='in'/>"
+  "      <arg type='s' name='format' direction='in'/>"
+  "      <arg type='s' name='theme' direction='in'/>"
+  "      <arg type='i' name='width' direction='in'/>"
+  "      <arg type='i' name='height' direction='in'/>"
+  "      <arg type='s' name='chart' direction='out'/>"
+  "    </method>"
   "    <method name='Explain'>"
   "      <arg type='s' name='query' direction='in'/>"
   "      <arg type='s' name='plan' direction='out'/>"
@@ -116,6 +124,24 @@ on_method_call (GDBusConnection *c, const gchar *s, const gchar *o,
                "(or (plist-get (cdr p) :text) \"\") "
                "(plist-get (cdr p) :rows) (plist-get (cdr p) :elapsed))"));
       g_free (q);
+    }
+  else if (g_strcmp0 (m, "Chart") == 0)
+    {
+      const gchar *query, *format, *theme;
+      gint32 width, height;
+      g_autofree gchar *q = NULL;
+      g_autofree gchar *f = NULL;
+      g_autofree gchar *t = NULL;
+
+      g_variant_get (p, "(&s&s&sii)", &query, &format, &theme,
+                     &width, &height);
+      q = cmacs_dbus_lisp_escape (query);
+      f = cmacs_dbus_lisp_escape (format);
+      t = cmacs_dbus_lisp_escape (theme);
+      eval_to_reply (iv, g_strdup_printf (
+        "(progn (require 'cmacs-lql-chart-tools)"
+        " (cmacs-lql-chart-rpc \"%s\" \"%s\" \"%s\" %d %d))",
+        q, f, t, width, height));
     }
   else if (g_strcmp0 (m, "Explain") == 0)
     {

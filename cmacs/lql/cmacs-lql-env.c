@@ -48,6 +48,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include <string.h>
 #include <lql.h>
+#include "cmacs-lql-engine.h"
 #include <lql-tool-environment.h>
 #include <lql-tool-formats.h>
 #include <sql/lql-tool-sql.h>
@@ -92,8 +93,8 @@ pending_source_free (gpointer data)
 /* ── Small JSON writers ─────────────────────────────────────────── */
 
 /* Append S to OUT as a JSON string literal.  */
-static void
-json_append_string (GString *out, const gchar *s)
+void
+cmacs_lql_json_append_string (GString *out, const gchar *s)
 {
   const guchar *p;
 
@@ -171,8 +172,8 @@ cmacs_lql_env_ensure (GError **error)
 /* Parse a column spec, a JSON array of {"name":..,"type":..} objects,
    into an empty table with those columns.  Unknown or missing types are
    Any.  Returns NULL on a malformed spec.  */
-static LqlTable *
-table_from_columns (const gchar *columns_json, GError **error)
+LqlTable *
+cmacs_lql_table_from_columns (const gchar *columns_json, GError **error)
 {
   g_autoptr (LqlValue) spec = lql_json_parse (columns_json, -1, error);
   g_autoptr (LqlTable) table = NULL;
@@ -233,7 +234,7 @@ env_apply_pending (void)
     {
       CmacsLqlPendingSource *p = g_ptr_array_index (todo, i);
       g_autoptr (GError) err = NULL;
-      g_autoptr (LqlTable) table = table_from_columns (p->columns_json, &err);
+      g_autoptr (LqlTable) table = cmacs_lql_table_from_columns (p->columns_json, &err);
       LqlMemorySource *existing;
 
       if (table == NULL)
@@ -320,16 +321,23 @@ cmacs_lql_snapshot_free (gpointer data)
    directly: a number for a Timestamp is seconds since the epoch (what
    `float-time' returns), a number for a Duration is seconds.  Anything
    else is kept as it is.  Returns a new reference.  */
-static LqlValue *
-coerce_value (LqlValue *v, LqlValueType type)
+LqlValue *
+cmacs_lql_coerce_value (LqlValue *v, LqlValueType type)
 {
   LqlValueType have = lql_value_get_value_type (v);
+  gint64 usec;
 
+  /* A row that came OUT of a query carries its times as text, because
+     that is how JSON says them.  Going back in they have to be times
+     again: an axis of strings is a category axis, and a chart of it
+     spaces a day's gap and a minute's the same.  */
+  if (type == LQL_VALUE_TYPE_TIMESTAMP && have == LQL_VALUE_TYPE_STRING
+      && lql_timestamp_parse (lql_value_get_string (v), &usec))
+    return lql_value_new_timestamp (usec);
   if ((type == LQL_VALUE_TYPE_TIMESTAMP || type == LQL_VALUE_TYPE_DURATION)
       && (have == LQL_VALUE_TYPE_INT || have == LQL_VALUE_TYPE_DOUBLE))
     {
       gdouble seconds = 0;
-      gint64 usec;
 
       lql_value_get_number (v, &seconds);
       usec = (gint64) (seconds * (gdouble) G_USEC_PER_SEC);
@@ -353,7 +361,7 @@ snapshot_table (const gchar *name, const gchar *rows_json, GError **error)
   GPtrArray *items;
   guint i, c;
 
-  table = table_from_columns (columns != NULL ? columns : "[]", error);
+  table = cmacs_lql_table_from_columns (columns != NULL ? columns : "[]", error);
   if (table == NULL)
     return NULL;
   rows = lql_json_parse (rows_json, -1, error);
@@ -384,7 +392,7 @@ snapshot_table (const gchar *name, const gchar *rows_json, GError **error)
 
           lql_record_take (out, lql_column_get_name (col),
                            v != NULL
-                           ? coerce_value (v, lql_column_get_column_type (col))
+                           ? cmacs_lql_coerce_value (v, lql_column_get_column_type (col))
                            : lql_value_new_null ());
         }
       /* Then any extra fields the snapshot carries, as they are.  */
@@ -407,6 +415,7 @@ cmacs_lql_result_clear (CmacsLqlResult *result)
 {
   g_clear_pointer (&result->json, g_free);
   g_clear_pointer (&result->text, g_free);
+  g_clear_pointer (&result->table, lql_table_unref);
   result->n_rows = 0;
   result->elapsed_us = 0;
 }
@@ -430,9 +439,9 @@ table_to_json (LqlTable *table, guint max_rows)
       if (c > 0)
         g_string_append_c (out, ',');
       g_string_append (out, "{\"name\":");
-      json_append_string (out, lql_column_get_name (col));
+      cmacs_lql_json_append_string (out, lql_column_get_name (col));
       g_string_append (out, ",\"type\":");
-      json_append_string (out, lql_value_type_to_string
+      cmacs_lql_json_append_string (out, lql_value_type_to_string
                                  (lql_column_get_column_type (col)));
       g_string_append_c (out, '}');
     }
@@ -474,6 +483,8 @@ table_to_json (LqlTable *table, guint max_rows)
  * @max_rows: rows to put in the JSON (0: all)
  * @text_width: when non-zero, also render the table as text this wide
  * @timeout_ms: the run's time limit (0: liblql's default)
+ * @max_bytes: the run's memory budget (0: liblql's default)
+ * @keep_table: keep the table in @out even when it has no chart
  * @cancellable: (nullable): cancels the run
  * @out: (out caller-allocates): the result
  * @error: return location for a #GError
@@ -485,13 +496,14 @@ table_to_json (LqlTable *table, guint max_rows)
  */
 gboolean
 cmacs_lql_env_run (const gchar *text, GPtrArray *snapshots, guint max_rows,
-                   guint text_width, gint64 timeout_ms,
-                   GCancellable *cancellable, CmacsLqlResult *out,
+                   guint text_width, gint64 timeout_ms, gint64 max_bytes,
+                   gboolean keep_table, GCancellable *cancellable, CmacsLqlResult *out,
                    GError **error)
 {
   g_autoptr (LqlTable) table = NULL;
   gint64 started;
   gint64 old_timeout = 0;
+  gint64 old_bytes = 0;
   guint i;
 
   memset (out, 0, sizeof *out);
@@ -524,6 +536,11 @@ cmacs_lql_env_run (const gchar *text, GPtrArray *snapshots, guint max_rows,
       old_timeout = lql_environment_get_limit (env, LQL_LIMIT_TIMEOUT_MS);
       lql_environment_set_limit (env, LQL_LIMIT_TIMEOUT_MS, timeout_ms);
     }
+  if (max_bytes > 0)
+    {
+      old_bytes = lql_environment_get_limit (env, LQL_LIMIT_MAX_BYTES);
+      lql_environment_set_limit (env, LQL_LIMIT_MAX_BYTES, max_bytes);
+    }
   /* `now()' is the moment the query starts, not when the env was built. */
   lql_environment_set_now (env, g_get_real_time ());
   started = g_get_monotonic_time ();
@@ -531,11 +548,17 @@ cmacs_lql_env_run (const gchar *text, GPtrArray *snapshots, guint max_rows,
   out->elapsed_us = g_get_monotonic_time () - started;
   if (timeout_ms > 0)
     lql_environment_set_limit (env, LQL_LIMIT_TIMEOUT_MS, old_timeout);
+  if (max_bytes > 0)
+    lql_environment_set_limit (env, LQL_LIMIT_MAX_BYTES, old_bytes);
 
   if (table != NULL)
     {
       out->n_rows = lql_table_get_n_rows (table);
       out->json = table_to_json (table, max_rows);
+      /* The chart draws every row, not the head the JSON shows, so it
+         keeps the table itself.  */
+      if (keep_table || lql_table_get_chart (table) != NULL)
+        out->table = lql_table_ref (table);
       if (text_width > 0)
         {
           /* The text shows what the JSON shows: at most MAX_ROWS rows. */
@@ -553,6 +576,7 @@ cmacs_lql_env_run (const gchar *text, GPtrArray *snapshots, guint max_rows,
                 }
               for (r = 0; r < max_rows; r++)
                 lql_table_add_row (head, lql_table_get_row (table, r));
+              lql_table_copy_presentation (head, table);
               out->text = lql_table_to_text_wrapped (head, text_width);
             }
           else
@@ -635,15 +659,15 @@ cmacs_lql_env_complete (const gchar *text, guint offset, gchar **out_json)
       if (i > 0)
         g_string_append_c (out, ',');
       g_string_append (out, "{\"label\":");
-      json_append_string (out, c->label);
+      cmacs_lql_json_append_string (out, c->label);
       g_string_append (out, ",\"kind\":");
-      json_append_string (out, lql_completion_kind_to_string (c->kind));
+      cmacs_lql_json_append_string (out, lql_completion_kind_to_string (c->kind));
       g_string_append (out, ",\"detail\":");
-      json_append_string (out, c->detail);
+      cmacs_lql_json_append_string (out, c->detail);
       g_string_append (out, ",\"doc\":");
-      json_append_string (out, c->documentation);
+      cmacs_lql_json_append_string (out, c->documentation);
       g_string_append (out, ",\"insert\":");
-      json_append_string (out, c->insert_text != NULL ? c->insert_text
+      cmacs_lql_json_append_string (out, c->insert_text != NULL ? c->insert_text
                                                       : c->label);
       g_string_append_printf (out, ",\"offset\":%u,\"length\":%u}",
                               c->offset, c->length);
@@ -677,7 +701,7 @@ cmacs_lql_env_hover (const gchar *text, guint offset, gchar **out_json)
   if (hover == NULL)
     return CMACS_LQL_OK;
   out = g_string_new ("{\"text\":");
-  json_append_string (out, hover);
+  cmacs_lql_json_append_string (out, hover);
   g_string_append_printf (out, ",\"offset\":%u,\"length\":%u}", at, len);
   *out_json = g_string_free (out, FALSE);
   return CMACS_LQL_OK;
@@ -706,11 +730,11 @@ cmacs_lql_env_signature (const gchar *text, guint offset, gchar **out_json)
   if (fn != NULL)
     {
       out = g_string_new ("{\"signature\":");
-      json_append_string (out, lql_function_get_signature (fn) != NULL
+      cmacs_lql_json_append_string (out, lql_function_get_signature (fn) != NULL
                                ? lql_function_get_signature (fn)
                                : lql_function_get_name (fn));
       g_string_append (out, ",\"doc\":");
-      json_append_string (out, lql_function_get_description (fn));
+      cmacs_lql_json_append_string (out, lql_function_get_description (fn));
       g_string_append_printf (out, ",\"argument\":%u}", arg);
       *out_json = g_string_free (out, FALSE);
     }
@@ -747,7 +771,7 @@ cmacs_lql_env_diagnose (const gchar *text, gchar **out_json)
       if (i > 0)
         g_string_append_c (out, ',');
       g_string_append (out, "{\"message\":");
-      json_append_string (out, d->message);
+      cmacs_lql_json_append_string (out, d->message);
       g_string_append_printf (out, ",\"line\":%u,\"column\":%u,"
                               "\"offset\":%u,\"length\":%u,\"code\":%d}",
                               d->line, d->column, d->offset, d->length,

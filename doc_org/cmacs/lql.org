@@ -12,7 +12,7 @@ LQL ([[https://git.podbielniak.com/zachpodbielniak/libre-query-language][libre-q
 
 #+begin_src lql
 fetch buffers
-| filter modified and file != null
+| filter modified and is_not_null(file)
 | fields name, file, size
 | sort size DESC
 #+end_src
@@ -27,6 +27,7 @@ What you get:
 - *A results grid* (=cmacs-lql-results-mode=), shared with the libresearch client: sort, narrow, refine locally, mark, copy, export, and =RET= to visit whatever a row names.
 - *An async REPL* (=M-x cmacs-lql-repl=) with liblql's own completion and signature help.
 - *=.lql= files that just work*: =lql-mode= (font-lock and indentation from upstream), eglot running the tree's =lql-language-server= against an environment file cmacs writes, and =C-c C-c= to run the query at point.
+- *Charts and forecasting*: end a query in =chart=, or press a key on any grid, and it is drawn in your theme's colours; =forecast=, =anomalies= and =changepoints= are stages of the language.  See [[file:lql-charts.org][LQL charts]].
 - *Agent and CLI surfaces*: the =lql_query= / =lql_sources= tools (in-process agents, CLI agents and MCP clients), =org.cmacs.Editor1.Lql= on D-Bus, and =emacsctl lql=.
 
 Everything is read-only.  LQL has no statement that writes, and no cmacs source writes to the editor.
@@ -86,11 +87,12 @@ cmacs builds exactly one =LqlEnvironment= per process, on first use, not at star
 
 ** The C/Lisp split
 
-The subsystem has three translation units, split the way dbexplorer is:
+The subsystem has four translation units, split the way dbexplorer is:
 
 | File                       | Sees               | Role                                                      |
 |----------------------------+--------------------+-----------------------------------------------------------|
 | =cmacs/lql/cmacs-lql-env.c=    | =<lql.h>=, tool headers | The environment, snapshots, result JSON, the assist wrappers |
+| =cmacs/lql/cmacs-lql-chart.c=  | =<lql.h>=, the chart renderers | Kept charts, SVG with hits, characters with roles, PNG |
 | =cmacs/lql/cmacs-lql-defuns.c= | =lisp.h=           | The DEFUNs, the job registry, the worker thread           |
 | =cmacs/lql/cmacs-lql-init.c=   | =lisp.h=           | =syms_of_= / =init_= aggregation                          |
 
@@ -118,7 +120,7 @@ Source definitions go on a separate pending list with its own small lock, and th
 
 | Payload                                                 | Meaning               |
 |---------------------------------------------------------+-----------------------|
-| =(:ok :json JSON :text TEXT :rows N :elapsed SECONDS)=  | Success               |
+| =(:ok :json JSON :text TEXT :rows N :elapsed SECONDS :chart ID)=  | Success               |
 | =(:error MESSAGE)=                                      | Parse/check/run error |
 | =(:cancelled)=                                          | =cmacs-lql--cancel=   |
 
@@ -168,9 +170,13 @@ liblql uses byte offsets into UTF-8.  A multibyte Lisp string's data is UTF-8 fo
 | =E=       | Export as an org table, CSV or JSON, to the kill ring, a buffer or a file       |
 | =x=       | Explain the plan                                                                |
 | =t=       | Switch the target (=local= / =libresearch=) and run again                       |
+| =C=       | Chart the rows ([[file:lql-charts.org][LQL charts]])                                       |
+| =f= =A= =P= | Forecast a column; mark its anomalies; find its changepoints                |
 | =C-c C-k= | Cancel the running query                                                        |
 
 No key here is =/=, =n=, =N=, =j=, =k= or a bare =g=: the map is promoted above Evil's (=cmacs-evil-setup-mode-map=), so it must leave search, motion and the =g= prefix to Evil.
+
+A query that ends in =chart= opens its chart above the grid.
 
 The mode line shows rows (=shown/total= when truncated), the time the run took, and the target when it is not local.
 
@@ -213,6 +219,10 @@ Colon commands:
 | =:describe=  | Rewrite the language server's environment file          |
 | =:target T=  | =local= or =libresearch=                                |
 | =:grid=      | Open the last result in a grid                          |
+| =:chart K=   | Draw the last result, as kind =K= when given              |
+| =:forecast C, T, H= | Forecast column =C= over time =T=, =H= ahead          |
+| =:theme N=   | The chart theme; =emacs= follows the Emacs theme          |
+| =:watch I=   | Re-run the last query in a grid every =I=; =off= stops    |
 | =:clear=     | Clear the buffer                                        |
 
 * Editor sources
@@ -373,7 +383,7 @@ In a note:
 - *eglot*: =eglot-server-programs= maps =lql-mode= to =cmacs-lql-server-contact= (upstream's own registration is turned off so the two cannot race).  The contact runs the tree's =lql-language-server= (=build/debug= or =build/release=, or =CMACS_LQL_DIR=), else the one on =PATH=, with =--environment= pointing at =cmacs-lql-environment-file= (=$XDG_CACHE_HOME/cmacs/lql-environment.json=), plus any =lql-environment-commands=.
 - *The environment file* is =lql_environment_describe= of cmacs's own environment: built-ins, tool sources and the Elisp sources.  So completion, hover and diagnostics in =.lql= files know =buffers= and its columns.  It is rewritten (debounced, write-then-rename) whenever a source is defined, and the server reloads it on change.
 - =cmacs-lsp-ensure= starts eglot when a =.lql= file opens, under =cmacs-lql-auto-eglot=.
-- *=ob-lql=*: loaded after org, with =ob-lql-program= pointed at the tree's =lql= so =#+begin_src lql= blocks run with no PATH setup.
+- *=ob-lql=*: loaded after org, with =ob-lql-program= pointed at the tree's =lql= so =#+begin_src lql= blocks run with no PATH setup.  A block that names an editor source, or draws a chart into a file, runs in cmacs instead ([[file:lql-charts.org::*Org blocks][Org blocks]]).
 
 What the language server answers is listed in [[file:../../deps/libre-query-language/docs/editor/][the LQL editor docs]]: completion with resolve and snippets, hover with column types per pipeline stage, signature help, go to definition, references, rename, document symbols, inlay hints (the schema after each stage), code actions (did-you-mean), formatting, folding, semantic tokens and pull diagnostics.
 
@@ -383,7 +393,8 @@ What the language server answers is listed in [[file:../../deps/libre-query-lang
 
 =lisp/cmacs/cmacs-brigade-research.el= defines two brigade tools.  A brigade tool reaches in-process agents, CLI agents over the MCP relay, and external MCP clients from one definition:
 
-- =lql_query= :: =query=, optional =max_rows= (default 100, at most 2000).  Returns the rows as a text table plus a count and timing.
+- =lql_query= :: =query=, optional =max_rows= (default 100, at most 2000).  Returns the rows as a text table plus a count and timing.  =chart= true draws them above it; a query ending in =chart= always does.
+- =lql_chart= :: (MCP, =cmacs-mcp-tools-lql.c=) The chart as a PNG.  =query=, optional =theme=, =width=, =height=.
 - =lql_sources= :: Every source, with the editor's own listed separately.
 
 ** D-Bus: =org.cmacs.Editor1.Lql=
@@ -392,6 +403,7 @@ What the language server answers is listed in [[file:../../deps/libre-query-lang
 |-------------+-----------------------+---------|
 | =Query=     | =s query=, =i max_rows= | =s table= |
 | =QueryJson= | =s query=, =i max_rows= | =s json=  |
+| =Chart=     | =s query=, =s format= (text, svg), =s theme=, =i width=, =i height= | =s chart= |
 | =Explain=   | =s query=             | =s plan=  |
 | =Sources=   |                       | =s sources= |
 
@@ -402,6 +414,7 @@ A bad query is a normal reply that starts with =error: =, not a D-Bus error.  =m
 #+begin_src sh
 emacsctl lql query 'fetch buffers | filter modified' 20
 emacsctl lql json 'fetch processes' -o table
+emacsctl lql chart 'fetch buffers | summarize n = count(), by: mode | chart hbar'
 emacsctl lql explain 'fetch git_log | limit 5'
 emacsctl lql sources
 #+end_src
@@ -410,7 +423,7 @@ emacsctl lql sources
 
 | Function                          | Does                                                            |
 |-----------------------------------+-----------------------------------------------------------------|
-| =cmacs-lql-run QUERY CALLBACK &rest OPTS= | Async run; returns the id.  OPTS: =:max-rows= =:text-width= =:timeout= (seconds) |
+| =cmacs-lql-run QUERY CALLBACK &rest OPTS= | Async run; returns the id.  OPTS: =:max-rows= =:text-width= =:timeout= (seconds) =:max-bytes= =:chart= (=t= or =always=) |
 | =cmacs-lql-run-sync QUERY &rest OPTS= | Run and wait (safe inside MCP/D-Bus dispatch); returns the payload |
 | =cmacs-lql-wait ID &optional TIMEOUT= | Wait for an id                                               |
 | =cmacs-lql-parse JSON=            | Result JSON → table plist                                       |
@@ -425,7 +438,7 @@ A /target/ is =local=, =libresearch=, or a function =(lambda (query callback))= 
 
 ** Primitives (=cmacs/lql/cmacs-lql-defuns.c=)
 
-=cmacs-lql--run=, =--poll=, =--cancel=, =--define-source=, =--describe=, =--complete=, =--hover=, =--signature=, =--diagnose=, =--explain=, =--format=, =--sources=, =--version=.  Errors: =cmacs-lql-error=, and =cmacs-lql-busy= (a child of it).
+=cmacs-lql--run=, =--poll=, =--cancel=, =--define-source=, =--describe=, =--complete=, =--hover=, =--signature=, =--diagnose=, =--explain=, =--format=, =--sources=, =--version=; =cmacs-lql--chart-new=, =--chart-respec=, =--chart-describe=, =--chart-draw=, =--chart-free=, =--chart-count=, =--chart-themes=, =cmacs-lql-svg-to-png=.  Errors: =cmacs-lql-error=, and =cmacs-lql-busy= (a child of it).
 
 * Customization
 
@@ -433,6 +446,7 @@ A /target/ is =local=, =libresearch=, or a function =(lambda (query callback))= 
 |---------------------------------------+--------------------------+-------------------------------------------------|
 | =cmacs-lql-max-rows=                  | 5000                     | Rows handed back to a grid or REPL              |
 | =cmacs-lql-timeout=                   | 120                      | Seconds before a run gives up                   |
+| =cmacs-lql-max-bytes=                 | nil                      | Bytes of strings and arrays a run may make      |
 | =cmacs-lql-org-max-files=             | 200                      | Bound on =org_headings=                         |
 | =cmacs-lql-kill-ring-max-chars=       | 500                      | Text kept per kill                              |
 | =cmacs-lql-environment-file=          | =$XDG_CACHE_HOME/cmacs/lql-environment.json= | Where the server's environment goes |

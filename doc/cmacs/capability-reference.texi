@@ -1061,7 +1061,7 @@ Switch the user's desktop to the named context: opens its files and pages, start
 
 @table @code
 @item lql_query
-Run an LQL query inside the editor and return the rows as a text table. LQL is a pipeline language: `fetch SOURCE | filter EXPR | fields a, b | sort a DESC | summarize n = count(), by: @{a@} | limit N'. Sources include files of any format (read "path"), git_log and the other git_* sources, exec, journal, coredumps, sql, Kubernetes, and the editor's own state: buffers, windows, processes, recentf, kill_ring, bookmarks, org_headings, and the user's org notes repository: notes (one row per file: para, scope, area, title, tags, created/updated, todos, backlinks), note_headings, note_links and note_properties. NULL is three-valued: test presence with is_not_null(x), never x != null. Call lql_sources for the full list. Read-only.
+Run an LQL query inside the editor and return the rows as a text table. LQL is a pipeline language: `fetch SOURCE | filter EXPR | fields a, b | sort a DESC | summarize n = count(), by: @{a@} | limit N'. Sources include files of any format (read "path"), git_log and the other git_* sources, exec, journal, coredumps, sql, Kubernetes, and the editor's own state: buffers, windows, processes, recentf, kill_ring, bookmarks, org_headings, and the user's org notes repository: notes (one row per file: para, scope, area, title, tags, created/updated, todos, backlinks), note_headings, note_links and note_properties. NULL is three-valued: test presence with is_not_null(x), never x != null. Call lql_sources for the full list. Also forecasts (forecast F, time: T, horizon: 6h), flags outliers (anomalies F, time: T) and finds shifts (changepoints F, time: T); with chart true, or a query that ends in a `chart' stage, the rows are drawn as a text chart above the table (for a picture, use lql_chart). Read-only.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool data lql-query}
@@ -1072,6 +1072,7 @@ Run an LQL query inside the editor and return the rows as a text table. LQL is a
 @multitable @columnfractions .2 .12 .1 .58
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{query} @tab string @tab yes @tab The LQL query
+@item @code{chart} @tab boolean @tab no @tab Draw the rows as a text chart too
 @item @code{max_rows} @tab integer @tab no @tab Most rows to return (default 100)
 @end multitable
 
