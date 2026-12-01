@@ -382,6 +382,8 @@ tool has none, and when this table is stale; regenerate it with
 @item @code{lrgterm_3d_focus_selected} @tab lrgterm @tab irreversible @tab the 3D frame keeps no previous focus
 @item @code{lrgterm_3d_pin_selected} @tab lrgterm @tab irreversible @tab unpin it with lrgterm_3d_unpin_all
 @item @code{lrgterm_3d_unpin_all} @tab lrgterm @tab irreversible @tab the pins it removed are not kept
+@item @code{media_cancel} @tab media @tab irreversible @tab a withdrawn job has to be asked for again
+@item @code{media_submit} @tab media @tab irreversible @tab a job that has started cannot be unstarted; media_cancel withdraws one that has not
 @item @code{office_set_cell} @tab office @tab irreversible @tab a queued package edit is not withdrawn by undo
 @item @code{office_set_text} @tab office @tab irreversible @tab a queued package edit is not withdrawn by undo
 @item @code{podomation_control} @tab podomation @tab inverse @tab Stop or start the engine again, as it was; a run cannot be undone.

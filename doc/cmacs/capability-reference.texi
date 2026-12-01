@@ -2,7 +2,7 @@
 @c   admin/cmacs-capability-audit.sh --write-docs
 @c test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-327 tools.  Each is reachable by its wire name over MCP and
+333 tools.  Each is reachable by its wire name over MCP and
 @code{org.cmacs.Editor1.Tools.Call}, and by the CLI words shown, on the
 surfaces listed.
 
@@ -3727,6 +3727,102 @@ Say something more to an agent. Works whether it is still running -- the message
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{id} @tab string @tab yes @tab Task id, from agent_spawn
 @item @code{message} @tab string @tab yes @tab What to say. It continues the existing conversation, so you do not need to repeat context you already gave it.
+@end multitable
+
+@end table
+
+@subheading media
+
+@table @code
+@item media_cancel
+Withdraw one of your media jobs that is waiting for approval, or ask the service to cancel one that has not started.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool media cancel}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab string @tab yes @tab The job's id
+@end multitable
+
+@item media_estimate
+What a media job would cost, without asking for it. Some services do not say.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool media estimate}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@item Flags: async (timeout 120s)
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{service} @tab string @tab yes @tab higgsfield, meshy, pixellab or comfyui
+@item @code{model} @tab string @tab yes @tab The model or operation
+@item @code{prompt} @tab string @tab yes @tab The prompt
+@item @code{params} @tab string @tab no @tab The service's own parameters, a JSON object as text
+@end multitable
+
+@item media_fetch
+The files of one of your finished media jobs, on this machine. Downloads any that are missing and returns where they are.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool media fetch}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab string @tab yes @tab The job's id
+@end multitable
+
+@item media_list
+The media jobs you asked for, newest first, and how each is doing.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool media list}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@end itemize
+
+Takes no arguments.
+
+@item media_status
+How one of your media jobs is doing: pending (waiting for the user), submitting, queued, running, done, failed, refused, cancelled, or unknown (the answer never came; it may exist and will not be sent again).
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool media status}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab string @tab yes @tab The job's id, from media_submit
+@end multitable
+
+@item media_submit
+Ask for an image, a video, a 3D model or pixel art from a media service: comfyui (the user's own server), higgsfield (images, video), meshy (3D: text-to-3d, image-to-3d, ...) or pixellab (image, character-8, tileset-topdown, ...). Returns the job's id. A comfyui job starts at once. Any other costs money and WAITS FOR THE USER to approve it in the editor; tell them it is there, do not wait for it in a loop, and do not ask again. Look at it later with media_status and take the files with media_fetch.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool media submit}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{service} @tab string @tab yes @tab comfyui, higgsfield, meshy or pixellab
+@item @code{prompt} @tab string @tab yes @tab What to make
+@item @code{model} @tab string @tab no @tab The model or operation; not for comfyui
+@item @code{params} @tab string @tab no @tab The service's own parameters, a JSON object as text
+@item @code{image} @tab string @tab no @tab A picture to start from, a file name; comfyui only
 @end multitable
 
 @end table

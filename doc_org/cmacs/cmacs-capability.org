@@ -536,7 +536,7 @@ Twenty-seven MCP tools, each for one of three reasons.  =admin/cmacs-capability-
 |--------+-------|
 | *Privileged*: runs code or types input a caller supplied.  The allowlist names most of them, and a move changes who reviews a change to them. | =eval=, =execute_command=, =send_keys=, =send_to_process=, =gi_call=, =bacon_eval=, =crispy_eval=, =podomation_eval_dsl=, =podomation_repl_eval=, =gowl_hotkey_send=, =cmacs.c.compile_snippet=, =cmacs.c.call_handle=, =cmacs.c.patch_defun=, =cmacs.c.unpatch_defun=, =cmacs.c.unpatch_all= |
 | *C introspection* of the running binary: the handler is the feature. | =cmacs.c.list=, =cmacs.c.symbol_info=, =cmacs.c.type_info=, =cmacs.c.function_source=, =cmacs.c.addr_to_source=, =cmacs.c.defun_info=, =cmacs.c.stack_trace=, =cmacs.c.patch_log= |
-| *Image content*: the result is a PNG, and a registry tool returns text. | =gowl_screenshot=, =cad_snapshot=, =lrgterm_dump_screen=, =video_snapshot= |
+| *Image content*: the result is a PNG, and a registry tool returns text. | =gowl_screenshot=, =cad_snapshot=, =lrgterm_dump_screen=, =lql_chart=, =video_snapshot= |
 
 =gowl_reload_config= was a fourth kind, waiting for a DEFUN that reloads from gowl's search path; =gowl-reload-config-from-search-path= exists now and the tool is a registry tool (=cmacs-gowl-tools.el=).  None of the twenty-seven is waiting for anything: each is in C because of what it is.
 

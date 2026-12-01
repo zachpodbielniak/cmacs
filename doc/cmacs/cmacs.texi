@@ -61,6 +61,7 @@ interaction.
 * CMacs AI Menu::               The universal AI right-click menu.
 * CMacs AI Harness::            An agentic AI session in a buffer.
 * CMacs AI Images::             Pictures in: image input for cmacs-ai.
+* CMacs AI Media::              Media jobs, and the gate before they charge.
 * CMacs Libregnum::             Embedded libregnum 3D scene buffers.
 * CMacs Gnuseye::               GNU's Eye live planetary globe.
 * CMacs Graphcore::             Shared graph model and layout solver.
@@ -10257,6 +10258,9 @@ walkthrough.
 
 @c ===================================================================
 @include ai-images.texi
+
+@c ===================================================================
+@include ai-media.texi
 
 @c ===================================================================
 @node CMacs Libregnum

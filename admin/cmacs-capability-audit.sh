@@ -93,6 +93,7 @@ declare -A KEPT=(
     [gowl_screenshot]="${IMAGE}"
     [cad_snapshot]="${IMAGE}"
     [lrgterm_dump_screen]="${IMAGE}"
+    [lql_chart]="${IMAGE}"
     [video_snapshot]="${IMAGE}"
 )
 

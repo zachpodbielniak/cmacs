@@ -863,6 +863,8 @@ subsystem's tools, and the next full build would then call it stale."
     (cmacs-context-tools . t)
     ;; `ai_list_models' alone: it lists in a child process.
     (cmacs-ai-models-tools . IS-CMACS-AI)
+    ;; Media jobs (cmacs-ai-media.el): a registry family from the start.
+    (cmacs-ai-media-tools . IS-CMACS-AI)
     ;; Was registered by cmacs-mcp-tools-gowl.c under HAVE_CMACS_GOWL
     ;; (the frozen wire schema records that flag), which is why this is
     ;; not IS-CMACS-SCREENSAVER.

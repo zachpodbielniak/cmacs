@@ -32,6 +32,7 @@
 
 ;; Soft dependencies: this file works without them (the commands that
 ;; need them refuse), so they are declared rather than required.
+(declare-function cmacs-ai-image--write-temp "cmacs-ai-image" (bytes mime index total))
 (declare-function cmacs-ai-image--run "cmacs-ai-image"
                   (prompt options buffer position on-done))
 (declare-function cmacs-imgedit-add-layer-from-file "cmacs-imgedit"
@@ -283,12 +284,19 @@ the whole desktop."
      (list :custom-size (format "%dx%d" w h))
      buffer nil
      (lambda (images _buf _pos)
-       (let ((path (plist-get (car images) :path)))
+       ;; The C layer hands back bytes (:data), never a file: this read a
+       ;; :path that did not exist and always said there was no image.
+       (let* ((img (car images))
+              (data (plist-get img :data))
+              (path (and data
+                         (cmacs-ai-image--write-temp
+                          data (or (plist-get img :mime) "image/png") 0 1))))
          (if (not (and path (file-readable-p path)))
              (message "cmacs-imgedit: generation returned no usable image")
            (with-current-buffer buffer
              (undo-boundary)
              (cmacs-imgedit-add-layer-from-file doc path)
+             (ignore-errors (delete-file path))
              (undo-boundary)
              (when (fboundp 'cmacs-imgedit--render) (cmacs-imgedit--render)))
            (message "cmacs-imgedit: added generated layer")))))))

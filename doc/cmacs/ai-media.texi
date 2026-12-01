@@ -1,0 +1,59 @@
+@c -*- mode: texinfo; coding: utf-8 -*-
+@c This file is part of the CMacs manual.
+@c Copyright (C) 2026 Zach Podbielniak
+@c SPDX-License-Identifier: AGPL-3.0-or-later
+
+@node CMacs AI Media
+@chapter CMacs AI Media: Jobs That Make Things
+
+@cindex media jobs
+@cindex ComfyUI
+@cindex Higgsfield
+@cindex Meshy
+@cindex PixelLab
+
+Images, video, 3D models and pixel art from four job services: ComfyUI,
+which you run and which costs nothing, and Higgsfield, Meshy and
+PixelLab, which charge.  The manual is
+@file{doc_org/cmacs/cmacs-ai-media.org}.
+
+@findex cmacs-ai-media
+@findex cmacs-ai-media-submit
+@findex cmacs-ai-media-approve
+@kbd{M-x cmacs-ai-media} lists the jobs and @kbd{M-x
+cmacs-ai-media-submit} asks for one.  Credentials come from auth-source
+(@code{cmacs-ai-media-auth-hosts}); ComfyUI needs a workflow exported
+with Export (API) in @code{cmacs-ai-media-comfyui-workflow}.
+
+In the list @kbd{a} approves a pending job, @kbd{r} refuses it, @kbd{+}
+asks for a new one, @kbd{x} cancels, @kbd{c} checks, @kbd{d} downloads
+what is missing, @kbd{o} opens a result, @kbd{i} links it in an Org
+buffer, @kbd{I} adds it to an imgedit buffer, @kbd{RET} shows everything.
+
+@strong{A job that can cost money is never sent by asking for it.}
+Whoever asks -- you, an agent, an MCP client, D-Bus, @command{emacsctl}
+-- it becomes a row that is pending.  The gate is in C: the primitive
+that submits refuses a service that charges without a one-time token,
+and the only primitive that makes one asks you, in words it makes from
+the request itself.  It refuses to ask in batch, in a tool call, in a
+keyboard macro, or outside @code{cmacs-ai-media-approve}.  The token is
+for exactly that request (a SHA-256 of the service, its address, the
+model, the prompt and every parameter), works once, and expires in two
+minutes.  A service that does not say what a job costs is treated as one
+that charges.
+
+A submit whose answer never came may have been charged.  Its row says
+@code{UNKNOWN} and it is never sent again.
+
+This stops accidents, and every tool.  It is not a sandbox: an agent
+given @code{eval}, @code{send_keys} or the pointer acts as you.
+
+The agent tools are @code{media_submit}, @code{media_estimate},
+@code{media_list}, @code{media_status}, @code{media_fetch} and
+@code{media_cancel}.  An agent sees its own jobs only, may not send one
+of your files to a service that is not your own machine, and may not
+choose a workflow.
+
+Results are downloaded as soon as a job finishes, into
+@code{cmacs-ai-media-directory}, because the services delete them in
+days.

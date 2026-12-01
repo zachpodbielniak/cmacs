@@ -1064,6 +1064,8 @@ With point in an Org buffer, under a heading:
 
 : M-x cmacs-ai-image RET a brass telescope on a wooden desk RET
 
+For video, 3D models, pixel art, or your own ComfyUI server, see [[file:cmacs-ai-media.org][media jobs]].
+
 A moment later the buffer contains:
 
 #+BEGIN_EXAMPLE

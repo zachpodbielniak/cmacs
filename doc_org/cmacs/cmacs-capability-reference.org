@@ -5,7 +5,7 @@
 #   admin/cmacs-capability-audit.sh --write-docs
 # test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-327 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
+333 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
 
 * action
 
@@ -3249,6 +3249,88 @@ Say something more to an agent. Works whether it is still running -- the message
 |----------+------+----------+-------------|
 | =id= | string | yes | Task id, from agent_spawn |
 | =message= | string | yes | What to say. It continues the existing conversation, so you do not need to repeat context you already gave it. |
+
+* media
+
+** media_cancel
+
+Withdraw one of your media jobs that is waiting for approval, or ask the service to cancel one that has not started.
+
+- CLI :: =emacsctl tool media cancel=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | string | yes | The job's id |
+
+** media_estimate
+
+What a media job would cost, without asking for it. Some services do not say.
+
+- CLI :: =emacsctl tool media estimate=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+- Flags :: async (timeout 120s)
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =service= | string | yes | higgsfield, meshy, pixellab or comfyui |
+| =model= | string | yes | The model or operation |
+| =prompt= | string | yes | The prompt |
+| =params= | string | no | The service's own parameters, a JSON object as text |
+
+** media_fetch
+
+The files of one of your finished media jobs, on this machine. Downloads any that are missing and returns where they are.
+
+- CLI :: =emacsctl tool media fetch=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | string | yes | The job's id |
+
+** media_list
+
+The media jobs you asked for, newest first, and how each is doing.
+
+- CLI :: =emacsctl tool media list=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+
+Takes no arguments.
+
+** media_status
+
+How one of your media jobs is doing: pending (waiting for the user), submitting, queued, running, done, failed, refused, cancelled, or unknown (the answer never came; it may exist and will not be sent again).
+
+- CLI :: =emacsctl tool media status=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | string | yes | The job's id, from media_submit |
+
+** media_submit
+
+Ask for an image, a video, a 3D model or pixel art from a media service: comfyui (the user's own server), higgsfield (images, video), meshy (3D: text-to-3d, image-to-3d, ...) or pixellab (image, character-8, tileset-topdown, ...). Returns the job's id. A comfyui job starts at once. Any other costs money and WAITS FOR THE USER to approve it in the editor; tell them it is there, do not wait for it in a loop, and do not ask again. Look at it later with media_status and take the files with media_fetch.
+
+- CLI :: =emacsctl tool media submit=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =service= | string | yes | comfyui, higgsfield, meshy or pixellab |
+| =prompt= | string | yes | What to make |
+| =model= | string | no | The model or operation; not for comfyui |
+| =params= | string | no | The service's own parameters, a JSON object as text |
+| =image= | string | no | A picture to start from, a file name; comfyui only |
 
 * memory
 

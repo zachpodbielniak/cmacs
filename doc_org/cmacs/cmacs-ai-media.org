@@ -1,0 +1,128 @@
+#+title: CMacs media jobs: ComfyUI, Higgsfield, Meshy, PixelLab
+#+description: Images, video, 3D models and pixel art from job services, with a gate in C so that nothing which costs money is sent before a person has approved that exact request
+#+authors: Zach Podbielniak
+#+categories: cmacs ai media comfyui higgsfield meshy pixellab
+#+created: 2026-11-30T21:00:00-05:00
+#+updated: 2026-11-30T21:00:00-05:00
+#+version: 1.0
+
+* What there is
+
+| Service    | Makes                                  | Costs                  | Says the price first |
+|------------+----------------------------------------+------------------------+----------------------|
+| ComfyUI    | Whatever your own workflow makes       | Nothing: you run it    | --                   |
+| Higgsfield | Images, video                          | Money                  | Yes, in dollars      |
+| Meshy      | 3D models, textures, rigs, animations  | Credits                | Yes, from its table  |
+| PixelLab   | Pixel-art sprites, characters, tiles   | Credits or generations | No                   |
+
+ComfyUI is free software on your own machine. The other three are hosted and proprietary; nothing in cmacs needs them.
+
+| Command                       | Does                                                        |
+|-------------------------------+-------------------------------------------------------------|
+| =M-x cmacs-ai-media=          | The jobs, whoever asked for them                            |
+| =M-x cmacs-ai-media-submit=   | Ask for a new one                                           |
+| =M-x cmacs-ai-media-approve=  | Spend money on a pending one, if you say yes                |
+| =M-x cmacs-ai-media-balance=  | What is left in the account (Meshy, PixelLab)               |
+
+[[file:images/media-jobs.png]]
+
+* Setting it up
+
+Credentials come from auth-source, each time one is needed, and are kept nowhere. In =~/.authinfo.gpg=:
+
+#+begin_example
+machine api.higgsfield.ai login KEY-ID password KEY-SECRET
+machine api.meshy.ai login meshy password msy_...
+machine api.pixellab.ai login pixellab password ...
+#+end_example
+
+For ComfyUI set =cmacs-ai-media-comfyui-workflow= to a workflow exported with /Export (API)/. Its text widgets say where a request goes: ={{prompt}}=, ={{negative_prompt}}=, ={{seed}}=, ={{image}}=. =cmacs-ai-media-comfyui-url= is where the server is. A server behind a proxy that wants a token has it under the host =comfyui=.
+
+After changing a credential, a URL or the workflow, run =M-x cmacs-ai-media-forget-clients=.
+
+* The job buffer
+
+| Key   | Does                                                                    |
+|-------+-------------------------------------------------------------------------|
+| =RET= | Everything about the job, and its picture                               |
+| =a=   | Approve a =PENDING= job: you are asked, and a yes sends it              |
+| =r=   | Refuse it; nothing is sent                                              |
+| =+=   | A new job                                                               |
+| =x=   | Withdraw a pending job, or ask the service to cancel one not started    |
+| =c=   | Ask the service where it is, now                                        |
+| =d=   | Download what is missing                                                |
+| =o=   | Open a result: a picture, a video, or where a 3D model is               |
+| =i=   | Link a result in an Org buffer                                          |
+| =I=   | Add a picture as a layer of an imgedit buffer                           |
+| =D=   | Take a finished job off the list; its files stay                        |
+
+| State        | Means                                                                              |
+|--------------+------------------------------------------------------------------------------------|
+| =PENDING=    | It costs money and has not been sent                                               |
+| =submitting= | Sent; no answer yet                                                                |
+| =queued= =running= | The service has it                                                           |
+| =done=       | Its files are on this machine                                                      |
+| =failed=     | It was refused, or did not work                                                    |
+| =refused=    | You said no, or it was withdrawn                                                   |
+| =cancelled=  | The service cancelled it before it started                                         |
+| =UNKNOWN=    | The answer to the submit never came. It may exist, and may have been charged       |
+
+Results are downloaded the moment a job finishes, into =cmacs-ai-media-directory= (a directory per job), because the services delete them in days. The list is kept in =cmacs-ai-media-state-file=, mode 0600, and survives a restart: a job that was running is asked about again. A list that cannot be read is set aside, never written over.
+
+* Nothing is spent without you
+
+A job that can cost money is never sent by asking for it. Whoever asks -- you, an agent, an MCP client, D-Bus, =emacsctl=, a macro -- it becomes a row that is pending. A service that does not say what a job costs is treated as one that does: not knowing the price is not knowing that there is none.
+
+The gate is in C (=cmacs/ai/cmacs-ai-media.c=), not in a setting. =:confirm= and =cmacs-brigade-auto-approve= have no part in it.
+
+1. The primitive that submits refuses a service that charges unless it is handed a one-time token.
+2. The only primitive that makes a token asks you first, in words it makes itself from the request: the price, the service, the model, the prompt.
+3. It refuses to ask when nobody is there: in batch (and no Lisp binding of =noninteractive= changes its mind), in a tool call or anything else that binds =inhibit-interaction=, in a keyboard macro, or outside =M-x cmacs-ai-media-approve=.
+4. The token is for exactly that request. A SHA-256 covers the service, its address, the model, the prompt and every parameter; change any of them and it is refused, and gone.
+5. It works once, within two minutes.
+
+A picture to start from is sent only when you approve: =a= asks about the file first. For Higgsfield the upload takes a moment, and you press =a= again when it is there.
+
+** A lost answer
+
+When a submit times out, the connection drops, or the answer makes no sense, the job may exist and may have been charged. The row says =UNKNOWN=, and *it is never sent again*, by a timer, a restart, or =a=. Look in the service's own list of jobs. An answer that refuses the job -- no credits, a bad request, a wrong key, too many at once -- is =failed=, since nothing was started.
+
+** What this does not stop
+
+It stops accidents, and every tool. It is not a sandbox. An agent you have given =eval=, =send_keys= or control of the pointer acts as you: it can answer a question on your screen, or redefine =yes-or-no-p=. Those tools are privileged and withheld unless you grant them ([[file:cmacs-capability.org][cmacs-capability]]); do not grant them to an agent you would not give your card.
+
+* Agent tools
+
+| Tool             | Does                                                                     |
+|------------------+--------------------------------------------------------------------------|
+| =media_submit=   | Asks for a job. Paid: it waits for you. ComfyUI: it starts               |
+| =media_estimate= | What one would cost                                                      |
+| =media_list= =media_status= | How the caller's own jobs are doing                           |
+| =media_fetch=    | Where the files of a finished one are                                    |
+| =media_cancel=   | Withdraws a pending job, or cancels one that has not started             |
+
+An agent sees and cancels its own jobs only, and may have =cmacs-ai-media-max-pending-per-owner= (8) waiting. It may not name a picture for a service that is not your own machine, which would be a way to send one of your files out; nor one your privacy rules hide; nor hand ComfyUI a workflow, which is a program.
+
+* From Lisp
+
+#+begin_src emacs-lisp
+;; Waits for your approval; returns the job.
+(cmacs-ai-media-create 'meshy "text-to-3d" "a wooden chair"
+                       :params '((ai_model . "meshy-6-lite")))
+
+;; Runs at once, on your own server.
+(cmacs-ai-media-create 'comfyui nil "a cheerful robot librarian")
+
+(add-hook 'cmacs-ai-media-finished-functions
+          (lambda (job)
+            (when (eq 'done (cmacs-ai-media-job-state job))
+              (message "%S" (cmacs-ai-media-job-files job)))))
+#+end_src
+
+Any parameter the service's documentation names can go in =:params=; it is passed on untouched. What each takes is in ai-glib's =docs/providers/= (=comfyui.org=, =higgsfield.org=, =meshy.org=, =pixellab.org=).
+
+Every request is asynchronous and a timer asks how the jobs are doing, from two seconds apart to thirty. Meshy's text-to-3d is two tasks one after the other, and its id changes half way; the newest is the one kept. If Emacs stops between the two, the refine's own parameters are lost, as ai-glib's documentation says, and the job reports that.
+
+* Tests
+
+=test/cmacs/cmacs-ai-media-tests.el= runs against a server in the same Emacs, on loopback, with made-up credentials: nothing in it can reach a service. The tests that say yes to something run in a child Emacs on a pseudo-terminal, because the gate cannot be talked round in batch. *No paid job has been submitted with this code*; what a real service answers is as ai-glib's own tests and documentation have it.

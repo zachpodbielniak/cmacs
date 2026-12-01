@@ -312,6 +312,8 @@ src/emacs --batch -Q -L lisp/cmacs -l cmacs-brigade-tools \
 | =lrgterm_3d_focus_selected= | lrgterm | irreversible | the 3D frame keeps no previous focus |
 | =lrgterm_3d_pin_selected= | lrgterm | irreversible | unpin it with lrgterm_3d_unpin_all |
 | =lrgterm_3d_unpin_all= | lrgterm | irreversible | the pins it removed are not kept |
+| =media_cancel= | media | irreversible | a withdrawn job has to be asked for again |
+| =media_submit= | media | irreversible | a job that has started cannot be unstarted; media_cancel withdraws one that has not |
 | =office_set_cell= | office | irreversible | a queued package edit is not withdrawn by undo |
 | =office_set_text= | office | irreversible | a queued package edit is not withdrawn by undo |
 | =podomation_control= | podomation | inverse | Stop or start the engine again, as it was; a run cannot be undone. |
