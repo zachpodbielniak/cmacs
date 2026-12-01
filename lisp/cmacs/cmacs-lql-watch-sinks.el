@@ -68,6 +68,8 @@
                   (rows &optional max-chars))
 (declare-function cmacs-lql-watch-diff-json "cmacs-lql-watch"
                   (diff &optional max-chars))
+(declare-function cmacs-lql-watch-predict-field "cmacs-lql-watch-predict"
+                  (field name rows))
 (declare-function cmacs-podomation-emit-event "cmacs-podomation.c" (event data))
 (declare-function cmacs-podomation-running-p "cmacs-podomation.c" ())
 (declare-function cmacs-gowl-bar-push "cmacs-gowl-bar-ai" (widget alist))
@@ -110,7 +112,11 @@
 
 `{rows}' is the number of rows, `{total}' the result's own total,
 `{name}' the watch's name, and `{COLUMN}' the value of that column in
-the FIRST row (empty when it is NULL).  An unknown placeholder is left
+the FIRST row (empty when it is NULL).  `{spark:COLUMN}' and
+`{trend:COLUMN}' draw that column as a sparkline and an arrow, over the
+rows when there are several and over the samples kept of it when there
+is one; `{eta:KEY}' is how long until the crossing last predicted of the
+series KEY (see cmacs-lql-watch-predict.el).  An unknown placeholder is left
 as written, so a typo shows -- except when there are no rows at all,
 where every other placeholder is empty."
   (let ((first (car rows))
@@ -130,6 +136,10 @@ where every other placeholder is empty."
                    ((eq value :false) "false")
                    ((eq value t) "true")
                    (t (format "%s" value)))))
+          ;; {spark:COLUMN}, {trend:COLUMN}, {eta:KEY}.
+          ((and (string-match-p "\\`\\(?:spark\\|trend\\|eta\\):" field)
+                (fboundp 'cmacs-lql-watch-predict-field))
+           (or (cmacs-lql-watch-predict-field field name rows) ""))
           ;; With no row there is no telling a column from a typo, and
           ;; a bar reading "{title}" helps nobody.
           ((null rows) "")

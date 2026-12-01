@@ -1,0 +1,190 @@
+#+title: CMacs LQL dashboards, predictions and the fleet as tables
+#+description: Org files with live charts in them, watches that fire on what is coming, the clawtilla fleet as LQL sources, and charting any table in Emacs
+#+authors: Zach Podbielniak
+#+categories: cmacs lql org dashboard forecast clawtilla
+#+created: 2026-11-30T20:30:00-05:00
+#+updated: 2026-11-30T20:30:00-05:00
+#+version: 1.0
+
+* What there is
+
+Four things built on [[file:lql-charts.org][LQL charts]]:
+
+- [[#dashboards][Org dashboards]]: a block in an Org file is a chart that redraws itself.
+- [[#predict][Predictive watches]]: a standing query that fires when a value is /going/ to cross a line, or is not what its history leads one to expect.
+- [[#fleet][The clawtilla fleet as tables]]: agents, tasks, spend, plan allowances, routines, incidents.
+- [[#any][Chart anything]]: an Org table, a CSV buffer, a database result, any list.
+
+Examples to copy from: =etc/cmacs/examples/lql-examples.el= and =etc/cmacs/examples/lql-dashboard.org=.
+
+* Org dashboards
+:PROPERTIES:
+:CUSTOM_ID: dashboards
+:END:
+
+[[file:images/lql-dashboard.png]]
+
+#+begin_example
+,#+begin_lql :live 5m :height 12 :title "Today, by application"
+fetch activity | filter time > start_of_day(now())
+| summarize minutes = sum(duration) / 1m, by: app
+| sort minutes DESC | limit 8 | chart hbar, x: app, y: minutes
+,#+end_lql
+#+end_example
+
+=M-x cmacs-lql-dashboard-mode= draws each block's result under it. A block that ends in =chart= is a chart; one that does not is a table.
+
+| Argument   | Meaning                                                             |
+|------------+---------------------------------------------------------------------|
+| =:live=    | Run again every so often: =30s=, =5m=, =1h=. Without it a panel runs once |
+| =:height=  | Lines high (14)                                                     |
+| =:title=   | A heading over the drawing                                          |
+| =:kind=    | Draw as this kind of chart, whatever the query says                 |
+
+A =#+begin_src lql= block is a panel too when it has =:live=. Without, it is Babel's and is left alone.
+
+| Command                          | Does                                                                   |
+|----------------------------------+------------------------------------------------------------------------|
+| =cmacs-lql-dashboard-refresh=    | Read the file's blocks again and run them all                          |
+| =cmacs-lql-dashboard-insert=     | Insert a ready-made panel: journal time, commits, crashes, fleet spend, plan allowances, buffers |
+| =cmacs-lql-dashboard-snapshot=   | Write the panel at point into the file: the chart as an SVG in =NAME-charts/= and a link to it, or the table |
+| =cmacs-lql-dashboard-forget=     | Forget every dashboard you let run                                     |
+
+** Your file is not written
+
+What you see is an overlay. The text, the undo history and the modified flag are left alone. =cmacs-lql-dashboard-snapshot= is the only thing here that changes a file, and only when you run it.
+
+** Nothing runs until you have read it
+
+LQL can run programs (=exec=) and read any file, so opening somebody's Org file must not run what is in it. The first time, the mode shows you every query and asks. The yes is remembered (in =cmacs-lql-dashboard-trust-file=, as a hash, mode 0600) for exactly those queries in exactly that file: edit a query and nothing runs until you have read it again, whether the dashboard was running or not. Text around the blocks may change freely. A model cannot say yes: in a tool call, or over any RPC surface, there is no asking.
+
+=cmacs-lql-dashboard-auto=, off by default, turns the mode on when you open a file you have already let run, and never in one you have not. To use it, =(require 'cmacs-lql-dashboard)= in your init file.
+
+** What it costs
+
+Panels run one at a time, only while a window shows the buffer, never faster than =cmacs-lql-dashboard-min-interval= (5 s), and wait for whoever else is using the engine. Drawing again for a new size or theme runs no query.
+
+* Predictive watches
+:PROPERTIES:
+:CUSTOM_ID: predict
+:END:
+
+A [[file:cmacs-lql-watch.org][watch]] with =:forecast= or =:anomaly= also fires on what is coming.
+
+#+begin_src emacs-lisp
+;; The disk is going to be full within two days.
+(cmacs-lql-define-watch disk
+  "fetch disks | fields mount, used_percent"
+  :every 600
+  :forecast '(:column "used_percent" :by "mount" :crosses 95 :within "2d")
+  :bar "{spark:used_percent} {used_percent}% {eta:/var/home}")
+
+;; The plan runs out before it resets.
+(cmacs-lql-define-watch plan
+  "fetch clawt_allowances | filter is_not_null(used_percent) | fields window, used_percent, resets"
+  :every 300
+  :forecast '(:column "used_percent" :by "window" :crosses 100 :until "resets"))
+
+;; A service is slower than it should be at this hour.
+(cmacs-lql-define-watch slow
+  "read \"/var/log/app.jsonl\" | filter time > now() - 7d | summarize ms = avg(ms), by: {time = bin(time, 10m)}"
+  :every 600
+  :anomaly '(:column "ms" :time "time" :direction up))
+#+end_src
+
+(=fetch disks= is a source the example file defines, in eight lines.)
+
+| =:forecast= key | Meaning                                                                            |
+|-----------------+------------------------------------------------------------------------------------|
+| =:column=       | The column to forecast                                                             |
+| =:crosses=      | The line                                                                           |
+| =:direction=    | =up= (default) or =down=                                                           |
+| =:within=       | How far ahead to look: seconds, or =30m=, =6h=, =2d= (default =1d=)                |
+| =:until=        | Instead: look until the time in this column of the row                             |
+| =:by=           | One series per value of this column                                                |
+| =:time=         | The result's time column. With it the result /is/ the history; without, it is sampled |
+| =:method=       | An LQL forecast method (default =auto=)                                            |
+
+=:anomaly= takes =:column=, =:time=, =:by=, =:direction= and =:threshold= (deviations, default 4).
+
+=:on-prediction FN= is called with the watch's name and a plist: =:kind=, =:column=, =:key=, =:now=, =:at=, =:earliest=, =:latest=, =:value=, =:threshold=, =:method=, =:mase=, =:samples=, =:score=. Two consumers ship on =cmacs-lql-watch-prediction-functions=: a toast (a message where there is no bar), and with =:event t= the podomation event =on_lql_prediction=.
+
+** When it stays quiet
+
+A prediction is one sentence about the future from a model that was not asked whether it knows. It is said only when there is reason to:
+
+- the series has =cmacs-lql-watch-predict-min-samples= values (12);
+- the model did no worse than =cmacs-lql-watch-predict-max-mase= (1.2) on the end of the series it was not shown, as a multiple of what repeating the last value would have done;
+- the value is not past the line already;
+- the crossing was not already announced. It is announced once, and again only after two evaluations without it, so a forecast hovering at a line does not repeat itself;
+- an anomaly is off by enough of the series' own spread to matter.
+
+What is said carries the interval, the method, the MASE and the number of samples. =(cmacs-lql-watch-predictions "disk")= returns the last predictions, and why nothing was said last time.
+
+** Samples
+
+A watch whose result has no time column is sampled: each successful run's value is kept, whether or not it changed, in memory and in =cmacs-lql-watch-predict-directory= (=$XDG_STATE_HOME/cmacs/lql-series=, mode 0600). The file holds times, the =:by= value and the number, and nothing else of the result. Set the directory to nil to keep them in memory only; =M-x cmacs-lql-watch-forget-samples= deletes one watch's. A day of =:every 600= is 144 samples; =cmacs-lql-watch-predict-max-samples= (2000) bounds them.
+
+** On the bar
+
+=:bar= and =:toast= templates, and any other use of =cmacs-lql-watch-format=, know three more fields:
+
+| Field           | Is                                                                       |
+|-----------------+--------------------------------------------------------------------------|
+| ={spark:COLUMN}= | The column as a sparkline, over the rows when there are several, else over the samples kept |
+| ={trend:COLUMN}= | ↗, → or ↘: whether it goes with time, not whether its ends differ        |
+| ={eta:KEY}=     | How long until the crossing last predicted of series =KEY= (=eta:= with no =:by=); empty when none is |
+
+Nothing here applies to an agent's watch.
+
+* The clawtilla fleet as tables
+:PROPERTIES:
+:CUSTOM_ID: fleet
+:END:
+
+| Source                    | A row is                                    | Columns                                                          |
+|---------------------------+---------------------------------------------+------------------------------------------------------------------|
+| =clawt_agents=            | an agent                                    | id, name, state, activity, busy, team, provider, model, computer, ephemeral, mailbox, waiting, restarts |
+| =clawt_tasks=             | a task                                      | id, title, origin, assignee, state, created, started, finished, seconds, depth |
+| =clawt_usage=             | what an agent has used                      | id, name, turns, input_tokens, output_tokens, cost (dollars), last_turn, state, fleet_cost |
+| =clawt_allowances=        | one window of a plan                        | login, provider, window, kind, unit, used_percent, remaining_percent, used, limit_, remaining, resets |
+| =clawt_allowance_history= | a sample of one                             | time, login, window, used_percent, resets                        |
+| =clawt_routines=          | a routine                                   | id, agent, kind, enabled, schedule, next_run, last_run, last_state, start_failures, description |
+| =clawt_incidents=         | something that went wrong                   | id, kind, agent, team, routine, task, reason, occurrences, retries, opened, updated, resolved |
+
+Every row has =fleet=, the connection it came from, and all but the history =as_of=, when it was heard.
+
+#+begin_src lql :eval never
+fetch clawt_usage | sort cost DESC | chart hbar, x: name, y: cost
+fetch clawt_allowance_history | filter window == "5 hours"
+| forecast used_percent, time: time, horizon: 5h | chart line, y_max: 100
+#+end_src
+
+A query never waits for a daemon. It reads what was last heard, and has it fetched again in the background when it is more than =cmacs-clawtilla-lql-max-age= seconds old (60), or when the daemon says something that changes it. The first query of a table may therefore find it empty; run it again. A fleet nobody queries is never asked.
+
+Allowance samples are kept in =cmacs-clawtilla-lql-history-file=, so a burn-down has something to be forecast from. A provider states what is used or what is left; both columns are filled from either. A balance in money states neither and has no percentage.
+
+*A model sees no rows of these* unless =cmacs-clawtilla-lql-expose-to-agents= is non-nil, and then through your privacy rules; an agent's watch that names one is refused with a sentence.
+
+* Chart anything
+:PROPERTIES:
+:CUSTOM_ID: any
+:END:
+
+=M-x cmacs-lql-chart-this= charts the table you are looking at:
+
+- the Org table at point;
+- a CSV or TSV buffer, or the region when it is delimited text;
+- a dbexplorer result (=C= in its grid);
+- any =tabulated-list-mode= buffer: the process list, the package list, whatever a package draws with it;
+- an LQL grid.
+
+The rows open in an [[file:lql.org][LQL grid]] with the chart above, so =f=, =A=, =P=, =R= and everything else a grid does work on a table no query made. =g r= reads the table again from where it came. A prefix argument opens the grid alone.
+
+Cells are text, so a column's type is found by looking at all of them: numbers (=1,204=, =$40=, =12%=), dates and times (ISO, or Org timestamps), true and false, else text. One cell that does not fit makes the column text. A date with no clock is that day, in any time zone. An empty cell and a database NULL are gaps, not zeros. When an x appears more than once and a text column tells the rows apart, there is a line per value of it.
+
+To make it know another kind of table, add a function to =cmacs-lql-chart-any-functions=.
+
+** Asking a model
+
+=M-x cmacs-lql-chart-ask= takes what you want to see in your words ("median price per month, per region") and has a model propose the LQL for it. The model is told your words and the columns' names and types, rewritten by your privacy rules, and never a value; a buffer the rules exclude is refused. The proposal is put in the minibuffer for you to edit, and nothing runs until you press =RET=. It runs over the rows already in front of you. The provider and model are =cmacs-lql-chart-ask-provider= and =cmacs-lql-chart-ask-model=.

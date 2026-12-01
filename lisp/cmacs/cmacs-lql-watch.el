@@ -248,6 +248,12 @@ what the watch's own :on-change receives, after it.  Functions run with
 `inhibit-interaction' bound and an error in one is recorded on the watch
 and does not stop the others.")
 
+(defvar cmacs-lql-watch-run-functions nil
+  "Abnormal hook run with NAME and ROWS after every run that succeeded.
+Whether or not the result changed: for a consumer to whom \"the same
+again\" is news too, such as one that keeps samples.  The rows of an
+unchanged result are those of the one before; nothing is parsed for it.")
+
 (defvar cmacs-lql-watch-baseline-functions nil
   "Abnormal hook run with NAME and ROWS when a watch gets its first result.
 Not a change -- nothing fires -- but a consumer that DISPLAYS a watch
@@ -759,7 +765,10 @@ Runs on the main thread, called from the GLib dispatch.  Never signals."
             (cmacs-lql-watch--fire
              watch new old
              (cmacs-lql-watch-diff old new
-                                   (cmacs-lql-watcher-key watch))))))))))
+                                   (cmacs-lql-watcher-key watch)))))))
+      (cmacs-lql-watch--run-hook watch 'cmacs-lql-watch-run-functions
+                                 (cmacs-lql-watcher-name watch)
+                                 (cmacs-lql-watcher-rows watch)))))
 
 (defun cmacs-lql-watch--call (watch function &rest args)
   "Call FUNCTION with ARGS for WATCH: guarded, and unable to prompt.
@@ -1308,5 +1317,8 @@ redraws."
 (defvar cmacs-lql-watch-sinks--loading)
 (unless (bound-and-true-p cmacs-lql-watch-sinks--loading)
   (require 'cmacs-lql-watch-sinks nil t))
+(defvar cmacs-lql-watch-predict--loading)
+(unless (bound-and-true-p cmacs-lql-watch-predict--loading)
+  (require 'cmacs-lql-watch-predict nil t))
 
 ;;; cmacs-lql-watch.el ends here

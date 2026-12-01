@@ -14745,6 +14745,7 @@ fetch buffers
 * LQL Architecture::
 * LQL Results Grid::
 * LQL Charts::
+* LQL Dashboards::
 * LQL REPL::
 * LQL Editor Sources::
 * LQL Notes::
@@ -14871,6 +14872,8 @@ is promoted above Evil's, so it leaves search, motion and the @kbd{g}
 prefix to Evil.
 
 @include lql-charts.texi
+
+@include lql-dashboards.texi
 
 @node LQL REPL
 @section The REPL
@@ -15011,7 +15014,7 @@ verbs are:
 @example
 emacsctl lql query 'fetch buffers | filter modified' 20
 emacsctl lql json 'fetch processes' -o table
-emacsctl lql explain 'fetch git_log | limit 5'
+emacsctl lql explain 'git_log | limit 5'
 emacsctl lql sources
 @end example
 

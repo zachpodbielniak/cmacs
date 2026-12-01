@@ -1,0 +1,31 @@
+#+title: A dashboard
+#+description: Panels for M-x cmacs-lql-dashboard-mode; nothing runs until you have read the queries and said yes
+
+* This editor
+#+begin_lql :live 30s :height 10 :title "Buffers, by what is in them"
+fetch buffers | summarize bytes = sum(size), by: mode
+| sort bytes DESC | limit 8 | chart hbar, x: mode, y: bytes
+#+end_lql
+
+* My time (needs cmacs-journal-mode)
+#+begin_lql :live 5m :height 12 :title "Today, by application"
+fetch activity | filter time > start_of_day(now())
+| summarize minutes = sum(duration) / 1m, by: app
+| sort minutes DESC | limit 8 | chart hbar, x: app, y: minutes
+#+end_lql
+
+* Work
+#+begin_lql :live 1h :height 10 :title "Commits, last 30 days"
+git_log since: "30 days ago"
+| summarize commits = count(), by: {day = start_of_day(author_time)}
+| sort day | chart bar, x: day, y: commits
+#+end_lql
+
+* The fleet (needs a connected clawtilla)
+#+begin_lql :live 1m :height 8 :title "Spend"
+fetch clawt_usage | sort cost DESC | limit 8 | chart hbar, x: name, y: cost
+#+end_lql
+
+#+begin_lql :live 1m :title "What went wrong"
+fetch clawt_incidents | filter not resolved | fields agent, kind, reason, updated | sort updated DESC | limit 8
+#+end_lql

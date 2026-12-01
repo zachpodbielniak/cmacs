@@ -537,10 +537,10 @@ those are all guarded at their call sites."
                ;; reaches interactively even though nothing loads it
                ;; eagerly.
                cmacs-ai-chat
-               ;; The lql_query/lql_sources tools in
+               ;; The lql_query/lql_sources tools and the charts of
                ;; cmacs-brigade-research.el require it on first call.
                ;; It is plain Elisp, so it loads in any build.
-               cmacs-lql))
+               cmacs-lql cmacs-lql-chart))
     (require f nil 'noerror))
   (let ((optional '("piper" "whisper" "audio" "libregnum" "imgedit"
                     "vidstudio" "transcribe" "mu4e" "libreclaw"

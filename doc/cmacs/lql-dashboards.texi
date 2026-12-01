@@ -1,0 +1,78 @@
+@c LQL dashboards, predictive watches, the fleet's tables and charting
+@c any table.  Included by cmacs.texi.  The full manual is
+@c doc_org/cmacs/lql-dashboards.org.
+
+@node LQL Dashboards
+@section Dashboards, Predictions, the Fleet, and Any Table
+
+@cindex dashboards, LQL
+@cindex predictive watches
+@cindex clawtilla, as LQL sources
+
+The manual is @file{doc_org/cmacs/lql-dashboards.org}; examples are in
+@file{etc/cmacs/examples/lql-examples.el} and
+@file{etc/cmacs/examples/lql-dashboard.org}.
+
+@subheading Org dashboards
+
+@findex cmacs-lql-dashboard-mode
+With @kbd{M-x cmacs-lql-dashboard-mode} an Org buffer draws each of its
+LQL blocks under itself, and again every so often:
+
+@example
+#+begin_lql :live 5m :height 12 :title "Buffers"
+fetch buffers | summarize bytes = sum(size), by: mode
+| sort bytes DESC | limit 8 | chart hbar, x: mode, y: bytes
+#+end_lql
+@end example
+
+The drawing is an overlay: neither the file nor its modified flag
+changes.  @code{cmacs-lql-dashboard-snapshot} writes one panel into the
+file, when you run it.  Since LQL can run programs, nothing runs until
+you have read the queries and said yes; the yes is remembered for
+exactly those queries in exactly that file, and a model cannot give it.
+Panels run one at a time, only while a window shows them.
+
+@subheading Predictive watches
+
+A watch (@pxref{LQL Watches}) with @code{:forecast} fires when a value is
+predicted to cross a line, and with @code{:anomaly} when the newest is
+not what its history leads one to expect:
+
+@lisp
+(cmacs-lql-define-watch disk
+  "fetch disks | fields mount, used_percent"
+  :every 600
+  :forecast '(:column "used_percent" :by "mount" :crosses 95
+              :within "2d"))
+@end lisp
+
+@vindex cmacs-lql-watch-predict-min-samples
+@vindex cmacs-lql-watch-predict-max-mase
+It is quiet with fewer than @code{cmacs-lql-watch-predict-min-samples}
+values, when the model did worse than
+@code{cmacs-lql-watch-predict-max-mase} on the end it was not shown, when
+the line is already crossed, and when the crossing has been announced.
+A result with no @code{:time} column is sampled, in
+@code{cmacs-lql-watch-predict-directory}.  Bar templates know
+@code{@{spark:COLUMN@}}, @code{@{trend:COLUMN@}} and @code{@{eta:KEY@}}.
+
+@subheading The clawtilla fleet
+
+The sources @code{clawt_agents}, @code{clawt_tasks}, @code{clawt_usage},
+@code{clawt_allowances}, @code{clawt_allowance_history},
+@code{clawt_routines} and @code{clawt_incidents} are every connected
+fleet.  A query reads what was last heard (@code{as_of}) and never waits
+for a daemon.  A model sees no rows of them unless
+@code{cmacs-clawtilla-lql-expose-to-agents} is non-nil.
+
+@subheading Chart anything
+
+@findex cmacs-lql-chart-this
+@findex cmacs-lql-chart-ask
+@kbd{M-x cmacs-lql-chart-this} charts the Org table at point, a CSV or
+TSV buffer, a dbexplorer result, or any @code{tabulated-list-mode}
+buffer, in an LQL grid with everything a grid does.  @kbd{M-x
+cmacs-lql-chart-ask} has a model propose the query from what you say you
+want to see; it is told the columns' names and types and no value, and
+nothing runs until you accept what it proposed.

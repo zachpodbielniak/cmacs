@@ -525,7 +525,7 @@ by accident -- and on every row that does, or the method stops working."
     ;; Shows the screen, and asks the redaction contract in the form it
     ;; evaluates (the C names the function; see the source guard below).
     (redacted-in-c
-     "Lql.Query" "Lql.QueryJson" "Lql.Explain" "Lql.Sources"
+     "Lql.Query" "Lql.QueryJson" "Lql.Chart" "Lql.Explain" "Lql.Sources"
      "Video.Snapshot")
     ;; Known gaps, listed in doc_org/cmacs/cmacs-redact.org as not
     ;; covered.  Adding to this group is a decision to leave something

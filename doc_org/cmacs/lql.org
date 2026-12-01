@@ -28,6 +28,7 @@ What you get:
 - *An async REPL* (=M-x cmacs-lql-repl=) with liblql's own completion and signature help.
 - *=.lql= files that just work*: =lql-mode= (font-lock and indentation from upstream), eglot running the tree's =lql-language-server= against an environment file cmacs writes, and =C-c C-c= to run the query at point.
 - *Charts and forecasting*: end a query in =chart=, or press a key on any grid, and it is drawn in your theme's colours; =forecast=, =anomalies= and =changepoints= are stages of the language.  See [[file:lql-charts.org][LQL charts]].
+- *Dashboards, predictions, the fleet, any table*: Org files with live charts, watches that fire on what is coming, clawtilla as sources, and =M-x cmacs-lql-chart-this=.  See [[file:lql-dashboards.org][LQL dashboards]].
 - *Agent and CLI surfaces*: the =lql_query= / =lql_sources= tools (in-process agents, CLI agents and MCP clients), =org.cmacs.Editor1.Lql= on D-Bus, and =emacsctl lql=.
 
 Everything is read-only.  LQL has no statement that writes, and no cmacs source writes to the editor.
@@ -60,12 +61,12 @@ fetch org_headings
 | sort n DESC
 
 # who touched this repo most in the last month
-fetch git_log | filter time > now() - 30d
-| summarize commits = count(), by: {author}
+git_log since: "30 days ago"
+| summarize commits = count(), by: {author_name}
 | sort commits DESC
 
-# failed units in the journal since boot
-fetch journal | filter priority <= 3 | fields time, unit, message
+# errors in the journal, the last hour (a filter reads everything; priority: asks for only these)
+journal since: 1h, priority: "err" | fields timestamp, unit, message
 #+end_src
 
 * Architecture
@@ -415,7 +416,7 @@ A bad query is a normal reply that starts with =error: =, not a D-Bus error.  =m
 emacsctl lql query 'fetch buffers | filter modified' 20
 emacsctl lql json 'fetch processes' -o table
 emacsctl lql chart 'fetch buffers | summarize n = count(), by: mode | chart hbar'
-emacsctl lql explain 'fetch git_log | limit 5'
+emacsctl lql explain 'git_log | limit 5'
 emacsctl lql sources
 #+end_src
 

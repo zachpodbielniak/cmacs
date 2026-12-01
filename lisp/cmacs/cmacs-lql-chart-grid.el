@@ -102,6 +102,29 @@
   (when (buffer-live-p cmacs-lql-chart-grid--buffer)
     (kill-buffer cmacs-lql-chart-grid--buffer)))
 
+(defun cmacs-lql-chart-grid--split (chart columns rows)
+  "CHART of ROWS under COLUMNS, one series per thing when there are several.
+Where an x is drawn twice there is more than one series in the rows, and
+one line through all of them is a picture of nothing.  The first text
+column with a handful of values that tells them apart does."
+  (let* ((what (cmacs-lql-chart-describe chart))
+         (x (cl-position (plist-get what :x) columns :key #'car :test #'equal)))
+    (or (and x (null (plist-get what :by))
+             (member (plist-get what :kind) '("line" "area" "bar" "stacked_bar"))
+             (cdr rows)
+             (< (length (delete-dups (mapcar (lambda (r) (aref r x)) rows)))
+                (length rows))
+             (cl-loop for c in columns for i from 0
+                      when (and (/= i x) (equal (cdr c) "String")
+                                (<= 2 (length (delete-dups (mapcar (lambda (r) (aref r i)) rows)))
+                                    12)
+                                (= (length rows)
+                                   (length (delete-dups
+                                            (mapcar (lambda (r) (cons (aref r x) (aref r i)))
+                                                    rows)))))
+                      return (cmacs-lql-chart-with chart (list :by (car c)))))
+        chart)))
+
 (defun cmacs-lql-results-chart ()
   "Chart the rows of this grid.
 The kind, the axes and the series are inferred; ? in the chart changes
@@ -114,7 +137,8 @@ them.  Columns hidden in the grid are left out."
                          (vconcat (mapcar (lambda (i) (aref row i)) visible)))
                        cmacs-lql-results--rows))
          (chart (condition-case err
-                    (cmacs-lql-chart-from-rows columns rows)
+                    (cmacs-lql-chart-grid--split
+                     (cmacs-lql-chart-from-rows columns rows) columns rows)
                   (cmacs-lql-error (user-error "%s" (cadr err))))))
     (cmacs-lql-chart-grid--truncated)
     (cmacs-lql-chart-grid-show chart t)))

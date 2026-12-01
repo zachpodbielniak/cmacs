@@ -22,7 +22,7 @@ Four things about it, stated plainly:
 - *A watch never gets in your way.* One watch query runs at a time, none while you are running a query of your own, and none that touches editor state while you are typing.
 - *An agent's watch sees what the agent may see, and no more.* See [[#agents][Agents]].
 
-Files: =lisp/cmacs/cmacs-lql-watch.el= (the watches and the list buffer), =cmacs-lql-watch-sinks.el= (podomation, the bar, toasts), =cmacs-lql-watch-tools.el= (the agent tools). There is no C: a watch is built on ~cmacs-lql-run~. Requires =--with-cmacs-lql=.
+Files: =lisp/cmacs/cmacs-lql-watch.el= (the watches and the list buffer), =cmacs-lql-watch-sinks.el= (podomation, the bar, toasts), =cmacs-lql-watch-predict.el= ([[file:lql-dashboards.org::#predict][predictions]], sparklines), =cmacs-lql-watch-tools.el= (the agent tools). =cmacs-lql-watch-run-functions= runs after every run that succeeded, changed or not. There is no C: a watch is built on ~cmacs-lql-run~. Requires =--with-cmacs-lql=.
 
 * Defining a watch
 
@@ -42,6 +42,9 @@ Files: =lisp/cmacs/cmacs-lql-watch.el= (the watches and the list buffer), =cmacs
 | =:event=      | Emit a podomation event on a change; see [[#podomation][podomation]]                                  |
 | =:bar=        | Be a gowl bar item, in a slot of its own; see [[#bar][The gowl bar]]                                  |
 | =:toast=      | A bar toast on a change; =t= or a template                                                            |
+| =:forecast=   | Fire when a value is predicted to cross a line; see [[file:lql-dashboards.org::#predict][Predictive watches]]                  |
+| =:anomaly=    | Fire when the newest value is not what its history leads one to expect                                |
+| =:on-prediction= | Function of (NAME PREDICTION), called on either                                                    |
 
 An option that is none of these is an error at registration: a typo in =:on-change= must not produce a watch that silently does nothing.
 

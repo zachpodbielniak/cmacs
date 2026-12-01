@@ -16,7 +16,7 @@ End a query in =chart= and cmacs draws it: an SVG you can hover and click on a g
 - *In the chart*: hover a point to see what it is, click it to go to its row, =?= changes what is drawn.
 - *Everywhere else*: the REPL (=:chart=, =:forecast=, =:watch=), =.lql= files, Org blocks, the =lql_query= and =lql_chart= tools, =org.cmacs.Editor1.Lql.Chart= and =emacsctl lql chart=.
 
-The language itself -- every parameter of every stage, how the methods work, when to trust an interval -- is documented with LQL: =deps/libre-query-language/docs/commands/= (=chart.org=, =forecast.org=, =anomalies.org=, =changepoints.org=) and =docs/language/= (=charts.org=, =forecasting-methods.org=). See also [[file:lql.org][LQL in cmacs]].
+The language itself -- every parameter of every stage, how the methods work, when to trust an interval -- is documented with LQL: =deps/libre-query-language/docs/commands/= (=chart.org=, =forecast.org=, =anomalies.org=, =changepoints.org=) and =docs/language/= (=charts.org=, =forecasting-methods.org=). See also [[file:lql.org][LQL in cmacs]] and [[file:lql-dashboards.org][dashboards, predictions and charting any table]].
 
 * The grid's keys
 

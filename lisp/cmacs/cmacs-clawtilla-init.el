@@ -51,6 +51,8 @@
 (require 'cmacs-clawtilla-events)
 (require 'cmacs-clawtilla-settings)
 (require 'cmacs-clawtilla-teach)
+(when (bound-and-true-p IS-CMACS-LQL)
+  (require 'cmacs-clawtilla-lql nil t))
 
 ;;;###autoload
 (transient-define-prefix cmacs-clawtilla-menu ()

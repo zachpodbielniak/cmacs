@@ -236,7 +236,11 @@ value, not its text -- is found by the entry's id."
                                          ""))))
                       (if cmacs-lql-results--elapsed
                           (format " %.2fs" cmacs-lql-results--elapsed) "")
-                      (if (eq cmacs-lql-results--target 'local) ""
+                      (if (or (eq cmacs-lql-results--target 'local)
+                              ;; A function is how the rows are read
+                              ;; again, not a place to name.
+                              (not (symbolp cmacs-lql-results--target)))
+                          ""
                         (format " @%s" cmacs-lql-results--target)))))
   (force-mode-line-update))
 
