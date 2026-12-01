@@ -1035,6 +1035,34 @@ cmacs_clawt_enum_json (const char *family)
     cmacs_clawt_enum_incident_recipients (builder);
   else if (g_str_equal (family, "steer-policy"))
     cmacs_clawt_enum_steer_policies (builder);
+  else if (g_str_equal (family, "computer-start"))
+    cmacs_clawt_enum_simple (builder, clawt_computer_start_count,
+                             clawt_computer_start_nth_nick,
+                             clawt_computer_start_nth_label);
+  else if (g_str_equal (family, "teach-source"))
+    cmacs_clawt_enum_simple (builder, clawt_teach_source_count,
+                             clawt_teach_source_nth_nick,
+                             clawt_teach_source_nth_label);
+  else if (g_str_equal (family, "trigger-provider"))
+    cmacs_clawt_enum_simple (builder, clawt_trigger_provider_count,
+                             clawt_trigger_provider_nth_nick,
+                             clawt_trigger_provider_nth_label);
+  else if (g_str_equal (family, "trigger-mode"))
+    cmacs_clawt_enum_simple (builder, clawt_trigger_mode_count,
+                             clawt_trigger_mode_nth_nick,
+                             clawt_trigger_mode_nth_label);
+  else if (g_str_equal (family, "tool-directory"))
+    cmacs_clawt_enum_simple (builder, clawt_tool_directory_mode_count,
+                             clawt_tool_directory_mode_nth_nick,
+                             clawt_tool_directory_mode_nth_label);
+  else if (g_str_equal (family, "crosstalk-summary"))
+    cmacs_clawt_enum_gtype (builder, CLAWT_TYPE_CROSSTALK_SUMMARY);
+  else if (g_str_equal (family, "crosstalk-summary-to"))
+    cmacs_clawt_enum_gtype (builder, CLAWT_TYPE_CROSSTALK_SUMMARY_TO);
+  else if (g_str_equal (family, "runtime-network"))
+    cmacs_clawt_enum_gtype (builder, CLAWT_TYPE_RUNTIME_NETWORK);
+  else if (g_str_equal (family, "confine"))
+    cmacs_clawt_enum_gtype (builder, CLAWT_TYPE_CONFINE_MODE);
   else if (g_str_equal (family, "task-state"))
     cmacs_clawt_enum_gtype (builder, CLAWT_TYPE_TASK_STATE);
   else

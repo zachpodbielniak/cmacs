@@ -668,6 +668,22 @@ result."
            (and (> bytes 0) (list (cons 'max_result_bytes (truncate bytes)))))
    "saved"))
 
+(defun cmacs-clawtilla-broker-directory (mode)
+  "Present the connector at point as a directory of tools per MODE.
+It reaches an agent the next time its CLI starts a session."
+  (interactive
+   (let ((choices (mapcar (lambda (entry) (cons (alist-get 'label entry)
+                                                (alist-get 'nick entry)))
+                          (cmacs-clawtilla-enum "tool-directory"))))
+     (list (cdr (assoc (completing-read "Present as a directory: " choices
+                                        nil t)
+                       choices)))))
+  (cmacs-clawtilla-page-send
+   "integration.update"
+   (list (cons 'name (alist-get 'name (cmacs-clawtilla-page-row 'connector)))
+         (cons 'directory mode))
+   "saved"))
+
 (defun cmacs-clawtilla-broker-discover ()
   "Ask the connector at point what it publishes: whether it offers a sign-in."
   (interactive)
@@ -692,6 +708,8 @@ result."
            ("o" "open its dashboard" cmacs-clawtilla-broker-dashboard)
            ("z" "publish it over HTTPS, or stop" cmacs-clawtilla-broker-serve)
            ("c" "directory thresholds" cmacs-clawtilla-broker-thresholds)
+           ("m" "present a connector as a directory"
+            cmacs-clawtilla-broker-directory)
            ("d" "discover what a connector publishes"
             cmacs-clawtilla-broker-discover)))
 

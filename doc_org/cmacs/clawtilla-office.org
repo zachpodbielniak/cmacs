@@ -1,0 +1,64 @@
+#+title: The drawn office
+#+description: clawtilla's office in 2D and 3D, in a buffer
+#+authors: Zach Podbielniak
+#+categories: cmacs
+#+created: 2026-11-30T20:00:00-05:00
+#+updated: 2026-11-30T20:00:00-05:00
+#+version: 1
+#+options: toc:2
+
+* The drawn office
+
+The office draws the fleet as people in a building: at a desk while a turn runs, on the phone while two agents message, round a table in a group round, in the bug room when a run broke. =M-x cmacs-clawtilla-office-view= draws it in a buffer; Work's Office page says who is where in words, opens and closes it, and chooses its world.
+
+[[file:images/clawtilla-office-3d.png]]
+
+It is clawtilla's own scene and feed, compiled in, so the people, their faces, their walking and the board of plan allowances are the ones =clawtilla-office= and the lrg client draw. It needs =--with-cmacs-libregnum=; without it, or in a terminal, the page in words is what there is.
+
+** Keys
+
+| Key | What |
+|-----+------|
+| =w= =a= =s= =d=, arrows | move |
+| =q=, =e= | turn |
+| =f= | fit |
+| wheel, right-drag | zoom, look |
+| click | open somebody's conversation |
+| =m= | 2D or 3D |
+| =z= | zoom of the 2D map |
+| =u= | where the allowances are drawn |
+| =o= | find somebody |
+| =x= | close what is open over it, or leave |
+
+The camera's keys and no others are the scene's; the rest are Emacs's.
+
+** Options
+
+| Option | Default | What |
+|--------+---------+------|
+| =cmacs-clawtilla-office-mode= | "2d" | how it opens |
+| =cmacs-clawtilla-office-zoom= | "fit" | the 2D map's zoom |
+| =cmacs-clawtilla-office-usage= | "world" | on the wall, in the corner, or off |
+| =cmacs-clawtilla-office-fps= | 30 | while anything moves |
+| =cmacs-clawtilla-office-idle-seconds= | 4 | how long nothing must move before it stops being redrawn |
+| =cmacs-clawtilla-office-slow-ms= | 120 | a 3D frame slower than this sends it back to 2D |
+| =cmacs-clawtilla-office-adapter-directory= | nil | where world adapters may be loaded from |
+
+** What it costs
+
+Nothing is drawn while the buffer is in no window, and the clock stops once nobody has moved for a few seconds.
+
+It draws on Emacs's main thread, which under =--gowl= is the desktop's, and what a frame costs depends on the world and the GPU. So a guest view may have that thread two fifths of the time: after a frame that cost T the next waits 1.5 T. 3D on a software renderer costs most of a second a frame; without the limit nothing answered for as long as anybody in the office walked. After a few such frames it goes back to 2D and says so.
+
+** World adapters
+
+A world may be drawn by an adapter: native code, named by the world, which the daemon describes. clawtilla's clients load one from the user's data directory. Here the name comes from a daemon that may be on another machine and the code would run inside the editor, so nothing is loaded unless =cmacs-clawtilla-office-adapter-directory= names a directory, and then only from it. A world that needs one says it has none; the others are drawn as usual.
+
+** How it is hosted
+
+=cmacs/libregnum/cmacs-libregnum-guest.h= is the mechanism: a few functions a subsystem outside =cmacs/libregnum= hands a view's render context.
+
+- =frame= runs with the GL context current and *no* texture mode entered; =draw= runs inside the view framebuffer's. raylib's texture modes do not nest, so anything that renders to a target of its own, and every upload, belongs in =frame=.
+- The feed's replies arrive between frames, when another view's context may be current or none. A callback that would load a texture only keeps what it was given; =frame= loads it.
+- A guest gets raylib's own clip planes. cmacs's reach from a centimetre to twenty kilometres for its globes, and a depth buffer spread over that has nothing left to tell a floor from what lies on it.
+- A click arrives in the middle of a frame, where Lisp must not run. It is attached to the context, not invoked: =g_main_context_invoke= runs at once on the thread that owns it, which is the middle of the frame. The view is named by its id, so one killed meanwhile is simply not found.

@@ -1,0 +1,239 @@
+@c clawtilla-080.texi --- what the clawtilla client gained from 0.52 to 0.80
+@c Copyright (C) 2026 Zach Podbielniak
+@c SPDX-License-Identifier: AGPL-3.0-or-later
+@c The Org chapters of the same names are the primary copy.
+
+@node clawtilla 0.80
+@section clawtilla 0.80 in cmacs
+
+@cindex clawtilla, faces
+@cindex clawtilla, board
+@cindex clawtilla, schedule
+@cindex clawtilla, routines, conditional
+@cindex clawtilla, mail
+
+Between clawtilla 0.52 and 0.80 the GTK client gained thirty-five frame kinds this one did not send, and more that no frame kind shows. This chapter says where each thing is. Two of them are large enough for a chapter each: linked fleets and the drawn office.
+
+@code{bash admin/cmacs-clawtilla-parity.sh} is the check. It reports no difference, and What parity means here says what that does and does not prove.
+
+@subsubheading Where things are
+
+@multitable @columnfractions .3 .7
+@headitem What @tab How
+@item Faces @tab beside every agent in the fleet buffer; @code{v} there chooses one, @code{f}, @code{F} and @code{M} on an agent's page choose, shuffle and hold still
+@item The agent board @tab @code{b} on an agent, @code{v} on Tasks, @code{M-x cmacs-clawtilla-board}
+@item The schedule @tab Automation, page Schedule
+@item Conditional routines @tab @code{B} in the section menu (@code{?}) on Routines; @code{RET} on one opens it
+@item Mail @tab @code{M-x cmacs-clawtilla-mail}
+@item The office @tab Work, page Office; @code{z} there, or @code{M-x cmacs-clawtilla-office-view}, draws it
+@item Linked fleets @tab @code{P} in the fleet buffer, @code{M-x cmacs-clawtilla-federation}
+@item Plan allowances @tab Work, page Fleet; @code{u} asks the providers now
+@item Team tags @tab Settings, Teams, change @code{tags}
+@item Ephemeral agents @tab a badge on the row; @code{X} in the fleet buffer ends one
+@item Container limits @tab an agent's page, for an agent whose computer is a container
+@item Publishing the broker @tab the broker page, @code{z}
+@end multitable
+
+@subsubheading Faces
+
+Every agent without a picture has a face: a shape and a colour, drawn by libclawt, so it is the same in every client. The daemon says which. Choosing one shows each shape drawn, in the minibuffer.
+
+Faces blink on the schedule the library gives each agent and look towards the row point is on. The GTK client's follow the pointer; in a list moved through with the keyboard, the row you are on is what there is to look at. Both stop when no face is in a window.
+
+@multitable @columnfractions .45 .15 .4
+@headitem Option @tab Default @tab What
+@item @code{cmacs-clawtilla-face-show} @tab t @tab draw them at all
+@item @code{cmacs-clawtilla-face-animate} @tab t @tab blink and look
+@item @code{cmacs-clawtilla-face-size} @tab nil @tab pixels; nil is one line high
+@end multitable
+
+@subsubheading The agent board
+
+@code{task.board} for one agent, as a list, as columns (@code{v} moves between them) or as a timeline. @code{p} sets the window (@code{today}, @code{12h}, @code{7d}), @code{RET} opens the task or the board of somebody on the team, @code{o} opens a card's ticket.
+
+A live turn publishes a step every few hundred milliseconds. A step is patched into the board already held; the board is asked for again when an event says a card moved. A card that has been heard nothing of for as long as the daemon calls worth saying is marked @emph{quiet}.
+
+@subsubheading The schedule
+
+A day, a week, a month, or what is coming up: @code{v} moves between them, @code{-} and @code{+} go back and on, @code{=} is today. Every time is in the @strong{daemon's} zone, as the page's line says: a routine at nine runs at nine where the fleet is.
+
+Runs of the same routine on one day are one row holding the rest. A conditional routine's checks are counted beside the day. A schedule that cannot be put on a calendar is listed under it rather than dropped. @code{RET} opens the task a run became, or its routine.
+
+@subsubheading Conditional routines
+
+A routine that runs when something is true: a tree of checks, and what to wake the agent for when it holds. The builder is a form over the tree.
+
+@multitable @columnfractions .3 .7
+@headitem Key @tab What
+@item @code{RET} @tab change the field or the check at point
+@item @code{c} @tab what kind of check
+@item @code{a} @tab add one: inside a group, beside a check
+@item @code{m} @tab not
+@item @code{z} @tab hold for several checks running
+@item @code{x} @tab remove it
+@item @code{r} @tab test it now; nobody is woken, and a check that runs a command runs it on the agent's computer
+@item @code{y} @tab as YAML; @code{C-c C-c} there takes it back
+@item @code{s} @tab save; a refusal is shown on the row it names
+@end multitable
+
+Which checks exist and what a value means are clawtilla's. The tree is held as JSON text in the buffer and handed back with each change, so nothing is left behind when the buffer is killed. Saving sends every field of the routine, so the fields the form has no row for are kept and go back as they came.
+
+A conditional routine is never changed through @code{U} on Routines: that command knows a schedule and instructions, and would leave a routine whose condition nobody can see. It opens the builder.
+
+@subsubheading Mail
+
+Agents' own addresses, on AgentMail or on the Stalwart server clawtilla runs: whether each inbox is live, when mail wakes its agent, and why the last check failed. @code{c} checks one now; @code{s}, @code{S} and @code{R} start, stop and restart a server clawtilla manages. Nothing here reads mail.
+
+@subsubheading On pages that were there
+
+@itemize @bullet
+@item
+@strong{Fleet buffer.} What an agent waits on and since when, for one that is neither working nor idle; memory pressure; an ephemeral badge; a team's tags on its heading.
+@item
+@strong{Fleet page.} The daemon's warnings, machines that ran out of memory, what each machine is using, and what every provider login has left of its plan, with a meter and when it resets. @code{usage.providers_changed} re-reads without asking the providers, or the two would ask each other for ever.
+@item
+@strong{Conversations.} A note that a configuration changed is drawn as one, and counted unread the way the library counts it: the daemon sends these as messages, and a client that did not know drew them as somebody speaking. Several results delivered as one are drawn as their sections. @code{v} on a message from another agent shows the whole exchange between the two.
+@item
+@strong{Composing.} @code{@@} completes over the room's members and the linked fleets' agents it may reach, with @code{@@all} last. What was being written is kept, in the file every client shares, until it is sent or given up.
+@item
+@strong{Tasks.} A wait the assignee declared says who and what was asked. @code{waiting_on} is a list for a dependency and a string for a declared wait; both are drawn.
+@item
+@strong{An agent's page.} Fallback models, checked by the library before they are sent; how its computer starts; confinement and network, which the daemon accepts only in one order; the cross-talk summary; container limits with what each inherits.
+@item
+@strong{The broker.} The dashboard opens where the daemon says it can be opened from here. @code{z} publishes it over HTTPS on the tailnet, or stops. @code{m} presents a connector as a directory of tools.
+@item
+@strong{Spending.} The notes under the total include paid media.
+@end itemize
+
+@subsubheading What parity means here
+
+The script compares what it can see: frame kinds, slash commands, vocabulary, and a declared marker per feature. A feature nobody declared is invisible to it. That is not hypothetical: until this release the previous chapter listed eight things the GTK client had and this one did not, under "What is not here", while the script reported no difference. They are built now, and each has a marker.
+
+So the markers cover three sources: every affordance clawtilla declares for its own clients, the pages it declares none for (board, schedule, conditions, waiting, container limits, inboxes), and that list.
+
+Not built, because there is nothing to build them on: the GTK client's fonts and window chrome.
+
+@subsubheading A name with three tables
+
+A question is a row of one of three tables: @code{cmacs-clawtilla-render.c} for what was there, @code{-view.c} for the pages since 0.53, and @code{-models.c} for the board, schedule and condition models. Those models are compiled from @code{deps/clawtilla/clients/lrg}, where the GTK client links them from: they are in no archive, and a copy would be a second client's opinion.
+
+@subsubheading Files
+
+@multitable @columnfractions .3 .7
+@headitem Path @tab What
+@item @code{lisp/cmacs/cmacs-clawtilla-face.el} @tab faces
+@item @code{lisp/cmacs/cmacs-clawtilla-board.el} @tab the agent board
+@item @code{lisp/cmacs/cmacs-clawtilla-schedule.el} @tab the calendar
+@item @code{lisp/cmacs/cmacs-clawtilla-routine-builder.el} @tab conditional routines
+@item @code{lisp/cmacs/cmacs-clawtilla-mail.el} @tab inboxes and the mail server
+@item @code{lisp/cmacs/cmacs-clawtilla-federation.el} @tab linked fleets
+@item @code{lisp/cmacs/cmacs-clawtilla-office.el}, @code{-office-view.el} @tab the office, in words and drawn
+@item @code{cmacs/clawtilla/cmacs-clawtilla-@{view,models@}.c} @tab the questions
+@item @code{cmacs/clawtilla/cmacs-clawtilla-lrg-*.c} @tab clawtilla's models, compiled in
+@item @code{cmacs/clawtilla/cmacs-clawtilla-office*.c} @tab the drawn office
+@end multitable
+
+@node clawtilla Federation
+@section Linked fleets
+
+@cindex clawtilla, federation
+@cindex clawtilla, linked fleets
+
+A fleet can be linked with another: yours on another machine, or a colleague's. Every request between fleets is signed, and what a linked fleet may do here is its tier, less what its grant takes away. @code{M-x cmacs-clawtilla-federation} (@code{P} in the fleet buffer) is the page.
+
+@subsubheading The page
+
+It says who this fleet is, the words that identify it, and the address it is reached at; then each linked fleet with its health, tier and traffic; invites not yet used; the rules; and the last things that crossed.
+
+@multitable @columnfractions .3 .7
+@headitem Key @tab What
+@item @code{i} @tab make a one-use invite
+@item @code{a} @tab accept one
+@item @code{RET} @tab one fleet's grant, value by value, and where each came from
+@item @code{s} @tab change its tier
+@item @code{A} @tab approve a link that asked you first
+@item @code{p} @tab ping it
+@item @code{m}, @code{z} @tab mute, hide
+@item @code{R} @tab edit the rules, as JSON; the daemon refuses what it cannot read
+@item @code{X} @tab end the link
+@item @code{D} @tab forget it: the link, its key and its history here
+@end multitable
+
+@subsubheading Invites
+
+An invite is a one-use secret. Making one shows it with a QR code and copies it; the buffer is never offered for saving. Accepting one is two steps: what it says is shown first (whose it is, their safety words, what they would give this fleet), and nothing is sent to them until you agree. Compare the safety words with its owner by some other channel: that is what they are for.
+
+@subsubheading In the fleet buffer
+
+Linked fleets come after this one's teams, each with the agents it lets this fleet see. @code{RET} on one of them opens the conversation; the other fleet's grant decides whether what is written there lands, and the transcript says whether each message did. @code{p} filters the list by health, tier, owner or tag; which filters are offered is the library's answer.
+
+In a task, @code{AGENT@@ALIAS} names somebody of a linked fleet. @code{@@} in a room completes over those it may reach.
+
+@subsubheading Privacy
+
+Muting and hiding are local. A linked fleet sees only what its grant lets it: the page for one fleet lists every value with its source, and @code{x} there gives a value back to the tier.
+
+@node clawtilla Office
+@section The drawn office
+
+@cindex clawtilla, office
+
+The office draws the fleet as people in a building: at a desk while a turn runs, on the phone while two agents message, round a table in a group round, in the bug room when a run broke. @code{M-x cmacs-clawtilla-office-view} draws it in a buffer; Work's Office page says who is where in words, opens and closes it, and chooses its world.
+
+It is clawtilla's own scene and feed, compiled in, so the people, their faces, their walking and the board of plan allowances are the ones @code{clawtilla-office} and the lrg client draw. It needs @code{--with-cmacs-libregnum}; without it, or in a terminal, the page in words is what there is.
+
+@subsubheading Keys
+
+@multitable @columnfractions .3 .7
+@headitem Key @tab What
+@item @code{w} @code{a} @code{s} @code{d}, arrows @tab move
+@item @code{q}, @code{e} @tab turn
+@item @code{f} @tab fit
+@item wheel, right-drag @tab zoom, look
+@item click @tab open somebody's conversation
+@item @code{m} @tab 2D or 3D
+@item @code{z} @tab zoom of the 2D map
+@item @code{u} @tab where the allowances are drawn
+@item @code{o} @tab find somebody
+@item @code{x} @tab close what is open over it, or leave
+@end multitable
+
+The camera's keys and no others are the scene's; the rest are Emacs's.
+
+@subsubheading Options
+
+@multitable @columnfractions .45 .15 .4
+@headitem Option @tab Default @tab What
+@item @code{cmacs-clawtilla-office-mode} @tab "2d" @tab how it opens
+@item @code{cmacs-clawtilla-office-zoom} @tab "fit" @tab the 2D map's zoom
+@item @code{cmacs-clawtilla-office-usage} @tab "world" @tab on the wall, in the corner, or off
+@item @code{cmacs-clawtilla-office-fps} @tab 30 @tab while anything moves
+@item @code{cmacs-clawtilla-office-idle-seconds} @tab 4 @tab how long nothing must move before it stops being redrawn
+@item @code{cmacs-clawtilla-office-slow-ms} @tab 120 @tab a 3D frame slower than this sends it back to 2D
+@item @code{cmacs-clawtilla-office-adapter-directory} @tab nil @tab where world adapters may be loaded from
+@end multitable
+
+@subsubheading What it costs
+
+Nothing is drawn while the buffer is in no window, and the clock stops once nobody has moved for a few seconds.
+
+It draws on Emacs's main thread, which under @code{--gowl} is the desktop's, and what a frame costs depends on the world and the GPU. So a guest view may have that thread two fifths of the time: after a frame that cost T the next waits 1.5 T. 3D on a software renderer costs most of a second a frame; without the limit nothing answered for as long as anybody in the office walked. After a few such frames it goes back to 2D and says so.
+
+@subsubheading World adapters
+
+A world may be drawn by an adapter: native code, named by the world, which the daemon describes. clawtilla's clients load one from the user's data directory. Here the name comes from a daemon that may be on another machine and the code would run inside the editor, so nothing is loaded unless @code{cmacs-clawtilla-office-adapter-directory} names a directory, and then only from it. A world that needs one says it has none; the others are drawn as usual.
+
+@subsubheading How it is hosted
+
+@code{cmacs/libregnum/cmacs-libregnum-guest.h} is the mechanism: a few functions a subsystem outside @code{cmacs/libregnum} hands a view's render context.
+
+@itemize @bullet
+@item
+@code{frame} runs with the GL context current and @strong{no} texture mode entered; @code{draw} runs inside the view framebuffer's. raylib's texture modes do not nest, so anything that renders to a target of its own, and every upload, belongs in @code{frame}.
+@item
+The feed's replies arrive between frames, when another view's context may be current or none. A callback that would load a texture only keeps what it was given; @code{frame} loads it.
+@item
+A guest gets raylib's own clip planes. cmacs's reach from a centimetre to twenty kilometres for its globes, and a depth buffer spread over that has nothing left to tell a floor from what lies on it.
+@item
+A click arrives in the middle of a frame, where Lisp must not run. It is attached to the context, not invoked: @code{g_main_context_invoke} runs at once on the thread that owns it, which is the middle of the frame. The view is named by its id, so one killed meanwhile is simply not found.
+@end itemize

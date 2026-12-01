@@ -31,7 +31,7 @@ sends is reachable here.
 * clawtilla Pushed Events::         What the daemon pushes, and what moves.
 * clawtilla Page Framework::        One buffer kind for a list and its verbs.
 * clawtilla Asking the Library::    One primitive for libclawt's words.
-* clawtilla Not Built::             What is not here.
+* clawtilla Not Built::             What was not here.
 @end menu
 
 @node clawtilla Quick Reference
@@ -499,54 +499,9 @@ The choice lists are asked for in the same spirit, through
 already walked.
 
 @node clawtilla Not Built
-@subsection What is not here
+@subsection What was not here
 
-Stated rather than left to be found:
-
-@itemize @bullet
-@item
-The GTK client's Appearance fonts and its window chrome have no Emacs
-equivalent to build.
-@item
-Model fallback lists, the per-agent network (egress) choice and the
-confine switch have no row on an agent's page.
-@item
-A connector's tool-directory mode, how a computer starts, a recording's
-source, and a trigger's mode and provider are typed rather than chosen
-from libclawt's lists.
-@item
-Mention completion, per-conversation drafts, and the split view of a
-merged delivery are not built.
-@item
-The cross-talk summary setting and the ``view exchange'' window for a
-folded agent-to-agent message are not built; the fold itself and the
-cross-talk mark are.
-@end itemize
-
-@subsubheading Files
-
-@multitable @columnfractions .55 .45
-@headitem Path @tab What
-@item @file{lisp/cmacs/cmacs-clawtilla-page.el}
-@tab the list-page framework
-@item @file{lisp/cmacs/cmacs-clawtilla-alerts.el}
-@tab the notification list, mutes, unread counts
-@item @file{lisp/cmacs/cmacs-clawtilla-tasks.el}
-@tab the Tasks page, one task, projects
-@item @file{lisp/cmacs/cmacs-clawtilla-files.el}
-@tab a conversation's files
-@item @file{lisp/cmacs/cmacs-clawtilla-devices.el}
-@tab devices, pairing, the QR code
-@item @file{lisp/cmacs/cmacs-clawtilla-pages.el}
-@tab the fleet-wide and per-agent pages
-@item @file{lisp/cmacs/cmacs-clawtilla-events.el}
-@tab the pushed events
-@item @file{cmacs/clawtilla/cmacs-clawtilla-render.c}
-@tab the table of questions asked of libclawt
-@item @file{cmacs/clawtilla/cmacs-clawtilla-client.c}
-@tab pairing on a worker, the last-connection record, the choice families
-@item @file{test/cmacs/cmacs-clawtilla-parity-tests.el}
-@tab the suite
-@item @file{admin/cmacs-clawtilla-parity.sh}
-@tab the parity check
-@end multitable
+Until 0.80 this node listed what the GTK client had and this one did
+not.  Those things are built, and described in @ref{clawtilla 0.80}.
+The GTK client's fonts and window chrome have no Emacs equivalent to
+build.

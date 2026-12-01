@@ -588,7 +588,177 @@ ask_fed_grant_fields (JsonObject *args)
   return ask_finish (builder);
 }
 
+/* -- Writing a message.  -- */
+
+/* The mention being typed at the end of TEXT: its prefix and who it could
+   still become, or null when none is being typed.  `@all' is offered
+   last, and never beside a member who is called that.  */
+static char *
+ask_mention (JsonObject *args)
+{
+  const gchar *text = ask_str (args, "text");
+  JsonArray *names = ask_arr (args, "members");
+  g_autoptr (GPtrArray) members = g_ptr_array_new ();
+  g_autoptr (GPtrArray) found = NULL;
+  g_autofree gchar *prefix = NULL;
+  guint i;
+  ASK_OBJECT (builder);
+
+  prefix = clawt_mention_prefix_at (text != NULL ? text : "",
+                                    text != NULL ? strlen (text) : 0);
+
+  /* NULL is "not writing one"; "" is "the @ has just been typed".  */
+  if (prefix == NULL)
+    return NULL;
+
+  for (i = 0; names != NULL && i < json_array_get_length (names); i++)
+    {
+      JsonNode *node = json_array_get_element (names, i);
+
+      if (JSON_NODE_HOLDS_VALUE (node)
+          && json_node_get_value_type (node) == G_TYPE_STRING)
+        g_ptr_array_add (members, (gpointer) json_node_get_string (node));
+    }
+
+  found = clawt_mention_candidates (prefix, members);
+  ask_put (builder, "prefix", prefix);
+  json_builder_set_member_name (builder, "candidates");
+  json_builder_begin_array (builder);
+
+  for (i = 0; found != NULL && i < found->len; i++)
+    json_builder_add_string_value (builder, g_ptr_array_index (found, i));
+
+  if (g_ascii_strncasecmp (CLAWT_MENTION_ALL, prefix, strlen (prefix)) == 0
+      && (found == NULL
+          || !g_ptr_array_find_with_equal_func (found, CLAWT_MENTION_ALL,
+                                                g_str_equal, NULL)))
+    json_builder_add_string_value (builder, CLAWT_MENTION_ALL);
+
+  json_builder_end_array (builder);
+  ASK_ANSWER (builder);
+}
+
+/* What was being written in ROOM on PROFILE, from the file every client
+   shares; with TEXT, what is being written now ("" forgets it).  */
+static char *
+ask_draft (JsonObject *args)
+{
+  g_autofree gchar *key = clawt_draft_key (ask_str (args, "profile"),
+                                           ask_str (args, "room"));
+  const gchar *text = ask_str (args, "text");
+
+  if (key == NULL)
+    return NULL;
+
+  if (text != NULL)
+    {
+      /* A draft is a convenience: losing one is not worth an error.  */
+      clawt_draft_store_set (NULL, key, *text != '\0' ? text : NULL, NULL);
+      return NULL;
+    }
+
+  return clawt_draft_store_get (NULL, key);
+}
+
+/* A merged delivery's note as its sections, or null for an ordinary one. */
+static char *
+ask_merge_split (JsonObject *args)
+{
+  g_autofree gchar *preface = NULL;
+  g_auto (GStrv) labels = NULL;
+  g_auto (GStrv) texts = NULL;
+  guint n = clawt_merge_split (ask_str (args, "body"), &preface, &labels,
+                               &texts);
+  guint i;
+  ASK_OBJECT (builder);
+
+  if (n == 0)
+    return NULL;
+
+  ask_put (builder, "preface", preface);
+  json_builder_set_member_name (builder, "sections");
+  json_builder_begin_array (builder);
+
+  for (i = 0; i < n; i++)
+    {
+      json_builder_begin_object (builder);
+      ask_put (builder, "label", labels[i]);
+      ask_put (builder, "text", texts[i]);
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  ASK_ANSWER (builder);
+}
+
+/* What AGENT and PEER said to each other, out of a `room.history'.  */
+static char *
+ask_exchange (JsonObject *args)
+{
+  g_autoptr (JsonArray) between = NULL;
+  g_autofree gchar *title = NULL;
+  ASK_OBJECT (builder);
+
+  if (ask_arr (args, "messages") == NULL)
+    return NULL;
+
+  between = clawt_chat_exchange (ask_arr (args, "messages"),
+                                 ask_str (args, "agent"),
+                                 ask_str (args, "peer"));
+  title = clawt_chat_exchange_title (ask_str (args, "agent"),
+                                     ask_str (args, "peer"));
+  ask_put (builder, "title", title);
+  json_builder_set_member_name (builder, "messages");
+
+  if (between != NULL)
+    json_builder_add_value (builder,
+                            json_node_init_array (json_node_alloc (), between));
+  else
+    json_builder_add_null_value (builder);
+
+  ASK_ANSWER (builder);
+}
+
+/* -- Choosing.  -- */
+
+/* A model fallback list as `agent.set' takes it, or why it is not one. */
+static char *
+ask_fallbacks (JsonObject *args)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GPtrArray) list
+    = clawt_model_fallback_parse_list (ask_str (args, "text"), &error);
+  g_autofree gchar *text = NULL;
+  ASK_OBJECT (builder);
+
+  text = list != NULL ? clawt_model_fallback_list_to_string (list) : NULL;
+  ask_put (builder, "text", text);
+  ask_put (builder, "error", error != NULL ? error->message : NULL);
+  ASK_ANSWER (builder);
+}
+
+/* What the network setting means beside this confinement.  */
+static char *
+ask_network (JsonObject *args)
+{
+  const gchar *network = ask_str (args, "network");
+  ASK_OBJECT (builder);
+
+  ask_put (builder, "label", clawt_egress_network_choice_label (network));
+  ask_put (builder, "explanation",
+           clawt_egress_network_choice_explanation (network));
+  ask_put (builder, "notice",
+           clawt_egress_network_notice (network, ask_str (args, "confine")));
+  ASK_ANSWER (builder);
+}
+
 const CmacsClawtQuestion cmacs_clawt_view_questions[] = {
+  { "mention",             ask_mention },
+  { "draft",               ask_draft },
+  { "merge-split",         ask_merge_split },
+  { "exchange",            ask_exchange },
+  { "fallbacks",           ask_fallbacks },
+  { "network",             ask_network },
   { "face",                ask_face },
   { "face-shapes",         ask_face_shapes },
   { "face-random",         ask_face_random },

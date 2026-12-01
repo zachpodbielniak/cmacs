@@ -224,6 +224,39 @@ not fail, it quietly draws less.  Checked against the sources."
                       "board" "schedule" "waiting" "condition-history"))
     (should-not (cmacs-clawtilla-ask question))))
 
+(ert-deftest cmacs-clawtilla-parity-mentions ()
+  "Mentions complete while one is being typed, and at no other time."
+  (skip-unless (and (cmacs-clawtilla-parity-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (cl-flet ((ask (text &rest members)
+              (cmacs-clawtilla-ask-parsed "mention" :text text
+                                          :members (vconcat members))))
+    (should (equal '("ada") (alist-get 'candidates (ask "hi @ad" "ada" "grace"))))
+    ;; The @ alone offers everybody, and everybody at once, last.
+    (should (equal '("ada" "grace" "all")
+                   (alist-get 'candidates (ask "@" "ada" "grace"))))
+    ;; A member called all is not offered beside the broadcast.
+    (should (equal '("all") (alist-get 'candidates (ask "@al" "all"))))
+    (should-not (ask "me@example" "example"))
+    (should-not (ask "hello" "ada"))))
+
+(ert-deftest cmacs-clawtilla-parity-fallbacks-are-checked ()
+  "A fallback list is the library's to read, and a bad one is said."
+  (skip-unless (and (cmacs-clawtilla-parity-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (let ((good (cmacs-clawtilla-ask-parsed "fallbacks" :text "codex-cli:gpt-5.5@backup")))
+    (should-not (alist-get 'error good))
+    (should (equal good (cmacs-clawtilla-ask-parsed
+                         "fallbacks" :text (alist-get 'text good)))))
+  (should (stringp (alist-get 'error (cmacs-clawtilla-ask-parsed
+                                      "fallbacks" :text "nonsense")))))
+
+(ert-deftest cmacs-clawtilla-parity-merged-sections ()
+  "Several results delivered as one are read back as several."
+  (skip-unless (and (cmacs-clawtilla-parity-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (should-not (cmacs-clawtilla-ask "merge-split" :body "just one message")))
+
 (ert-deftest cmacs-clawtilla-parity-condition-edits ()
   "A condition is edited through its JSON, which holds all of its state."
   (skip-unless (and (cmacs-clawtilla-parity-tests--available-p)

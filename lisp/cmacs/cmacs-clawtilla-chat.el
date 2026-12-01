@@ -245,6 +245,27 @@ Who it is waiting on, and who was named but skipped this round."
                                                'round_skip_tooltip))
                 "\n")))))
 
+(defun cmacs-clawtilla-chat--insert-merged (message)
+  "Insert MESSAGE, several results delivered as one, as its sections.
+Return nil for a message that is not one.  The sections are read back by
+the library that wrote them (`clawt_merge_split')."
+  (when-let* ((merged (alist-get 'merged message))
+              ((and (numberp merged) (> merged 0)))
+              (split (cmacs-clawtilla-ask-parsed
+                      "merge-split" :body (or (alist-get 'body message) ""))))
+    (when (alist-get 'preface split)
+      (insert "    " (cmacs-clawtilla-render-markdown (alist-get 'preface split))
+              "\n"))
+    (dolist (section (alist-get 'sections split))
+      (insert "    " (propertize (or (alist-get 'label section) "")
+                                 'face 'cmacs-clawtilla-team)
+              "\n")
+      (dolist (line (split-string (cmacs-clawtilla-render-markdown
+                                   (or (alist-get 'text section) ""))
+                                  "\n"))
+        (insert "      " line "\n")))
+    t))
+
 (defun cmacs-clawtilla-chat--insert-body (sender body)
   "Insert BODY, a message from SENDER, folded if the library says so.
 
@@ -342,7 +363,8 @@ has no such agent and never folds."
                            (format " (%s)" (alist-get 'change_actor message)))
                          (or (cmacs-clawtilla--time-label ts) "")))
                 "\n")
-      (cmacs-clawtilla-chat--insert-body sender body)
+      (unless (cmacs-clawtilla-chat--insert-merged message)
+        (cmacs-clawtilla-chat--insert-body sender body))
       (when-let* ((state (alist-get 'delivery message))
                   (label (cmacs-clawtilla-ask "fed-delivery" :state state)))
         (insert "    "
@@ -950,7 +972,55 @@ come back to."
   (setq-local header-line-format
               (substitute-command-keys
                "\\[cmacs-clawtilla-chat-compose-send] to send, \\[cmacs-clawtilla-chat-compose-cancel] to abandon"))
+  (add-hook 'completion-at-point-functions
+            #'cmacs-clawtilla-chat-complete-mention nil t)
+  (add-hook 'kill-buffer-hook #'cmacs-clawtilla-chat--save-draft nil t)
   (visual-line-mode 1))
+
+(defun cmacs-clawtilla-chat--mentionable ()
+  "Return who can be named in the conversation this buffer composes for.
+Its members, and then the linked fleets' agents it may reach."
+  (when (buffer-live-p cmacs-clawtilla-chat--parent)
+    (with-current-buffer cmacs-clawtilla-chat--parent
+      (let ((room (seq-find (lambda (r)
+                              (equal (alist-get 'id r) cmacs-clawtilla-chat--room))
+                            (cmacs-clawtilla-connection-rooms
+                             cmacs-clawtilla-connection))))
+        (append (alist-get 'members room) (alist-get 'mention_names room))))))
+
+(defun cmacs-clawtilla-chat-complete-mention ()
+  "Complete the `@name' before point.  For `completion-at-point-functions'.
+Who may be named, and whether one is being typed at all, are libclawt's:
+a completion that offered a name delivery would not match is worse than
+none."
+  (when-let* ((answer (cmacs-clawtilla-ask-parsed
+                       "mention"
+                       :text (buffer-substring-no-properties (point-min) (point))
+                       :members (vconcat (cmacs-clawtilla-chat--mentionable))))
+              (prefix (alist-get 'prefix answer)))
+    (list (- (point) (length prefix)) (point)
+          (alist-get 'candidates answer)
+          :exclusive 'no)))
+
+(defvar-local cmacs-clawtilla-chat--sent nil
+  "Non-nil once this message was sent, so it is not kept as a draft.")
+
+(defun cmacs-clawtilla-chat--draft (&optional text)
+  "Return this conversation's draft, or with TEXT make that the draft.
+Kept in the file every clawtilla client shares, under the same key."
+  (when (buffer-live-p cmacs-clawtilla-chat--parent)
+    (with-current-buffer cmacs-clawtilla-chat--parent
+      (apply #'cmacs-clawtilla-ask "draft"
+             :profile (or (cmacs-clawtilla-connection-name
+                           cmacs-clawtilla-connection)
+                          "")
+             :room (or cmacs-clawtilla-chat--room cmacs-clawtilla-chat--agent "")
+             (and text (list :text text))))))
+
+(defun cmacs-clawtilla-chat--save-draft ()
+  "Keep what was being written, unless it was sent or given up."
+  (unless cmacs-clawtilla-chat--sent
+    (cmacs-clawtilla-chat--draft (string-trim (buffer-string)))))
 
 (defcustom cmacs-clawtilla-chat-compose-height 10
   "How many lines the compose buffer gets."
@@ -981,8 +1051,10 @@ rather than sent, so `/help' does not have to be typed somewhere else."
       (unless (derived-mode-p 'cmacs-clawtilla-chat-compose-mode)
         (cmacs-clawtilla-chat-compose-mode))
       (erase-buffer)
-      (when initial (insert initial))
-      (setq-local cmacs-clawtilla-chat--parent parent))
+      (setq-local cmacs-clawtilla-chat--parent parent)
+      (setq cmacs-clawtilla-chat--sent nil)
+      (let ((draft (unless initial (cmacs-clawtilla-chat--draft))))
+        (when (or initial draft) (insert (or initial draft)))))
     (when window (select-window window))
     buffer))
 
@@ -1000,11 +1072,15 @@ rather than sent, so `/help' does not have to be typed somewhere else."
         (if (string-prefix-p "/" body)
             (cmacs-clawtilla-chat--slash body)
           (cmacs-clawtilla-chat--send body)))
+      (setq cmacs-clawtilla-chat--sent t)
+      (cmacs-clawtilla-chat--draft "")
       (cmacs-clawtilla-chat--close-compose window))))
 
 (defun cmacs-clawtilla-chat-compose-cancel ()
-  "Abandon what is in the compose buffer."
+  "Abandon what is in the compose buffer, and its draft."
   (interactive)
+  (setq cmacs-clawtilla-chat--sent t)
+  (cmacs-clawtilla-chat--draft "")
   (cmacs-clawtilla-chat--close-compose (get-buffer-window (current-buffer)))
   (message "clawtilla: abandoned"))
 
@@ -1102,6 +1178,60 @@ reaches for the half that was not built.")
      (cmacs-clawtilla-current) kind (list (cons 'agent agent))
      (lambda (_data err)
        (message "clawtilla: %s" (or err (format "%s %s" agent kind)))))))
+
+(defconst cmacs-clawtilla-chat-exchange-limit 400
+  "How far back an exchange between two agents is looked for, in messages.")
+
+(defun cmacs-clawtilla-chat-view-exchange ()
+  "Show what this conversation's agent and the sender at point said.
+A message from another agent folds to a line; this is the whole of what
+passed between the two of them, as the library picks it out."
+  (interactive)
+  (let* ((message (cmacs-clawtilla-value-at-point 'message))
+         (peer (alist-get 'sender message))
+         (agent cmacs-clawtilla-chat--agent)
+         (conn cmacs-clawtilla-connection))
+    (unless (and agent peer (not (member peer (list agent "user"))))
+      (user-error "That is not a message from another agent"))
+    (cmacs-clawtilla-request-raw
+     conn "room.history"
+     (list (cons 'room peer) (cons 'as agent)
+           (cons 'limit cmacs-clawtilla-chat-exchange-limit))
+     (lambda (json err)
+       (if err
+           (message "clawtilla: %s" err)
+         (let ((answer (cmacs-clawtilla-ask-parsed
+                        "exchange"
+                        :messages (cons :json (or (cmacs-clawtilla-member-json
+                                                   json 'messages)
+                                                  "[]"))
+                        :agent agent :peer peer)))
+           (with-current-buffer (get-buffer-create "*clawtilla exchange*")
+             (let ((inhibit-read-only t))
+               (erase-buffer)
+               (insert (propertize (or (alist-get 'title answer) "")
+                                   'face 'cmacs-clawtilla-heading)
+                       "\n\n")
+               (if (null (alist-get 'messages answer))
+                   (insert (cmacs-clawtilla-dim
+                            "Nothing between them in the recent history.")
+                           "\n")
+                 (dolist (said (alist-get 'messages answer))
+                   (insert (propertize (or (alist-get 'sender said) "?")
+                                       'face 'cmacs-clawtilla-agent)
+                           "  "
+                           (cmacs-clawtilla-dim
+                            (or (cmacs-clawtilla--time-label
+                                 (or (alist-get 'ts said) 0))
+                                ""))
+                           "\n"
+                           (cmacs-clawtilla-render-markdown
+                            (or (alist-get 'body said) ""))
+                           "\n\n")))
+               (goto-char (point-min))
+               (special-mode)
+               (visual-line-mode 1))
+             (cmacs-clawtilla-display (current-buffer)))))))))
 
 (defun cmacs-clawtilla-chat-clear ()
   "Clear what is on screen, leaving the record alone.
@@ -1473,6 +1603,7 @@ doing."
   ["Say"
    [("i" "send a message" cmacs-clawtilla-chat-send)
     ("c" "compose" cmacs-clawtilla-chat-compose)
+    ("v" "the whole exchange" cmacs-clawtilla-chat-view-exchange)
     ("a" "attach a file" cmacs-clawtilla-chat-attach)]
    [("r" "send the last again" cmacs-clawtilla-chat-retry)
     ("C" "copy the last" cmacs-clawtilla-chat-copy-last)
@@ -1508,6 +1639,7 @@ doing."
     (define-key map (kbd "RET") #'cmacs-clawtilla-chat-send)
     (define-key map (kbd "i") #'cmacs-clawtilla-chat-send)
     (define-key map (kbd "c") #'cmacs-clawtilla-chat-compose)
+    (define-key map (kbd "v") #'cmacs-clawtilla-chat-view-exchange)
     (define-key map (kbd "a") #'cmacs-clawtilla-chat-attach)
     (define-key map (kbd "r") #'cmacs-clawtilla-chat-retry)
     (define-key map (kbd "C") #'cmacs-clawtilla-chat-copy-last)

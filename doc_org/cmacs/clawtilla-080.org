@@ -1,0 +1,117 @@
+#+title: clawtilla 0.80 in cmacs
+#+description: What the client gained when clawtilla went from 0.52 to 0.80
+#+authors: Zach Podbielniak
+#+categories: cmacs
+#+created: 2026-11-30T20:00:00-05:00
+#+updated: 2026-11-30T20:00:00-05:00
+#+version: 1
+#+options: toc:2
+
+* clawtilla 0.80 in cmacs
+
+Between clawtilla 0.52 and 0.80 the GTK client gained thirty-five frame kinds this one did not send, and more that no frame kind shows. This chapter says where each thing is. Two of them are large enough for a chapter each: [[file:clawtilla-federation.org][linked fleets]] and [[file:clawtilla-office.org][the drawn office]].
+
+=bash admin/cmacs-clawtilla-parity.sh= is the check. It reports no difference, and [[*What parity means here][What parity means here]] says what that does and does not prove.
+
+** Where things are
+
+| What | How |
+|------+-----|
+| Faces | beside every agent in the fleet buffer; =v= there chooses one, =f=, =F= and =M= on an agent's page choose, shuffle and hold still |
+| The agent board | =b= on an agent, =v= on Tasks, =M-x cmacs-clawtilla-board= |
+| The schedule | Automation, page Schedule |
+| Conditional routines | =B= in the section menu (=?=) on Routines; =RET= on one opens it |
+| Mail | =M-x cmacs-clawtilla-mail= |
+| The office | Work, page Office; =z= there, or =M-x cmacs-clawtilla-office-view=, draws it |
+| Linked fleets | =P= in the fleet buffer, =M-x cmacs-clawtilla-federation= |
+| Plan allowances | Work, page Fleet; =u= asks the providers now |
+| Team tags | Settings, Teams, change =tags= |
+| Ephemeral agents | a badge on the row; =X= in the fleet buffer ends one |
+| Container limits | an agent's page, for an agent whose computer is a container |
+| Publishing the broker | the broker page, =z= |
+
+** Faces
+
+Every agent without a picture has a face: a shape and a colour, drawn by libclawt, so it is the same in every client. The daemon says which. Choosing one shows each shape drawn, in the minibuffer.
+
+Faces blink on the schedule the library gives each agent and look towards the row point is on. The GTK client's follow the pointer; in a list moved through with the keyboard, the row you are on is what there is to look at. Both stop when no face is in a window.
+
+| Option | Default | What |
+|--------+---------+------|
+| =cmacs-clawtilla-face-show= | t | draw them at all |
+| =cmacs-clawtilla-face-animate= | t | blink and look |
+| =cmacs-clawtilla-face-size= | nil | pixels; nil is one line high |
+
+** The agent board
+
+=task.board= for one agent, as a list, as columns (=v= moves between them) or as a timeline. =p= sets the window (=today=, =12h=, =7d=), =RET= opens the task or the board of somebody on the team, =o= opens a card's ticket.
+
+A live turn publishes a step every few hundred milliseconds. A step is patched into the board already held; the board is asked for again when an event says a card moved. A card that has been heard nothing of for as long as the daemon calls worth saying is marked /quiet/.
+
+** The schedule
+
+A day, a week, a month, or what is coming up: =v= moves between them, =-= and =+= go back and on, === is today. Every time is in the *daemon's* zone, as the page's line says: a routine at nine runs at nine where the fleet is.
+
+Runs of the same routine on one day are one row holding the rest. A conditional routine's checks are counted beside the day. A schedule that cannot be put on a calendar is listed under it rather than dropped. =RET= opens the task a run became, or its routine.
+
+** Conditional routines
+
+A routine that runs when something is true: a tree of checks, and what to wake the agent for when it holds. The builder is a form over the tree.
+
+| Key | What |
+|-----+------|
+| =RET= | change the field or the check at point |
+| =c= | what kind of check |
+| =a= | add one: inside a group, beside a check |
+| =m= | not |
+| =z= | hold for several checks running |
+| =x= | remove it |
+| =r= | test it now; nobody is woken, and a check that runs a command runs it on the agent's computer |
+| =y= | as YAML; =C-c C-c= there takes it back |
+| =s= | save; a refusal is shown on the row it names |
+
+Which checks exist and what a value means are clawtilla's. The tree is held as JSON text in the buffer and handed back with each change, so nothing is left behind when the buffer is killed. Saving sends every field of the routine, so the fields the form has no row for are kept and go back as they came.
+
+A conditional routine is never changed through =U= on Routines: that command knows a schedule and instructions, and would leave a routine whose condition nobody can see. It opens the builder.
+
+** Mail
+
+Agents' own addresses, on AgentMail or on the Stalwart server clawtilla runs: whether each inbox is live, when mail wakes its agent, and why the last check failed. =c= checks one now; =s=, =S= and =R= start, stop and restart a server clawtilla manages. Nothing here reads mail.
+
+** On pages that were there
+
+- *Fleet buffer.* What an agent waits on and since when, for one that is neither working nor idle; memory pressure; an ephemeral badge; a team's tags on its heading.
+- *Fleet page.* The daemon's warnings, machines that ran out of memory, what each machine is using, and what every provider login has left of its plan, with a meter and when it resets. =usage.providers_changed= re-reads without asking the providers, or the two would ask each other for ever.
+- *Conversations.* A note that a configuration changed is drawn as one, and counted unread the way the library counts it: the daemon sends these as messages, and a client that did not know drew them as somebody speaking. Several results delivered as one are drawn as their sections. =v= on a message from another agent shows the whole exchange between the two.
+- *Composing.* =@= completes over the room's members and the linked fleets' agents it may reach, with =@all= last. What was being written is kept, in the file every client shares, until it is sent or given up.
+- *Tasks.* A wait the assignee declared says who and what was asked. =waiting_on= is a list for a dependency and a string for a declared wait; both are drawn.
+- *An agent's page.* Fallback models, checked by the library before they are sent; how its computer starts; confinement and network, which the daemon accepts only in one order; the cross-talk summary; container limits with what each inherits.
+- *The broker.* The dashboard opens where the daemon says it can be opened from here. =z= publishes it over HTTPS on the tailnet, or stops. =m= presents a connector as a directory of tools.
+- *Spending.* The notes under the total include paid media.
+
+** What parity means here
+
+The script compares what it can see: frame kinds, slash commands, vocabulary, and a declared marker per feature. A feature nobody declared is invisible to it. That is not hypothetical: until this release the previous chapter listed eight things the GTK client had and this one did not, under "What is not here", while the script reported no difference. They are built now, and each has a marker.
+
+So the markers cover three sources: every affordance clawtilla declares for its own clients, the pages it declares none for (board, schedule, conditions, waiting, container limits, inboxes), and that list.
+
+Not built, because there is nothing to build them on: the GTK client's fonts and window chrome.
+
+** A name with three tables
+
+A question is a row of one of three tables: =cmacs-clawtilla-render.c= for what was there, =-view.c= for the pages since 0.53, and =-models.c= for the board, schedule and condition models. Those models are compiled from =deps/clawtilla/clients/lrg=, where the GTK client links them from: they are in no archive, and a copy would be a second client's opinion.
+
+** Files
+
+| Path | What |
+|------+------|
+| =lisp/cmacs/cmacs-clawtilla-face.el= | faces |
+| =lisp/cmacs/cmacs-clawtilla-board.el= | the agent board |
+| =lisp/cmacs/cmacs-clawtilla-schedule.el= | the calendar |
+| =lisp/cmacs/cmacs-clawtilla-routine-builder.el= | conditional routines |
+| =lisp/cmacs/cmacs-clawtilla-mail.el= | inboxes and the mail server |
+| =lisp/cmacs/cmacs-clawtilla-federation.el= | linked fleets |
+| =lisp/cmacs/cmacs-clawtilla-office.el=, =-office-view.el= | the office, in words and drawn |
+| =cmacs/clawtilla/cmacs-clawtilla-{view,models}.c= | the questions |
+| =cmacs/clawtilla/cmacs-clawtilla-lrg-*.c= | clawtilla's models, compiled in |
+| =cmacs/clawtilla/cmacs-clawtilla-office*.c= | the drawn office |

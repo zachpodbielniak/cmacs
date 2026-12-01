@@ -131,6 +131,34 @@ that is what `agent.set' parses back against the same schema.")
     (cmacs-clawtilla-agent--field "Browser session"
                                   (cmacs-clawtilla-agent--setting 'browser.use)
                                   'browser.use)
+    (cmacs-clawtilla-agent--field
+     "Fallback models"
+     (cmacs-clawtilla-agent--setting 'model.fallbacks "none") 'model.fallbacks)
+    (cmacs-clawtilla-agent--field
+     "How it starts"
+     (cmacs-clawtilla-agent--choice-label
+      "computer-start" (or (alist-get 'computer_start agent)
+                           (cmacs-clawtilla-agent--setting 'computer.start)))
+     'computer.start)
+    (let ((network (or (alist-get 'network agent) "open"))
+          (confine (or (alist-get 'confine agent) "none")))
+      (cmacs-clawtilla-agent--field "Confined" confine 'runtime.confine)
+      (let ((view (cmacs-clawtilla-ask-parsed "network" :network network
+                                              :confine confine)))
+        (cmacs-clawtilla-agent--field
+         "Network"
+         (concat (or (alist-get 'label view) network)
+                 ;; What it means here, or why it cannot be had.
+                 (let ((said (or (alist-get 'notice view)
+                                 (alist-get 'explanation view))))
+                   (if said (concat "  " (cmacs-clawtilla-dim said)) "")))
+         'runtime.network)))
+    (cmacs-clawtilla-agent--field
+     "Cross-talk summary"
+     (or (alist-get 'crosstalk_summary agent)) 'crosstalk_summary)
+    (cmacs-clawtilla-agent--field
+     "Summary goes to"
+     (alist-get 'crosstalk_summary_to agent) 'crosstalk_summary_to)
     (cmacs-clawtilla-agent--draw-container)
     (cmacs-clawtilla-agent--field "Display"
                                   (cmacs-clawtilla-agent--setting
@@ -449,6 +477,12 @@ it exists, and `make parity' fails a client holding its own copy."
     ('effort (cmacs-clawtilla-enum-nicks "effort"))
     ('computer.display.resolution (cmacs-clawtilla-enum-nicks "resolution"))
     ('steer (cmacs-clawtilla-enum-nicks "steer-policy"))
+    ('computer.start (cmacs-clawtilla-enum-nicks "computer-start"))
+    ('crosstalk_summary (cmacs-clawtilla-enum-nicks "crosstalk-summary"))
+    ('crosstalk_summary_to
+     (cmacs-clawtilla-enum-nicks "crosstalk-summary-to"))
+    ('runtime.network (cmacs-clawtilla-enum-nicks "runtime-network"))
+    ('runtime.confine (cmacs-clawtilla-enum-nicks "confine"))
     ;; The library's choices, or any agent by id.
     ('review_by
      (append (cmacs-clawtilla-enum-nicks "review-by")
@@ -502,6 +536,9 @@ means."
       ('computer.use (call-interactively #'cmacs-clawtilla-agent-use-computer))
       ('browser.use (call-interactively #'cmacs-clawtilla-agent-browser-session))
       ('policy.rules (call-interactively #'cmacs-clawtilla-agent-policy-edit))
+      ('model.fallbacks
+       (call-interactively #'cmacs-clawtilla-agent-fallbacks))
+      ('runtime.confine (call-interactively #'cmacs-clawtilla-agent-confine))
       (_
        (let* ((agent cmacs-clawtilla-agent--data)
               (choices (cmacs-clawtilla-agent--choices key))
@@ -519,6 +556,35 @@ means."
                                     (and current (format "%s" current))))))
          (cmacs-clawtilla-agent--put
           (cmacs-clawtilla-agent--setting-key key) value))))))
+
+
+(defun cmacs-clawtilla-agent-fallbacks (text)
+  "Set the models this agent falls back to, in order, to TEXT.
+Checked by the library before it is sent: a list it cannot read would
+otherwise be refused by the daemon with the agent half changed."
+  (interactive
+   (list (read-string "Fallbacks (provider:model@account, in order, commas between): "
+                      (cmacs-clawtilla-agent--setting 'model.fallbacks))))
+  (let ((answer (cmacs-clawtilla-ask-parsed "fallbacks" :text text)))
+    (when (alist-get 'error answer)
+      (user-error "%s" (alist-get 'error answer)))
+    (cmacs-clawtilla-agent--put "model.fallbacks"
+                                (or (alist-get 'text answer) ""))))
+
+(defun cmacs-clawtilla-agent-confine (mode)
+  "Set this agent's confinement to MODE.
+Turning it off opens the network first: an agent with no sandbox cannot
+have a gated one, and the daemon refuses the pair in that order."
+  (interactive
+   (list (completing-read "Confined: " (cmacs-clawtilla-enum-nicks "confine")
+                          nil t)))
+  (if (and (equal mode "none")
+           (not (equal (alist-get 'network cmacs-clawtilla-agent--data)
+                       "open")))
+      (cmacs-clawtilla-agent--put
+       "runtime.network" "open"
+       (lambda () (cmacs-clawtilla-agent--put "runtime.confine" mode)))
+    (cmacs-clawtilla-agent--put "runtime.confine" mode)))
 
 
 ;;;; Account, shared computer and browser.

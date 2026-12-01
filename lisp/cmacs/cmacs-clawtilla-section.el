@@ -1453,12 +1453,24 @@ trying by itself, and waits for somebody to say the cause is fixed."
   (cmacs-clawtilla-section--send
    "trigger.add" (list (cons 'id id) (cons 'kind kind) (cons 'agent agent))))
 
+(defun cmacs-clawtilla-section--trigger-choice (field)
+  "Return libclawt's choices for the trigger FIELD, or nil for free text."
+  (pcase field
+    ("provider" (cmacs-clawtilla-enum-nicks "trigger-provider"))
+    ("mode" (cmacs-clawtilla-enum-nicks "trigger-mode"))))
+
 (defun cmacs-clawtilla-section-trigger-update ()
   "Change the trigger at point."
   (interactive)
   (let* ((id (cmacs-clawtilla-section--row-id))
-         (field (read-string "Field: "))
-         (value (read-string (format "%s: " field))))
+         (field (completing-read "Field: "
+                                 '("mode" "provider" "agent" "ignore_actors"
+                                   "organization_id" "rate_limit"
+                                   "replay_connector" "enabled")))
+         (choices (cmacs-clawtilla-section--trigger-choice field))
+         (value (if choices
+                    (completing-read (format "%s: " field) choices nil t)
+                  (read-string (format "%s: " field)))))
     ;; The daemon reads each field by the type its schema gives it: an
     ;; integer (`organization_id', `rate_limit') sent as a string reads
     ;; as 0, and a boolean as false.  A list (`ignore_actors') may stay a

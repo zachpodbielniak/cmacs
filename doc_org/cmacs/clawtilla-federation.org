@@ -1,0 +1,43 @@
+#+title: Linked fleets
+#+description: Federation between clawtilla fleets, from cmacs
+#+authors: Zach Podbielniak
+#+categories: cmacs
+#+created: 2026-11-30T20:00:00-05:00
+#+updated: 2026-11-30T20:00:00-05:00
+#+version: 1
+#+options: toc:2
+
+* Linked fleets
+
+A fleet can be linked with another: yours on another machine, or a colleague's. Every request between fleets is signed, and what a linked fleet may do here is its tier, less what its grant takes away. =M-x cmacs-clawtilla-federation= (=P= in the fleet buffer) is the page.
+
+** The page
+
+It says who this fleet is, the words that identify it, and the address it is reached at; then each linked fleet with its health, tier and traffic; invites not yet used; the rules; and the last things that crossed.
+
+| Key | What |
+|-----+------|
+| =i= | make a one-use invite |
+| =a= | accept one |
+| =RET= | one fleet's grant, value by value, and where each came from |
+| =s= | change its tier |
+| =A= | approve a link that asked you first |
+| =p= | ping it |
+| =m=, =z= | mute, hide |
+| =R= | edit the rules, as JSON; the daemon refuses what it cannot read |
+| =X= | end the link |
+| =D= | forget it: the link, its key and its history here |
+
+** Invites
+
+An invite is a one-use secret. Making one shows it with a QR code and copies it; the buffer is never offered for saving. Accepting one is two steps: what it says is shown first (whose it is, their safety words, what they would give this fleet), and nothing is sent to them until you agree. Compare the safety words with its owner by some other channel: that is what they are for.
+
+** In the fleet buffer
+
+Linked fleets come after this one's teams, each with the agents it lets this fleet see. =RET= on one of them opens the conversation; the other fleet's grant decides whether what is written there lands, and the transcript says whether each message did. =p= filters the list by health, tier, owner or tag; which filters are offered is the library's answer.
+
+In a task, =AGENT@ALIAS= names somebody of a linked fleet. =@= in a room completes over those it may reach.
+
+** Privacy
+
+Muting and hiding are local. A linked fleet sees only what its grant lets it: the page for one fleet lists every value with its source, and =x= there gives a value back to the tier.

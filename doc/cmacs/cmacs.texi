@@ -14247,6 +14247,9 @@ the same feature set as clawtilla's GTK client.
 * Clawtilla Agent Page::        Account, shared computer, browser, rules.
 * Clawtilla Browser::           An agent's web browser, and Accounts.
 * clawtilla 0.52::              Notices, tasks, files, pairing and the rest.
+* clawtilla 0.80::              Boards, schedule, conditional routines, mail.
+* clawtilla Federation::        Fleets linked with this one.
+* clawtilla Office::            The office, drawn in a buffer.
 * Clawtilla Parity::            How this client is kept honest.
 * Clawtilla Nothing Blocks::    Why there is no synchronous request.
 @end menu
@@ -14552,6 +14555,8 @@ in is the CLI's own business, and no credential passes through cmacs.
 The panel reloads when another client changes the accounts.
 
 @include clawtilla-parity.texi
+
+@include clawtilla-080.texi
 
 @node Clawtilla Parity
 @section Parity

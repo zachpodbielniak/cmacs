@@ -249,6 +249,21 @@ declare -A AFFORDANCES=(
     ["out of memory"]="clawt_container_oom_notice|container-oom"
     ["agent inboxes"]="inbox.list|inbox.list"
     ["mail server"]="mailserver.status|mailserver.status"
+
+    # -- what doc_org listed under "What is not here" until 0.80.
+    ["mention completion"]="clawt_mention_candidates|chat-complete-mention"
+    ["drafts"]="clawt_draft_store_set|chat--save-draft"
+    ["merged delivery sections"]="clawt_merge_split|merge-split"
+    ["view exchange"]="clawt_chat_exchange(|chat-view-exchange"
+    ["model fallbacks"]="clawt_model_fallback_list_to_string|agent-fallbacks"
+    ["network choice"]="clawt_egress_network_choice_explanation|runtime.network"
+    ["confine switch"]="confine_row|runtime.confine"
+    ["how a computer starts"]="clawt_computer_start_nth_nick|computer.start"
+    ["connector directory mode"]="clawt_tool_directory_mode_nth_nick|tool-directory"
+    ["cross-talk summary"]="clawt_crosstalk_summary_nick|crosstalk-summary"
+    ["trigger mode"]="clawt_trigger_mode_nth_nick|trigger-mode"
+    ["trigger provider"]="clawt_trigger_provider_nth_nick|trigger-provider"
+    ["recording source"]="clawt_teach_source_nth_nick|teach-source"
 )
 
 #

@@ -54,11 +54,21 @@
              (cmacs-clawtilla-teach--load buffer))))))))
 
 ;;;###autoload
-(defun cmacs-clawtilla-teach-start (name)
-  "Start recording a demonstration called NAME."
-  (interactive "sWhat are you about to show it? ")
+(defun cmacs-clawtilla-teach-start (name &optional source)
+  "Start recording a demonstration called NAME, of SOURCE.
+SOURCE is one of libclawt's recording sources; nil is its first."
+  (interactive
+   (list (read-string "What are you about to show it? ")
+         (let* ((choices (mapcar (lambda (entry)
+                                   (cons (alist-get 'label entry)
+                                         (alist-get 'nick entry)))
+                                 (cmacs-clawtilla-enum "teach-source"))))
+           (and (cdr choices)
+                (cdr (assoc (completing-read "Record: " choices nil t)
+                            choices))))))
   (cmacs-clawtilla-teach--send
-   "teach.start" (list (cons 'name name))
+   "teach.start" (append (list (cons 'name name))
+                         (and source (list (cons 'source source))))
    (lambda (_data)
      (message "clawtilla: recording; M-x cmacs-clawtilla-teach-stop when done"))))
 

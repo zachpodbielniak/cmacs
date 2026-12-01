@@ -239,15 +239,9 @@ Nearly every sentence above is libclawt's.  0.52 words a great deal more than 0.
 
 The choice lists are asked for in the same spirit, through ~cmacs-clawtilla-enum~: =effort=, =weekday=, =schedule=, =resolution=, =usage-group=, =ack-check-model=, =review-by=, =incident-recipient=, =steer-policy= and =task-state= joined the families that were already walked.
 
-** What is not here
+** What was not here
 
-Stated rather than left to be found:
-
-- The GTK client's Appearance fonts and its window chrome have no Emacs equivalent to build.
-- Model fallback lists, the per-agent network (egress) choice and the confine switch have no row on an agent's page.
-- A connector's tool-directory mode, how a computer starts, a recording's source, and a trigger's mode and provider are typed rather than chosen from libclawt's lists.
-- Mention completion, per-conversation drafts, and the split view of a merged delivery are not built.
-- The cross-talk summary setting and the "view exchange" window for a folded agent-to-agent message are not built; the fold itself and the cross-talk mark are.
+Until 0.80 this section listed what the GTK client had and this one did not: model fallbacks, the network choice and the confine switch on an agent's page; a connector's directory mode, how a computer starts, a recording's source, and a trigger's mode and provider as choices; mention completion, drafts, and the split view of a merged delivery; the cross-talk summary setting and the exchange view. They are built, and described in [[file:clawtilla-080.org][clawtilla 0.80 in cmacs]]. The GTK client's fonts and window chrome have no Emacs equivalent to build.
 
 ** Files
 
