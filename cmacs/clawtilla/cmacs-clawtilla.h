@@ -112,6 +112,12 @@ extern char *cmacs_clawt_link_notice (uint64_t handle, const char *name,
 extern char *cmacs_clawt_activity_label (bool busy, const char *peer);
 extern char *cmacs_clawt_team_tally_json (const char *agents_json,
                                           const char *team_id);
+/* The client of connection HANDLE, borrowed, or NULL.  A ClawtClient,
+   named by its struct tag so this header stays free of clawtilla.  */
+extern struct _ClawtClient *cmacs_clawt_borrow_client (uint64_t handle);
+
+extern void syms_of_cmacs_clawtilla_office (void);
+
 extern bool cmacs_clawt_unread_should_count (const char *room_id,
                                              const char *viewing,
                                              const char *from,

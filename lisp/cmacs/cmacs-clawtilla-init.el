@@ -47,6 +47,7 @@
 (require 'cmacs-clawtilla-devices)
 (require 'cmacs-clawtilla-pages)
 (require 'cmacs-clawtilla-mail)
+(require 'cmacs-clawtilla-office-view)
 (require 'cmacs-clawtilla-events)
 (require 'cmacs-clawtilla-settings)
 (require 'cmacs-clawtilla-teach)
@@ -63,6 +64,7 @@
    [("F" "linked fleets" cmacs-clawtilla-federation)
     ("b" "somebody's board" cmacs-clawtilla-board)
     ("e" "mail: agents' addresses" cmacs-clawtilla-mail)
+    ("o" "the office, drawn" cmacs-clawtilla-office-view)
     ("y" "recordings" cmacs-clawtilla-teach)
     ("," "settings" cmacs-clawtilla-settings)
     ("m" "more: projects, ledger, history, devices…"

@@ -56,6 +56,7 @@
 (require 'cmacs-clawtilla-schedule)
 (require 'cmacs-clawtilla-routine-builder)
 (require 'cmacs-clawtilla-office)
+(require 'cmacs-clawtilla-office-view)
 (require 'cmacs-clawtilla-page)
 
 (declare-function cmacs-clawtilla--time-label "cmacs-clawtilla-defuns.c")
@@ -1710,7 +1711,8 @@ Reads the conditions to test; nothing is delivered."
   ["Office"
    [("e" "open or close it" cmacs-clawtilla-office-toggle)
     ("W" "its world" cmacs-clawtilla-office-world)
-    ("K" "who keeps it" cmacs-clawtilla-office-custodians)]]
+    ("K" "who keeps it" cmacs-clawtilla-office-custodians)
+    ("z" "draw it" cmacs-clawtilla-section-draw-office)]]
   ["Grok"
    [("i" "hand a bot some work" cmacs-clawtilla-section-new)
     ("R" "routine prompt" cmacs-clawtilla-grok-routine-prompt)
@@ -1743,7 +1745,7 @@ Reads the conditions to test; nothing is delivered."
    [("G" "give to an agent" cmacs-clawtilla-section-skill-assign)
     ("H" "take it away" cmacs-clawtilla-section-skill-unassign)]
    [("t" "its tests" cmacs-clawtilla-section-skill-tests)
-    ("z" "proposed by agents" cmacs-clawtilla-skill-proposals)]]
+    ("g p" "proposed by agents" cmacs-clawtilla-skill-proposals)]]
   ["Memory"
    [("y" "review: journal, undo, suggestions"
      cmacs-clawtilla-section-memory-review)]])
@@ -1772,6 +1774,7 @@ Reads the conditions to test; nothing is delivered."
     (define-key map (kbd "-") #'cmacs-clawtilla-schedule-previous)
     (define-key map (kbd "+") #'cmacs-clawtilla-schedule-next)
     (define-key map (kbd "=") #'cmacs-clawtilla-schedule-today)
+    (define-key map (kbd "z") #'cmacs-clawtilla-section-draw-office)
     (define-key map (kbd "?") #'cmacs-clawtilla-section-menu)
     map)
   "Keymap for `cmacs-clawtilla-section-mode'.")
@@ -1808,6 +1811,22 @@ Reads the conditions to test; nothing is delivered."
                       (alist-get 'nick (car pages))))
       (cmacs-clawtilla-section--load buffer))
     (cmacs-clawtilla-display buffer)))
+
+(defun cmacs-clawtilla-section-show-page (conn nick page)
+  "Open section NICK on CONN, at its page PAGE."
+  (let ((buffer (cmacs-clawtilla-section conn nick)))
+    (with-current-buffer (if (bufferp buffer) buffer
+                           (format "*clawtilla %s*" nick))
+      (setq cmacs-clawtilla-section--page page
+            cmacs-clawtilla-section--rows nil
+            cmacs-clawtilla-section--reply nil)
+      (cmacs-clawtilla-section--load)
+      (current-buffer))))
+
+(defun cmacs-clawtilla-section-draw-office ()
+  "Open the drawn office."
+  (interactive)
+  (cmacs-clawtilla-office-view cmacs-clawtilla-connection))
 
 ;;;###autoload
 (defun cmacs-clawtilla-work (&optional conn)

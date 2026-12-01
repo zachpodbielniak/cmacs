@@ -1033,7 +1033,7 @@ if test "$with_cmacs_clawtilla" != "no"; then
   cmacs_clawtilla_dir="\$(srcdir)/../deps/clawtilla"
   cmacs_clawtilla_abs="\$(abs_top_srcdir)/deps/clawtilla"
   CMACS_CLAWTILLA_CFLAGS="-I$cmacs_clawtilla_dir/src \
-    -I$cmacs_clawtilla_dir/clients/lrg \
+    -isystem $cmacs_clawtilla_dir/clients/lrg \
     -I$cmacs_clawtilla_dir/build/$cmacs_dep_buildtype \
     -DCLAWT_COMPILATION \
     $CMACS_LIBRECLAW_CFLAGS"
@@ -1077,6 +1077,17 @@ if test "$with_cmacs_clawtilla" != "no"; then
     cmacs-clawtilla-view.o cmacs-clawtilla-models.o \
     cmacs-clawtilla-lrg-board.o cmacs-clawtilla-lrg-schedule.o \
     cmacs-clawtilla-lrg-condition.o cmacs-clawtilla-lrg-fleet.o"
+  # The drawn office: clawtilla's own scene and feed, hosted in a libregnum
+  # view.  Both subsystems or neither; without libregnum the Office page
+  # says who is where in words.
+  if test "$with_cmacs_libregnum" != "no"; then
+    AC_DEFINE([HAVE_CMACS_CLAWTILLA_OFFICE], 1,
+              [The clawtilla client draws the office through libregnum])
+    CMACS_CLAWTILLA_CFLAGS="$CMACS_CLAWTILLA_CFLAGS -isystem $cmacs_clawtilla_dir/clients/office"
+    CMACS_CLAWTILLA_OBJ="$CMACS_CLAWTILLA_OBJ cmacs-clawtilla-office.o \
+      cmacs-clawtilla-office-scene.o cmacs-clawtilla-office-feed.o \
+      cmacs-clawtilla-office-defuns.o"
+  fi
   CMACS_CLAWTILLA_BUNDLED=yes
 fi
 if test "$with_cmacs_ai" != "no"; then

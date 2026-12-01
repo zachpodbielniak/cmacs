@@ -1794,6 +1794,9 @@ $(CMACS_CLAWTILLA_STATIC_LIB): $(CMACS_LIBRECLAW_STATIC_LIB) FORCE
 	    static
 
 $(CMACS_CLAWTILLA_OBJ): $(CMACS_CLAWTILLA_STATIC_LIB)
+## The drawn office includes <libregnum.h>, whose generated headers come
+## from its build.
+$(CMACS_CLAWTILLA_OBJ): $(if $(CMACS_LIBREGNUM_OBJ),$(CMACS_LIBREGNUM_STATIC_LIB))
 endif
 
 ## Build libmcp-glib-1.0.a (MCP server library)

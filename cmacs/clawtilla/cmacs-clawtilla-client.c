@@ -102,6 +102,13 @@ cmacs_clawt_client (uint64_t handle)
   return conn != NULL ? conn->client : NULL;
 }
 
+/* For the drawn office, which is in a file of its own.  Borrowed. */
+ClawtClient *
+cmacs_clawt_borrow_client (uint64_t handle)
+{
+  return cmacs_clawt_client (handle);
+}
+
 /* ------------------------------------------------------------------
    Marshalling.
 

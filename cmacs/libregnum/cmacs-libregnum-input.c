@@ -18,6 +18,7 @@
 #include "cmacs-libregnum.h"
 #include "cmacs-libregnum-render.h"
 #include "cmacs-libregnum-lrgeditor.h"
+#include "cmacs-libregnum-guest.h"
 #include "cmacs-eval-dispatch.h"
 #include "cmacs-glib-loop.h"
 
@@ -708,6 +709,16 @@ app_host_of (CmacsLibregnumView *v)
            : NULL;
 }
 
+/* V's guest (cmacs-libregnum-guest.h), which takes raw pointer input by the
+ * same rules as the editor shell: grab, focus on a press, wake. */
+static const CmacsLibregnumGuest *
+guest_of (CmacsLibregnumView *v, gpointer *data)
+{
+  return v ? cmacs_libregnum_render_ctx_guest
+               (cmacs_libregnum_view_get_render_ctx (v), data)
+           : NULL;
+}
+
 /* Frame pixels -> view pixels for V without rejecting points outside the
  * window (a grab follows the pointer past the edge).  Returns false only
  * when V is not shown on F. */
@@ -782,14 +793,23 @@ app_route_motion (struct frame *f, double x, double y)
 {
   CmacsLibregnumView *v = app_grab_view;
   struct CmacsLrgeditorHost *host;
+  const CmacsLibregnumGuest *guest;
+  gpointer data = NULL;
   double vx, vy;
   bool inside;
 
   if (!v) v = pointer_view_for_frame (f, x, y, NULL);
   host = app_host_of (v);
-  if (!host) return FALSE;
+  guest = host ? NULL : guest_of (v, &data);
+  if (!host && !guest) return FALSE;
   if (!app_view_coords (f, v, x, y, &vx, &vy, &inside)) return FALSE;
   if (!inside && v != app_grab_view) return FALSE;
+  if (guest)
+    {
+      guest->pointer (data, vx, vy, app_current_mods ());
+      app_wake (v);
+      return TRUE;
+    }
   cmacs_lrgeditor_host_set_modifiers (host, app_current_mods ());
   cmacs_lrgeditor_host_pointer (host, vx, vy);
   app_wake (v);
@@ -801,6 +821,8 @@ app_route_button (struct frame *f, int button, int press, double x, double y)
 {
   CmacsLibregnumView *v = press ? NULL : app_grab_view;
   struct CmacsLrgeditorHost *host;
+  const CmacsLibregnumGuest *guest;
+  gpointer data = NULL;
   double vx, vy;
   bool inside;
   int grl;
@@ -808,7 +830,8 @@ app_route_button (struct frame *f, int button, int press, double x, double y)
 
   if (!v) v = pointer_view_for_frame (f, x, y, NULL);
   host = app_host_of (v);
-  if (!host) return FALSE;
+  guest = host ? NULL : guest_of (v, &data);
+  if (!host && !guest) return FALSE;
   if (!app_view_coords (f, v, x, y, &vx, &vy, &inside)) return FALSE;
   if (press && !inside) return FALSE;
 
@@ -819,8 +842,13 @@ app_route_button (struct frame *f, int button, int press, double x, double y)
         : button - 1;
   mask = 1u << (guint) MIN (MAX (grl, 0), 31);
 
-  cmacs_lrgeditor_host_set_modifiers (host, app_current_mods ());
-  cmacs_lrgeditor_host_button (host, grl, press != 0, vx, vy);
+  if (guest)
+    guest->button (data, grl, press != 0, vx, vy, app_current_mods ());
+  else
+    {
+      cmacs_lrgeditor_host_set_modifiers (host, app_current_mods ());
+      cmacs_lrgeditor_host_button (host, grl, press != 0, vx, vy);
+    }
   if (press)
     {
       if (app_grab_buttons == 0)
@@ -843,12 +871,20 @@ app_route_scroll (struct frame *f, double dx, double dy, double x, double y)
 {
   CmacsLibregnumView *v = pointer_view_for_frame (f, x, y, NULL);
   struct CmacsLrgeditorHost *host = app_host_of (v);
+  gpointer data = NULL;
+  const CmacsLibregnumGuest *guest = host ? NULL : guest_of (v, &data);
   double vx, vy;
   bool inside;
 
-  if (!host) return FALSE;
+  if (!host && !guest) return FALSE;
   if (!app_view_coords (f, v, x, y, &vx, &vy, &inside) || !inside)
     return FALSE;
+  if (guest)
+    {
+      guest->wheel (data, -dx, -dy);
+      app_wake (v);
+      return TRUE;
+    }
   cmacs_lrgeditor_host_pointer (host, vx, vy);
   /* GDK reports +DY for scrolling down; raylib's wheel (what the canvas
      expects) is +1 for scrolling up. */

@@ -16,6 +16,7 @@
 
 #include "cmacs-libregnum-render.h"
 #include "cmacs-libregnum-lrgeditor.h"
+#include "cmacs-libregnum-guest.h"
 
 /* Expose libregnum's editor authoring layer (LrgEditor/LrgLevel/...) from the
  * umbrella header.  The symbols ship in the linked liblibregnum.a (built with
@@ -606,6 +607,9 @@ struct CmacsLibregnumRenderCtx
    * `editor' above is a reference to the shell's LrgEditor, so the older
    * cmacs-libregnum-editor-* DEFUNs and MCP tools edit the same document. */
   CmacsLrgeditorHost *app_host;      /* owned */
+  /* A subsystem drawing this view (cmacs-libregnum-guest.h).  */
+  const CmacsLibregnumGuest *guest;
+  gpointer          guest_data;      /* owned, by guest->free */
 
   /* Mouse drag-to-move state.  During a drag the node is moved *live* with
    * the plain setter (no undo command); a single coalesced transform command
@@ -712,6 +716,7 @@ cmacs_libregnum_render_ctx_free (CmacsLibregnumRenderCtx *r)
 {
   if (!r) return;
   if (r->game_mode) cmacs_libregnum_render_ctx_unload_game (r);
+  cmacs_libregnum_render_ctx_guest_attach (r, NULL, NULL);
 #ifdef LRG_BUILD_EDITOR
 #ifdef CMACS_HAVE_LRGEDITOR_HOST
   /* The shell owns its LrgEditor; drop our reference after it. */
@@ -1484,6 +1489,54 @@ cmacs_libregnum_render_ctx_app_host (CmacsLibregnumRenderCtx *r)
   return NULL;
 }
 #endif
+
+/* A frame drawn by a guest; the same bracket and unconditional batch
+ * flush as ctx_render_app, for the same reasons. */
+static gboolean
+ctx_render_guest (CmacsLibregnumRenderCtx *r, unsigned char *dst)
+{
+  double cull_near = rlGetCullDistanceNear ();
+  double cull_far = rlGetCullDistanceFar ();
+
+  /* A guest is somebody else's drawing, written for raylib's own planes.
+     cmacs's reach from a centimetre to twenty kilometres, for its globes
+     and star fields, and a depth buffer spread over that has nothing left
+     to tell a floor from the carpet on it: coplanar-ish faces came out as
+     stripes.  */
+  rlSetClipPlanes (RL_CULL_DISTANCE_NEAR, RL_CULL_DISTANCE_FAR);
+  r->guest->frame (r->guest_data, r->width, r->height);
+
+  BeginTextureMode (r->fbo);
+  ClearBackground ((Color){ 30, 30, 46, 255 });
+  r->guest->draw (r->guest_data, r->width, r->height);
+  rlDrawRenderBatchActive ();
+  if (dst)
+    glReadPixels (0, 0, r->width, r->height, GL_BGRA, GL_UNSIGNED_BYTE, dst);
+  EndTextureMode ();
+  rlSetClipPlanes (cull_near, cull_far);
+  return TRUE;
+}
+
+void
+cmacs_libregnum_render_ctx_guest_attach (CmacsLibregnumRenderCtx *r,
+                                         const CmacsLibregnumGuest *guest,
+                                         gpointer data)
+{
+  if (!r)
+    return;
+  if (r->guest && r->guest->free)
+    r->guest->free (r->guest_data);
+  r->guest = guest;
+  r->guest_data = guest ? data : NULL;
+}
+
+const CmacsLibregnumGuest *
+cmacs_libregnum_render_ctx_guest (CmacsLibregnumRenderCtx *r, gpointer *data)
+{
+  if (data)
+    *data = r ? r->guest_data : NULL;
+  return r ? r->guest : NULL;
+}
 
 void
 cmacs_libregnum_render_ctx_chart_enter (CmacsLibregnumRenderCtx *r,
@@ -4909,6 +4962,10 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
   if (r->app_host)
     return ctx_render_app (r, dst);
 #endif
+
+  /* A subsystem's own drawing (cmacs-libregnum-guest.h). */
+  if (r->guest)
+    return ctx_render_guest (r, dst);
 
   /* 2D image-display mode: draw the composited image (checkerboard + quad +
    * overlay) instead of the 3D scene.  Same FBO/readback bracket as above. */

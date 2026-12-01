@@ -20,6 +20,7 @@
 #include "window.h"
 #include "cmacs-libregnum.h"
 #include "cmacs-libregnum-render.h"
+#include "cmacs-libregnum-guest.h"
 #include "cmacs-glib-loop.h"
 #include "cmacs-eval-dispatch.h"
 
@@ -82,6 +83,11 @@ struct CmacsLibregnumView
    * the current generation. */
   gboolean          animated;
   guint             painted_gen;
+
+  /* A guest's frames (cmacs-libregnum-guest.h): what the last one cost,
+   * and when the next may be drawn.  See guest_pace. */
+  gint64            frame_us;
+  gint64            not_before_us;
 };
 
 /* ── Registries ─────────────────────────────────────────────────── */
@@ -228,6 +234,39 @@ notify_frame_ready (CmacsLibregnumView *v)
 #endif
 }
 
+/* A guest is drawn on the main thread by code cmacs did not write, and
+ * what it costs depends on the world somebody else made and on the GPU.
+ * Drawn on the clock regardless, a frame that takes longer than its tick
+ * is followed at once by the next: no input, no process output, no RPC,
+ * and under `--gowl' no desktop.  (The office in 3D on a software renderer
+ * did exactly that: half a second a frame, and nothing answered for as
+ * long as anybody in it walked.)
+ *
+ * So a guest may have the thread two fifths of the time.  After a frame
+ * that cost T the next waits 1.5 T; one within its tick is not slowed. */
+static gboolean
+guest_may_draw (CmacsLibregnumView *v)
+{
+  return v->not_before_us == 0
+         || !cmacs_libregnum_render_ctx_guest (v->render, NULL)
+         || g_get_monotonic_time () >= v->not_before_us;
+}
+
+static void
+guest_pace (CmacsLibregnumView *v, gint64 started_us)
+{
+  gint64 now = g_get_monotonic_time ();
+
+  v->frame_us = now - started_us;
+  v->not_before_us = now + v->frame_us + v->frame_us / 2;
+}
+
+gint64
+cmacs_libregnum_view_frame_us (CmacsLibregnumView *v)
+{
+  return v ? v->frame_us : 0;
+}
+
 /* USER is the view's id, not the view: a buffer can be killed (and its
  * view destroyed) between the request and this idle, and a raw pointer
  * then renders through freed memory -- which a view that redraws as
@@ -245,6 +284,10 @@ redraw_idle (gpointer user)
     return G_SOURCE_REMOVE;
   if (!v->render) return G_SOURCE_REMOVE;
 
+  /* Dropped, not queued: an animated view's clock asks again. */
+  if (!guest_may_draw (v)) return G_SOURCE_REMOVE;
+  gint64 started_us = g_get_monotonic_time ();
+
 #ifdef HAVE_CMACS_LRGTERM
   /* lrg backend: render the scene INTO the FBO (the raylib GL context is
      current on the main thread) and ask for a redisplay; the lrg present
@@ -257,6 +300,7 @@ redraw_idle (gpointer user)
           if (cmacs_libregnum_render_ctx_focus_active (v->render))
             cmacs_libregnum_view_request_redraw (v);
         }
+      guest_pace (v, started_us);
       return G_SOURCE_REMOVE;
     }
 #endif
@@ -275,6 +319,7 @@ redraw_idle (gpointer user)
       v->back_data = td;
       g_mutex_unlock (&v->frame_mtx);
 
+      guest_pace (v, started_us);
       notify_frame_ready (v);
       cmacs_libregnum__last_present_us = g_get_monotonic_time ();
 
@@ -399,6 +444,22 @@ cmacs_libregnum_view_get_buffer (CmacsLibregnumView *v)
   return v ? v->buffer : Qnil;
 }
 
+guint
+cmacs_libregnum_view_get_id (CmacsLibregnumView *v)
+{
+  return v ? v->view_id : 0;
+}
+
+/* The live view with ID, or NULL.  Ids are never reused, so something
+   deferred can name a view by its id and find nothing once it is gone. */
+CmacsLibregnumView *
+cmacs_libregnum_view_lookup (guint id)
+{
+  return cmacs_libregnum__views
+         ? g_hash_table_lookup (cmacs_libregnum__views, GUINT_TO_POINTER (id))
+         : NULL;
+}
+
 void
 cmacs_libregnum_view_request_redraw (CmacsLibregnumView *v)
 {
@@ -508,8 +569,14 @@ anim_tick_nested (gpointer user)
       CmacsLibregnumView *v = val;
       if (!v->animated) continue;
       /* Same on-screen test the main clock uses. */
-      if (cmacs_libregnum__anim_gen - v->painted_gen <= 2)
-        view_present_now (v);
+      if (cmacs_libregnum__anim_gen - v->painted_gen <= 2
+          && guest_may_draw (v))
+        {
+          gint64 started_us = g_get_monotonic_time ();
+
+          view_present_now (v);
+          guest_pace (v, started_us);
+        }
     }
   return G_SOURCE_CONTINUE;
 }

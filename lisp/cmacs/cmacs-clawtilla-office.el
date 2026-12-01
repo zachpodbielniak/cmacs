@@ -67,7 +67,7 @@
                                      'cmacs-clawtilla-stopped))
             "  " (cmacs-clawtilla-dim
                   (concat (if world (format "world: %s · " world) "")
-                          "e open or close · W world · V drawn view"))
+                          "z draws it · ? opens, closes or changes it"))
             "\n")
     (when-let* ((why (cmacs-clawtilla-office--get 'snapshot 'why)))
       (insert "      " (cmacs-clawtilla-dim why) "\n"))
@@ -83,7 +83,7 @@
                  (format "%s keeps it; characters are made with %s" team
                          (if (member generator '(nil "")) "nothing yet"
                            generator))
-               "Nobody keeps it.  K makes a custodial team: a lead, an asset steward and a set designer."))
+               "Nobody keeps it.  ? then K makes a custodial team: a lead, an asset steward and a set designer."))
             "\n\n")))
 
 (defun cmacs-clawtilla-office--draw ()
@@ -130,7 +130,7 @@
   (unless (equal cmacs-clawtilla-section--page "office")
     (user-error "Not the Office page")))
 
-(defun cmacs-clawtilla-office--set (payload said)
+(defun cmacs-clawtilla-office--change (payload said)
   "Send `office.set' with PAYLOAD, say SAID, and reload."
   (let ((buffer (current-buffer)))
     (cmacs-clawtilla-request
@@ -145,7 +145,7 @@
   (interactive)
   (cmacs-clawtilla-office--need-page)
   (let ((on (eq t (cmacs-clawtilla-office--get 'snapshot 'enabled))))
-    (cmacs-clawtilla-office--set
+    (cmacs-clawtilla-office--change
      ;; Text, as the GTK client sends it.
      (list (cons 'enabled (if on "false" "true")))
      (if on "the office is closed" "the office is open"))))
@@ -164,7 +164,7 @@
                              (cmacs-clawtilla-office--get 'worlds 'worlds)))
             (pick (completing-read "World: " choices nil t)))
        (list (cdr (assoc pick choices))))))
-  (cmacs-clawtilla-office--set (list (cons 'world world))
+  (cmacs-clawtilla-office--change (list (cons 'world world))
                                (format "the office is now %s" world)))
 
 (defun cmacs-clawtilla-office-custodians ()

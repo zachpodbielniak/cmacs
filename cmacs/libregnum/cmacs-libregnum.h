@@ -41,6 +41,10 @@ extern void cmacs_libregnum_view_destroy              (CmacsLibregnumView *v);
 extern CmacsLibregnumView *cmacs_libregnum_view_for_buffer (Lisp_Object buffer);
 extern Lisp_Object cmacs_libregnum_view_get_buffer    (CmacsLibregnumView *v);
 extern void cmacs_libregnum_view_request_redraw       (CmacsLibregnumView *v);
+extern guint cmacs_libregnum_view_get_id (CmacsLibregnumView *v);
+extern CmacsLibregnumView *cmacs_libregnum_view_lookup (guint id);
+/* What the last frame of V cost, in microseconds.  */
+extern gint64 cmacs_libregnum_view_frame_us (CmacsLibregnumView *v);
 
 extern cairo_surface_t *cmacs_libregnum_view_lock_surface   (CmacsLibregnumView *v);
 extern void             cmacs_libregnum_view_unlock_surface (CmacsLibregnumView *v);
