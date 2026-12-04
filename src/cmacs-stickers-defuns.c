@@ -1,0 +1,1 @@
+./../cmacs/stickers/cmacs-stickers-defuns.c

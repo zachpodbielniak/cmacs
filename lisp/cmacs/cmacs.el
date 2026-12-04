@@ -77,7 +77,7 @@ unavailable at runtime is excluded."
                       screensaver org-ex mcp print video audio whisper
                       piper gsurf gsurf-lrg emacsctl cintrospect cpatch
                       calculator lsp transcode transcribe lrgscript
-                      office)))
+                      office stickers)))
       (when (cmacs-feature-p feat)
         (push feat out)))
     (nreverse out)))

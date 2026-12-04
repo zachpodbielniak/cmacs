@@ -700,6 +700,8 @@ OPTION_DEFAULT_OFF([cmacs-gsurf-lrg],
   [gsurf libregnum backend for emacs --lrg (offscreen WebKit -> GrlTexture; requires --with-cmacs-libregnum)])
 OPTION_DEFAULT_OFF([cmacs-lrgvr],
   [OpenXR VR presentation for emacs --lrg=3dvr (SteamVR/Monado headsets + motion controllers; requires --with-cmacs-lrgterm and openxr)])
+OPTION_DEFAULT_OFF([cmacs-stickers],
+  [CMacs stickers: libresticker-compatible sticker library, manager and insert (libgowl store; import/export via gowl-sticker; requires --with-cmacs-gowl)])
 OPTION_DEFAULT_OFF([cmacs-spacemouse],
   [CMacs SpaceMouse / 6DOF input via spacenavd (libspnav when found; drives libregnum, 3D lrg and VR cameras; requires --with-cmacs-glib)])
 OPTION_DEFAULT_OFF([cmacs-camera],
@@ -1590,6 +1592,18 @@ if test "$with_cmacs_libresearch" != "no"; then
   AC_DEFINE([HAVE_CMACS_LIBRESEARCH], 1, [CMacs libresearch client])
 fi
 AC_SUBST(HAVE_CMACS_LIBRESEARCH)
+if test "$with_cmacs_stickers" != "no"; then
+  if test "$with_cmacs_gowl" = "no"; then
+    AC_MSG_ERROR([--with-cmacs-stickers requires --with-cmacs-gowl (the sticker library is libgowl's, src/stickers)])
+  fi
+  # Stickers.  The library (collections of libresticker packs under
+  # $XDG_DATA_HOME/gowl/stickers) is libgowl's, already linked with
+  # gowl, so this adds one DEFUN file and nothing to link.  Importing
+  # and exporting zips is the gowl-sticker program's (libarchive, built
+  # beside gowl when libarchive-devel is installed); cmacs runs it.
+  AC_DEFINE([HAVE_CMACS_STICKERS], 1, [CMacs stickers])
+  CMACS_STICKERS_OBJ="cmacs-stickers-defuns.o"
+fi
 if test "$with_cmacs_spacemouse" != "no"; then
   if test "$with_cmacs_glib" = "no"; then
     AC_MSG_ERROR([--with-cmacs-spacemouse requires --with-cmacs-glib (the spacenavd socket is watched by a GSource on the cmacs GMainContext)])
@@ -2422,6 +2436,7 @@ AC_SUBST(CMACS_HANDTRACK_OBJ)
 AC_SUBST(CMACS_HANDTRACK_CFLAGS)
 AC_SUBST(CMACS_HANDTRACK_LIBS)
 AC_SUBST(CMACS_GESTURE_OBJ)
+AC_SUBST(CMACS_STICKERS_OBJ)
 AC_SUBST(CMACS_SPACEMOUSE_OBJ)
 AC_SUBST(CMACS_SPACEMOUSE_CFLAGS)
 AC_SUBST(CMACS_SPACEMOUSE_LIBS)

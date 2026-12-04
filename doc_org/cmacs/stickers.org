@@ -1,0 +1,230 @@
+#+title: Stickers
+#+description: The sticker library under cmacs: the M-x cmacs-stickers manager, inserting into buffers, pasting into other windows from Super+space, and Elisp control of where a sticker is pasted and where it is only copied.
+#+authors: Zach Podbielniak
+#+categories: cmacs gowl
+#+created: 2026-12-04T01:50:00-05:00
+#+updated: 2026-12-04T01:50:00-05:00
+#+version: 1.0.0
+
+* Overview
+
+A library of stickers, compatible with *libresticker* (an AGPL Android sticker keyboard), that you use from anywhere in the session:
+
+- *in another window* (=cmacs --gowl=): Super+space, type =:= and a name (=:objection=), Return -- the sticker is pasted into the window you were in, or only copied there, by rules you set from Elisp;
+- *in an Emacs buffer*: =M-x cmacs-stickers-pick=, or Return in the manager, or the same Super+space while an Emacs frame has focus -- an Org link shown inline in Org, the image itself elsewhere;
+- *the manager*: =M-x cmacs-stickers=, collections and packs as foldable sections, each pack a grid of thumbnails, to import, export, make, tag, move and remove.
+
+The library itself is gowl's (=deps/gowl/src/stickers=): the compositor, its menu, the =gowl-sticker= program and cmacs all read the same folder, =$GOWL_STICKER_DIR= or =~/.local/share/gowl/stickers=.  Its layout, the three zip shapes, the rules' matching and the =gowl-sticker= command line are in gowl's own [[file:../../deps/gowl/docs/stickers.org][Stickers]] guide; this page is the cmacs side.
+
+Configure with =--with-cmacs-stickers= (requires =--with-cmacs-gowl=; in the default flag set).  =IS-CMACS-STICKERS= is non-nil in a build that has it.
+
+* Concepts
+
+- *Collection* -- a folder of packs.  Every zip you import becomes one new collection, named after the zip; packs you make go in =mine= ("My stickers").
+- *Pack* -- a folder holding a libresticker =pack.json= and its images; zip one up and the Android app imports it.
+- *Sticker* -- one image: PNG, GIF, WebP or JPEG, animations included.  Its id is =COLLECTION/PACK/FILE=.
+- *Favourite*, *recent*, *mood*, *tags* -- what search and the menu rank and filter by.
+
+* Getting packs
+
+libresticker's release page has each of its packs as a =*-matrix.zip=.  Download one and import it:
+
+- =M-x cmacs-stickers-import= -- a zip file, or an =https://= URL of one (downloaded first, into =cmacs-stickers-download-directory=).  With a prefix argument it asks for the collection's name.
+- =i= in the manager, the same.
+- From a shell: =gowl-sticker import ~/Downloads/*-matrix.zip=.
+
+The import runs =gowl-sticker= in the background -- zips need libarchive, which Emacs does not link, and a large pack must never stall the editor (under =--gowl= that thread is also the desktop's).  It is all or nothing: a zip with a path that climbs out, a link, an oversized image or a listed file that is missing is refused, and the library is left as it was.  =cmacs-stickers-imported-functions= runs with each result.
+
+libresticker's packs state no licence; nothing is bundled with cmacs, and packs you did not make should not be redistributed.
+
+* The manager: =M-x cmacs-stickers=
+
+Opened from a buffer, it remembers that buffer: Return on a sticker inserts it there.
+
+| Key | Does |
+|-----+------|
+| =RET=, mouse-1 | insert the sticker into the buffer the manager came from; on a heading, fold it |
+| =TAB=, =S-TAB= | fold the heading at point; fold or unfold everything |
+| =<right>=, =<left>= | next, previous sticker |
+| =p= | paste into the gowl window you focus next (within =cmacs-stickers-paste-delay= seconds) |
+| =w= | copy (under gowl, every form an application may want; otherwise the file's path) |
+| =v= | open the image file |
+| =i= | import a zip (file or URL) |
+| =e= | export the pack or collection at point: =pack=, =export= (the app's backup) or =matrix= |
+| =n=, =N= | new pack, new collection |
+| =a= | add image files to a pack (the marked files, from Dired) |
+| =A= | add the image on the clipboard |
+| =t= | name, tags and mood of the sticker at point |
+| =f= | favourite or not |
+| =r= | rename the pack or collection at point |
+| =m= | move the sticker into another pack |
+| =M-<left>=, =M-<right>= | reorder within the pack (the first is the cover) |
+| =d= | move the sticker, pack or collection at point to the trash |
+| =s=, =C-c C-k= | show only matches; show everything |
+| =+=, =-= | bigger, smaller thumbnails |
+| =g= | re-read the library |
+| =?= | this list |
+
+Under Evil the same keys work in normal state (=cmacs-evil-setup-mode-map=).
+
+An image format this Emacs cannot decode (a build without GIF support, say) is shown through the library's own PNG thumbnail, which gowl makes for every format a pack may hold.
+
+* Inserting into buffers
+
+- =M-x cmacs-stickers-pick= -- choose by name, tag, pack or collection, insert at point.
+- =(cmacs-stickers-insert ID &optional BUFFER)= -- from Lisp.
+- Super+space while an Emacs frame has focus -- the stickers module hands it to cmacs (=insert-emacs=) instead of a clipboard paste.
+
+=cmacs-stickers-insert-style= decides the form: =auto= (the default) inserts an Org link (=[[file:...]]=, shown inline) in Org buffers and the image elsewhere, standing on the text =[sticker: NAME]= so the buffer's text still says what is there; =link= and =image= force one.  =cmacs-stickers-insert-size= caps the image (160 px).  A read-only buffer gets nothing: the file's path goes to the kill ring.
+
+* Making your own
+
+- =n= in the manager (or =M-x cmacs-stickers-new-pack=), then =a= to add images: stills over 512 px on the long side are scaled to 512, as libresticker's packs are; animations are kept as they are.
+- =A= adds the clipboard's image (through =gowl-sticker add --from-clipboard=, which needs =wl-paste=).
+- Super+space → Stickers → /Make a sticker from a screen region/ (=M-x cmacs-stickers-add-screenshot=): drag a region; when the screenshot lands in =cmacs-stickers-screenshot-directory= (match gowl's screenshot =save-directory=), it asks for the pack and name.
+- In the image editor, =M-x cmacs-imgedit-save-as-sticker= saves the image you are editing into a pack.
+
+* Pasting into other windows
+
+When you choose a sticker from Super+space, gowl's =stickers= module looks at the window that had focus and either:
+
+- *pastes* -- the sticker goes on the clipboard as its own type, as PNG and as a file URI, the paste chord is pressed, and the old clipboard comes back; the paste is gabbrev's, so it never lands in a password window or in a window you switched to meanwhile (it copies instead);
+- *copies* -- the sticker stays on the clipboard and a toast says why it did not paste; or
+- *inserts into Emacs* -- for Emacs's own frames.
+
+The rules are Elisp, in =cmacs-gowl-stickers.el=.  Each variable's setter pushes the rules into the running module at once, and cmacs pushes them at every compositor start -- so use =setopt= (or Customize), not =setq=, for a change to take effect while gowl runs.
+
+| Variable | Default | Meaning |
+|----------+---------+---------|
+| =cmacs-gowl-stickers-paste-mode= | =auto= | =auto=: paste everywhere except the copy-only apps; =allow=: paste only into =cmacs-gowl-stickers-paste-apps=; =copy=: never paste |
+| =cmacs-gowl-stickers-copy-only-apps= | the terminals | app_id globs that only get a copy; setting it REPLACES the list |
+| =cmacs-gowl-stickers-copy-only-apps-extra= | =nil= | globs ADDED to the copy-only list |
+| =cmacs-gowl-stickers-paste-apps= | =nil= | in =allow= mode, the only apps that get a paste |
+| =cmacs-gowl-stickers-paste-chord= | ="ctrl+v"= | the chord pressed to paste |
+| =cmacs-gowl-stickers-paste-chords= | =nil= | per app: an alist of =(GLOB . CHORD)=, first match wins |
+| =cmacs-gowl-stickers-restore-clipboard= | =t= | put back what was on the clipboard after a paste |
+| =cmacs-gowl-stickers-toast-on-copy= | =t= | say so when it only copied |
+| =cmacs-gowl-stickers-emacs-insert= | =t= | Emacs frames get the sticker inserted into the buffer |
+| =cmacs-gowl-stickers-save-rules= | =t= | =allow-app= and =deny-app= save their change with Customize |
+| =cmacs-gowl-stickers-key= | ="Super+semicolon"= | a gowl key opening the menu with =:= typed; =nil= binds none |
+
+Globs (=*=, =?=) match a window's app_id case-insensitively; an X11 window's app_id is its WM_CLASS class.
+
+*The default copy-only list* is =cmacs-gowl-stickers-default-copy-only-apps=, the same as libgowl's terminal table (a test keeps the two equal): gst, st, st-256color, xterm, uxterm, urxvt, rxvt, rxvt-unicode, alacritty, com.mitchellh.ghostty, ghostty, org.gnome.Terminal, gnome-terminal*, org.gnome.Ptyxis, ptyxis, org.gnome.Console, kgx, kitty, foot, footclient, wezterm, org.wezfurlong.wezterm, konsole, org.kde.konsole, xfce4-terminal, tilix, com.gexperts.Tilix, terminator, qterminal, lxterminal, mate-terminal, sakura, terminology, contour, rio, blackbox, com.raggesilver.BlackBox, tabby, hyper, cool-retro-term and io.elementary.terminal.  A terminal takes Ctrl+V as a key and has nowhere to put an image.
+
+** From the window you are in
+
+- =M-x cmacs-gowl-stickers-deny-app= -- the focused window's app (or a glob you type) only gets copies.  In =allow= mode it leaves the allow list instead.
+- =M-x cmacs-gowl-stickers-allow-app= -- it gets pastes: taken off both copy-only lists (so a terminal can be let in), or, in =allow= mode, added to the allow list.
+- =M-x cmacs-gowl-stickers-rule-test= -- what choosing a sticker would do in that app, and which rule decides it.
+- =M-x cmacs-gowl-stickers-apply= -- push every rule again.
+
+** Recipes
+
+These are =etc/cmacs/examples/gowl-stickers-examples.el=, which a test keeps identical to this section.
+
+Add copy-only applications without losing the terminals:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-stickers-copy-only-apps-extra
+        '("org.libreoffice.*" "org.gnome.TextEditor"))
+#+end_src
+
+Paste only into chat applications:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-stickers-paste-mode 'allow
+        cmacs-gowl-stickers-paste-apps
+        '("im.fluffychat.*" "chat.simplex.*" "com.discordapp.*"
+          "org.mozilla.*" "app.zen_browser.*"))
+#+end_src
+
+Never paste: always copy, and paste yourself:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-stickers-paste-mode 'copy)
+#+end_src
+
+Paste into a terminal anyway (here: kitty, with its own chord):
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-stickers-copy-only-apps
+        (remove "kitty" cmacs-gowl-stickers-default-copy-only-apps)
+        cmacs-gowl-stickers-paste-chords
+        '(("kitty" . "ctrl+shift+v")))
+#+end_src
+
+Leave the pasted sticker on the clipboard:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-stickers-restore-clipboard nil)
+#+end_src
+
+A key of your own for the sticker search:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-stickers-key "Super+apostrophe")
+#+end_src
+
+Insert stickers into Emacs as Org links everywhere:
+
+#+begin_src emacs-lisp
+(setopt cmacs-stickers-insert-style 'link)
+#+end_src
+
+** Hooks
+
+- =cmacs-gowl-stickers-pasted-functions= -- called with a sticker id and =pasted= or =copied= after the module acted.
+- =cmacs-stickers-imported-functions= -- called with each import's result plist (=:file :collection :kind :packs :stickers :duplicates=).
+
+* Other settings
+
+| Variable | Default | Meaning |
+|----------+---------+---------|
+| =cmacs-stickers-thumbnail-size= | 96 | pixels a side in the manager's grid |
+| =cmacs-stickers-insert-size= | 160 | largest side of an inserted image |
+| =cmacs-stickers-insert-style= | =auto= | =auto=, =link= or =image= (above) |
+| =cmacs-stickers-program= | found | the =gowl-sticker= program: the tree's =deps/gowl/build/*/= first, then =$PATH= |
+| =cmacs-stickers-download-directory= | =$TMPDIR/cmacs-stickers= | where URL imports are downloaded |
+| =cmacs-stickers-paste-delay= | 2 | seconds =p= waits for you to focus the target window |
+| =cmacs-stickers-screenshot-directory= | =~/Pictures/Screenshots= | where region screenshots are watched for |
+| =cmacs-stickers-moods= | libresticker's eleven | moods offered by =t= |
+
+* Lisp interface
+
+The library from Lisp, all in =cmacs/stickers/cmacs-stickers-defuns.c=.  A sticker is a plist =(:id :name :file :path :collection :collection-name :pack :pack-name :mime :width :height :bytes :animated :favorite :mood :tags :uses)=.
+
+| Function | Does |
+|----------+------|
+| =(cmacs-stickers-directory)= | the library folder |
+| =(cmacs-stickers-refresh &optional FORCE)= | re-read if changed (or always) |
+| =(cmacs-stickers-generation)= | a number that changes with every re-read |
+| =(cmacs-stickers-collections)= | collections with their packs (=:id :name :author :count :cover=) |
+| =(cmacs-stickers-pack-stickers COL PACK)= | a pack's stickers |
+| =(cmacs-stickers-search QUERY &optional LIMIT)= | as the menu's =:= search |
+| =(cmacs-stickers-recent &optional LIMIT)=, =(cmacs-stickers-favorites &optional LIMIT)= | |
+| =(cmacs-stickers-get ID)= | one sticker, or nil |
+| =(cmacs-stickers-thumbnail ID &optional SIZE)= | a cached PNG thumbnail's path |
+| =(cmacs-stickers-note-used ID)= | count a use |
+| =(cmacs-stickers-problems)= | what the library could not use |
+| =(cmacs-stickers-create-collection NAME &optional DESC)= | returns the id |
+| =(cmacs-stickers-create-pack COL NAME &optional AUTHOR)= | COL nil for =mine= |
+| =(cmacs-stickers-add-file COL PACK FILE &optional NAME TAGS NO-SCALE)= | returns the sticker's id |
+| =(cmacs-stickers-update ID &rest PROPS)= | =:name=, =:tags=, =:mood=; a property left out is kept |
+| =(cmacs-stickers-set-favorite ID FLAG)= | |
+| =(cmacs-stickers-move ID &optional COL PACK POSITION)= | move or reorder |
+| =(cmacs-stickers-move-pack COL PACK DEST)= | |
+| =(cmacs-stickers-rename TARGET NAME &optional EXTRA)= | a collection or =COL/PACK= |
+| =(cmacs-stickers-remove TARGET)= | to the trash: a sticker, =COL/PACK= or =COL= |
+
+None of them takes the gowl lock or touches the compositor; they work with gowl stopped or never started.  Errors signal =error= with the library's own message.
+
+* Agents
+
+The brigade (MCP, CLI agents) gets three tools: =sticker_search=, =sticker_collections= and =sticker_import= (destructive; it adds a collection, which the person removes with =d= in the manager).  There is deliberately no tool that pastes or inserts a sticker: an agent drives only windows it owns.
+
+* Building
+
+Fedora packages: =libarchive-devel= (for =gowl-sticker=, which imports and exports; built with gowl), =gtk4-devel= and =libadwaita-devel= (only for the standalone =gowl-sticker-manager= window), =webp-pixbuf-loader= (WebP thumbnails where gdk-pixbuf lacks a loader), =wl-clipboard= (adding the clipboard's image).  cmacs itself links nothing new: the library is part of libgowl.
+
+Tests: =test/cmacs/cmacs-stickers-tests.el= (rules, the DEFUNs and the manager in a child Emacs with its own library, the terminal list against libgowl's, these recipes against the examples file); gowl's own =tests/test-stickers*.c=.

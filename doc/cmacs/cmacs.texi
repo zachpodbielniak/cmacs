@@ -100,6 +100,7 @@ interaction.
 * Evil and Doom::               Single-key cmacs modes under Evil / Doom Emacs.
 * CMacs Dbexplorer::            Query, browse, edit and export databases in buffers.
 * CMacs Clawtilla::             Drive a fleet of agents from the editor.
+* CMacs Stickers::              A libresticker-compatible sticker library.
 * CMacs Spacemouse::            A SpaceMouse / 6DOF device as the 3D camera.
 * CMacs Camera::                Camera capture, and hands seen by it as gestures.
 * CMacs LQL::                   The libre query language, linked in.
@@ -14602,6 +14603,171 @@ Connecting and subscribing are asynchronous for the same reason.  Both
 needed adding to clawtilla for this: @code{clawt_client_connect_async()}
 and @code{clawt_client_subscribe_async()}.
 
+@node CMacs Stickers
+@chapter CMacs Stickers: A Sticker Library
+
+@cindex stickers
+@cindex libresticker
+
+@code{--with-cmacs-stickers} (requires @code{--with-cmacs-gowl}; in the
+default flag set) gives cmacs a library of stickers compatible with
+libresticker, an AGPL Android sticker keyboard: its pack zips import as
+they are, and packs you make export back in the shapes the app and
+Matrix clients read.  The library is gowl's (@file{deps/gowl/src/stickers}),
+in @env{GOWL_STICKER_DIR} or @file{~/.local/share/gowl/stickers}, so the
+compositor, its menu, the @command{gowl-sticker} program and cmacs all
+read the same folder.  @file{doc_org/cmacs/stickers.org} and gowl's
+@file{docs/stickers.org} have the full detail.
+
+@section Concepts
+
+A @dfn{collection} is a folder of packs; every zip you import becomes one
+new collection, named after the zip, and packs you make go in
+@samp{mine}.  A @dfn{pack} is a folder holding a libresticker
+@file{pack.json} and its images.  A @dfn{sticker} is one PNG, GIF, WebP
+or JPEG image (animations included) whose id is
+@samp{@var{collection}/@var{pack}/@var{file}}.  Favourites, recent use,
+tags and moods rank and filter the search.
+
+@section Getting packs
+
+@kbd{M-x cmacs-stickers-import} imports a zip file, or an
+@samp{https://} URL of one: libresticker's release page has each of its
+packs as a @file{*-matrix.zip}.  The app's own backup
+(@file{libresticker-stickers.json}) and single-pack zips
+(@file{pack.json}) are read too.  The import runs @command{gowl-sticker}
+in the background and is all or nothing: a path that climbs out, a link,
+an image over 32@tie{}MB or a listed file that is missing refuses the zip
+and leaves the library as it was.  libresticker's packs state no licence;
+nothing is bundled with cmacs.
+
+@section The manager
+
+@kbd{M-x cmacs-stickers} shows collections and packs as foldable
+headings, each pack a grid of thumbnails.  @key{RET} inserts the sticker
+at point into the buffer the manager was opened from; @kbd{p} pastes it
+into the gowl window you focus next; @kbd{w} copies it; @kbd{i} imports;
+@kbd{e} exports the pack or collection at point (@samp{pack},
+@samp{export} or @samp{matrix}); @kbd{n} and @kbd{N} make a pack and a
+collection; @kbd{a} adds image files (stills over 512 pixels are scaled
+down) and @kbd{A} the clipboard's image; @kbd{t} sets name, tags and
+mood; @kbd{f} toggles a favourite; @kbd{r} renames; @kbd{m} moves to
+another pack; @kbd{M-<left>} and @kbd{M-<right>} reorder (the first
+sticker is a pack's cover); @kbd{d} moves to the trash; @kbd{s} filters;
+@kbd{+} and @kbd{-} resize the thumbnails; @kbd{g} re-reads.
+
+@section Inserting into buffers
+
+@kbd{M-x cmacs-stickers-pick} inserts a sticker chosen by name, tag, pack
+or collection; @code{cmacs-stickers-insert} does it from Lisp.  With
+@code{cmacs-stickers-insert-style} @code{auto} (the default) an Org buffer
+gets a file link shown inline and any other buffer the image itself.
+Under @samp{cmacs --gowl}, choosing a sticker from @kbd{Super+space} while
+an Emacs frame has focus inserts it the same way.
+
+@section Pasting into other windows
+
+@kbd{Super+space}, then @samp{:} and part of a name, then @key{RET}: gowl's
+@samp{stickers} module pastes the sticker into the window you were in ---
+its own type, a PNG and a file URI on the clipboard, the paste chord
+pressed, the old clipboard put back --- or only copies it there.  The
+rules are Elisp; use @code{setopt} or Customize so a change reaches the
+running module at once:
+
+@table @code
+@item cmacs-gowl-stickers-paste-mode
+@code{auto} (paste except into copy-only apps), @code{allow} (paste only
+into @code{cmacs-gowl-stickers-paste-apps}) or @code{copy} (never paste).
+@item cmacs-gowl-stickers-copy-only-apps
+App_id globs that only get a copy; by default the common terminals (gst,
+st, xterm, Alacritty, Ghostty, GNOME Terminal, Ptyxis, kitty, foot,
+WezTerm, Konsole and more), libgowl's own terminal table.  Setting it
+replaces the list.
+@item cmacs-gowl-stickers-copy-only-apps-extra
+Globs added to the copy-only list.
+@item cmacs-gowl-stickers-paste-apps
+In @code{allow} mode, the only apps that get a paste.
+@item cmacs-gowl-stickers-paste-chord
+The chord pressed (@samp{ctrl+v}).
+@item cmacs-gowl-stickers-paste-chords
+Per-app chords, an alist of @code{(@var{glob} . @var{chord})}.
+@item cmacs-gowl-stickers-restore-clipboard
+Put the old clipboard back after a paste.
+@item cmacs-gowl-stickers-toast-on-copy
+Say so when it only copied.
+@item cmacs-gowl-stickers-emacs-insert
+Emacs frames get the sticker inserted into the buffer.
+@item cmacs-gowl-stickers-key
+A gowl key opening the menu with @samp{:} typed (@samp{Super+semicolon}).
+@end table
+
+@kbd{M-x cmacs-gowl-stickers-deny-app} and
+@kbd{M-x cmacs-gowl-stickers-allow-app} change the rules for the focused
+window's app; @kbd{M-x cmacs-gowl-stickers-rule-test} says what a paste
+would do there, and why.  Globs match an app_id case-insensitively; an X11
+window's app_id is its class.
+
+These recipes are @file{etc/cmacs/examples/gowl-stickers-examples.el}:
+
+Add copy-only applications without losing the terminals:
+
+@lisp
+(setopt cmacs-gowl-stickers-copy-only-apps-extra
+        '("org.libreoffice.*" "org.gnome.TextEditor"))
+
+;;;; Paste only into chat applications
+(setopt cmacs-gowl-stickers-paste-mode 'allow
+        cmacs-gowl-stickers-paste-apps
+        '("im.fluffychat.*" "chat.simplex.*" "com.discordapp.*"
+          "org.mozilla.*" "app.zen_browser.*"))
+
+;;;; Never paste: always copy, and paste yourself
+(setopt cmacs-gowl-stickers-paste-mode 'copy)
+
+;;;; Paste into a terminal anyway (here: kitty, with its own chord)
+(setopt cmacs-gowl-stickers-copy-only-apps
+        (remove "kitty" cmacs-gowl-stickers-default-copy-only-apps)
+        cmacs-gowl-stickers-paste-chords
+        '(("kitty" . "ctrl+shift+v")))
+
+;;;; Leave the pasted sticker on the clipboard
+(setopt cmacs-gowl-stickers-restore-clipboard nil)
+
+;;;; A key of your own for the sticker search
+(setopt cmacs-gowl-stickers-key "Super+apostrophe")
+
+;;;; Insert stickers into Emacs as Org links everywhere
+(setopt cmacs-stickers-insert-style 'link)
+
+;;; gowl-stickers-examples.el ends here
+@end lisp
+
+@section Making your own
+
+Make a pack (@kbd{n}), add images (@kbd{a}), or the clipboard's image
+(@kbd{A}).  @kbd{M-x cmacs-stickers-add-screenshot} (also in the
+@kbd{Super+space} Stickers menu) captures a screen region into a pack, and
+@kbd{M-x cmacs-imgedit-save-as-sticker} saves the image being edited.
+
+@section Lisp and agents
+
+The @code{cmacs-stickers-*} functions read and change the library
+(@code{cmacs-stickers-collections}, @code{-search}, @code{-get},
+@code{-create-pack}, @code{-add-file}, @code{-update},
+@code{-set-favorite}, @code{-move}, @code{-rename}, @code{-remove}, and
+more); none touches the compositor.  Agents get @samp{sticker_search},
+@samp{sticker_collections} and @samp{sticker_import}, and no tool that
+pastes: an agent drives only windows it owns.
+
+@section Building
+
+The Fedora packages: @samp{libarchive-devel} for @command{gowl-sticker}
+(import and export), @samp{gtk4-devel} and @samp{libadwaita-devel} for
+the standalone @command{gowl-sticker-manager}, @samp{webp-pixbuf-loader}
+for WebP thumbnails where gdk-pixbuf lacks a loader, and
+@samp{wl-clipboard} for adding the clipboard's image.  cmacs links
+nothing new.
+
 @node CMacs Spacemouse
 @chapter CMacs Spacemouse: A 6DOF Camera
 
@@ -15375,6 +15541,7 @@ fully-featured build matching Fedora defaults, use:
   --with-cmacs-lsp \
   --with-cmacs-dbexplorer \
   --with-cmacs-clawtilla \
+  --with-cmacs-stickers \
   --with-cmacs-spacemouse \
   --with-cmacs-camera \
   --with-cmacs-handtrack \

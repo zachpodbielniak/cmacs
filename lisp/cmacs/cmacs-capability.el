@@ -865,6 +865,8 @@ subsystem's tools, and the next full build would then call it stale."
     (cmacs-ai-models-tools . IS-CMACS-AI)
     ;; Media jobs (cmacs-ai-media.el): a registry family from the start.
     (cmacs-ai-media-tools . IS-CMACS-AI)
+    ;; The sticker library (cmacs-stickers.el): look, and import.
+    (cmacs-stickers-tools . IS-CMACS-STICKERS)
     ;; Was registered by cmacs-mcp-tools-gowl.c under HAVE_CMACS_GOWL
     ;; (the frozen wire schema records that flag), which is why this is
     ;; not IS-CMACS-SCREENSAVER.

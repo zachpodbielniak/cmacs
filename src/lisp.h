@@ -5612,6 +5612,9 @@ extern void init_cmacs_clawtilla (void);
 extern void syms_of_cmacs_lql (void);
 extern void init_cmacs_lql (void);
 #endif
+#ifdef HAVE_CMACS_STICKERS
+extern void syms_of_cmacs_stickers (void);
+#endif
 #ifdef HAVE_CMACS_SPACEMOUSE
 extern void syms_of_cmacs_spacemouse (void);
 extern void init_cmacs_spacemouse (void);

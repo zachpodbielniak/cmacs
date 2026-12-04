@@ -363,6 +363,13 @@ set_packages_fedora () {
 	# daemon that owns the device.  Enable it with
 	# `systemctl enable --now spacenavd'.
 	PKGS_SPACEMOUSE=(libspnav-devel spacenavd)
+	# cmacs-stickers: libarchive for gowl-sticker (importing and exporting
+	# sticker zips; built with gowl, skipped without it), wl-clipboard for
+	# adding the clipboard's image, webp-pixbuf-loader for WebP thumbnails
+	# where gdk-pixbuf has no loader of its own.  (gtk4-devel and
+	# libadwaita-devel add the standalone gowl-sticker-manager window,
+	# which cmacs does not need.)
+	PKGS_STICKERS=(libarchive-devel wl-clipboard webp-pixbuf-loader)
 	# cmacs-camera + cmacs-handtrack: the camera sources GStreamer picks at
 	# run time (pipewiresrc, v4l2src) and onnxruntime for the hand models.
 	# onnxruntime is optional at build: without it hand tracking builds
@@ -479,6 +486,8 @@ set_packages_debian () {
 	PKGS_DBEXPLORER=(default-libmysqlclient-dev)
 	# cmacs-spacemouse: libspnav + the spacenavd daemon.  See the Fedora block.
 	PKGS_SPACEMOUSE=(libspnav-dev spacenavd)
+	# cmacs-stickers.  See the Fedora block.
+	PKGS_STICKERS=(libarchive-dev wl-clipboard webp-pixbuf-loader)
 	# cmacs-camera + cmacs-handtrack.  See the Fedora block.
 	PKGS_CAMERA=(gstreamer1.0-pipewire gstreamer1.0-plugins-good libonnxruntime-dev)
 	# --no-remove: this is somebody's workstation.  Installing build deps
@@ -551,6 +560,8 @@ set_packages_arch () {
 	PKGS_DBEXPLORER=(mariadb-libs)
 	# cmacs-spacemouse: libspnav + the spacenavd daemon.  See the Fedora block.
 	PKGS_SPACEMOUSE=(libspnav spacenavd)
+	# cmacs-stickers.  See the Fedora block.
+	PKGS_STICKERS=(libarchive wl-clipboard webp-pixbuf-loader)
 	# cmacs-camera + cmacs-handtrack.  See the Fedora block.
 	PKGS_CAMERA=(gst-plugin-pipewire gst-plugins-good onnxruntime-cpu)
 	PKG_CMD="${SUDO} pacman -S --needed --noconfirm"
@@ -660,6 +671,7 @@ all_packages () {
 	     "${PKGS_DBEXPLORER[@]}" \
 	     "${PKGS_LQL[@]}" \
 	     "${PKGS_SPACEMOUSE[@]}" \
+	     "${PKGS_STICKERS[@]}" \
 	     "${PKGS_CAMERA[@]}"
 }
 

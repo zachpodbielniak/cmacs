@@ -2,7 +2,7 @@
 @c   admin/cmacs-capability-audit.sh --write-docs
 @c test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-333 tools.  Each is reachable by its wire name over MCP and
+336 tools.  Each is reachable by its wire name over MCP and
 @code{org.cmacs.Editor1.Tools.Call}, and by the CLI words shown, on the
 surfaces listed.
 
@@ -4888,6 +4888,54 @@ List your staged windows as JSON: id, program, title, stage size, whether you ma
 @end itemize
 
 Takes no arguments.
+
+@end table
+
+@subheading stickers
+
+@table @code
+@item sticker_collections
+List the sticker library's collections and their packs, with counts.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stickers sticker-collections}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@item Example: @code{emacsctl tool sticker collections}
+@end itemize
+
+Takes no arguments.
+
+@item sticker_import
+Import a sticker zip into the user's library as a new collection: a libresticker pack (pack.json), the app's export (libresticker-stickers.json) or a Matrix image pack (*-matrix.zip). FILE is a local path. Runs in the background; the reply says it started, and the user sees the result.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stickers sticker-import}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{file} @tab string @tab yes @tab The zip, a local file name
+@end multitable
+
+@item sticker_search
+Find stickers in the user's sticker library by name, tag, mood, pack or collection. Every word must match. Returns one line per sticker: its id (COLLECTION/PACK/FILE), name, pack and tags. An empty query lists the favourites and recently used stickers first.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stickers sticker-search}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@item Example: @code{emacsctl tool sticker search query=objection}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{query} @tab string @tab yes @tab Words to look for; empty for favourites and recent
+@item @code{limit} @tab integer @tab no @tab At most this many (default 50)
+@end multitable
 
 @end table
 

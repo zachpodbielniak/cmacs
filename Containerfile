@@ -204,6 +204,7 @@ RUN set -eux; \
             poppler-utils \
             libacl-devel libattr-devel \
             libspnav-devel \
+            libarchive-devel \
             pipewire-gstreamer onnxruntime-devel \
             curl \
         ; \
@@ -275,6 +276,8 @@ RUN set -eux; \
         fi; \
         apt_try libspnav-dev \
             || echo "NOTE: no libspnav-dev; cmacs-spacemouse uses its built-in client"; \
+        apt_try libarchive-dev \
+            || echo "NOTE: no libarchive-dev; gowl-sticker (sticker zips) is skipped"; \
         apt_try gstreamer1.0-pipewire \
             || echo "NOTE: no gstreamer1.0-pipewire; cmacs-camera uses v4l2src"; \
         apt_try libonnxruntime-dev \
@@ -325,6 +328,8 @@ RUN set -eux; \
             || pacman -S --noconfirm --needed wlroots0.19; \
         pacman -S --noconfirm --needed libspnav \
             || echo "NOTE: no libspnav; cmacs-spacemouse uses its built-in client"; \
+        pacman -S --noconfirm --needed libarchive \
+            || echo "NOTE: no libarchive; gowl-sticker (sticker zips) is skipped"; \
         pacman -S --noconfirm --needed gst-plugin-pipewire onnxruntime-cpu \
             || echo "NOTE: no pipewire GStreamer plugin / onnxruntime; camera uses v4l2src, handtrack builds without inference"; \
         pacman -Scc --noconfirm; \
@@ -339,6 +344,9 @@ RUN set -eux; \
 # pinned Clipper2 via FetchContent (git clone); without it the configure
 # dies with "could not find git for clone of clipper2-populate".
 # espeak-ng: phonemiser used by piper-tts.
+# libarchive: gowl-sticker, which imports and exports --with-cmacs-stickers
+# zips.  Optional (the program is skipped without it), so the Debian and
+# Arch branches install it opportunistically.
 # libspnav: --with-cmacs-spacemouse reads spacenavd through it.  Optional
 # (a built-in client of spacenavd's protocol covers its absence), so the
 # Debian and Arch branches install it opportunistically.
@@ -604,6 +612,7 @@ RUN ./autogen.sh \
         --with-cmacs-lsp \
         --with-cmacs-dbexplorer \
         --with-cmacs-clawtilla \
+        --with-cmacs-stickers \
         --with-cmacs-spacemouse \
         --with-cmacs-camera \
         --with-cmacs-handtrack \

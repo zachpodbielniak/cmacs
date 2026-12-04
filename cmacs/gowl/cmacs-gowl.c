@@ -1800,7 +1800,15 @@ cmacs_gowl_load_default_modules (GowlCompositor *comp, GError **error)
                               them.  Costs a hash lookup per keystroke;
                               typing into Emacs's own frames is left to
                               Emacs (the deny filter names this pid). */
-                           "gabbrev" };
+                           "gabbrev",
+                           /* Stickers: sticker-paste from the Super+space
+                              menu.  Pastes through gabbrev's pipeline, so
+                              it follows it here; an Emacs frame gets the
+                              sticker through `insert-emacs', which
+                              cmacs-gowl-stickers.el turns into an
+                              inline image.  Its rules are Elisp
+                              (cmacs-gowl-stickers-*). */
+                           "stickers" };
   GowlModuleManager *mgr = gowl_compositor_get_module_manager (comp);
   guint i;
   for (i = 0; i < G_N_ELEMENTS (names); i++)

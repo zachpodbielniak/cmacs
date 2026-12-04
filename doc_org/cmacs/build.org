@@ -124,6 +124,7 @@ All CMacs features are auto-detected.  You can force them on or off:
 | =--with-cmacs-clawtilla=     | Clawtilla fleet client: drive a running clawtillad, locally or over TCP, from Emacs buffers |
 | =--with-cmacs-camera=        | Camera capture through GStreamer (PipeWire, V4L2, the Camera portal); frames in memory only, an indicator while open (requires glib) |
 | =--with-cmacs-handtrack=     | Camera hand tracking: MediaPipe palm + landmark models on onnxruntime (optional), desktop hand gestures through the VR gesture classifier (requires camera + libregnum) |
+| =--with-cmacs-stickers=      | libresticker-compatible sticker library: =M-x cmacs-stickers=, insert into buffers, Super+space paste rules in Elisp (requires gowl; =gowl-sticker= needs libarchive) |
 | =--with-cmacs-spacemouse=    | SpaceMouse / 6DOF input via spacenavd (libspnav when found): orbit/pan/zoom libregnum scenes, the 3D lrg frame and the VR viewer; buttons as =<spacemouse-N>= (requires glib) |
 | =--with-cmacs-lql=           | LQL linked in (liblql + liblql-tools): files/git/journal/SQL plus editor-state sources, results grid, async REPL, language server with cmacs's environment, =emacsctl lql= (requires glib) |
 | =--with-cmacs-tallow=        | Tallow toolchain built and installed with cmacs; =tallow-mode=, eglot on =tallow lsp=, JSON REPL, dape debugging (gdb + suet time travel) |
@@ -191,6 +192,7 @@ Example with explicit flags:
   --with-cmacs-lsp \
   --with-cmacs-dbexplorer \
   --with-cmacs-clawtilla \
+  --with-cmacs-stickers \
   --with-cmacs-spacemouse \
   --with-cmacs-camera \
   --with-cmacs-handtrack \

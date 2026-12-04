@@ -5,7 +5,7 @@
 #   admin/cmacs-capability-audit.sh --write-docs
 # test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-333 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
+336 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
 
 * action
 
@@ -4250,6 +4250,46 @@ List your staged windows as JSON: id, program, title, stage size, whether you ma
 - Returns :: string
 
 Takes no arguments.
+
+* stickers
+
+** sticker_collections
+
+List the sticker library's collections and their packs, with counts.
+
+- CLI :: =emacsctl tool stickers sticker-collections=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+- Example :: =emacsctl tool sticker collections=
+
+Takes no arguments.
+
+** sticker_import
+
+Import a sticker zip into the user's library as a new collection: a libresticker pack (pack.json), the app's export (libresticker-stickers.json) or a Matrix image pack (*-matrix.zip). FILE is a local path. Runs in the background; the reply says it started, and the user sees the result.
+
+- CLI :: =emacsctl tool stickers sticker-import=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =file= | string | yes | The zip, a local file name |
+
+** sticker_search
+
+Find stickers in the user's sticker library by name, tag, mood, pack or collection. Every word must match. Returns one line per sticker: its id (COLLECTION/PACK/FILE), name, pack and tags. An empty query lists the favourites and recently used stickers first.
+
+- CLI :: =emacsctl tool stickers sticker-search=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+- Example :: =emacsctl tool sticker search query=objection=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =query= | string | yes | Words to look for; empty for favourites and recent |
+| =limit= | integer | no | At most this many (default 50) |
 
 * video
 
