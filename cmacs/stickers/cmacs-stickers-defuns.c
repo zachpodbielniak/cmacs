@@ -53,6 +53,7 @@ License along with cmacs.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #include "stickers/gowl-sticker.h"
 #include "stickers/gowl-sticker-store.h"
+#include "cmacs-stickers.h"
 
 /* ------------------------------------------------------------------ */
 /* Conversions                                                        */
@@ -693,4 +694,6 @@ syms_of_cmacs_stickers (void)
   defsubr (&Scmacs_stickers_move_pack);
   defsubr (&Scmacs_stickers_rename);
   defsubr (&Scmacs_stickers_remove);
+  /* The emoji index rides with the stickers: same library, same rules. */
+  syms_of_cmacs_stickers_emoji ();
 }

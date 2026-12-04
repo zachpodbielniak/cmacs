@@ -6,11 +6,15 @@
 ;;; Commentary:
 
 ;; Under `cmacs --gowl', choosing a sticker from the Super+space menu
-;; (or `:name' in its search) runs `sticker-paste ID' in gowl's
+;; (or `;name' in its search) runs `sticker-paste ID' in gowl's
 ;; `stickers' module, which either PASTES the sticker into the window
 ;; you were in or only COPIES it to the clipboard -- by rules.  This file
 ;; is where those rules live as Emacs variables; every one is pushed
 ;; into the module when it changes and at each compositor start.
+;;
+;;   `cmacs-gowl-stickers-enabled'
+;;        t (the default under cmacs) loads the module; nil switches it
+;;        off.  Standalone gowl has it off until its config turns it on.
 ;;
 ;;   `cmacs-gowl-stickers-paste-mode'
 ;;        auto   paste everywhere except the copy-only applications
@@ -47,6 +51,7 @@
 (declare-function gowl-run-command "cmacs-gowl.c" (line))
 (declare-function gowl-configure-module "cmacs-gowl.c" (module settings))
 (declare-function gowl-enable-module "cmacs-gowl.c" (module))
+(declare-function gowl-disable-module "cmacs-gowl.c" (module))
 (declare-function gowl-focused-client "cmacs-gowl.c" ())
 (declare-function gowl-client-info "cmacs-gowl.c" (client))
 (declare-function cmacs-stickers-insert "cmacs-stickers" (id &optional buffer))
@@ -90,6 +95,26 @@ default a sticker is only copied there.")
   (when (and (featurep 'cmacs-gowl-stickers)
              (fboundp 'cmacs-gowl-stickers-apply))
     (cmacs-gowl-stickers-apply)))
+
+(defun cmacs-gowl-stickers--set-enabled (sym value)
+  "Set SYM to VALUE and switch a running module on or off to match."
+  (set-default sym value)
+  (when (and (featurep 'cmacs-gowl-stickers)
+             (fboundp 'cmacs-gowl-stickers--running-p)
+             (cmacs-gowl-stickers--running-p))
+    (condition-case err
+        (if value
+            (cmacs-gowl-stickers-start)
+          (gowl-disable-module cmacs-gowl-stickers--module))
+      (error (message "cmacs-gowl-stickers: %s" (error-message-string err))))))
+
+(defcustom cmacs-gowl-stickers-enabled t
+  "Non-nil: gowl's stickers module is on under `cmacs --gowl'.
+cmacs loads it by default; nil switches it off, here and in the
+Super+space menu (where `;' then says how to turn it back on).
+Standalone gowl has it off until `modules.stickers.enabled: true'."
+  :type 'boolean
+  :set #'cmacs-gowl-stickers--set-enabled)
 
 (defcustom cmacs-gowl-stickers-paste-mode 'auto
   "Where choosing a sticker pastes it, and where it only copies it.
@@ -158,8 +183,8 @@ changed list with `customize-save-variable', so it survives a restart."
 
 (defcustom cmacs-gowl-stickers-key "Super+semicolon"
   "A gowl key that opens the Super+space menu ready for a sticker name.
-It runs `menu-filter :' -- the sticker search with nothing typed yet.
-Nil binds nothing."
+It runs `menu-filter ;' -- the sticker search with nothing typed yet
+\(`:' is the emoji search, `cmacs-gowl-emoji-key').  Nil binds nothing."
   :type '(choice (const :tag "None" nil) string))
 
 ;;;; Talking to the module
@@ -325,7 +350,7 @@ The second argument is `pasted' or `copied'.")
   (when (and cmacs-gowl-stickers-key (fboundp 'gowl-add-keybind))
     (condition-case err
         (gowl-add-keybind cmacs-gowl-stickers-key 'ipc-command
-                          "menu-filter :" "Search stickers")
+                          "menu-filter ;" "Search stickers")
       (error (message "cmacs-gowl-stickers: cannot bind %s: %s"
                       cmacs-gowl-stickers-key (error-message-string err))))))
 
@@ -338,7 +363,9 @@ Idempotent; `cmacs --gowl' calls it at every compositor start."
   (interactive)
   (unless (cmacs-gowl-stickers--running-p)
     (user-error "Gowl compositor is not running"))
-  (unless (gowl-run-command "sticker-status")
+  ;; `sticker-status' answers ERROR when loaded but off, nil when not
+  ;; loaded at all: either way, enable it.
+  (unless (string-prefix-p "OK" (or (gowl-run-command "sticker-status") ""))
     (gowl-enable-module cmacs-gowl-stickers--module))
   (cmacs-gowl-stickers-apply)
   (cmacs-gowl-stickers--listen t)
@@ -346,10 +373,13 @@ Idempotent; `cmacs --gowl' calls it at every compositor start."
 
 (defun cmacs-gowl-stickers--on-start ()
   "Configure the stickers module cmacs loaded, and start listening.
-Called when the compositor (re)starts.  A build without the module is
-reported and otherwise ignored."
+Called when the compositor (re)starts.  With `cmacs-gowl-stickers-enabled'
+nil, switch it off instead.  A build without the module is reported and
+otherwise ignored."
   (condition-case err
-      (cmacs-gowl-stickers-start)
+      (if cmacs-gowl-stickers-enabled
+          (cmacs-gowl-stickers-start)
+        (gowl-disable-module cmacs-gowl-stickers--module))
     (error (message "cmacs-gowl-stickers: %s" (error-message-string err)))))
 
 (provide 'cmacs-gowl-stickers)

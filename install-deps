@@ -366,10 +366,11 @@ set_packages_fedora () {
 	# cmacs-stickers: libarchive for gowl-sticker (importing and exporting
 	# sticker zips; built with gowl, skipped without it), wl-clipboard for
 	# adding the clipboard's image, webp-pixbuf-loader for WebP thumbnails
-	# where gdk-pixbuf has no loader of its own.  (gtk4-devel and
+	# where gdk-pixbuf has no loader of its own, and a colour emoji font
+	# for the emoji grid in gowl's menu (run time only).  (gtk4-devel and
 	# libadwaita-devel add the standalone gowl-sticker-manager window,
 	# which cmacs does not need.)
-	PKGS_STICKERS=(libarchive-devel wl-clipboard webp-pixbuf-loader)
+	PKGS_STICKERS=(libarchive-devel wl-clipboard webp-pixbuf-loader google-noto-color-emoji-fonts)
 	# cmacs-camera + cmacs-handtrack: the camera sources GStreamer picks at
 	# run time (pipewiresrc, v4l2src) and onnxruntime for the hand models.
 	# onnxruntime is optional at build: without it hand tracking builds
@@ -487,7 +488,7 @@ set_packages_debian () {
 	# cmacs-spacemouse: libspnav + the spacenavd daemon.  See the Fedora block.
 	PKGS_SPACEMOUSE=(libspnav-dev spacenavd)
 	# cmacs-stickers.  See the Fedora block.
-	PKGS_STICKERS=(libarchive-dev wl-clipboard webp-pixbuf-loader)
+	PKGS_STICKERS=(libarchive-dev wl-clipboard webp-pixbuf-loader fonts-noto-color-emoji)
 	# cmacs-camera + cmacs-handtrack.  See the Fedora block.
 	PKGS_CAMERA=(gstreamer1.0-pipewire gstreamer1.0-plugins-good libonnxruntime-dev)
 	# --no-remove: this is somebody's workstation.  Installing build deps
@@ -561,7 +562,7 @@ set_packages_arch () {
 	# cmacs-spacemouse: libspnav + the spacenavd daemon.  See the Fedora block.
 	PKGS_SPACEMOUSE=(libspnav spacenavd)
 	# cmacs-stickers.  See the Fedora block.
-	PKGS_STICKERS=(libarchive wl-clipboard webp-pixbuf-loader)
+	PKGS_STICKERS=(libarchive wl-clipboard webp-pixbuf-loader noto-fonts-emoji)
 	# cmacs-camera + cmacs-handtrack.  See the Fedora block.
 	PKGS_CAMERA=(gst-plugin-pipewire gst-plugins-good onnxruntime-cpu)
 	PKG_CMD="${SUDO} pacman -S --needed --noconfirm"

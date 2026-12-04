@@ -1601,8 +1601,10 @@ if test "$with_cmacs_stickers" != "no"; then
   # gowl, so this adds one DEFUN file and nothing to link.  Importing
   # and exporting zips is the gowl-sticker program's (libarchive, built
   # beside gowl when libarchive-devel is installed); cmacs runs it.
+  # The emoji index (libgowl's src/emoji) rides along: a second DEFUN
+  # file over the recents the gowl menu and gowl-emoji share.
   AC_DEFINE([HAVE_CMACS_STICKERS], 1, [CMacs stickers])
-  CMACS_STICKERS_OBJ="cmacs-stickers-defuns.o"
+  CMACS_STICKERS_OBJ="cmacs-stickers-defuns.o cmacs-emoji-defuns.o"
 fi
 if test "$with_cmacs_spacemouse" != "no"; then
   if test "$with_cmacs_glib" = "no"; then

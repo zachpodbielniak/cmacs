@@ -2,7 +2,7 @@
 @c   admin/cmacs-capability-audit.sh --write-docs
 @c test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-336 tools.  Each is reachable by its wire name over MCP and
+337 tools.  Each is reachable by its wire name over MCP and
 @code{org.cmacs.Editor1.Tools.Call}, and by the CLI words shown, on the
 surfaces listed.
 
@@ -4894,6 +4894,22 @@ Takes no arguments.
 @subheading stickers
 
 @table @code
+@item emoji_search
+Find emoji by name or keyword (CLDR's, and the user's own from emoji.yaml, which may also hold kaomoji). Every word must match. Returns one line per emoji: the emoji itself, its name, its group and keywords -- so an answer can include the right one. Nothing is inserted anywhere.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool stickers emoji-search}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@item Example: @code{emacsctl tool emoji search query=fire}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{query} @tab string @tab yes @tab Words to look for, e.g. "thumbs up" or "fire"
+@item @code{limit} @tab integer @tab no @tab At most this many (default 20)
+@end multitable
+
 @item sticker_collections
 List the sticker library's collections and their packs, with counts.
 

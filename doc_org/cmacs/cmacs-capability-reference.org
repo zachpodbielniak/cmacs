@@ -5,7 +5,7 @@
 #   admin/cmacs-capability-audit.sh --write-docs
 # test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-336 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
+337 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
 
 * action
 
@@ -4252,6 +4252,20 @@ List your staged windows as JSON: id, program, title, stage size, whether you ma
 Takes no arguments.
 
 * stickers
+
+** emoji_search
+
+Find emoji by name or keyword (CLDR's, and the user's own from emoji.yaml, which may also hold kaomoji). Every word must match. Returns one line per emoji: the emoji itself, its name, its group and keywords -- so an answer can include the right one. Nothing is inserted anywhere.
+
+- CLI :: =emacsctl tool stickers emoji-search=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+- Example :: =emacsctl tool emoji search query=fire=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =query= | string | yes | Words to look for, e.g. "thumbs up" or "fire" |
+| =limit= | integer | no | At most this many (default 20) |
 
 ** sticker_collections
 

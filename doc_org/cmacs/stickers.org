@@ -3,20 +3,24 @@
 #+authors: Zach Podbielniak
 #+categories: cmacs gowl
 #+created: 2026-12-04T01:50:00-05:00
-#+updated: 2026-12-04T01:50:00-05:00
-#+version: 1.0.0
+#+updated: 2026-12-04T09:30:00-05:00
+#+version: 1.1.0
 
 * Overview
 
 A library of stickers, compatible with *libresticker* (an AGPL Android sticker keyboard), that you use from anywhere in the session:
 
-- *in another window* (=cmacs --gowl=): Super+space, type =:= and a name (=:objection=), Return -- the sticker is pasted into the window you were in, or only copied there, by rules you set from Elisp;
+- *in another window* (=cmacs --gowl=): Super+space, type =;= and a name (=;objection=), Return -- the sticker is pasted into the window you were in, or only copied there, by rules you set from Elisp;
 - *in an Emacs buffer*: =M-x cmacs-stickers-pick=, or Return in the manager, or the same Super+space while an Emacs frame has focus -- an Org link shown inline in Org, the image itself elsewhere;
 - *the manager*: =M-x cmacs-stickers=, collections and packs as foldable sections, each pack a grid of thumbnails, to import, export, make, tag, move and remove.
 
 The library itself is gowl's (=deps/gowl/src/stickers=): the compositor, its menu, the =gowl-sticker= program and cmacs all read the same folder, =$GOWL_STICKER_DIR= or =~/.local/share/gowl/stickers=.  Its layout, the three zip shapes, the rules' matching and the =gowl-sticker= command line are in gowl's own [[file:../../deps/gowl/docs/stickers.org][Stickers]] guide; this page is the cmacs side.
 
 Configure with =--with-cmacs-stickers= (requires =--with-cmacs-gowl=; in the default flag set).  =IS-CMACS-STICKERS= is non-nil in a build that has it.
+
+Under =cmacs --gowl= the =stickers= module is *loaded by default*; =(setopt cmacs-gowl-stickers-enabled nil)= switches it off (the menu's =;= then says how to turn it back on).  Standalone gowl has it off until =modules.stickers.enabled: true=.
+
+Emoji are the sibling: =:= in the same menu searches every emoji and your kaomoji, and =M-x cmacs-emoji-insert= picks one in Emacs with the same recents.  See [[file:emoji.org][Emoji]].  (Stickers moved from =:= to =;= when emoji came.)
 
 * Concepts
 
@@ -106,7 +110,8 @@ The rules are Elisp, in =cmacs-gowl-stickers.el=.  Each variable's setter pushes
 | =cmacs-gowl-stickers-toast-on-copy= | =t= | say so when it only copied |
 | =cmacs-gowl-stickers-emacs-insert= | =t= | Emacs frames get the sticker inserted into the buffer |
 | =cmacs-gowl-stickers-save-rules= | =t= | =allow-app= and =deny-app= save their change with Customize |
-| =cmacs-gowl-stickers-key= | ="Super+semicolon"= | a gowl key opening the menu with =:= typed; =nil= binds none |
+| =cmacs-gowl-stickers-key= | ="Super+semicolon"= | a gowl key opening the menu with =;= typed; =nil= binds none |
+| =cmacs-gowl-stickers-enabled= | =t= | the module on; =nil= switches it off |
 
 Globs (=*=, =?=) match a window's app_id case-insensitively; an X11 window's app_id is its WM_CLASS class.
 
@@ -201,7 +206,7 @@ The library from Lisp, all in =cmacs/stickers/cmacs-stickers-defuns.c=.  A stick
 | =(cmacs-stickers-generation)= | a number that changes with every re-read |
 | =(cmacs-stickers-collections)= | collections with their packs (=:id :name :author :count :cover=) |
 | =(cmacs-stickers-pack-stickers COL PACK)= | a pack's stickers |
-| =(cmacs-stickers-search QUERY &optional LIMIT)= | as the menu's =:= search |
+| =(cmacs-stickers-search QUERY &optional LIMIT)= | as the menu's =;= search |
 | =(cmacs-stickers-recent &optional LIMIT)=, =(cmacs-stickers-favorites &optional LIMIT)= | |
 | =(cmacs-stickers-get ID)= | one sticker, or nil |
 | =(cmacs-stickers-thumbnail ID &optional SIZE)= | a cached PNG thumbnail's path |

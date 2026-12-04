@@ -63,6 +63,7 @@
 (declare-function cmacs-gowl-power-apply "cmacs-gowl-power" (backdrop crt))
 (declare-function cmacs-gowl-gabbrev--on-start "cmacs-gowl-gabbrev" ())
 (declare-function cmacs-gowl-stickers--on-start "cmacs-gowl-stickers" ())
+(declare-function cmacs-gowl-emoji--on-start "cmacs-gowl-emoji" ())
 (declare-function cmacs-gowl-bar-slots--on-start "cmacs-gowl-bar-slots" ())
 (declare-function cmacs-context-setup "cmacs-context" ())
 (declare-function cmacs-brigade-undo-setup "cmacs-brigade-undo" ())
@@ -2124,6 +2125,12 @@ thread is running and applies configuration."
   ;; hears `insert-emacs', which puts a sticker into an Emacs buffer.
   (when (require 'cmacs-gowl-stickers nil t)
     (cmacs-gowl-stickers--on-start))
+  ;; Emoji (cmacs-gowl-emoji.el).  The module is in the default set;
+  ;; this gives it the `cmacs-gowl-emoji-*' settings (skin tone, your
+  ;; entries file, copy-only apps), binds Super+Ctrl+period to the `:'
+  ;; search, and hears `insert-emacs', which inserts an emoji at point.
+  (when (require 'cmacs-gowl-emoji nil t)
+    (cmacs-gowl-emoji--on-start))
   ;; Bar slots Elisp created (cmacs-gowl-bar-slots.el): a new
   ;; compositor has none of them, so they are pushed again.
   (when (require 'cmacs-gowl-bar-slots nil t)

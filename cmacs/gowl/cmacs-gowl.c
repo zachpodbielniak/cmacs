@@ -1808,7 +1808,14 @@ cmacs_gowl_load_default_modules (GowlCompositor *comp, GError **error)
                               cmacs-gowl-stickers.el turns into an
                               inline image.  Its rules are Elisp
                               (cmacs-gowl-stickers-*). */
-                           "stickers" };
+                           "stickers",
+                           /* Emoji: emoji-insert from the Super+space
+                              menu (`:fire').  Types through gabbrev
+                              too; an Emacs frame gets the text through
+                              `insert-emacs', inserted at point by
+                              cmacs-gowl-emoji.el, whose variables
+                              (cmacs-gowl-emoji-*) are its settings. */
+                           "emoji" };
   GowlModuleManager *mgr = gowl_compositor_get_module_manager (comp);
   guint i;
   for (i = 0; i < G_N_ELEMENTS (names); i++)

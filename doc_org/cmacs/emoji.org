@@ -1,0 +1,171 @@
+#+title: Emoji
+#+description: Emoji under cmacs: `:name' in gowl's Super+space menu typed into any window, M-x cmacs-emoji-insert in Emacs, one skin tone, your own kaomoji, and recents shared between them -- all set from Elisp.
+#+authors: Zach Podbielniak
+#+categories: cmacs gowl
+#+created: 2026-12-04T09:30:00-05:00
+#+updated: 2026-12-04T09:30:00-05:00
+#+version: 1.0.0
+
+* Overview
+
+Every Unicode emoji (17.0, with CLDR's English keywords) plus your own entries -- kaomoji such as =¯\_(ツ)_/¯=, symbols, any one-line text -- from two places that share one history:
+
+- *in any window* (=cmacs --gowl=): Super+space, type =:= and a name or keyword (=:fire=, =:thumbs up=, =:lit=), Return -- the emoji is typed into the window you were in, terminals included.  =:= alone shows the ones you used last.  Super+Ctrl+period opens the menu at the =:= already typed.
+- *in an Emacs buffer*: =M-x cmacs-emoji-insert= (any cmacs, compositor or not) -- a completing-read with your recent emoji first, then favourites, then all of them; names and keywords both match.  The same Super+space while an Emacs frame has focus inserts at point too.
+
+The index is gowl's (=deps/gowl/src/emoji=): the compositor's menu and =emoji= module, the =gowl-emoji= program and cmacs all search the same table, read the same =~/.config/gowl/emoji.yaml=, and count uses in the same =~/.local/state/gowl/emoji-stats.tsv= -- so an emoji you insert in Emacs is first in the menu's recents, and the other way round.  gowl's own [[file:../../deps/gowl/docs/emoji.org][Emoji]] guide has the ranking, the YAML format, the =gowl-emoji= command line and the IPC; this page is the cmacs side.
+
+The emoji DEFUNs are part of =--with-cmacs-stickers= (requires =--with-cmacs-gowl=; in the default flag set): the same library family, no flag of its own.  =IS-CMACS-STICKERS= is non-nil in a build that has them.  Stickers moved from =:= to =;= in the menu when emoji came: see [[file:stickers.org][Stickers]].
+
+* Enabling it
+
+| Session | gowl's =emoji= module | How |
+|---------+-----------------------+-----|
+| =cmacs --gowl= | *loaded by default* | =(setopt cmacs-gowl-emoji-enabled nil)= switches it off |
+| standalone =gowl= | *opt-in* | =modules.emoji.enabled: true= in =gowl.yaml= |
+| plain cmacs (no compositor) | -- | =M-x cmacs-emoji-insert= works regardless |
+
+With the module off, =:= in the menu shows one line saying how to turn it on, and the Emoji entry is hidden.  The module types through gabbrev, which cmacs also loads by default.
+
+* Using it
+
+| Where | What |
+|-------+------|
+| Super+space → =:fire= | search; Return types the emoji into the window you were in |
+| Super+space → =:= | the emoji you used last (anywhere) |
+| Super+space → Emoji | Recent, Favourites, one entry per Unicode group, Your own |
+| Super+Ctrl+period | the menu, at =:= (=cmacs-gowl-emoji-key=) |
+| =M-x cmacs-emoji-insert= | pick and insert at point (recents first) |
+| =M-x cmacs-emoji-copy= | pick and put on the kill ring and clipboard |
+| =M-x cmacs-emoji-toggle-favorite= | mark or unmark a favourite (everywhere) |
+| =M-x cmacs-gowl-emoji-edit-custom-file= | visit =emoji.yaml=, with an example when new |
+| =M-x cmacs-gowl-emoji-doctor= | what is wrong with =emoji.yaml=, if anything |
+
+The menu draws emoji as a grid of glyphs (arrows and Ctrl+h/j/k/l move in two dimensions); a colour emoji font draws them (Fedora: =google-noto-color-emoji-fonts=).
+
+*=cmacs-emoji-insert= compared with =C-x 8 e=.*  Emacs's own =emoji-search= / =emoji-insert= (=C-x 8 e s=, =C-x 8 e i=) work too, from Emacs's own tables.  =cmacs-emoji-insert= differs in three ways: it ranks by what you used anywhere in the session (the shared stats), it knows your =emoji.yaml= entries and keywords, and it inserts in your skin tone without asking.  Bind whichever you prefer; the recipe below binds =C-c e e=.
+
+*What Return does in another window.*  The module types the text through gabbrev: a text-input-v3 commit where the window takes one, otherwise a paste with the right chord (Ctrl+Shift+V in a terminal), the clipboard put back afterwards.  It waits for the menu to let go of the keyboard and never types into a window you switched to meanwhile -- it copies and says so.  An emoji is text, so terminals get it like anything else; =cmacs-gowl-emoji-copy-only-apps= names applications that should only get a copy.
+
+* Settings
+
+Every setting is a variable, pushed into the shared index and the running module when it changes (use =setopt= or Customize, not =setq=) and at every compositor start.
+
+| Variable | Default | Meaning |
+|----------+---------+---------|
+| =cmacs-gowl-emoji-enabled= | =t= | the module on; =nil= switches it off |
+| =cmacs-gowl-emoji-skin-tone= | =none= | =none=, =light=, =medium-light=, =medium=, =medium-dark= or =dark=: every toned emoji is shown and inserted in it, by the menu and by =cmacs-emoji-insert= alike |
+| =cmacs-gowl-emoji-paste-mode= | =auto= | =auto= types the emoji; =copy= only ever copies |
+| =cmacs-gowl-emoji-copy-only-apps= | =nil= | app_id globs that only get a copy |
+| =cmacs-gowl-emoji-toast-on-copy= | =t= | say so when it only copied |
+| =cmacs-gowl-emoji-emacs-insert= | =t= | Emacs frames insert the emoji at point themselves |
+| =cmacs-gowl-emoji-custom-file= | =nil= | your entries; =nil= is =~/.config/gowl/emoji.yaml= |
+| =cmacs-gowl-emoji-key= | ="Super+Ctrl+period"= | a gowl key opening the menu with =:= typed; =nil= binds none |
+| =cmacs-gowl-emoji-save-rules= | =t= | =allow-app= and =deny-app= save their change with Customize |
+
+Globs (=*=, =?=) match a window's app_id case-insensitively; an X11 window's app_id is its WM_CLASS class.
+
+** From the window you are in
+
+- =M-x cmacs-gowl-emoji-deny-app= -- only copy into this app (the focused window's by default).
+- =M-x cmacs-gowl-emoji-allow-app= -- type into it again.
+- =M-x cmacs-gowl-emoji-rule-test= -- what choosing an emoji would do there, and why.
+- =M-x cmacs-gowl-emoji-apply= -- push every setting again.
+
+** Your own entries
+
+=~/.config/gowl/emoji.yaml= (or =cmacs-gowl-emoji-custom-file=), read by the menu, =gowl-emoji= and cmacs; a saved change is picked up within a second:
+
+#+begin_src yaml
+entries:
+  - text: '¯\_(ツ)_/¯'        # single quotes: "\_" in double quotes is an escape
+    name: shrug
+    keywords: [kaomoji, whatever]
+    group: Kaomoji            # optional; "Custom" otherwise
+keywords:                     # extra keywords for any Unicode emoji
+  "🔥": [blazing, zoomies]
+#+end_src
+
+A file that does not parse leaves no entries and says why (=M-x cmacs-gowl-emoji-doctor=); the Unicode table is unaffected.
+
+** Recipes
+
+These are =etc/cmacs/examples/gowl-emoji-examples.el= (a test keeps this page and that file equal):
+
+One skin tone for every toned emoji:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-emoji-skin-tone 'medium)
+#+end_src
+
+Only copy emoji into an application, never type them:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-emoji-copy-only-apps
+        '("org.libreoffice.*"))
+#+end_src
+
+Never type: always copy, and paste yourself:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-emoji-paste-mode 'copy)
+#+end_src
+
+Keep your own emoji file in your dotfiles:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-emoji-custom-file "~/.dotfiles/gowl/emoji.yaml")
+#+end_src
+
+A key of your own for the emoji search:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-emoji-key "Super+e")
+#+end_src
+
+Pick an emoji in Emacs with the same recents as gowl's menu:
+
+#+begin_src emacs-lisp
+(keymap-global-set "C-c e e" #'cmacs-emoji-insert)
+(keymap-global-set "C-c e w" #'cmacs-emoji-copy)
+#+end_src
+
+Switch the emoji module off under cmacs --gowl:
+
+#+begin_src emacs-lisp
+(setopt cmacs-gowl-emoji-enabled nil)
+#+end_src
+
+** Hooks
+
+=cmacs-gowl-emoji-inserted-functions= is called with the emoji's text and =inserted=, =copied= or =emacs= after the module acted.
+
+* Lisp interface
+
+In =cmacs/stickers/cmacs-emoji-defuns.c=.  An emoji is a plist =(:text :base :name :group :group-slug :subgroup :keywords :custom :favorite :uses :last-used)=; =:text= is in the current skin tone, =:base= without one.
+
+| Function | Returns |
+|----------+---------|
+| =(cmacs-emoji-search QUERY &optional LIMIT)= | best matches first, as the menu's =:= search |
+| =(cmacs-emoji-recent &optional LIMIT)= | the last used (default 40), in any program |
+| =(cmacs-emoji-favorites)= | the favourites, most used first |
+| =(cmacs-emoji-groups)= | =((SLUG . NAME) ...)=, Unicode's then yours |
+| =(cmacs-emoji-group GROUP)= | a group's emoji, by name or slug |
+| =(cmacs-emoji-get TEXT-OR-NAME)= | one emoji (=🔥=, =fire=, =:thumbs_up:=), or nil |
+| =(cmacs-emoji-apply-tone TEXT TONE)= | TEXT in TONE |
+| =(cmacs-emoji-note-used TEXT)= | counts a use in the shared stats |
+| =(cmacs-emoji-set-favorite TEXT FAV)= | marks or unmarks a favourite |
+| =(cmacs-emoji-set-tone TONE)=, =(cmacs-emoji-set-custom-file FILE)= | what the variables call |
+| =(cmacs-emoji-reload)=, =(cmacs-emoji-problem)=, =(cmacs-emoji-files)=, =(cmacs-emoji-unicode-version)= | the index's state |
+
+None of them takes the gowl lock or touches the compositor.  The process has one index; under =--gowl= the module shares it, so the tone set from Lisp is the tone the menu shows.
+
+* Agents
+
+The brigade gets =emoji_search= (read-only: an emoji's text, name, group and keywords, so an answer can include the right one).  There is deliberately no tool that inserts an emoji into a window: an agent drives only windows it owns.
+
+* Building
+
+Nothing new to install: the emoji table is compiled into libgowl from Unicode files vendored in =deps/gowl/data/emoji=.  At run time a colour emoji font draws the glyphs in the menu (Fedora: =google-noto-color-emoji-fonts=, installed on Workstation by default).
+
+Tests: =test/cmacs/cmacs-emoji-tests.el= (settings and their live push, the =insert-emacs= event, the keys, =enabled=, the DEFUNs and picker in a child Emacs with its own XDG folders, shared recents between two processes, the default module set, these recipes against the examples file); gowl's =tests/test-emoji*.c= and =test-stickers-menu.c=.

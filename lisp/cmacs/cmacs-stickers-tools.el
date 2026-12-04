@@ -6,11 +6,12 @@
 ;;; Commentary:
 
 ;; What an agent may do with the sticker library (cmacs-stickers.el):
-;; look in it, and import a zip into it.
+;; look in it, and import a zip into it; and look up emoji
+;; (cmacs-gowl-emoji.el) by name or keyword.
 ;;
-;; There is deliberately no tool that pastes or inserts a sticker: that
-;; puts something into a window, and an agent drives only windows it
-;; owns (AGENTS.md, staged windows).  A person pastes from Super+space.
+;; There is deliberately no tool that pastes or inserts a sticker or an
+;; emoji: that puts something into a window, and an agent drives only
+;; windows it owns (AGENTS.md, staged windows).  A person pastes from Super+space.
 ;;
 ;; `sticker_import' adds a new collection.  It is marked irreversible
 ;; for the action log because the collection's id is only known once
@@ -88,6 +89,30 @@ background; the reply says it started, and the user sees the result."
       (error "No such file: %s" path))
     (cmacs-stickers-import path)
     (format "Importing %s in the background." (file-name-nondirectory path))))
+
+(declare-function cmacs-emoji-search "cmacs-emoji-defuns.c" (query &optional limit))
+
+(cmacs-brigade-deftool emoji-search
+  "Find emoji by name or keyword (CLDR's, and the user's own from
+emoji.yaml, which may also hold kaomoji).  Every word must match.  Returns
+one line per emoji: the emoji itself, its name, its group and keywords --
+so an answer can include the right one.  Nothing is inserted anywhere."
+  ((query string "Words to look for, e.g. \"thumbs up\" or \"fire\"")
+   (limit integer "At most this many (default 20)" :optional t))
+  :group 'stickers
+  :example "emacsctl tool emoji search query=fire"
+  (unless (fboundp 'cmacs-emoji-search)
+    (error "This cmacs was built without --with-cmacs-stickers"))
+  (let ((hits (cmacs-emoji-search (or query "")
+                                  (if (and (integerp limit) (> limit 0)) limit 20))))
+    (if (null hits)
+        "No emoji matches."
+      (mapconcat (lambda (e)
+                   (format "%s\t%s\t%s\t%s"
+                           (plist-get e :text) (plist-get e :name)
+                           (plist-get e :group)
+                           (string-join (plist-get e :keywords) ", ")))
+                 hits "\n"))))
 
 (provide 'cmacs-stickers-tools)
 

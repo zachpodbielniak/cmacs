@@ -101,6 +101,7 @@ interaction.
 * CMacs Dbexplorer::            Query, browse, edit and export databases in buffers.
 * CMacs Clawtilla::             Drive a fleet of agents from the editor.
 * CMacs Stickers::              A libresticker-compatible sticker library.
+* CMacs Emoji::                 Emoji in any window, and in Emacs.
 * CMacs Spacemouse::            A SpaceMouse / 6DOF device as the 3D camera.
 * CMacs Camera::                Camera capture, and hands seen by it as gestures.
 * CMacs LQL::                   The libre query language, linked in.
@@ -14667,7 +14668,7 @@ an Emacs frame has focus inserts it the same way.
 
 @section Pasting into other windows
 
-@kbd{Super+space}, then @samp{:} and part of a name, then @key{RET}: gowl's
+@kbd{Super+space}, then @samp{;} and part of a name, then @key{RET}: gowl's
 @samp{stickers} module pastes the sticker into the window you were in ---
 its own type, a PNG and a file URI on the clipboard, the paste chord
 pressed, the old clipboard put back --- or only copies it there.  The
@@ -14698,8 +14699,15 @@ Say so when it only copied.
 @item cmacs-gowl-stickers-emacs-insert
 Emacs frames get the sticker inserted into the buffer.
 @item cmacs-gowl-stickers-key
-A gowl key opening the menu with @samp{:} typed (@samp{Super+semicolon}).
+A gowl key opening the menu with @samp{;} typed (@samp{Super+semicolon}).
+@item cmacs-gowl-stickers-enabled
+The module on (@code{t}, the default under @samp{cmacs --gowl}); @code{nil}
+switches it off.  Standalone gowl has it off until
+@samp{modules.stickers.enabled: true}.
 @end table
+
+@samp{:} in the same menu is the emoji search (@pxref{CMacs Emoji});
+stickers moved to @samp{;} when emoji came.
 
 @kbd{M-x cmacs-gowl-stickers-deny-app} and
 @kbd{M-x cmacs-gowl-stickers-allow-app} change the rules for the focused
@@ -14767,6 +14775,116 @@ the standalone @command{gowl-sticker-manager}, @samp{webp-pixbuf-loader}
 for WebP thumbnails where gdk-pixbuf lacks a loader, and
 @samp{wl-clipboard} for adding the clipboard's image.  cmacs links
 nothing new.
+
+@node CMacs Emoji
+@chapter CMacs Emoji: Emoji in Any Window
+
+@cindex emoji
+@cindex kaomoji
+
+Every Unicode emoji (17.0, with CLDR's English keywords) plus your own
+entries --- kaomoji such as @samp{¯\_(ツ)_/¯}, symbols, any one-line text
+--- from two places that share one history.  The index is gowl's
+(@file{deps/gowl/src/emoji}); its DEFUNs come with
+@code{--with-cmacs-stickers}.  @file{doc_org/cmacs/emoji.org} and gowl's
+@file{docs/emoji.org} have the full detail.
+
+@section Using it
+
+Under @samp{cmacs --gowl}: @kbd{Super+space}, then @samp{:} and a name or
+keyword (@samp{:fire}, @samp{:thumbs up}), then @key{RET} --- gowl's
+@samp{emoji} module types it into the window you were in through gabbrev
+(a text-input commit, or a paste with the right chord, Ctrl+Shift+V in a
+terminal), terminals included.  @samp{:} alone shows the emoji used last;
+@kbd{Super+Ctrl+period} opens the menu at it.  An Emacs frame gets the
+emoji inserted at point.  The menu draws emoji as a grid of glyphs.
+
+In any cmacs, compositor or not, @kbd{M-x cmacs-emoji-insert} picks one
+with completion, recents first; @kbd{M-x cmacs-emoji-copy} puts it on the
+kill ring; @kbd{M-x cmacs-emoji-toggle-favorite} marks a favourite.
+Uses are counted in @file{~/.local/state/gowl/emoji-stats.tsv}, which the
+menu, the @command{gowl-emoji} program and cmacs share: what you use in
+one comes first in the others.  Emacs's own @kbd{C-x 8 e} still works; it
+does not know these recents or your entries.
+
+The module is loaded by default under @samp{cmacs --gowl}; standalone gowl
+has it off until @samp{modules.emoji.enabled: true}.
+
+@section Settings
+
+Use @code{setopt} or Customize so a change reaches the index and the
+running module at once:
+
+@table @code
+@item cmacs-gowl-emoji-enabled
+The module on (@code{t}); @code{nil} switches it off.
+@item cmacs-gowl-emoji-skin-tone
+@code{none}, @code{light}, @code{medium-light}, @code{medium},
+@code{medium-dark} or @code{dark}: every toned emoji is shown and inserted
+in it, by the menu and @code{cmacs-emoji-insert} alike.
+@item cmacs-gowl-emoji-paste-mode
+@code{auto} (type it) or @code{copy} (only copy).
+@item cmacs-gowl-emoji-copy-only-apps
+App_id globs that only get a copy (none by default: emoji are text).
+@item cmacs-gowl-emoji-toast-on-copy
+Say so when it only copied.
+@item cmacs-gowl-emoji-emacs-insert
+Emacs frames insert the emoji at point themselves.
+@item cmacs-gowl-emoji-custom-file
+Your entries; @code{nil} is @file{~/.config/gowl/emoji.yaml}.
+@item cmacs-gowl-emoji-key
+A gowl key opening the menu with @samp{:} typed (@samp{Super+Ctrl+period}).
+@end table
+
+@kbd{M-x cmacs-gowl-emoji-deny-app}, @kbd{M-x cmacs-gowl-emoji-allow-app}
+and @kbd{M-x cmacs-gowl-emoji-rule-test} work on the focused window's app.
+@kbd{M-x cmacs-gowl-emoji-edit-custom-file} visits @file{emoji.yaml}
+(@samp{entries:} with @samp{text}, @samp{name}, @samp{keywords} and
+@samp{group}; @samp{keywords:} adding words to any emoji), and
+@kbd{M-x cmacs-gowl-emoji-doctor} says what is wrong with it.
+
+These recipes are @file{etc/cmacs/examples/gowl-emoji-examples.el}:
+
+@lisp
+;;;; One skin tone for every toned emoji
+(setopt cmacs-gowl-emoji-skin-tone 'medium)
+
+;;;; Only copy emoji into an application, never type them
+(setopt cmacs-gowl-emoji-copy-only-apps
+        '("org.libreoffice.*"))
+
+;;;; Never type: always copy, and paste yourself
+(setopt cmacs-gowl-emoji-paste-mode 'copy)
+
+;;;; Keep your own emoji file in your dotfiles
+(setopt cmacs-gowl-emoji-custom-file "~/.dotfiles/gowl/emoji.yaml")
+
+;;;; A key of your own for the emoji search
+(setopt cmacs-gowl-emoji-key "Super+e")
+
+;;;; Pick an emoji in Emacs with the same recents as gowl's menu
+(keymap-global-set "C-c e e" #'cmacs-emoji-insert)
+(keymap-global-set "C-c e w" #'cmacs-emoji-copy)
+
+;;;; Switch the emoji module off under cmacs --gowl
+(setopt cmacs-gowl-emoji-enabled nil)
+@end lisp
+
+@section Lisp and agents
+
+The @code{cmacs-emoji-*} functions (@code{-search}, @code{-recent},
+@code{-favorites}, @code{-groups}, @code{-group}, @code{-get},
+@code{-apply-tone}, @code{-note-used}, @code{-set-favorite} and more)
+return plists @code{(:text :base :name :group :group-slug :subgroup
+:keywords :custom :favorite :uses :last-used)} and never touch the
+compositor.  Agents get the read-only @samp{emoji_search}, and no tool
+that inserts an emoji: an agent drives only windows it owns.
+
+@section Building
+
+Nothing new to install: the table is compiled into libgowl from Unicode
+files vendored in @file{deps/gowl/data/emoji}.  A colour emoji font draws
+the menu's glyphs (Fedora: @samp{google-noto-color-emoji-fonts}).
 
 @node CMacs Spacemouse
 @chapter CMacs Spacemouse: A 6DOF Camera
