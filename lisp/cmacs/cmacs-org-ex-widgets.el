@@ -142,6 +142,19 @@ Properties:
       (org-ex-widget-set-size widget width height)
       widget)))
 
+;;; Evaluation gate
+
+(defun cmacs-org-ex--require-eval (subtype)
+  "Signal unless `cmacs-org-ex-eval-policy' lets SUBTYPE's code run.
+Every widget that runs something from the file -- Lisp (`elisp'), C
+(`crispy'), a shell command (`bacon') or a program (`wayland') -- is
+code, and `#+ORGEX: t' runs it when the file is opened.  The scan
+catches the error and shows it in place of the widget; reactive and
+`:interval' rebuilds go through the same create function, so they
+are gated too."
+  (unless (cmacs-org-ex--eval-allowed-p)
+    (error "%s widget not run: see `cmacs-org-ex-eval-policy'" subtype)))
+
 ;;; Built-in type: elisp
 
 (defun cmacs-org-ex--create-elisp (props width height)
@@ -157,8 +170,7 @@ widget displaying the error."
       (error "Elisp widget requires :code property"))
     ;; Same gate as the auto-evaluated src blocks: an `elisp' widget IS
     ;; code in the file, and `#+ORGEX: t' runs it on open.
-    (unless (cmacs-org-ex--eval-allowed-p)
-      (error "Elisp widget not evaluated: see `cmacs-org-ex-eval-policy'"))
+    (cmacs-org-ex--require-eval "Elisp")
     (condition-case err
         (let ((result (eval (car (read-from-string code)) t)))
           (cond
@@ -191,6 +203,7 @@ The stdout output is rendered as a code widget."
   (let ((code (cdr (assoc "code" props))))
     (unless code
       (error "Crispy widget requires :code property"))
+    (cmacs-org-ex--require-eval "Crispy")
     (unless (fboundp 'crispy-eval-string)
       (error "Crispy subsystem not available"))
     (let* ((output (crispy-eval-string code))
@@ -211,6 +224,7 @@ The output is rendered as a code widget."
   (let ((code (cdr (assoc "code" props))))
     (unless code
       (error "Bacon widget requires :code property"))
+    (cmacs-org-ex--require-eval "Bacon")
     (unless (fboundp 'bacon-eval)
       (error "Bacon subsystem not available"))
     (let* ((result (bacon-eval code))
@@ -241,6 +255,7 @@ once the client maps."
         (args (cdr (assoc "args" props))))
     (unless command
       (error "Wayland widget requires :command property"))
+    (cmacs-org-ex--require-eval "Wayland")
     (unless (and (fboundp 'gowl-running-p) (gowl-running-p))
       (error "Gowl compositor not running"))
     (let* ((full-cmd (if args

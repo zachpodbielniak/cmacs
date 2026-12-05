@@ -538,3 +538,48 @@
       (org-element-map (org-element-parse-buffer) 'src-block
         #'cmacs-org-ex--eval-src-block)
       (should cmacs-org-ex-tests--ran))))
+
+(ert-deftest cmacs-org-ex-test-code-widgets-obey-eval-policy ()
+  "crispy, bacon and wayland widgets run code from the file, so the
+eval policy gates them like `elisp' widgets: under `never' nothing runs
+and the widget signals; under `always' the code is run."
+  (require 'cl-lib)
+  (require 'cmacs-org-ex-widgets)
+  (let ((ran nil))
+    (cl-letf (((symbol-function 'crispy-eval-string)
+               (lambda (&rest _) (push 'crispy ran) "out"))
+              ((symbol-function 'bacon-eval)
+               (lambda (&rest _) (push 'bacon ran) (cons 0 "out")))
+              ((symbol-function 'gowl-running-p) (lambda (&rest _) nil))
+              ((symbol-function 'gowl-spawn)
+               (lambda (&rest _) (push 'wayland ran) 1))
+              ((symbol-function 'org-ex-widget-code-new)
+               (lambda (&rest _) 'widget))
+              ((symbol-function 'org-ex-widget-set-size) #'ignore))
+      ;; Denied: each signals the policy error and runs nothing.
+      (let ((cmacs-org-ex-eval-policy 'never))
+        (dolist (case '(("crispy" . cmacs-org-ex--create-crispy)
+                        ("bacon" . cmacs-org-ex--create-bacon)
+                        ("wayland" . cmacs-org-ex--create-wayland)))
+          (let ((err (should-error
+                      (funcall (cdr case)
+                               (list (cons "code" "x") (cons "command" "foot"))
+                               100 100))))
+            (should (string-match-p "cmacs-org-ex-eval-policy"
+                                    (error-message-string err)))))
+        (should-not ran))
+      ;; Allowed: the code runs (wayland gets past the gate to the
+      ;; compositor check, which fails here because gowl is stubbed off).
+      (let ((cmacs-org-ex-eval-policy 'always))
+        (should (eq (cmacs-org-ex--create-crispy
+                     (list (cons "code" "x")) 100 100)
+                    'widget))
+        (should (eq (cmacs-org-ex--create-bacon
+                     (list (cons "code" "x")) 100 100)
+                    'widget))
+        (should (equal (sort (mapcar #'symbol-name ran) #'string<)
+                       '("bacon" "crispy")))
+        (let ((err (should-error (cmacs-org-ex--create-wayland
+                                  (list (cons "command" "foot")) 100 100))))
+          (should (string-match-p "Gowl compositor not running"
+                                  (error-message-string err))))))))

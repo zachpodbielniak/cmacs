@@ -1,4 +1,4 @@
-# Introspection, hot-patching, org-ex, print, deixis
+# Introspection, hot-patching, print, deixis
 
 How to inspect and patch cmacs's own C layer, embed widgets and ink in Org, print into cmacs, and bind "this"/"that" to what is pointed at.
 
@@ -58,33 +58,9 @@ Agent rules:
     (cmacs-c-unpatch-defun 'current-time-string)))
 ```
 
-## org-ex: interactive Org widgets, and cmacs-ink
+## org-ex and cmacs-ink
 
-- Turn on with `#+ORGEX: t` in the file header, or `M-x cmacs-org-ex-mode`.
-- Blocks are `#+BEGIN_WIDGET <subtype>` with `:key value` lines.
-- Built-in subtypes include `slider`, `web`, `buffer`, `elisp`, `crispy`, `bacon`, `wayland` and `image`. GTK widgets are embedded through the `gtk-embed` xwidget (pgtk, GTK3).
-- Common properties: `:width` (px or `%`), `:height` (px or `auto`), `:bind` (a `#+PROPERTY:` line), `:publish`/`:subscribe` (channels), `:direction`, `:reactive`, `:interval`, `:bridge` (JS bridge for `web`).
-- **Evaluation policy.** `elisp` widgets and `#+ATTR_ORGEX: :eval t` src blocks are code that runs when the buffer is scanned.
-  - `cmacs-org-ex-eval-policy` is `ask` (the default), `always` or `never`. `cmacs-org-ex-eval-trusted-directories` lists trusted trees.
-  - A prompt that cannot be shown (batch, RPC with `inhibit-interaction`) counts as no. `M-x cmacs-org-ex-allow-eval` allows the current buffer afterwards.
-  - Never switch the policy to `always` for the user.
-- Custom types: `cmacs-org-ex-register-widget-type NAME FN`. FN gets `(props width height)` and returns an OrgExWidget, e.g. via `org-ex-widget-gtk-new`.
-- **Ink.** `#+BEGIN_INK :id … :w 800 :h 400 :v 1` blocks store one `(s :t pen :c "#hex" :w W :p ((X Y P) …))` stroke per line, which diffs well in git.
-  - `cmacs-org-ex-ink-edit` opens the GTK capture window (`C-RET` commit, `Esc` cancel, `C-z` undo).
-  - Render commands: `cmacs-org-ex-ink-render-buffer`, `cmacs-org-ex-ink-toggle-render`.
-  - Knobs: `cmacs-org-ex-ink-auto-render`, `cmacs-org-ex-ink-side-button-erases`. Requires SVG (librsvg).
-
-```org
-#+ORGEX: t
-#+PROPERTY: brightness 128
-#+BEGIN_WIDGET slider
-:min 0
-:max 255
-:bind brightness
-:width 50%
-:height 60
-#+END_WIDGET
-```
+Live Org widgets, channels, the JS bridge and tablet ink have their own reference: [org-ex.md](org-ex.md).
 
 ## Print to cmacs (CUPS virtual printer)
 
@@ -143,7 +119,6 @@ Agent rules:
 - doc_org/cmacs/cintrospect.org
 - doc_org/cmacs/cpatch.org
 - doc_org/cmacs/cmacsgi.org
-- doc_org/cmacs/org-ex/org-ex.org
 - doc_org/cmacs/print.org
 - doc_org/cmacs/cmacs-deixis.org
 - doc_org/cmacs/cmacs-deixis-ask.org

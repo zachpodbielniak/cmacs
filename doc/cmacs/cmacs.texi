@@ -7737,9 +7737,11 @@ DEFUN bridge and an Elisp layer.
 Activate with @code{#+ORGEX: t} in the file header or
 @code{M-x cmacs-org-ex-mode}.
 
-Two things in a widget document are code rather than data: src blocks
-tagged @code{#+ATTR_ORGEX: :eval t} and @code{elisp} widgets, both of
-which run when the buffer is scanned---with @code{#+ORGEX: t}, when the
+Several things in a widget document are code rather than data: src
+blocks tagged @code{#+ATTR_ORGEX: :eval t}, and @code{elisp} (Lisp),
+@code{crispy} (C), @code{bacon} (shell) and @code{wayland} (a program
+to spawn) widgets.  All of them run when the buffer is
+scanned---with @code{#+ORGEX: t}, when the
 file is opened.  @code{cmacs-org-ex-eval-policy} decides whether they
 may: @code{ask} (the default) prompts once per buffer and remembers the
 answer, @code{always} evaluates silently, @code{never} skips them.  A

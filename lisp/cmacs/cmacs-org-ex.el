@@ -55,9 +55,10 @@
 (defcustom cmacs-org-ex-eval-policy 'ask
   "Whether org-ex may evaluate Emacs Lisp found in an Org file.
 
-Two things in a widget document are code, not data: src blocks tagged
-`#+ATTR_ORGEX: :eval t', and `elisp' widgets whose `:code' property is
-evaluated to produce the widget.  Both run when the mode scans the
+Parts of a widget document are code, not data: src blocks tagged
+`#+ATTR_ORGEX: :eval t', `elisp' widgets (Lisp in `:code'), `crispy'
+widgets (C), `bacon' widgets (a shell command) and `wayland' widgets
+(a program to spawn).  All of them run when the mode scans the
 buffer, which with `#+ORGEX: t' in the header means when the file is
 opened -- so this is the same decision `org-confirm-babel-evaluate'
 guards, for a file that may have arrived by mail, from a clone, or

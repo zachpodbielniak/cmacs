@@ -58,9 +58,10 @@ displays them as overlays.
 
 ** Evaluation policy
 
-Two things in a widget document are code rather than data: src blocks
-tagged =#+ATTR_ORGEX: :eval t= and =elisp= widgets (their =:code=
-property is evaluated to produce the widget).  Both run when the buffer
+Several things in a widget document are code rather than data: src
+blocks tagged =#+ATTR_ORGEX: :eval t=, =elisp= widgets (Lisp in
+=:code=), =crispy= widgets (C), =bacon= widgets (a shell command) and
+=wayland= widgets (a program to spawn).  All of them run when the buffer
 is scanned -- with =#+ORGEX: t= in the header, that is when the file is
 opened, so a file that arrived by mail, from a clone, or from the second
 brain's ingester would otherwise run whatever it carries.
@@ -70,6 +71,8 @@ brain's ingester would otherwise run whatever it carries.
 | =cmacs-org-ex-eval-policy= | =ask= | =ask= prompts once per buffer and remembers the answer; =always= evaluates silently (the old behaviour); =never= skips evaluation, widgets that need no code still work |
 | =cmacs-org-ex-eval-trusted-directories= | =nil= | files below any of these directories are treated as =always= |
 
+A widget the policy refuses shows the error in its place instead of
+running; reactive and =:interval= rebuilds are refused the same way.
 A prompt that cannot be shown counts as no: Emacs is non-interactive, or
 the scan came from an RPC surface with =inhibit-interaction= bound.
 =M-x cmacs-org-ex-allow-eval= allows the current buffer after the fact
@@ -157,7 +160,7 @@ and export.
 
 * Built-in Widget Types
 
-Org-Ex ships with six built-in widget types, registered at load time
+Org-Ex ships with eight built-in widget types, registered at load time
 by =cmacs-org-ex-widgets.el=.
 
 ** slider
@@ -296,7 +299,7 @@ Gowl compositor --- no pixel copying or offscreen rendering.
 | Property    | Description                                    | Default |
 |-------------+------------------------------------------------+---------|
 | =:command=  | Command to launch the Wayland client (required) |         |
-| =:app-id=   | Match an existing client by app-id instead      |         |
+| =:args=     | Extra arguments, space-separated                |         |
 
 #+begin_example
 #+BEGIN_WIDGET wayland
@@ -306,16 +309,8 @@ Gowl compositor --- no pixel copying or offscreen rendering.
 #+END_WIDGET
 #+end_example
 
-#+begin_example
-#+BEGIN_WIDGET wayland
-:app-id org.gnome.Calculator
-:width 300
-:height 400
-#+END_WIDGET
-#+end_example
-
-The widget spawns the command (or finds an existing client by
-=app-id=), then embeds it using the same scene-reparenting mechanism
+The widget spawns the command (gowl must be running, i.e. =cmacs
+--gowl=), then embeds it once the client maps, using the same scene-reparenting mechanism
 as =gowl-embed-into=.  Keyboard focus follows the same ESC
 escape-hatch described in the Gowl manual.
 
@@ -607,7 +602,7 @@ manager messages.
 
 #+begin_example
 #+BEGIN_WIDGET web
-:html <button onclick="cmacs.call('greet', 'world')">Say Hello</button>
+:html <button onclick="window.webkit.messageHandlers.cmacs.postMessage(JSON.stringify({action:'greet',data:'world'}))">Say Hello</button>
 :bridge t
 :width 400
 :height 100
@@ -617,33 +612,35 @@ manager messages.
 ** Registering Bridge Functions
 
 Use =cmacs-org-ex-bridge-register= to expose Elisp functions to
-JavaScript:
+JavaScript.  Register handlers before the widget is created --- an
+=#+ATTR_ORGEX: :eval t= src block runs before any widget:
 
 #+begin_src emacs-lisp
+(require 'cmacs-org-ex-bridge)
 (cmacs-org-ex-bridge-register "greet"
-  (lambda (name)
-    (message "Hello, %s!" name)))
+  (lambda (data)
+    (message "Hello, %s!" data)))
 #+end_src
 
-From JavaScript, call registered functions via the =cmacs= object:
+From JavaScript, post a JSON string with =action= and =data= fields
+to the =cmacs= script message handler:
 
 #+begin_src javascript
-// Call Elisp from JS:
-cmacs.call("greet", "world");
-
-// Call with callback:
-cmacs.call("get-value", "key", function(result) {
-  document.getElementById("output").textContent = result;
-});
+window.webkit.messageHandlers.cmacs.postMessage(
+  JSON.stringify({action: "greet", data: "world"}));
 #+end_src
+
+The handler receives the =data= value.  The bridge is one-way: nothing
+is returned to JavaScript.  To send a value back to the page, publish
+on a channel the =web= widget subscribes to.
 
 ** Bridge API
 
-| Function                                       | Description                          |
-|------------------------------------------------+--------------------------------------|
-| =(cmacs-org-ex-bridge-register NAME FN)=       | Register FN as callable from JS      |
-| =cmacs.call(name, ...args)=                    | (JS) Call a registered Elisp function |
-| =cmacs.call(name, ...args, callback)=          | (JS) Call with result callback       |
+| Function                                         | Description                          |
+|--------------------------------------------------+--------------------------------------|
+| =(cmacs-org-ex-bridge-register ACTION FN)=       | Call FN with =data= for ACTION       |
+| =(cmacs-org-ex-bridge-unregister ACTION)=        | Remove the handler for ACTION        |
+| =messageHandlers.cmacs.postMessage(JSON)=        | (JS) Send ={action, data}= to Emacs  |
 
 * Ink Canvas
 
@@ -1034,8 +1031,6 @@ match.
 | =(org-ex-widget-web-new-from-html HTML W H)= | Web view from inline HTML      |
 | =(org-ex-widget-buffer-new FILE &opt EDIT)=  | Buffer embed                   |
 | =(org-ex-widget-code-new LANG CODE)=         | Code widget                    |
-| =(org-ex-widget-wayland-new CMD W H)=        | Wayland client embed           |
-| =(org-ex-widget-image-new FILE W H)=         | Image widget from file         |
 | =(org-ex-widget-gtk-get-widget W)=           | Extract underlying GtkWidget   |
 
 ** Widget Operations
@@ -1073,6 +1068,7 @@ match.
 | =(org-ex-ink-strokes-empty)=                                          | Fresh empty stroke set.                    |
 | =(org-ex-ink-strokes-count STROKES)=                                  | Number of strokes in a set.                |
 | =(org-ex-ink-capture &opt INITIAL W H COLOUR BASE-WIDTH SIDE-BTN)=    | Modal capture; (STROKES . CANCELLED).      |
+| =(org-ex-ink-capture-with-background BG &opt INITIAL W H ...)=        | Capture over a screenshot (region ink).    |
 
 ** Ink Mode + Helpers
 
