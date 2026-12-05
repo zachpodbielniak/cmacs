@@ -1,0 +1,158 @@
+# libreclaw and clawtilla in cmacs
+
+Chat with agents from org buffers (libreclaw) and drive a clawtilla agent fleet as a client (clawtilla). For the daemon itself (`clawtillad`, `clawtilla.yaml`, CLI, agent tools) use the separate `clawtilla` skill.
+
+## Which one
+
+| Need | Use | Gate |
+|---|---|---|
+| One agent per project, chat in an org buffer | libreclaw **embedded** (`cmacs-libreclaw-open`) | `--with-cmacs-libreclaw`, `IS-CMACS-LIBRECLAW` |
+| Agent on another server that should drive *this* editor | libreclaw **remote** bridge (`cmacs-libreclaw-remote-connect`) | same |
+| Many agents, teams, tasks, routines, computers | clawtilla **client** (`cmacs-clawtilla`) | `--with-cmacs-clawtilla` (needs glib + libreclaw), `IS-CMACS-CLAWTILLA`, `(cmacs-clawtilla-supported-p)` |
+
+## libreclaw: embedded gateway
+
+In-process `LcApp` on cmacs's GMainContext, sharing cmacs's podomation engine. Channels: matrix, email, webhook, local, and the `cmacs` channel (one room per project root).
+
+| Command / DEFUN | What |
+|---|---|
+| `cmacs-libreclaw-open` | One-shot: start (auto-generating config if needed), open `*libreclaw: <project>*` for the current project; history restored from disk |
+| `cmacs-libreclaw-start` / `cmacs-libreclaw-stop` | Manual lifecycle; `start` does nothing if already running |
+| `cmacs-libreclaw-running-p` | Check before starting |
+| `cmacs-libreclaw-show-room` | Pick a `CHANNEL/ROOM-ID` buffer |
+| `cmacs-libreclaw-send-message` | `(CHANNEL ROOM BODY &optional HTML-BODY THREAD-ID)` async send |
+| `cmacs-libreclaw-list-channels`, `cmacs-libreclaw-list-rooms`, `cmacs-libreclaw-channel-connected-p` | Introspection |
+| `cmacs-libreclaw-reload-config`, `cmacs-libreclaw-config-validate`, `cmacs-libreclaw-config-preview` | Config |
+| `cmacs-libreclaw-hatch` | Workspace wizard in an org buffer (`C-c C-c` answer, `C-c C-k` abort) |
+| `cmacs-libreclaw-generate-default-config`, `cmacs-libreclaw-ensure-config` | Default YAML at `cmacs-libreclaw-default-workspace` |
+
+Room buffer keys (`cmacs-libreclaw-room-mode`, org-derived; transcript above `* Compose` is sealed read-only):
+
+| Key | Command |
+|---|---|
+| `C-c C-c` | `cmacs-libreclaw-send-compose` |
+| `C-c C-k` | `cmacs-libreclaw-clear-compose` |
+| `C-c C-x C-f` | `cmacs-libreclaw-attach-file` |
+| `C-c C-a` | `cmacs-ai-view-attach` (paste visible buffers' text into compose) |
+
+Key defcustoms: `cmacs-libreclaw-config-file`, `cmacs-libreclaw-auto-start`, `cmacs-libreclaw-default-workspace`, `cmacs-libreclaw-default-ai-provider` (`claude`/`openai`/`both` for the generated YAML only), `cmacs-libreclaw-default-prompt`, `cmacs-libreclaw-save-conversations-dir`, `cmacs-libreclaw-cmacs-channel-history-dir`.
+
+**What the agent sees.** In cmacs's own agent rooms each send carries an invisible prelude listing on-screen buffers (no text); the room shows only what was typed. `cmacs-libreclaw-view-mode` is `tools` (agent fetches via MCP `get_buffer_content` / `current_view`) or `inline`; `cmacs-libreclaw-context-function` nil sends no prelude. Matrix/email/webhook rooms never get it — do not add screen context to them.
+
+Podomation (module `cmacs_libreclaw`): events `on_cm_lc_message`, `on_cm_lc_response`, `on_cm_lc_room_joined`, `on_cm_lc_room_removed`, `on_cm_lc_channel_connected`, `on_cm_lc_channel_disconnected`, `on_cm_lc_channel_error`, `on_cm_lc_session_created`, `on_cm_lc_session_destroyed`; action `send_message(channel, room, body)`. Use the `podomation-dsl` skill for syntax.
+
+## libreclaw: remote bridge
+
+cmacs dials out over WebSocket to a libreclaw server's `/api/v1/bridge` and tunnels its own MCP surface to that server's agent. Bridge rooms appear as room buffers with channel id `"bridge"`.
+
+| Command / DEFUN | What |
+|---|---|
+| `cmacs-libreclaw-remote-connect` | `(URL &optional TOKEN)`; bare host expands to `ws://HOST:7077/api/v1/bridge`; token from auth-source by host |
+| `cmacs-libreclaw-remote-chat` | Shared `*libreclaw:bridge:local*` room |
+| `cmacs-libreclaw-remote-open-room` | Any room id |
+| `cmacs-libreclaw-remote-connected-p`, `cmacs-libreclaw-remote-status`, `cmacs-libreclaw-remote-disconnect` | State |
+
+`cmacs-libreclaw-remote-mcp-servers` (default `(cmacs)`) is what gets exposed; only `cmacs` is honoured today. Connecting hands a remote agent your whole editor's MCP surface: only connect to a server the user named, and keep tokens in `~/.authinfo.gpg`, never in config or chat.
+
+## clawtilla: fleet client
+
+A client of a running `clawtillad` (unix socket locally, TCP remotely). It never embeds the daemon, so the fleet outlives the editor. There is no synchronous request: every call is async with a callback, because the main context is the editor's (and the compositor's under `--gowl`).
+
+Connect and navigate:
+
+| Command | What |
+|---|---|
+| `cmacs-clawtilla` | Resume the last daemon (`cmacs-clawtilla-resume-last`), else local; then the fleet |
+| `cmacs-clawtilla-connect`, `-connect-local`, `-connect-profile`, `-connect-remote`, `-use-local`, `-disconnect` | Connections; profiles are clawtilla's own `~/.config/clawtilla/connections.yaml` |
+| `cmacs-clawtilla-pair` | Trade a pairing code for a token, save a profile |
+| `cmacs-clawtilla-start-daemon` / `-stop-daemon` | Only when the user asks; a fleet costs money and machines |
+| `cmacs-clawtilla-menu` | Transient to everything; `cmacs-clawtilla-more-menu` for fleet-wide pages |
+| `cmacs-clawtilla-open` | Follow a `clawtilla://` link or agent/room name |
+
+Buffers (each: `?` transient, `gr` refresh, `TAB` fold / next page, `C-j`/`C-k` sections; Evil intercept maps, motion keys left alone):
+
+| Buffer | Command | Notable keys |
+|---|---|---|
+| fleet `*clawtilla: NAME*` | `cmacs-clawtilla-fleet` | `RET` chat, `o` page, `s`/`S`/`R` start/stop/restart, `i` interrupt, `!` reset session, `D` remove, `P` linked fleets |
+| conversation `*clawtilla: AGENT*` | `cmacs-clawtilla-chat` | `RET`/`i` compose buffer: `C-c C-c` send, `C-c C-k` abandon; `/help` lists 20 slash commands |
+| agent page | `cmacs-clawtilla-agent` | `RET` edit field, `A` account, `S` shared computer, `W`/`w` browser, `r`/`R`/`E` action rules |
+| computer | `cmacs-clawtilla-computer` | `!` exec, `v`/`V` frame/screen, `o`/`O` watch, `u`/`U` take over/hand back (`i` typing refused until taken over) |
+| work | `cmacs-clawtilla-work` | Tasks, Decisions (`a` answer, `d` dismiss, `x` delete), Flow, Activity (`s` stop, `c` steer), Fleet, Grok, Office |
+| automation | `cmacs-clawtilla-automation` | `A` add routine, `U` update field, `E` edit trigger |
+| library / settings | `cmacs-clawtilla-library`, `cmacs-clawtilla-settings` | Skills, Memory; eight settings panels (connectors never show secrets) |
+| alerts | `cmacs-clawtilla-alerts` | Daemon-owned read marks, shared by every client |
+| others | `cmacs-clawtilla-board`, `-mail`, `-federation`, `-task`, `-projects`, `-spending`, `-devices`, `-teach` | |
+
+Defcustoms: `cmacs-clawtilla-resume-last`, `cmacs-clawtilla-auto-reconnect`, `cmacs-clawtilla-request-timeout`, `cmacs-clawtilla-display-buffer-function` (default takes over the window; set `pop-to-buffer` to split), `cmacs-clawtilla-fleet-no-team-first`, `cmacs-clawtilla-chat-fold-tool-runs`, `cmacs-clawtilla-chat-follow`, `cmacs-clawtilla-daemon-program`, hook `cmacs-clawtilla-connect-hook`.
+
+Rules when driving it:
+- Destructive verbs (`D` remove, `!` reset, Activity `s` which ends *every* turn of that agent, `X` stop idle, Decisions `x`) need the user's yes. A reset drops the session; a restart keeps it.
+- Never reimplement a label, tally, tier or enum in Lisp — clawtilla's rule is that libclawt answers; `admin/cmacs-clawtilla-parity.sh` (`just clawtilla-parity`) fails on drift.
+- Booleans to the daemon are JSON `t`/`:false`, never strings — a string is read as the default and silently succeeds.
+
+### The drawn office
+
+`cmacs-clawtilla-office-view` draws the fleet in a libregnum view (needs `--with-cmacs-libregnum`; otherwise Work's Office page in words). Keys: `wasd`/arrows move, `q`/`e` turn, `f` fit, `m` 2D/3D, `z` zoom, `u` usage board, `o` find, `x` leave, click opens a conversation. Options: `cmacs-clawtilla-office-mode` (`"2d"`), `cmacs-clawtilla-office-fps`, `cmacs-clawtilla-office-slow-ms` (slow 3D falls back to 2D), `cmacs-clawtilla-office-adapter-directory` (nil: never load daemon-named native adapters — leave it nil unless the user sets it). It runs on the main thread, capped at 2/5 of it.
+
+### LQL sources
+
+`clawt_agents`, `clawt_tasks`, `clawt_usage`, `clawt_allowances`, `clawt_allowance_history`, `clawt_routines`, `clawt_incidents` — one row set across every connected fleet, each row with `fleet` and `as_of`. Read from an event-fed cache, never a live daemon call. Models see no rows unless `cmacs-clawtilla-lql-expose-to-agents` is non-nil (default nil); a query from an agent returns nothing otherwise — that is the privacy gate, not a bug. Tunables: `cmacs-clawtilla-lql-max-age`, `cmacs-clawtilla-lql-keep`, `cmacs-clawtilla-lql-history-file`.
+
+## Examples
+
+Open a project chat and send programmatically (embedded):
+
+```elisp
+;;; -*- lexical-binding: t; -*-
+(unless (cmacs-libreclaw-running-p)
+  (cmacs-libreclaw-start))
+(cmacs-libreclaw-send-message "matrix" "!ops:example.com"
+                              "Deploy finished on staging.")
+```
+
+Async request to the current fleet (the pattern every clawtilla buffer uses):
+
+```elisp
+;;; -*- lexical-binding: t; -*-
+(let ((conn (cmacs-clawtilla-current)))
+  (cmacs-clawtilla-request
+   conn "msg.send"
+   (list (cons 'target "scribe") (cons 'body "Summarize today's tasks.")
+         (cons 'from "user"))
+   (lambda (data err)
+     (if err
+         (message "clawtilla: %s" err)
+       (message "sent; target state %s"
+                (cmacs-clawtilla-get data 'target_state))))))
+```
+
+Fleet cost from an MCP client (rows only if the user enabled `cmacs-clawtilla-lql-expose-to-agents`):
+
+```json
+{"name": "lql_query",
+ "arguments": {"query": "fetch clawt_usage | sort cost DESC | limit 5"}}
+```
+
+Remote bridge from the terminal (token comes from auth-source; run only when asked):
+
+```bash
+src/emacsctl eval '(cmacs-libreclaw-remote-connected-p)'
+```
+
+## Pitfalls
+
+- Never edit a sealed transcript region (libreclaw or clawtilla); compose below `* Compose` or in the compose buffer.
+- `cmacs-libreclaw-open` is idempotent and also opens the project room — prefer it to `cmacs-libreclaw-start`.
+- `cmacs-clawtilla-request` raises `user-error` with the link notice when the connection is down; check `cmacs-clawtilla-connections` first.
+- Under `--gowl` keep evals tiny; never loop over fleets from `emacsctl eval`.
+
+## Read more
+
+- doc_org/cmacs/libreclaw/index.org, overview.org, usage.org, configuration.org, remote.org, hatch.org, channels.org, dsl.org, api.org, troubleshooting.org
+- doc_org/cmacs/clawtilla.org
+- doc_org/cmacs/clawtilla-parity.org
+- doc_org/cmacs/clawtilla-080.org
+- doc_org/cmacs/clawtilla-federation.org
+- doc_org/cmacs/clawtilla-office.org
+- doc_org/cmacs/lql.org
+- deps/clawtilla/docs/clients.org

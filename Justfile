@@ -394,6 +394,29 @@ install-cmacs-printer:
 uninstall-cmacs-printer:
     @make uninstall-cmacs-printer
 
+# Install the /cmacs agent skill (copy to ~/.agents/skills, link into
+# ~/.claude/skills + ~/.grok/skills).  WHICH=all adds the dep skills.
+# Calls the script directly, so it works in an unconfigured tree.
+# SKILLS_LINK=1 links the checkout; FORCE=1 replaces foreign dep links.
+[group('build')]
+install-skill WHICH='cmacs':
+    @./skills/install-skill.sh install {{WHICH}}
+
+# Install /cmacs plus every skill the bundled deps ship.
+[group('build')]
+install-skills:
+    @./skills/install-skill.sh install all
+
+# Remove the links and archive the shared copies install-skill made.
+[group('build')]
+uninstall-skills:
+    @./skills/install-skill.sh uninstall all
+
+# Validate skills/cmacs (frontmatter, links, sizes, ShellCheck).
+[group('test')]
+check-skill:
+    @./admin/cmacs-skill-check.sh skills/cmacs
+
 # Install a per-user IPP-Everywhere "cmacs" printer.  No sudo, works on
 # Silverblue / Atomic / NixOS / any read-only-rootfs system.  Uses
 # ippeveprinter + a systemd user service; cups-browsed picks it up via mDNS.

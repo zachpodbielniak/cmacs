@@ -1,0 +1,23 @@
+;;; LQL watches: a standing query that acts when its RESULT changes.
+;; API: `cmacs-lql-watch' / `cmacs-lql-define-watch'
+;; (lisp/cmacs/cmacs-lql-watch.el); sinks :bar :toast :event
+;; (lisp/cmacs/cmacs-lql-watch-sinks.el).  Inspect with M-x cmacs-lql-watches.
+;; Callbacks run on the main thread with `inhibit-interaction' bound:
+;; keep them quick, never prompt.  LQL NULL is three-valued -- use
+;; is_not_null, not `!= null'.
+
+(with-eval-after-load 'cmacs-lql-watch
+  ;; A bar slot that shows how many processes died, refreshed every 30 s.
+  (cmacs-lql-define-watch dead-processes
+    "fetch processes | filter status == \"exit\" | fields name | sort name"
+    :every 30
+    :key "name"
+    :bar '(:format "dead: {rows}" :empty nil :role red)
+    :on-change (lambda (new _old _diff)
+                 (message "%d process(es) exited" (length new))))
+
+  ;; A podomation event on every change of unsaved file buffers; a .pod
+  ;; rule binds it with:  c->on_lql_watch where event->watch == "unsaved"
+  (cmacs-lql-watch "unsaved"
+                   "fetch buffers | filter modified == true | filter is_not_null(file) | fields name"
+                   :every 60 :key "name" :event t))

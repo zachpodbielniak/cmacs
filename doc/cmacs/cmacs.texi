@@ -15982,7 +15982,7 @@ config can branch on features without a @code{void-variable} error:
 
 @example
 (when IS-CMACS-AI
-  (global-set-key (kbd "C-c a a") #'cmacs-ai-call))
+  (global-set-key (kbd "C-c a a") #'cmacs-ai-chat))
 
 (when is-cmacs-gowl                 ; the lower-case alias works too
   (cmacs-gowl-mode 1))
@@ -16437,6 +16437,47 @@ stage is copied with @command{tar --keep-directory-symlink}, not
 Not installed: the Wayland session file, the CUPS printer and its
 systemd units, and the D-Bus activation file --- host daemons read those
 and never look inside a box.
+
+@section Agent Skill (@code{/cmacs})
+
+@file{skills/cmacs/} is an agent skill: one entry point that teaches an
+AI coding agent (Claude Code, Grok Build, OpenCode, Codex) how cmacs
+differs from GNU Emacs, how to build and configure it, and how to drive
+every subsystem through MCP, @command{emacsctl}, D-Bus and Elisp without
+breaking the session it runs in.  @file{SKILL.md} holds the safety rules
+and a feature-routing table; @file{references/} has one summary per area;
+@file{templates/} has adaptable @file{init.el}, @file{init.c},
+brigade-tool, LQL-watch and hotkey skeletons; and
+@file{scripts/cmacs-probe.sh} surveys running instances read-only.
+
+@example
+make install-skill          # /cmacs only
+make install-skills         # /cmacs + every skill the deps ship
+make list-skills
+make uninstall-skills
+make check-skill            # validate the bundle
+@end example
+
+@code{just install-skill}, @code{just install-skills},
+@code{just uninstall-skills} and @code{just check-skill} do the same and
+work in an unconfigured tree.  Each bundle is copied to
+@file{~/.agents/skills/@var{name}} and linked from
+@file{~/.claude/skills} and @file{~/.grok/skills}; anything replaced is
+archived under @file{~/.agents/.agent-skills-backups/}.
+@env{AGENTS_HOME}, @env{CLAUDE_DIR} and @env{GROK_DIR} move those roots;
+@env{SKILLS_LINK}=1 links the checkout instead of copying; a dep skill
+already linked to another checkout is kept unless @env{FORCE}=1.  The dep
+skills are @code{gowl-msg}, @code{gowl-hop}, @code{gsurf}, @code{lql},
+@code{tallow}, @code{podomation-dsl}, @code{skill-libregnum} and
+@code{clawtilla}.
+
+The skill must stay true: every change that adds, renames or removes
+something a user or agent can reach updates the matching
+@file{skills/cmacs/references/*.md} in the same commit.
+@file{test/cmacs/cmacs-skill-tests.el} fails when a compiled-in feature
+name has no routing row in @file{SKILL.md}, when @code{make check-skill}
+reports an error, or when the installer misbehaves in a throwaway
+@env{HOME}.
 
 @section Testing
 
@@ -17063,7 +17104,11 @@ that rewrites @code{PATH_CMACS_API} in the installed @file{epaths.h} to
 @file{emacsclient-gowl}, each rewritten with the same @code{sed} recipe
 upstream uses for @file{emacs.desktop}); and the optional ``Print to
 cmacs'' printer and @code{org.cmacs.Editor} D-Bus service
-install/uninstall targets.
+install/uninstall targets; and the agent skill targets
+(@code{install-skill}, @code{install-skills}, @code{uninstall-skill},
+@code{uninstall-skills}, @code{list-skills}, @code{check-skill}), a
+@code{## CMACS:} block at the end of the file whose recipes only call
+@file{skills/install-skill.sh} and @file{admin/cmacs-skill-check.sh}.
 
 @subsection java/Makefile.in --- Android Doom bundle
 

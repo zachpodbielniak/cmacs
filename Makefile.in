@@ -1798,3 +1798,34 @@ check-cmacs-printer:
 	@gdbus introspect --session --dest=org.cmacs.Editor1 \
 	  --object-path=/org/cmacs/Editor 2>&1 | head -3 || \
 	  echo "  (cmacs not running)"
+
+## CMACS: the /cmacs agent skill (skills/cmacs) and the skills the
+## bundled deps ship.  All logic lives in skills/install-skill.sh, which
+## copies each bundle to $(AGENTS_HOME)/skills/<name> and links it into
+## Claude Code's and Grok Build's skill directories (see that script's
+## --help).  `install-skill' is /cmacs alone, `install-skills' adds the
+## dep skills.  SKILLS_LINK=1 links the checkout instead of copying;
+## FORCE=1 replaces a dep skill linked to another checkout.
+## `check-skill' validates the bundle (admin/cmacs-skill-check.sh).
+
+AGENTS_HOME ?= $(HOME)/.agents
+CLAUDE_DIR ?= $(HOME)/.claude
+GROK_DIR ?= $(HOME)/.grok
+cmacs_skill_env = AGENTS_HOME="$(AGENTS_HOME)" CLAUDE_DIR="$(CLAUDE_DIR)" \
+  GROK_DIR="$(GROK_DIR)" SKILLS_LINK="$(SKILLS_LINK)" FORCE="$(FORCE)"
+
+.PHONY: install-skill install-skills uninstall-skill uninstall-skills
+.PHONY: list-skills check-skill
+
+install-skill:
+	$(cmacs_skill_env) $(srcdir)/skills/install-skill.sh install cmacs
+install-skills:
+	$(cmacs_skill_env) $(srcdir)/skills/install-skill.sh install all
+uninstall-skill:
+	$(cmacs_skill_env) $(srcdir)/skills/install-skill.sh uninstall cmacs
+uninstall-skills:
+	$(cmacs_skill_env) $(srcdir)/skills/install-skill.sh uninstall all
+list-skills:
+	$(cmacs_skill_env) $(srcdir)/skills/install-skill.sh list all
+check-skill:
+	$(srcdir)/admin/cmacs-skill-check.sh $(srcdir)/skills/cmacs

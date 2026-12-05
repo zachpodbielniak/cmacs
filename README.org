@@ -1233,6 +1233,10 @@ make check
 cd test && make SELECTOR='cmacs' check
 #+end_src
 
+* Agent skill
+
+=skills/cmacs/= is the =/cmacs= skill for AI coding agents (Claude Code, Grok Build, OpenCode, Codex): what cmacs adds to GNU Emacs, how to build and configure it, and how to drive every subsystem safely.  =make install-skill= installs it (copied to =~/.agents/skills/cmacs=, linked into =~/.claude/skills= and =~/.grok/skills=); =make install-skills= also installs the skills the deps ship.  Details: =doc_org/cmacs/build.org=, /Agent skill/.
+
 * Architecture
 
 #+begin_example

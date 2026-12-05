@@ -1,0 +1,36 @@
+;;; cmacs additions to init.el  -*- lexical-binding: t; -*-
+;;
+;; Every IS-CMACS-<NAME> variable is ALWAYS bound (t when the feature was
+;; compiled in), so this file loads in any cmacs build -- and branching on
+;; them never errors with void-variable.  (cmacs-compiled-features) lists
+;; what this binary has.  Crispy C config goes in ~/.config/cmacs/init.c.
+;; Adapt: delete the blocks you do not use; verify any name with C-h f/v.
+
+(when IS-CMACS-AI
+  ;; Provider/model for chat and one-shot calls.
+  (setq cmacs-ai-default-provider 'claude-code)
+  (global-set-key (kbd "C-c a a") #'cmacs-ai-chat)) ; cmacs-ai-call is a function, not a command
+
+(when IS-CMACS-WHISPER
+  ;; C-c v d dictation is bound by cmacs; pick the model it loads.
+  (setq cmacs-whisper-default-model "ggml-base.en.bin"))
+
+(when IS-CMACS-JOURNAL
+  ;; Off by default; building it in records nothing until this runs.
+  ;; Secret-bearing filter rules belong in a YAML file outside dotfiles.
+  (setq cmacs-journal-filter-files '("~/.local/share/cmacs/journal-filters.yaml"))
+  (cmacs-journal-mode 1))
+
+(when IS-CMACS-GOWL
+  (with-eval-after-load 'cmacs-gowl
+    ;; Bar slot owned by this config; colours are theme ROLES, never hex.
+    (cmacs-gowl-bar-slot-set "greeting" :text "cmacs" :role 'accent)))
+
+(when IS-CMACS-SECONDBRAIN
+  ;; One PARA root for roamgraph, secondbrain and LQL notes sources.
+  (setq cmacs-para-roots '("~/Documents/notes")))
+
+;; Brigade tools and LQL watches live in their own files.
+(when IS-CMACS-AI-BRIGADE
+  (with-eval-after-load 'cmacs-brigade-registry
+    (load (locate-user-emacs-file "my-brigade-tools") 'noerror)))

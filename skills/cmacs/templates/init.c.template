@@ -1,0 +1,58 @@
+/*
+ * ~/.config/cmacs/init.c -- cmacs configuration written in C.
+ *
+ * Loaded by cmacs-config.el AFTER init.el, compiled and run in-process
+ * through crispy (`cmacs-config-load-crispy-init'; switch it off with
+ * `cmacs-config-load-crispy').  Search order: $XDG_CONFIG_HOME/cmacs/,
+ * then `user-emacs-directory'.  The API is cmacs/api/cmacs-api.h
+ * (libcmacs-api.so); every call returns 0 on success.
+ *
+ * Adapt: replace the settings below with your own.  Keep it fast --
+ * it runs at every start-up.
+ */
+
+#include <cmacs-api.h>
+
+int
+main(
+	int		argc,
+	char	**argv
+){
+	CmacsApi *api;
+	gchar *theme_now;
+	GError *error;
+
+	error = NULL;
+	theme_now = NULL;
+
+	/* Pick the transport (in-process when run by crispy). */
+	api = cmacs_api_new(&error);
+	if (api == NULL)
+	{
+		g_printerr("init.c: %s\n", error != NULL ? error->message : "no api");
+		g_clear_error(&error);
+		return 1;
+	}
+
+	/* Plain settings: VALUE is auto-quoted (numbers/t/nil stay Lisp). */
+	cmacs_set(api, "fill-column", "100");
+	cmacs_font(api, "Iosevka", 13);
+	cmacs_mode(api, "global-display-line-numbers");
+
+	/* Anything else is an Elisp form.  Branch on compiled-in features
+	 * with the always-bound IS-CMACS-* flags, never on fboundp guesses. */
+	cmacs_eval(api,
+		"(when IS-CMACS-AI"
+		"  (global-set-key (kbd \"C-c a a\") #'cmacs-ai-chat))");
+
+	/* Read a value back (caller frees). */
+	if (cmacs_get(api, "custom-enabled-themes", &theme_now) == 0)
+	{
+		g_print("init.c: themes %s\n", theme_now);
+		g_free(theme_now);
+	}
+
+	cmacs_message(api, "init.c loaded");
+	cmacs_api_free(api);
+	return 0;
+}

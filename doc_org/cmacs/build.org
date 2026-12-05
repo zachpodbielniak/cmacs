@@ -225,7 +225,7 @@ features without a =void-variable= error:
 
 #+begin_src emacs-lisp
 (when IS-CMACS-AI
-  (global-set-key (kbd "C-c a a") #'cmacs-ai-call))
+  (global-set-key (kbd "C-c a a") #'cmacs-ai-chat))
 
 (when is-cmacs-gowl                 ; the lower-case alias works too
   (cmacs-gowl-mode 1))
@@ -1042,6 +1042,36 @@ Arch's =/usr/lib64= is a symlink to =lib=, and =cp -a= refuses to merge a staged
 ** Not installed
 
 The Wayland session file, the CUPS printer with its systemd units, and the D-Bus activation file: all three are read by host daemons that never look inside a box.  Nor the bundled whisper/piper models --- cmacs searches =~/.local/share/cmacs/= first, which the box shares with the host.
+
+* Agent skill (=/cmacs=)
+
+=skills/cmacs/= is an agent skill: one entry point that teaches an AI coding agent (Claude Code, Grok Build, OpenCode, Codex) how cmacs differs from GNU Emacs, how to build and configure it, and how to drive every subsystem through MCP, =emacsctl=, D-Bus and Elisp without breaking the session it runs in.  =SKILL.md= holds the safety rules and a feature-routing table; =references/= has one summary per area, each naming the =doc_org= files it condenses; =templates/= has adaptable =init.el=, =init.c=, brigade-tool, LQL-watch and hotkey skeletons; =scripts/cmacs-probe.sh= is a read-only survey of running instances.
+
+** Installing
+
+#+begin_src bash
+make install-skill          # /cmacs only
+make install-skills         # /cmacs + every skill the deps ship
+make list-skills
+make uninstall-skills
+make check-skill            # validate the bundle
+#+end_src
+
+The same recipes exist as =just install-skill=, =just install-skills=, =just uninstall-skills= and =just check-skill=; those call =skills/install-skill.sh= directly and so also work in a tree that has not been configured.  The installer follows the =agent-skills= repository's: each bundle is *copied* (symlinks dereferenced) to =~/.agents/skills/<name>=, which OpenCode and Codex read, and =~/.claude/skills/<name>= and =~/.grok/skills/<name>= become links to that copy.  Whatever an install replaces is moved under =~/.agents/.agent-skills-backups/=, never deleted, and uninstall only removes bundles recorded under =~/.agents/.agent-skills-state/skills/=.
+
+| Variable      | Default            | Effect                                                          |
+|---------------+--------------------+-----------------------------------------------------------------|
+| =AGENTS_HOME= | =~/.agents=        | Shared skill root                                               |
+| =CLAUDE_DIR=  | =~/.claude=        | Claude Code configuration directory                             |
+| =GROK_DIR=    | =~/.grok=          | Grok Build configuration directory                              |
+| =SKILLS_LINK= | unset              | =1= links the shared entry to this checkout (edits are live)    |
+| =FORCE=       | unset              | =1= also replaces a dep skill that links to another checkout    |
+
+The dep skills are =gowl-msg= and =gowl-hop= (=deps/gowl=), =gsurf=, =lql=, =tallow=, =podomation-dsl=, =skill-libregnum= and =clawtilla=.  When one is already installed as a link into a *different* checkout --- a standalone clone you keep current, which is usually newer than the submodule pin --- it is left alone and reported as =KEEP=; =FORCE=1= replaces it (archived first, as always).
+
+** Keeping it in sync
+
+The skill is only useful while it is true.  Every change that adds, renames or removes something a user or agent can reach --- a subsystem, configure flag, command, MCP tool family, =emacsctl= verb, key binding, launch mode, invariant --- updates the matching =skills/cmacs/references/*.md= (and the routing table in =SKILL.md= when routing changes) in the same commit.  =test/cmacs/cmacs-skill-tests.el= fails when a name in =cmacs_feature_names[]= has no routing row, when =make check-skill= reports an error (frontmatter, a broken or missing link, ShellCheck), or when the installer misbehaves in a throwaway =HOME=; it cannot check prose, so the rest is review.
 
 * Known Issues
 

@@ -281,7 +281,11 @@ every =make=) that mirrors each =deps/<dep>/docs= tree into
 (=emacs-libregnum= / =emacsclient-libregnum= and =emacs-gowl= /
 =emacsclient-gowl=, each rewritten with the same =sed= recipe upstream uses
 for =emacs.desktop=); and the optional "Print to cmacs" printer and
-=org.cmacs.Editor= D-Bus service install/uninstall targets.
+=org.cmacs.Editor= D-Bus service install/uninstall targets; and the agent
+skill targets (=install-skill=, =install-skills=, =uninstall-skill=,
+=uninstall-skills=, =list-skills=, =check-skill=), a =## CMACS:= block at the
+end of the file whose recipes only call =skills/install-skill.sh= and
+=admin/cmacs-skill-check.sh=, so re-applying it after a merge is a paste.
 
 ** java/Makefile.in --- Android Doom bundle
 

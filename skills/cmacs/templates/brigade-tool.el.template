@@ -1,0 +1,43 @@
+;;; my-brigade-tools.el --- capabilities for every agent surface  -*- lexical-binding: t; -*-
+
+;; One `cmacs-brigade-deftool' publishes a tool to in-process agents,
+;; CLI agents over `emacs --mcp-relay', external MCP clients (as
+;; my_word_count / my_append_note) and, with :menu, the right-click menu.
+;; Definition: lisp/cmacs/cmacs-brigade-registry.el.  Rules:
+;;   - a body never blocks (under --gowl it runs on the compositor thread);
+;;     long work uses :async t and calls `done';
+;;   - every :destructive tool declares :undo -- a capture function, a
+;;     FORM evaluated BEFORE the body returning an undo record, or
+;;     '(irreversible "REASON") -- a test refuses one without it;
+;;   - return a string; signal `user-error' for bad input.
+;; Load from init.el:  (with-eval-after-load 'cmacs-brigade-registry
+;;                       (load "~/.config/emacs/my-brigade-tools"))
+
+(require 'cmacs-brigade-registry)
+(require 'cmacs-brigade-undo)           ; for `cmacs-brigade-undo-file-record'
+
+;; Read-only: no :undo needed.
+(cmacs-brigade-deftool my-word-count
+  "Count the words in a buffer the user has open."
+  ((buffer string "Buffer name, as list_buffers shows it"))
+  :group 'my
+  :example "emacsctl tool my word-count --buffer notes.org"
+  (with-current-buffer (or (get-buffer buffer)
+                           (user-error "No buffer %s" buffer))
+    (format "%d words" (count-words (point-min) (point-max)))))
+
+;; Destructive: the :undo FORM snapshots the file before the body runs,
+;; so Super+Ctrl+z / `cmacs-brigade-actions' can put it back.
+(cmacs-brigade-deftool my-append-note
+  "Append a line to the user's inbox note."
+  ((text string "The line to append"))
+  :group 'my :destructive t
+  :undo (cmacs-brigade-undo-file-record
+         (expand-file-name "00_inbox/agent.org" "~/Documents/notes"))
+  (let ((file (expand-file-name "00_inbox/agent.org" "~/Documents/notes")))
+    (with-temp-buffer
+      (insert "- " text "\n")
+      (append-to-file (point-min) (point-max) file))
+    (format "appended to %s" file)))
+
+;;; my-brigade-tools.el ends here

@@ -38,8 +38,25 @@ cmacs tracks upstream GNU Emacs and merges it in every few weeks. Keep merges pa
   `just bootstrap`), `README.org` (both `./configure` blocks **and** the per-flag bullet
   list), this `AGENTS.md` (the *Build* `./configure` block **and** the *Subsystems* table),
   `doc/cmacs/cmacs.texi` (the configure `@example`), and `doc_org/cmacs/build.org` (the
-  configure example **and** the *Configure Flags* table). Grep for the previous flag you
-  added (e.g. `--with-cmacs-vidstudio`) to find every spot.
+  configure example **and** the *Configure Flags* table), and the `/cmacs` agent skill
+  (a row in the *Feature routing* table of `skills/cmacs/SKILL.md` naming the feature
+  as a `code span`, plus its `skills/cmacs/references/*.md`). Grep for the previous flag
+  you added (e.g. `--with-cmacs-vidstudio`) to find every spot.
+- **Keep the `/cmacs` agent skill in sync, constantly (IMPORTANT).** `skills/cmacs/` is
+  the agent-facing map of everything cmacs adds to GNU Emacs, and agents trust it: a
+  feature it does not mention is a feature they will conclude does not exist and
+  reimplement, and a name it gets wrong is a call that fails. So **every change that
+  adds, renames, removes or changes the behaviour of something a user or agent can
+  reach updates the skill in the same commit** -- a subsystem, configure flag, DEFUN
+  family, user-facing command or defcustom, MCP tool family, `emacsctl` verb, D-Bus
+  interface, key binding, launch mode (`--gowl`, `--lrg`, ...), invariant or safety
+  rule. Edit the `references/*.md` file for that area (each lists the `doc_org` files
+  it summarises), the *Feature routing* table in `SKILL.md` when routing changes, and a
+  `templates/*.template` when a config idiom it shows changes. Names in the skill must
+  be real (grep them); stale skill content is a bug like any other. `make check-skill`
+  validates the bundle and `test/cmacs/cmacs-skill-tests.el` fails when a feature in
+  `cmacs_feature_names[]` has no routing row -- that guard covers only the feature
+  list, everything else is on you. `make install-skills` refreshes the installed copy.
 
 Current upstream touch-points (keep minimal): `process.c` pselect hooks (GLib loop),
 `src/pgtkterm.c` paint hooks (video / libregnum / ink overlays), `src/emacs.c` early
@@ -333,7 +350,7 @@ every cmacs feature off) and is the single source of truth for which subsystems 
 compiled in. For each `--with-cmacs-<name>` / `--enable-cmacs-<name>` option it defines an
 always-bound Lisp variable `IS-CMACS-<NAME>` (= `t` when compiled in, else `nil`) plus a
 lower-case `is-cmacs-<name>` alias, so a user config can branch on a feature without a
-`void-variable` error, e.g. `(when IS-CMACS-AI (global-set-key (kbd "C-c a a") #'cmacs-ai-call))`.
+`void-variable` error, e.g. `(when IS-CMACS-AI (global-set-key (kbd "C-c a a") #'cmacs-ai-chat))`.
 It also exposes `(cmacs-compiled-features)` (the list of enabled feature symbols); `cmacs.el`'s
 `cmacs-feature-p` / `cmacs-features` and the `org.cmacs.Editor1.Instance` D-Bus feature list
 both derive from the same `#ifdef HAVE_CMACS_<NAME>` table. **Adding/renaming a configure
@@ -383,6 +400,18 @@ commit, which has its own build tree.
 
 Maintained in two formats that must stay in sync — **update both**:
 `doc_org/cmacs/*.org` (interactive, primary) and `doc/cmacs/cmacs.texi` (Info manual).
+
+A third, agent-facing summary lives in **`skills/cmacs/`** (the `/cmacs` skill:
+`SKILL.md` + `references/` + `templates/` + `scripts/cmacs-probe.sh`) and must track both
+(see *Keep the `/cmacs` agent skill in sync* above). It is Markdown because skills are;
+repo paths inside it are code spans, never links, because the bundle is installed as a
+copy. `make install-skill` installs it (copy to `~/.agents/skills/cmacs`, linked into
+`~/.claude/skills` and `~/.grok/skills`, collisions archived under
+`~/.agents/.agent-skills-backups/`), `make install-skills` adds the skills the deps ship
+(`gowl-msg`, `gowl-hop`, `gsurf`, `lql`, `tallow`, `podomation-dsl`, `skill-libregnum`,
+`clawtilla`), `SKILLS_LINK=1` links the checkout instead, and a dep skill already linked
+to another checkout is kept unless `FORCE=1`. Logic: `skills/install-skill.sh`; the same
+recipes exist as `just install-skill[s]`, which work in an unconfigured tree.
 
 ## Code style
 

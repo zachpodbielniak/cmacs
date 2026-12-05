@@ -1,0 +1,35 @@
+;;; gowl hotkeys from Elisp (cmacs --gowl only)  -*- lexical-binding: t; -*-
+;; AutoHotkey for the whole desktop: `cmacs-gowl-hotkey-define'
+;; (lisp/cmacs/cmacs-gowl-hotkey.el).  KEY is AutoHotkey notation
+;; (# Super, ! Alt, ^ Control, + Shift) or gowl's ("Super+Alt+c").
+;; FUNCTION runs on the MAIN thread a moment after the key -- a key never
+;; waits for Lisp.  Full cookbook (kept in sync with the manual by a test):
+;; etc/cmacs/examples/gowl-hotkey-examples.el.  Pick keys the compositor
+;; does not already bind -- check with `gowl-list-keybinds'.
+
+(when IS-CMACS-GOWL
+  ;; The module is opt-in: without this nothing loads cmacs-gowl-hotkey,
+  ;; so the forms below would never run.
+  (setopt cmacs-gowl-hotkey-enable t)
+  (with-eval-after-load 'cmacs-gowl-hotkey
+
+    ;; Super+Alt+F9 in any app: copy its selection, then org-capture it.
+    (cmacs-gowl-hotkey-define "#!F9"
+      (lambda ()
+        (let ((org-capture-initial (gowl-clipboard-get)))
+          (org-capture)))
+      :do '((:send "^c") (:sleep 150))
+      :description "Capture the selection")
+
+    ;; Super+Alt+F10: focus the browser wherever it is, or start it.
+    (cmacs-gowl-hotkey-define "#!F10"
+      (lambda ()
+        (let ((c (gowl-find-client "librewolf")))
+          (if c (gowl-focus-client c) (gowl-spawn "librewolf"))))
+      :description "Browser: focus or start")
+
+    ;; Only while the focused window is a terminal (:when filter form).
+    (cmacs-gowl-hotkey-define "^+u"
+      (lambda () (message "terminal hotkey"))
+      :when '(app-id "gst")
+      :description "Terminal-only hotkey")))

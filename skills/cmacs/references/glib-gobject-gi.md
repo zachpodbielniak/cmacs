@@ -1,0 +1,135 @@
+# GLib, GObject and GObject Introspection from Elisp
+
+The three bridges that make any GLib-ecosystem library callable from Lisp: the GLib main-loop integration, the GObject wrapper, and GI (call any typelib function or method).
+
+## How they fit
+
+| Layer | C dir | Gate | Elisp companion |
+|-------|-------|------|-----------------|
+| GLib loop, D-Bus service, eval dispatch | `cmacs/glib/` | `IS-CMACS-GLIB` | — |
+| GObject <-> Lisp (wrapping, properties, signals) | `cmacs/gobject/` | ships with glib; gate on `(fboundp 'gobject-new)` | `lisp/cmacs/cmacs-gobject.el` |
+| GObject Introspection | `cmacs/gi/` | `IS-CMACS-GI` | `lisp/cmacs/cmacs-gi.el`, MCP family in `cmacs-gi-tools.el` |
+
+The GLib default context is pumped by Emacs's `pselect()` (`cmacs_glib_prepare` / `cmacs_glib_dispatch` in `cmacs-glib-loop.c`). Every GLib callback — timers, D-Bus, GObject signal closures — runs on the Lisp thread, with `waiting_for_input` cleared and `inhibit-interaction` bound, so an error stays an error and a prompt signals instead of nesting a recursive edit.
+
+## GLib loop primitives (`cmacs/glib/`)
+
+| DEFUN | Use |
+|-------|-----|
+| `(cmacs-glib-context-p)` | `t` when the GLib integration is active |
+| `(cmacs-glib-pending-p)` | pending GLib events? |
+| `(cmacs-glib-iteration &optional MAY-BLOCK)` | run one iteration — only when Emacs is NOT in input-wait (bypasses the guard) |
+| `(cmacs-glib-timeout-add MS CALLBACK)` | GLib timeout; CALLBACK (no args) repeats every MS until it returns nil; returns source id |
+| `(cmacs-glib-idle-add CALLBACK)` | GLib idle source; removed when CALLBACK returns nil |
+| `(cmacs-glib-source-remove ID)` | remove a timeout/idle source |
+| `(cmacs-setenv NAME VALUE)` | libc `setenv(3)`; Lisp `setenv` only edits `process-environment`, invisible to C `getenv()` |
+| `(cmacs-yaml-parse-file FILE)` | YAML file -> JSON string (feed to `json-parse-string`); needs yaml-glib in the build |
+
+Callbacks are rooted per source (staticpro'd cell), so a bare `lambda` is safe until its source is destroyed. Prefer ordinary Emacs timers for Lisp-only work; reach for these when you must share GLib's clock or interleave with GLib sources.
+
+```elisp
+;;; -*- lexical-binding: t; -*-
+;; One-shot: return nil so the source is removed after the first run.
+(cmacs-glib-timeout-add 2000
+  (lambda () (message "2 s elapsed on GLib's clock") nil))
+
+;; Repeating with a counter, removed after 3 ticks.
+(let ((n 0))
+  (cmacs-glib-timeout-add 500
+    (lambda ()
+      (setq n (1+ n))
+      (message "tick %d" n)
+      (< n 3))))                      ; non-nil keeps the source alive
+
+;; Read a YAML config as Lisp data.
+(json-parse-string (cmacs-yaml-parse-file "~/.config/cmacs/journal-filters.yaml")
+                   :object-type 'alist :array-type 'list)
+```
+
+## GObject bridge (`cmacs/gobject/`)
+
+| DEFUN | Use |
+|-------|-----|
+| `(gobject-new TYPE &rest PROPS)` | instantiate a registered GType by name with property name/value pairs; if unregistered, looks up the `_get_type()` via loaded GI namespaces |
+| `(gobject-p OBJ)` / `(gobject-type-name OBJ)` | predicate / GType name |
+| `(gobject-get OBJ PROP)` / `(gobject-set OBJ PROP VALUE)` | property access |
+| `(gobject-connect OBJ SIGNAL FN)` -> id | connect a Lisp function (wrapped in a GClosure, GC-rooted) |
+| `(gobject-disconnect OBJ ID)` | disconnect; releases the Lisp ref |
+| `(gobject-list-properties OBJ)` / `(gobject-property-info OBJ NAME)` | introspect properties (info is a plist) |
+| `(gobject-list-signals OBJ)` | signal names |
+
+Elisp helpers (`cmacs-gobject.el`): `cmacs-gobject-create`, `cmacs-gobject-get-properties`, `cmacs-gobject-set-properties`, `cmacs-gobject-with-properties`, `cmacs-gobject-connect-once`, `cmacs-gobject-connect-all`, `cmacs-gobject-disconnect-all`, `cmacs-gobject-describe`, `cmacs-gobject-is-a`, `cmacs-gobject-type-of`.
+
+Marshalling: boolean <-> `t`/`nil`; int/long/int64/char and unsigned <-> integer (negative into unsigned signals); float/double <-> float (integers accepted on set); string <-> string (`nil` = NULL); enums and flags <-> integers; objects <-> wrapped GObjects. Emissions from other threads are queued to the cmacs context with copied params — handlers always run on the Lisp thread.
+
+```elisp
+;;; -*- lexical-binding: t; -*-
+;; Gio types register lazily; loading the namespace lets gobject-new find them.
+(gi-require "Gio" "2.0")
+(let* ((action (gobject-new "GSimpleAction" "name" "quit"))
+       (id (gobject-connect action "notify::enabled"
+                            (lambda (&rest _)
+                              (message "enabled -> %S"
+                                       (gobject-get action "enabled"))))))
+  (gobject-set action "enabled" nil)          ; fires the handler
+  (message "%s props: %S" (gobject-type-name action)
+           (gobject-list-properties action))
+  (gobject-disconnect action id))
+```
+
+## GObject Introspection (`cmacs/gi/`)
+
+| DEFUN | Use |
+|-------|-----|
+| `(gi-require NS &optional VERSION)` | load a typelib (`"GLib"`, `"Gio" "2.0"`, ...); signals on failure |
+| `(gi-call NS FUNCTION &rest ARGS)` | call a namespace function (`"get_user_name"`, `"file_new_for_path"`) |
+| `(gi-method OBJ METHOD &rest ARGS)` | call a method on a wrapped GObject or boxed value |
+| `(gi-enum NS ENUM MEMBER)` | enum member -> integer |
+| `(gi-list-functions NS)` | function names |
+| `(gi-function-info NS FUNCTION)` | signature info |
+
+Values: objects/interfaces are wrapped GObjects; registered boxed structs (`GDateTime`, `GBytes`, `GMainContext`, ...) are wrapped boxed values usable as method instances or struct params; a plain C struct with no GType comes back `nil`. Enums/flags are integers, `GType` is a type-name string, `gunichar` a character. Ownership follows annotations (`transfer full` returns are released once wrapped).
+
+`cmacs-gi.el` layer: `(cmacs-gi-require NS &optional VERSION)` additionally defines `ns-function-name` wrappers for every function (`GLib.get_user_name` -> `glib-get-user-name`), plus `cmacs-gi-call`, `cmacs-gi-method-call`, `cmacs-gi-enum-value`, `cmacs-gi-describe-function`, `cmacs-gi-list-namespace-functions`, `cmacs-gi-with-namespace`, `cmacs-gi-loaded-p`.
+
+```elisp
+;;; -*- lexical-binding: t; -*-
+(gi-require "GLib")
+(gi-call "GLib" "get_user_name")             ; => "alice"
+(gi-enum "GLib" "ChecksumType" "sha256")     ; => 2
+(gi-call "GLib" "compute_checksum_for_string"
+         (gi-enum "GLib" "ChecksumType" "sha256") "hello" -1)
+
+;; Generated wrappers
+(cmacs-gi-require "GLib")
+(glib-get-host-name)
+```
+
+Typelibs from cmacs's own deps (libregnum, graylib) are found through `GI_TYPELIB_PATH`, which `just run` / `just gowl` export. Their symbols are already in the binary (`-rdynamic`); do not add their `.so` to `LD_LIBRARY_PATH` (a second copy re-registers GTypes and crashes).
+
+## Remote access to GI
+
+- MCP: `gi_list_namespaces`, `gi_list_functions`, `gi_describe`, `gi_call` (`{"namespace":"GLib","function":"get_host_name","args":[]}`; args are strings; load the namespace first, e.g. via `eval`).
+- D-Bus `org.cmacs.Editor1`: `GiRequire(s ns, s version)`, `GiCall(s ns, s function, as args)`, `GiListFunctions(s ns)`.
+- C / crispy: the `CmacsApiDirectDispatch` table exposes `gi_require`, `gi_call`, `gi_list_functions`.
+
+```bash
+gdbus call --session --dest org.cmacs.Editor --object-path /org/cmacs/Editor \
+    --method org.cmacs.Editor1.GiCall GLib get_user_name "@as []"
+```
+
+## Pitfalls
+
+- `(cmacs-feature-p 'gobject)` is always nil — gate on `(fboundp 'gobject-new)`.
+- A `Lisp_Object` you stash in GLib memory from C needs `staticpro`/specpdl protection; the bridges do this for you, your own C does not.
+- Never block inside a GLib callback under `--gowl`: it is the compositor's thread.
+- Creating GTK widgets is only meaningful under the pgtk build (GTK3); prefer GLib/Gio types for headless code and tests.
+
+## Read more
+
+- `doc_org/cmacs/glib.org`
+- `doc_org/cmacs/gobject.org`
+- `doc_org/cmacs/gi.org`
+- `doc_org/cmacs/cmacsgi.org`
+- `doc_org/cmacs/api.org`
+- `doc_org/cmacs/dbus/interfaces.org`

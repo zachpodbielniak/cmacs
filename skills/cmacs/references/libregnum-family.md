@@ -1,0 +1,157 @@
+# libregnum family: scenes, lrgeditor, lrgscript, GNU's Eye, screensavers
+
+Drive cmacs's raylib/libregnum-backed buffers safely from MCP, `emacsctl` and Elisp. The display backends (`--lrg`, VR) are in `lrgterm-vr.md`.
+
+Engine internals (LrgLevel/LrgNode, game modules, .rlevel format) belong to the separate **`skill-libregnum`** skill; headset work belongs to **`skill-steam-frame`**. This file covers only the cmacs side.
+
+## Safety first
+
+- A `--gowl` cmacs is the user's desktop. Tool bodies and `emacsctl eval` run on the compositor thread. Never loop, `mapatoms` or poll over them. Prefer the typed tools below to `eval`.
+- Every tool marked destructive below changes what the user sees (camera, layers, wallpaper). Do it only when asked. Most record `:undo irreversible`, so `action_undo` cannot take it back.
+- Screensaver wallpaper/lock runs in a child process. If it misbehaves, call `screensaver_restart`. Never kill a process by pattern.
+- Gate code on the feature: `(when IS-CMACS-LIBREGNUM ...)`, or `(fboundp 'cmacs-gnuseye-fly-to)` and the like.
+
+## Scene buffers (`cmacs-libregnum-mode`)
+
+Each buffer owns a 3D scene that is rendered to an FBO and blitted over the window. The buffer text is a small YAML-ish description of the scene: its type, its source path and the camera.
+
+| Command | What |
+|---|---|
+| `cmacs-libregnum-demo` | Empty scene (smoke test) |
+| `cmacs-libregnum-project-tree` | Navigable 3D directory tree. Click a file to open it, click a dir to re-root there |
+| `cmacs-libregnum-gobject-graph` | Live GType tree (`C-u` asks for a name prefix, e.g. `Lrg`) |
+| `cmacs-libregnum-mind-map` | Org heading tree as a radial map |
+| `cmacs-libregnum-toggle-animation` (`a`) | Switch between on-demand and continuous rendering at `cmacs-libregnum-target-fps` (60) |
+| `cmacs-libregnum-play` / `-game-quit` (`C-c C-q`) | Host a compiled game module `.so` / quit it |
+| `g g` / `g r` / `g s` | `-redraw-current` / `-reload-from-buffer` / `-save-to-buffer` |
+
+Primitives: `cmacs-libregnum-set-animated BUFFER FLAG &optional FPS`, `cmacs-libregnum-load-game`, `-unload-game`, `-game-loaded-p`, `cmacs-libregnum-set-starfield BUFFER COUNT RADIUS &optional SEED`.
+
+## lrgeditor (libregnum's full editor inside Emacs)
+
+`M-x cmacs-lrgeditor &optional PATH` opens the buffer `*lrgeditor*`. PATH is a project directory, a `project.ryaml` or a `.rlevel`. Mouse input goes to the editor from C. Keys are forwarded through `cmacs-lrgeditor-mode-map`, so the editor's own shortcuts work (Ctrl+S, F5 play, ...).
+
+- Emacs commands live behind `cmacs-lrgeditor-prefix` (`C-\`): `o` other window, `x` M-x, `a` run an action, `f` open, `n` new project, `s` show the socket, `k` close. `cmacs-lrgeditor-passthrough-keys` (`M-x`, `C-g`) always reach Emacs.
+- `C-x C-f` on `.rlevel`, `.rprefab`, `.rmat`, `project.ryaml`, ... opens the file in the shell (`cmacs-lrgeditor-visit-files`). Use `cmacs-lrgeditor-find-file-as-text` to get the text instead.
+- Protocol server: `cmacs-lrgeditor-start-server` (t) serves the editor protocol on `cmacs-lrgeditor-socket`, which `lrgeditorctl --socket` uses. Rendering: `cmacs-lrgeditor-fps` (30), going idle after `cmacs-lrgeditor-idle-seconds`.
+- Lisp: `cmacs-lrgeditor-open`, `-new-project`, `-run-action ID`, `-actions BUFFER`, `-socket BUFFER`.
+
+MCP tools `lrgeditor_*` (the old `lrg_editor_*` names are aliases). They act on `*lrgeditor*` when it is open, otherwise on the Emacs-panel editor (`M-x cmacs-libregnum-editor`). D-Bus mirror: `org.cmacs.Editor1.Lrg`.
+
+| Tool | Args (`*` required) |
+|---|---|
+| `lrgeditor_open` | `path` (project dir, `project.ryaml`, `.rlevel`) |
+| `lrgeditor_object_tree` | none. Returns name/kind/depth/id |
+| `lrgeditor_add_primitive` | `primitive*` (0 plane, 1 cube, 2 circle, 3 uv-sphere, 4 ico-sphere, 5 cylinder, 6 cone, 7 torus, 8 grid), `name` |
+| `lrgeditor_add_visual` | `kind*` (2 mesh-asset, 3 sprite, 4 tilemap, 5 light, 6 camera, 7 audio), `asset`, `name` |
+| `lrgeditor_move` | `id* x* y* z*` (one undoable edit) |
+| `lrgeditor_select` / `_delete` | `id*` |
+| `lrgeditor_save` | `path*` (`.rlevel`) |
+| `lrgeditor_play` / `_stop` | none |
+| `lrgeditor_actions` / `_action` | none / `id*` (e.g. `file.save`, `edit.undo`, `play.start`) |
+| `lrgeditor_socket` | none |
+
+Always read `lrgeditor_object_tree` before using an `id`. The ids are valid only for the current document.
+
+```sh
+emacsctl tool lrgeditor open --path ~/game/project.ryaml
+emacsctl tool lrgeditor add-primitive --primitive 1 --name Crate
+emacsctl tool lrgeditor object-tree
+emacsctl tool lrgeditor move --id 3 --x 0 --y 1.5 --z 0
+emacsctl tool lrgeditor save --path ~/game/levels/one.rlevel
+# legacy verbs: emacsctl lrg open|tree|move|save ...
+```
+
+## lrgscript (Elisp as a libregnum scripting language)
+
+The `--with-cmacs-lrgscript` backend, `LRG_SCRIPT_LANGUAGE_ELISP` (`cmacs-lrgscript-language`, 5). Hook errors are caught and logged, and the game loop keeps running.
+
+| Function | Use |
+|---|---|
+| `cmacs-lrgscript-available-p` | Backend registered? |
+| `cmacs-lrgscript-eval CODE` / `-call NAME &rest ARGS` / `-get` / `-set` | Go through the real `LrgScripting` vtable (GValue marshalling). Signals `cmacs-lrgscript-error` |
+| `cmacs-lrgscript-attach BUFFER NODE-ID PATH` | Attach a `.el` to an editor node |
+| `cmacs-lrgscript-define-node-script` | Macro: `:start/:update/:detach` become the `lrg-script-*` hooks |
+| `cmacs-lrgscript-play &key buffer startup update fixed-update draw shutdown focus-gained focus-lost title width height` | Host a whole game. Returns the game id |
+| `cmacs-lrgscript-run-game BUFFER HOOKS ...` / `-stop-game BUFFER` | The primitives under `-play` |
+| `cmacs-lrgscript-clear RGBA`, `-draw-rect X Y W H RGBA`, `-draw-circle`, `-draw-text TEXT X Y SIZE RGBA` | Call these only inside `:draw` |
+
+Keep the simulation pure: put state in `:fixed-update`, input in `:update` and rendering in `:draw`. For everything else, `(cmacs-gi-call "Graylib" ...)` or `"Libregnum"` reaches the whole engine. For a demo, run `M-x cmacs-lrgscript-breakout`.
+
+```elisp
+;;; -*- lexical-binding: t; -*-
+(require 'cmacs-lrgscript)
+(let ((x 40.0))
+  (cmacs-lrgscript-play
+   :title "box" :width 480 :height 320
+   :update (lambda (dt)                       ; raylib KEY_RIGHT = 262
+             (when (cmacs-gi-call "Graylib" "is_key_down" 262)
+               (setq x (+ x (* 200 dt)))))
+   :draw (lambda ()
+           (cmacs-lrgscript-clear '(10 10 16 255))
+           (cmacs-lrgscript-draw-rect x 200 40 40 '(120 200 255 255)))))
+```
+
+## GNU's Eye (`--with-cmacs-gnuseye`)
+
+`M-x cmacs-gnuseye` opens the dashboard: a toggle pane, the entity list, the globe and an inspector. With a prefix argument it opens the globe only. **Every layer starts off.** A layer fetches data only after it is enabled, and opening the globe fetches nothing except the base maps. Globe keys: `l` layers, `s` search, `f` fly-to, `g r` refresh, `W` weather showcase, `R` animate radar, `P` point forecast, `q` quit.
+
+| Tool | Args | Notes |
+|---|---|---|
+| `gnuseye_open` | none | Destructive (opens a buffer) |
+| `gnuseye_list_layers` | none | Read-only. Run it first to get layer names |
+| `gnuseye_toggle_layer` | `name*` | Starts or stops network fetches |
+| `gnuseye_fly_to` | `lat* lon*`, `range` (default 14) | Errors with "No globe open" when the globe is not open |
+| `gnuseye_refresh` | none | Refetch every enabled layer |
+| `gnuseye_query_entities` | `kind`, `west south east north`, `limit` | JSON |
+| `gnuseye_brief` / `gnuseye_cii` | none | Entity counts / country-instability ranking |
+| `gnuseye_add_geofence` | `name* lat* lon* radius_km*` | Crossings emit podomation events |
+| `gnuseye_weather_showcase` | none | Turns on cyclones, radar, clouds, wind, METARs and alerts |
+| `gnuseye_forecast` | `lat* lon*` | 7-day Open-Meteo panel |
+
+```json
+{"name": "gnuseye_toggle_layer", "arguments": {"name": "quakes"}}
+{"name": "gnuseye_fly_to", "arguments": {"lat": 41.9, "lon": -87.6, "range": 10}}
+```
+
+```sh
+emacsctl tool gnuseye query-entities --kind aircraft --limit 20
+emacsctl gnuseye fly-to 51.5 -0.12        # legacy positional verb
+```
+
+**Your own layer:** use `cmacs-gnuseye-define-layer NAME :title :group :kind :fetch :interval :default-on :detail :needs-key :advance :cluster`. The `:fetch` function receives a callback CB. Call CB with a list of plists, each with `:id :lat :lon :label :data`. Use `cmacs-gnuseye-fetch-json` / `-fetch-text` for async GETs. Re-evaluating the form redefines the layer, with no rebuild. A file that has a one-time asset to fetch wraps the fetch in `(cmacs-gnuseye-when-open FN)` instead of fetching at load. Geodesy helpers: `cmacs-gnuseye-haversine`, `cmacs-gnuseye-circle-points`, `cmacs-gnuseye-dead-reckon-layer`.
+
+**API keys:** `cmacs-gnuseye-secret` looks in the env var first, then auth-source (through `cmacs-gnuseye-secret-hosts`), then `$XDG_CONFIG_HOME/cmacs/gnuseye/keys.el`. Put them in `~/.authinfo.gpg`, for example `machine firms.modaps.eosdis.nasa.gov password K` or `machine opensky-network.org login U password P`. After editing keys, run `cmacs-gnuseye-secret-forget`. Never print a key or put one in a tool argument.
+
+## Screensavers (`--with-cmacs-screensaver`)
+
+The modules in `deps/screensavers` (blackhole, helios, ...) can be shown four ways:
+- the gowl wallpaper or the `gowl-lock` background, rendered by the out-of-process `cmacs-screensaver-render`;
+- in a buffer (`cmacs-screensaver-play`);
+- as a libregnum scene background (`cmacs-screensaver-attach-background BUFFER CONFIG W H`, `-background-resize`, `-detach-background`).
+
+| Defcustom | Default | |
+|---|---|---|
+| `cmacs-screensaver-configs` | alist `NAME . (:module SYM-or-PATH :args (STR...))` | `:module` is a key of `cmacs-screensaver-modules-alist` |
+| `cmacs-screensaver-wallpaper-config` / `-lock-config` | nil | nil means the default config, or for lock the static lock screen |
+| `cmacs-screensaver-fps` | 30 | `cmacs-screensaver-pause-when-covered` t |
+| `cmacs-screensaver-start-timeout` | 3 | Seconds to wait for the child's load result |
+
+Tools: `screensaver_list_configs`, `screensaver_status` (`:running :pid :fps :paused :gave-up :targets :wallpaper :lock :last-error`), `screensaver_set_wallpaper` (`config`), `screensaver_stop_wallpaper`, `screensaver_pause`, `screensaver_resume`, `screensaver_restart`, `screensaver_set_fps` (`fps*`, 1-240). The legacy verbs are `emacsctl compositor screensaver[-stop|-status|-fps|...]`.
+
+```sh
+emacsctl tool screensaver list-configs
+emacsctl tool screensaver set-wallpaper --config blackhole-cool
+emacsctl tool screensaver status     # check :gave-up / :last-error before retrying
+```
+
+If `:gave-up` is t, the child crashed repeatedly. Read `:last-error` and report it. Do not loop on `screensaver_restart`.
+
+## Read more
+
+- `doc_org/cmacs/cmacs-libregnum.org` (scene buffers, game hosting, *lrgeditor shell*)
+- `doc_org/cmacs/lrgscript/index.org`, `doc_org/cmacs/lrgscript/reference.org`, `doc_org/cmacs/lrgscript/games.org`
+- `doc_org/cmacs/cmacs-gnuseye.org`, `doc_org/cmacs/gnuseye/layers.org`, `doc_org/cmacs/gnuseye/reference.org`, `doc_org/cmacs/gnuseye/extending.org`
+- `doc_org/cmacs/cmacs-screensaver.org`
+- `doc_org/cmacs/cmacs-capability.org` (`emacsctl tool` flag rules)
+- `lisp/cmacs/cmacs-libregnum-tools.el`, `cmacs-gnuseye-tools.el`, `cmacs-screensaver-tools.el` (tool definitions)

@@ -1,0 +1,159 @@
+# gowl modules from cmacs
+
+What each gowl module does under `cmacs --gowl`, how to turn it on and configure it from Elisp, and which MCP tools reach it.
+
+## Loading model
+
+- Modules are `.so` files in `deps/gowl/modules/*` (tree builds: `deps/gowl/build/release/modules`, exported as `CMACS_GOWL_MODULE_DIR` by `just run` / `just gowl`).
+- DEFUNs: `gowl-enable-module` (NAME: find, load, activate, startup), `gowl-disable-module` (NAME, returns t if found), `gowl-load-module` (path or bare name), `gowl-load-modules-from-dir`, `gowl-configure-module` (NAME ALIST of string pairs).
+- Do NOT eval `(gowl-list-modules)` on a live session (AGENTS.md lists it as able to hang the compositor). Ask a module about itself instead: `(gowl-run-command "floatdesk-status")`.
+- `cmacs-gowl-mode` start sequence (`lisp/cmacs/cmacs-gowl.el`) requires each `cmacs-gowl-<x>.el` and calls its `--on-start` (edit-field, ai-field, context, undo: `-setup`; stage: require only): input-remap, macro, broadcast (only if `cmacs-gowl-broadcast-enable` or defined), hotkey (only if `cmacs-gowl-hotkey-enable` or configured), floatdesk, edit-field, ai-field, context, brigade undo, gabbrev, stickers, emoji, bar slots, stage, power.
+- Pattern every module file follows: definitions made before the compositor starts are remembered and installed at start, and reinstalled after a restart. So configure in `init.el` with `with-eval-after-load`.
+
+| Module | Default under cmacs | Elisp file | Turn on / off |
+|---|---|---|---|
+| floatdesk | loaded, floats nothing | `cmacs-gowl-floatdesk.el` | `cmacs-gowl-floatdesk-start`; per tag Super+w |
+| gabbrev | loaded, expanding | `cmacs-gowl-gabbrev.el` | `cmacs-gowl-gabbrev-enable`, `M-x cmacs-gowl-gabbrev-toggle` |
+| stickers | loaded | `cmacs-gowl-stickers.el` | `(setopt cmacs-gowl-stickers-enabled nil)` |
+| emoji | loaded | `cmacs-gowl-emoji.el` | `(setopt cmacs-gowl-emoji-enabled nil)` |
+| tag transitions (17) | all loaded | `cmacs-gowl.el` | `cmacs-gowl-tag-transition` |
+| hotkey | opt-in | `cmacs-gowl-hotkey.el` | `cmacs-gowl-hotkey-enable`, `cmacs-gowl-hotkey-start` / `-stop` |
+| broadcast | opt-in | `cmacs-gowl-broadcast.el` | `cmacs-gowl-broadcast-enable`, `cmacs-gowl-broadcast-start` / `-stop` |
+| macro | opt-in (first use loads) | `cmacs-gowl-macro.el` | `cmacs-gowl-macro-ensure`, `cmacs-gowl-macro-disable` |
+| inputremap | opt-in, no rules shipped | `cmacs-gowl-input-remap.el` | `cmacs-gowl-input-remap-enable` / `-disable` |
+| scratchpad | loaded (reached by name) | `cmacs-gowl.el` | Super+s |
+
+## floatdesk -- floating desktops per tag
+
+- A workspace becomes a floating desktop (title bars, minimize, edge snap, dock) only when switched: Super+w, or the layout cycle's `desktop`. State persists in `$XDG_STATE_HOME/gowl/floatdesk.yaml`.
+- Options: `cmacs-gowl-floatdesk-default-floating` (`saved`/t/nil), `-width-pct`, `-height-pct`, `-cascade`, `-titlebars`, `-snap-threshold`, `-dock`, `-dock-position`, `-dock-autohide`, `-dock-pins`, `-terminal`.
+- Commands: `cmacs-gowl-floatdesk-toggle`, `-on`, `-off`, `-minimize`, `-restore`, `-maximize`, `-snap` (`left`/`right`/`max`), `-dock-pin`, `-dock-apps`, `-status`. emacsctl: `compositor floatdesk ARGS`.
+
+```elisp
+(setopt cmacs-gowl-floatdesk-dock-pins '("librewolf" "gst")
+        cmacs-gowl-floatdesk-dock-autohide t)
+```
+
+## hotkey -- AutoHotkey in the compositor
+
+- Keys decided in `filter_key` before binds. Elisp hotkeys run on the main thread a moment after the key; Elisp contexts are evaluated on focus/title change, never while a key is decided.
+- Define: `cmacs-gowl-hotkey-define KEY FUNCTION &rest PLIST` (`:id`, `:do`, `:context`, `:when`, `:description`, ...), `cmacs-gowl-hotkey-define-context NAME PREDICATE`, `cmacs-gowl-hotkey-undefine`. Data form: `cmacs-gowl-hotkey-definitions`, `-remaps`, `-hotstrings`, `-scripts`.
+- Notation: AHK (`#` Super, `!` Alt, `^` Ctrl, `+` Shift; `"CapsLock & j"`, `"F13 UP"`) or gowl (`"Super+Alt+c"`).
+- Suspend: `cmacs-gowl-hotkey-suspend-key` (Super+Shift+Pause). Hooks: `cmacs-gowl-hotkey-fired-functions`, `-fault-functions`.
+- Cookbook (tested, must stay in sync with the manual): `etc/cmacs/examples/gowl-hotkey-examples.el`.
+- MCP: `gowl_hotkey_add`, `gowl_hotkey_remove`, `gowl_hotkey_set`, `gowl_hotkey_list`, `gowl_hotkey_status`, `gowl_hotkey_history`, `gowl_hotkey_fire`, `gowl_hotkey_send` (privileged; types into the focused window).
+
+```elisp
+(setopt cmacs-gowl-hotkey-enable t)
+(with-eval-after-load 'cmacs-gowl-hotkey
+  (cmacs-gowl-hotkey-define-context "browser"
+    (lambda (window) (member (alist-get 'app-id window) '("librewolf" "firefox"))))
+  (cmacs-gowl-hotkey-define "^+o"
+    (lambda () (cmacs-gsurf-open-url (gowl-clipboard-get)))
+    :context "browser"
+    :do '((:send "^l^c{Esc}") (:sleep 150))
+    :description "Page into gsurf"))
+```
+
+## broadcast -- multibox key broadcasting
+
+- Teams of slots (windows) and rules (which keys go where). Toggle `cmacs-gowl-broadcast-toggle-key` (Super+b), panic `cmacs-gowl-broadcast-panic-key` (Super+Shift+b). X11 targets need X focus moved and confirmed per key.
+- Define: `cmacs-gowl-broadcast-define-team NAME :slots :groups`, `cmacs-gowl-broadcast-define-rule NAME :team :keys :targets ...`; data: `cmacs-gowl-broadcast-teams`, `-rules`. Inspect: `cmacs-gowl-broadcast-show`.
+- Examples use EverQuest (`eqgame.exe`) only.
+- MCP: `gowl_broadcast_status`, `_list`, `_set`, `_add_team`, `_add_rule`, `_remove`, `_assign`, `_focus_slot`.
+
+```elisp
+(setopt cmacs-gowl-broadcast-enable t)
+(with-eval-after-load 'cmacs-gowl-broadcast
+  (cmacs-gowl-broadcast-define-team "eq"
+    :slots '((tank   :match (app-id "eqgame.exe") :focus-key "Super+F1")
+             (cleric :match (app-id "eqgame.exe") :focus-key "Super+F2")))
+  (cmacs-gowl-broadcast-define-rule "follow"
+    :team "eq" :when '(focused-slot "tank")
+    :keys '("1-9" w a s d space) :targets 'all-other))
+```
+
+## gabbrev -- espanso-compatible text expansion
+
+- `;today`, `;now`, `;shrug`, ... in any window. Emacs frames are excluded (Emacs expands itself; `cmacs-gowl-gabbrev-emacs-mode`). Pastes are marked transient, so clipboard history skips them.
+- Config: `cmacs-gowl-gabbrev-define TRIGGER REPLACEMENT &rest PROPS` (`:word`, `:propagate-case`, `:filter`, `:vars`, ...), `cmacs-gowl-gabbrev-define-type` (Lisp variable types), `cmacs-gowl-gabbrev-espanso`, `-files`, `-options`, `-builtin`, `-matches`, `-module-settings`. Search key `cmacs-gowl-gabbrev-search-key` (Super+Alt+e).
+- Commands: `cmacs-gowl-gabbrev-list`, `-reload`, `-stats`, `-learn`, `-suggestions`.
+
+```elisp
+(with-eval-after-load 'cmacs-gowl-gabbrev
+  (cmacs-gowl-gabbrev-define ";sig" "Best,\nZach")
+  (cmacs-gowl-gabbrev-define "teh" "the" :word t :propagate-case t)
+  (cmacs-gowl-gabbrev-define ";todos"
+    (lambda (_ctx) (format "%d TODOs" (length (org-map-entries t "TODO=\"TODO\"" 'agenda))))))
+```
+
+## Tag transitions
+
+- 17 modules (cube, slide, fade, zoom, iris, flip, pagecurl, carousel, sphere, burn, ripple, pixelate, glitch, melt, shatter, explode, implode), all loaded; `random` (default) or `none`.
+- `(setopt cmacs-gowl-tag-transition 'cube)`; `cmacs-gowl-set-tag-transition`, `cmacs-gowl-cycle-tag-transition` (Super+:); DEFUNs `gowl-set-tag-transition`, `gowl-tag-transition`, `gowl-tag-transitions`.
+
+## Stickers and emoji
+
+- Super+space menu prefixes: `;` searches stickers, `:` searches emoji. Direct keys: `cmacs-gowl-stickers-key` (Super+semicolon), `cmacs-gowl-emoji-key` (Super+Ctrl+period).
+- Paste vs copy-only rules: `cmacs-gowl-stickers-paste-mode`, `-copy-only-apps`, `-copy-only-apps-extra`, `-paste-apps`; `cmacs-gowl-stickers-deny-app` / `-allow-app` / `-rule-test`. Emoji: `cmacs-gowl-emoji-skin-tone`, `-paste-mode`, `-custom-file` (`~/.config/gowl/emoji.yaml`), `cmacs-gowl-emoji-doctor`.
+- In Emacs: `M-x cmacs-stickers` (manager), `cmacs-stickers-pick`, `cmacs-stickers-import`, `cmacs-emoji-insert`.
+- MCP: `sticker_search`, `sticker_collections`, `sticker_import`, `emoji_search`. Agents never paste or insert.
+
+## Text fields of other windows
+
+- `cmacs-gowl-edit-field` (Super+Ctrl+e, `cmacs-gowl-edit-field-key`): edit the focused window's field in a floating Emacs frame; writes back on finish. Reads over text-input-v3, falling back to the clipboard (`cmacs-gowl-edit-field-fallback`).
+- `cmacs-gowl-ai-field` (Super+Ctrl+a, `cmacs-gowl-ai-field-key`): run a cmacs-ai action on the field, no frame. Actions `cmacs-gowl-ai-field-actions` (proofread, rewrite, shorten, formal, friendly, translate, custom); direct chords `cmacs-gowl-ai-field-action-keys`; model `cmacs-gowl-ai-field-provider` / `-model`.
+- Deny list `cmacs-gowl-edit-field-deny` (password managers, lock) plus `cmacs-redact-window` are checked before any text leaves. Both keys are bound at compositor start (`cmacs-gowl-edit-field-setup`, `cmacs-gowl-ai-field-setup`). DEFUNs: `gowl-text-field-read`, `gowl-text-field-replace`.
+
+```elisp
+(setopt cmacs-gowl-ai-field-action-keys '(("Super+Ctrl+g" . proofread)))
+```
+
+## Macros
+
+- Crispy C macros and Elisp macros run by name from keys, `gowl-msg macro-run NAME`, D-Bus, MCP, the remapper. Record/replay: Super+Alt+r / Super+Alt+Shift+r; voice Super+Alt+m; stop `cmacs-gowl-macro-stop-key` (Super+Alt+Escape).
+- Elisp: `cmacs-gowl-macro-define NAME FUNCTION`, `cmacs-gowl-macro-run`, `cmacs-gowl-macro-bind KEY NAME &rest ARGS`, `cmacs-gowl-macro-definitions`, `cmacs-gowl-macro-directory`, hook `cmacs-gowl-macro-fault-functions`.
+- MCP: `gowl_macro_run`, `_list`, `_status`, `_stop`, `_record`, `_voice_match`, `_voice_status`. emacsctl: `compositor macro NAME ARGS`.
+
+```elisp
+(cmacs-gowl-macro-define "browser"
+  (lambda (&rest _)
+    (cmacs-gowl-macro-run "focus-or-launch" "app-id:librewolf" "librewolf")))
+(cmacs-gowl-macro-bind "Super+Alt+w" "browser")
+```
+
+## Input remap (per device)
+
+- Remap a specific keyboard/pointer/pad (pedals, macro pads) before binds. Super+Escape on a claimed keyboard always escapes.
+- `M-x cmacs-gowl-input-remap-identify` (press the device; a `:match` lands on the kill ring), `cmacs-gowl-input-remap-devices`, `cmacs-gowl-input-remap-define NAME :match :map :unmatched :log`, data `cmacs-gowl-input-remap-rules`, `-remove`, `-status`.
+
+```elisp
+(with-eval-after-load 'cmacs-gowl
+  (cmacs-gowl-input-remap-define "pedals"
+    :match '(:id "1a86:e026" :type keyboard)
+    :unmatched 'drop
+    :map '((KEY_A . (button middle))
+           (KEY_B . (key "Super+9")))))
+```
+
+## Scratchpad
+
+- Bottom slide-up panel of windows. Super+s toggle, Super+Alt+s add focused, Super+Ctrl+s remove. Elisp: `cmacs-gowl-scratchpad-toggle`, `-add`, `-remove`; size `cmacs-gowl-scratchpad-width-pct`, `-height-pct`, `-gap`. DEFUN `gowl-scratchpad-toggle`.
+
+## Wallpaper, backdrops, screensaver
+
+- Static: `gowl-set-wallpaper IMAGE-PATH [MODE]`, per output `gowl-set-output-wallpaper`, defcustom `cmacs-gowl-wallpaper-outputs`.
+- Window backdrop (rain, snow, leaves, fizz, water, glass, blur, ...): `cmacs-gowl-backdrop`, `cmacs-gowl-cycle-backdrop` (Super+Shift+apostrophe), per-effect `cmacs-gowl-set-rain` etc.
+- Animated libregnum wallpaper (out-of-process renderer): `cmacs-screensaver-set-wallpaper NAME`, `cmacs-screensaver-stop-wallpaper`, `cmacs-screensaver-status`; configs `cmacs-screensaver-configs`. MCP: `screensaver_set_wallpaper`, `screensaver_status`, `screensaver_list_configs`, `screensaver_pause`, `screensaver_resume`, `screensaver_stop_wallpaper`.
+
+```json
+{"tool": "screensaver_set_wallpaper", "arguments": {"config": "blackhole-warm"}}
+{"tool": "gowl_macro_run", "arguments": {"name": "browser"}}
+```
+
+## Read more
+
+- `doc_org/cmacs/gowl.org` (Per-device input remapping, Input broadcasting, Macros, Hotkeys, Floating desktop, Text expansion), `doc_org/cmacs/cmacs-gowl-edit-field.org`, `doc_org/cmacs/cmacs-gowl-ai-field.org`, `doc_org/cmacs/stickers.org`, `doc_org/cmacs/emoji.org`
+- `deps/gowl/docs/{modules,floatdesk,hotkey,broadcast,gabbrev,transitions,macros,input-remap,text-field,stickers,emoji}.org`
+- `etc/cmacs/examples/gowl-hotkey-examples.el`
+- Skill **gowl-msg** for driving the same modules over the IPC socket
