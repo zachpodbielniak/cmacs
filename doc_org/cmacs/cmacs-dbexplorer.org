@@ -276,7 +276,6 @@ Bindings live entirely under =C-c= so nothing global is disturbed:
 | =C-c t b/c/r/s= | Begin / commit / rollback / savepoint     |
 | =C-c C-h=       | Query history                             |
 | =C-c C-w=       | Switch connection                         |
-| =C-c C-a=       | AI actions                                |
 
 =C-c C-k= is one key for "stop what I started": while a statement is running it
 is the statement that stops, and with nothing running there is nothing to stop,
@@ -346,8 +345,8 @@ On timing out the export is cancelled, not abandoned.
 
 ** The AI menu
 
-Right-click (or =C-c C-a=) in a grid, schema tree or SQL buffer for a *Database*
-submenu:
+Right-click (or =M-x cmacs-ai-menu= from the keyboard; =M-x cmacs-ai-menu-pick= for
+completion) in a grid, schema tree or SQL buffer for a *Database* submenu:
 
 - *Help me write a query…* — describe what you want; the model gets the live
   schema through the read-only tools and writes SQL into the editor. It is

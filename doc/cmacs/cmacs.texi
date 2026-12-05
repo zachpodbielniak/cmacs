@@ -13243,8 +13243,10 @@ context menus) you do with a laser.  Built with
 loader).  Any OpenXR runtime works: SteamVR (including the Steam Frame),
 Monado, WiVRn.  The SPEC tail is the same as @code{--lrg=3d}'s
 (@code{--lrg=3dvr:per-window:workshop}).  Without a runtime the frame
-stays a desktop 3D frame and says why on stderr; @kbd{M-x
-cmacs-lrg-vr-start} moves a running 3D frame into the headset.
+stays a desktop 3D frame and says why on stderr;
+@code{(cmacs-lrg-vr-start)} moves a running 3D frame into the headset and
+@code{(cmacs-lrg-vr-stop)} back.  Both are functions, not commands: run
+them with @kbd{M-:}, not @kbd{M-x}.
 
 The right hand points and acts; the left hand moves and is the
 @emph{modifier hand}.  Buttons tell a tap from a hold (0.35@tie{}s,
@@ -14131,8 +14133,6 @@ Begin, commit, roll back, savepoint.
 Query history --- per connection, capped and persisted.
 @item C-c C-w
 Switch connection.
-@item C-c C-a
-AI actions.
 @end table
 
 @kbd{C-c C-k} is one key for `stop what I started'.  While a statement is
@@ -14193,7 +14193,8 @@ cancels the export if the deadline passes rather than letting the file
 keep growing behind a failure report.
 
 @cindex AI menu, database
-The AI context menu adds a @emph{Database} group in these buffers:
+The AI context menu (right-click, or @kbd{M-x cmacs-ai-menu} from the
+keyboard) adds a @emph{Database} group in these buffers:
 @samp{Help me write a query@dots{}}, @samp{Explain this query},
 @samp{Optimize this query}, @samp{Explain this table},
 @samp{Suggest indexes}, @samp{Generate test data@dots{}} and
@@ -15665,7 +15666,10 @@ fully-featured build matching Fedora defaults, use:
   --with-cmacs-handtrack \
   --with-cmacs-lql \
   --with-cmacs-tallow \
+  --with-cmacs-cad \
   --with-cmacs-libresearch \
+  --with-cmacs-sherpa \
+  --with-cmacs-ai-brigade \
   --enable-cmacs-cpatch \
   --enable-cmacs-deps-debug   # in-house deps -O0 -g3 (DWARF): gdb + runtime cintrospection
 @end example

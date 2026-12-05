@@ -127,6 +127,7 @@ All CMacs features are auto-detected.  You can force them on or off:
 | =--with-cmacs-stickers=      | libresticker-compatible sticker library: =M-x cmacs-stickers=, insert into buffers, Super+space paste rules in Elisp; and emoji: =:name= in Super+space, =M-x cmacs-emoji-insert=, shared recents (requires gowl; =gowl-sticker= needs libarchive) |
 | =--with-cmacs-spacemouse=    | SpaceMouse / 6DOF input via spacenavd (libspnav when found): orbit/pan/zoom libregnum scenes, the 3D lrg frame and the VR viewer; buttons as =<spacemouse-N>= (requires glib) |
 | =--with-cmacs-lql=           | LQL linked in (liblql + liblql-tools): files/git/journal/SQL plus editor-state sources, results grid, async REPL, language server with cmacs's environment, =emacsctl lql= (requires glib) |
+| =--with-cmacs-cad=           | Parametric CAD: =.cad= (s-expression) and =.ccad= (crispy) parts through =deps/cad-glib= (Manifold + OpenCASCADE B-rep + SolveSpace sketches), feature trees, assemblies with joints/BOM/interference, slicing and printing, =cad_*= MCP tools; rendered through libregnum (requires libregnum + glib; =opencascade-devel=, =eigen3-devel=) |
 | =--with-cmacs-tallow=        | Tallow toolchain built and installed with cmacs; =tallow-mode=, eglot on =tallow lsp=, JSON REPL, dape debugging (gdb + suet time travel) |
 | =--with-cmacs-sherpa=        | sherpa-onnx speech engine beside whisper.cpp and piper: streaming STT, keyword wake words, in-process TTS (Piper voices, Kokoro, ...), diarization, speaker ID, punctuation, language ID, audio tagging, denoising.  Vendored =deps/sherpa-onnx=, system onnxruntime (=onnxruntime-devel=); skipped with a NOTICE when onnxruntime is absent (requires audio) |
 | =--with-cmacs-libresearch=   | libresearch client: search results grid, server LQL, research, fetch; server + token from authinfo, shared with the AI tools (requires ai) |
@@ -198,6 +199,7 @@ Example with explicit flags:
   --with-cmacs-handtrack \
   --with-cmacs-lql \
   --with-cmacs-tallow \
+  --with-cmacs-cad \
   --with-cmacs-libresearch \
   --with-cmacs-sherpa \
   --with-cmacs-ai-brigade \

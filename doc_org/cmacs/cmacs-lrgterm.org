@@ -613,7 +613,8 @@ just steam-vr-shortcut                  # "Emacs VR" in the Steam library
 
 The SPEC tail is the same as ~--lrg=3d~'s.  Without a runtime or headset the
 frame stays a desktop 3D frame and says why on stderr.  From a running 3D frame
-~M-x cmacs-lrg-vr-start~ moves it into the headset and ~cmacs-lrg-vr-stop~ back.
+~(cmacs-lrg-vr-start)~ moves it into the headset and ~(cmacs-lrg-vr-stop)~ back.
+Both are functions, not commands: run them with ~M-:~ (or from Lisp), not ~M-x~.
 
 ** Controls
 

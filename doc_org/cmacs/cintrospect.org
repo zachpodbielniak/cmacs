@@ -221,22 +221,20 @@ In Phase 1 these signal =cmacs-cintrospect-not-implemented=.
 
 When CMacs is built with both =--with-cmacs-cintrospect= and
 =--with-cmacs-mcp=, the MCP server exposes the same surface as
-tools and resources.  See [[file:mcp.org][cmacs-mcp.org]] for the connection
+tools (there are no =cmacs://c/...= resources).  See [[file:mcp.org][cmacs-mcp.org]] for the connection
 protocol; the C-introspection-specific tools are:
 
 - =cmacs.c.list= --- list symbols/defuns/objects with optional glob
 - =cmacs.c.symbol_info=, =cmacs.c.type_info=, =cmacs.c.defun_info=
 - =cmacs.c.function_source=, =cmacs.c.addr_to_source=
 - =cmacs.c.stack_trace=
-- =cmacs.c.compile_snippet= / =cmacs.c.call_handle= /
-  =cmacs.c.dispose_handle= (Phase 2)
+- =cmacs.c.compile_snippet= / =cmacs.c.call_handle= (Phase 2: both
+  are registered but still answer with the
+  =cmacs-cintrospect-not-implemented= error; there is no MCP tool to
+  dispose of a handle --- use the =cmacs-c-handle-dispose= DEFUN)
 - =cmacs.c.patch_defun=, =cmacs.c.unpatch_defun=,
   =cmacs.c.patch_log=, =cmacs.c.unpatch_all= (cpatch only, gated by
   =cmacs-mcp-cintrospect-enable-patching=)
-
-Resources: =cmacs://c/symbols=, =cmacs://c/types/{name}=,
-=cmacs://c/source/{+path}=, =cmacs://c/objects=, =cmacs://c/defuns=,
-=cmacs://c/patches=.
 
 * Architecture & safety
 
