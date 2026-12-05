@@ -13244,9 +13244,8 @@ loader).  Any OpenXR runtime works: SteamVR (including the Steam Frame),
 Monado, WiVRn.  The SPEC tail is the same as @code{--lrg=3d}'s
 (@code{--lrg=3dvr:per-window:workshop}).  Without a runtime the frame
 stays a desktop 3D frame and says why on stderr;
-@code{(cmacs-lrg-vr-start)} moves a running 3D frame into the headset and
-@code{(cmacs-lrg-vr-stop)} back.  Both are functions, not commands: run
-them with @kbd{M-:}, not @kbd{M-x}.
+@kbd{M-x cmacs-lrg-vr-start} moves a running 3D frame into the headset and
+@kbd{M-x cmacs-lrg-vr-stop} back.
 
 The right hand points and acts; the left hand moves and is the
 @emph{modifier hand}.  Buttons tell a tap from a hold (0.35@tie{}s,

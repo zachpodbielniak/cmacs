@@ -2199,10 +2199,11 @@ DEFUN ("cmacs-lrg-vr-active-p", Fcmacs_lrg_vr_active_p, Scmacs_lrg_vr_active_p,
   return vr.active ? Qt : Qnil;
 }
 
-DEFUN ("cmacs-lrg-vr-start", Fcmacs_lrg_vr_start, Scmacs_lrg_vr_start, 0, 1, 0,
+DEFUN ("cmacs-lrg-vr-start", Fcmacs_lrg_vr_start, Scmacs_lrg_vr_start, 0, 1, "",
        doc: /* Start showing FRAME in a VR headset (OpenXR).
 FRAME must be a 3D lrg frame (`emacs --lrg=3d' or `--lrg=3dvr'); it
-defaults to the selected frame.  Signals an error when no OpenXR runtime
+defaults to the selected frame, which is what \\[cmacs-lrg-vr-start]
+uses.  Signals an error when no OpenXR runtime
 (SteamVR, Monado) is available.  Return t.  */)
   (Lisp_Object frame)
 {
@@ -2220,7 +2221,7 @@ defaults to the selected frame.  Signals an error when no OpenXR runtime
   return Qt;
 }
 
-DEFUN ("cmacs-lrg-vr-stop", Fcmacs_lrg_vr_stop, Scmacs_lrg_vr_stop, 0, 0, 0,
+DEFUN ("cmacs-lrg-vr-stop", Fcmacs_lrg_vr_stop, Scmacs_lrg_vr_stop, 0, 0, "",
        doc: /* Stop VR presentation; the frame stays a desktop 3D frame.  */)
   (void)
 {

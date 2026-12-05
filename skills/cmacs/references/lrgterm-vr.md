@@ -73,7 +73,7 @@ Other DEFUNs: `lrg-create-frame`, `lrg-display-pixel-size`, `lrg-set-clipboard` 
 
 ## VR (`--lrg=3dvr`)
 
-- Move a running 3D frame into the headset with `(cmacs-lrg-vr-start)`, and back with `(cmacs-lrg-vr-stop)` (functions, not `M-x` commands).
+- Move a running 3D frame into the headset with `M-x cmacs-lrg-vr-start` (or `(cmacs-lrg-vr-start FRAME)` from Lisp), and back with `M-x cmacs-lrg-vr-stop`.
 - `cmacs-lrg-vr-describe` reports the runtime, headset, session state, refresh rate and the controller profiles the runtime bound. `cmacs-lrg-vr-status` returns a plist that includes `:hand-tracking :hand-aim :left-hand :right-hand`.
 - Controllers: the right hand points and acts. The left hand moves the viewer and acts as the modifier layer: left trigger is Shift, bumper is Meta, both together are Control.
 - A tap is told from a hold by `cmacs-lrg-vr-hold-seconds` (0.35).

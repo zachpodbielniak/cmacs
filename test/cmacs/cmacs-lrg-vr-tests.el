@@ -59,6 +59,12 @@ the build would still link and VR would fail only at runtime."
   (skip-unless (cmacs-lrg-vr-tests--built-p))
   (should-error (cmacs-lrg-vr-start (selected-frame))))
 
+(ert-deftest cmacs-lrg-vr-start-and-stop-are-commands ()
+  "The manual says M-x cmacs-lrg-vr-start / -stop, so both are commands."
+  (skip-unless (cmacs-lrg-vr-tests--built-p))
+  (should (commandp 'cmacs-lrg-vr-start))
+  (should (commandp 'cmacs-lrg-vr-stop)))
+
 (ert-deftest cmacs-lrg-vr-set-option-validates ()
   "Options take numbers where numbers are meant, and unknown keys are errors."
   (skip-unless (cmacs-lrg-vr-tests--built-p))
