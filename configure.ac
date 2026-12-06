@@ -1525,12 +1525,18 @@ if test "$with_cmacs_lql" != "no"; then
   dnl bzip2: only Fedora's bzip2-devel ships a bzip2.pc; upstream 1.0.x
   dnl and Debian/Ubuntu's libbz2-dev do not.  Use the module when it
   dnl exists, else <bzlib.h> + bare -lbz2 (LQL's config.mk does the same).
+  dnl The <bzlib.h> probe is deferred to "Deferred CMACS compile probes"
+  dnl below the generic header checks: an
+  dnl AC_CHECK_HEADER here runs before AC_PROG_CC and hoists its
+  dnl compiler-works/object-suffix probes into this not-taken branch,
+  dnl so a default ./configure ran every compile probe with an empty
+  dnl $ac_objext and died on "no mechanism for enabling wide time_t".
+  cmacs_lql_probe_bzlib=no
   PKG_CHECK_EXISTS([bzip2],
     [CMACS_LQL_DEPS_CFLAGS="$CMACS_LQL_DEPS_CFLAGS `$PKG_CONFIG --cflags bzip2`"
      CMACS_LQL_DEPS_LIBS="$CMACS_LQL_DEPS_LIBS `$PKG_CONFIG --libs bzip2`"],
-    [AC_CHECK_HEADER([bzlib.h],
-       [CMACS_LQL_DEPS_LIBS="$CMACS_LQL_DEPS_LIBS -lbz2"],
-       [AC_MSG_ERROR([--with-cmacs-lql needs bzip2: no pkg-config module 'bzip2' and no <bzlib.h> (Fedora bzip2-devel, Debian/Ubuntu libbz2-dev)])])])
+    [cmacs_lql_probe_bzlib=yes
+     CMACS_LQL_DEPS_LIBS="$CMACS_LQL_DEPS_LIBS -lbz2"])
   cmacs_lql_journal=no
   cmacs_lql_sqlite=no
   cmacs_lql_postgres=no
@@ -1822,9 +1828,10 @@ if test "$with_cmacs_screensaver" != "no"; then
     cmacs-screensaver-defuns.o cmacs-screensaver-proto.o"
   # The out-of-process renderer is only useful with gowl (its frames feed the
   # wallpaper/lock sinks); it needs memfd shared memory (Linux >= 3.17).
+  # memfd_create is probed in "Deferred CMACS compile probes": a compile
+  # probe here runs before AC_PROG_CC (see the --with-cmacs-lql block).
   if test "$with_cmacs_gowl" != "no"; then
-    AC_CHECK_FUNCS([memfd_create], [],
-      [AC_MSG_ERROR([--with-cmacs-screensaver (with gowl) needs memfd_create (Linux >= 3.17)])])
+    cmacs_screensaver_probe_memfd=yes
     CMACS_SCREENSAVER_RENDER_BIN="cmacs-screensaver-render"
   fi
 fi
@@ -2340,14 +2347,8 @@ if test "$enable_cmacs_cpatch" = "yes"; then
   fi
   HAVE_CMACS_CPATCH=yes
   AC_DEFINE([HAVE_CMACS_CPATCH], 1, [CMacs runtime C hot-patching])
-  # libopcodes (binutils) gives us a battle-tested prologue-length
-  # probe; when absent we use a small built-in for x86_64/AArch64.
-  AC_CHECK_HEADER([dis-asm.h],
-    [AC_CHECK_LIB([opcodes], [init_disassemble_info],
-      [AC_DEFINE([HAVE_LIBOPCODES], 1, [libopcodes for prologue probe])
-       CMACS_CPATCH_LIBS="-lopcodes -lbfd"],
-      [AC_MSG_NOTICE([libopcodes absent --- using built-in prologue probe])])],
-    [AC_MSG_NOTICE([dis-asm.h absent --- using built-in prologue probe])])
+  # libopcodes is probed in "Deferred CMACS compile probes": a compile probe here
+  # runs before AC_PROG_CC (see the --with-cmacs-lql block).
   CMACS_CPATCH_OBJ="cmacs-cpatch.o cmacs-cpatch-defun.o cmacs-cpatch-detour.o"
 fi
 
@@ -4296,6 +4297,31 @@ if test "${with_sound}" != "no"; then
   fi
 
   AC_SUBST([CFLAGS_SOUND])
+fi
+
+# Deferred CMACS compile probes.  The --with-cmacs-* blocks run before
+# AC_PROG_CC; any AC_CHECK_HEADER/AC_CHECK_LIB/AC_CHECK_FUNCS there makes
+# autoconf hoist AC_PROG_CC's compiler-works and object-suffix probes into
+# that (usually default-off, so not taken) branch, leaving $ac_objext
+# empty and every later compile probe failing.  Those blocks only set a
+# flag; the probes themselves live here, after the compiler is set up.
+if test "$cmacs_lql_probe_bzlib" = "yes"; then
+  AC_CHECK_HEADER([bzlib.h], [],
+    [AC_MSG_ERROR([--with-cmacs-lql needs bzip2: no pkg-config module 'bzip2' and no <bzlib.h> (Fedora bzip2-devel, Debian/Ubuntu libbz2-dev)])])
+fi
+if test "$cmacs_screensaver_probe_memfd" = "yes"; then
+  AC_CHECK_FUNCS([memfd_create], [],
+    [AC_MSG_ERROR([--with-cmacs-screensaver (with gowl) needs memfd_create (Linux >= 3.17)])])
+fi
+if test "$HAVE_CMACS_CPATCH" = "yes"; then
+  # libopcodes (binutils) gives us a battle-tested prologue-length
+  # probe; when absent we use a small built-in for x86_64/AArch64.
+  AC_CHECK_HEADER([dis-asm.h],
+    [AC_CHECK_LIB([opcodes], [init_disassemble_info],
+      [AC_DEFINE([HAVE_LIBOPCODES], 1, [libopcodes for prologue probe])
+       CMACS_CPATCH_LIBS="-lopcodes -lbfd"],
+      [AC_MSG_NOTICE([libopcodes absent --- using built-in prologue probe])])],
+    [AC_MSG_NOTICE([dis-asm.h absent --- using built-in prologue probe])])
 fi
 
 dnl checks for header files
