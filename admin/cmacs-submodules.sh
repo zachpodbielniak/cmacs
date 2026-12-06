@@ -103,6 +103,28 @@ while [ ${#queue[@]} -gt 0 ]; do
 		parent=${entry%%=*}
 		name=${entry#*=}
 		if [ "$parent" = "$repo" ]; then
+			# `update none' also freezes a copy cloned before its skip: it
+			# stays at whatever commit it had while the parent's pointer
+			# moves on, and every `git status' up the chain then reports
+			# the parent as "modified content".  Nothing builds these, so
+			# drop the worktree; a deinited submodule reads as clean.
+			# This runs BEFORE the config below: deinit deletes the whole
+			# submodule.<name> section, and the update --init further down
+			# would otherwise clone the copy straight back.
+			# deinit needs -f for exactly the stale case (it counts a
+			# commit other than the recorded one as a local change), so
+			# guard it ourselves: keep any copy with uncommitted edits or
+			# a HEAD that no remote branch contains.
+			sub="$dir/$name"
+			if [ -e "$sub/.git" ]; then
+				if [ -z "$(git -C "$sub" status --porcelain --untracked-files=no)" ] \
+					&& [ -n "$(git -C "$sub" branch -r --contains HEAD 2>/dev/null)" ]
+				then
+					git -C "$dir" submodule deinit -q -f -- "$name"
+				else
+					echo "warning: kept $sub (uncommitted or unpushed work)" >&2
+				fi
+			fi
 			git -C "$dir" config "submodule.$name.update" none
 			# `update none' does not stop FETCH recursion.  git fetches any
 			# submodule whose pointer an incoming commit moves, as long as its
