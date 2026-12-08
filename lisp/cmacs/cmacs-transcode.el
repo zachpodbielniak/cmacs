@@ -536,7 +536,7 @@ inside the container."
 (defun cmacs-transcode--probe-width (kind in-file)
   "Return the video width of IN-FILE probed via KIND, or nil."
   (let ((out (cmacs-transcode--ffprobe
-              kind in-file "-v" "error" "-select_streams" "v:0"
+              kind in-file "-v" "error" "-select_streams" "V:0"
               "-show_entries" "stream=width"
               "-of" "default=noprint_wrappers=1:nokey=1")))
     (when (and out (string-match "\\([0-9]+\\)" out))
@@ -547,7 +547,7 @@ inside the container."
 Missing HD fields are inferred as bt709 (range defaults to tv), matching
 the compress_video script."
   (let ((out (cmacs-transcode--ffprobe
-              kind in-file "-v" "quiet" "-select_streams" "v:0"
+              kind in-file "-v" "quiet" "-select_streams" "V:0"
               "-show_entries"
               "stream=color_primaries,color_transfer,color_space,color_range,width"
               "-of" "default=noprint_wrappers=1")))
@@ -713,8 +713,10 @@ META a plist with :hw (TYPE . VENDOR), :width, and :color (a
                         "libvorbis"))
         (cond ((equal acodec "vorbis") (add "-q:a" "4"))
               ((equal acodec "opus") (add "-b:a" "128k"))))
-      ;; Stream mapping + subtitles.
-      (add "-map" "0:v" "-map" "0:a?")
+      ;; Stream mapping + subtitles.  `0:V' (capital) maps real video
+      ;; only: lowercase `0:v' also takes attached pictures (cover art),
+      ;; which the video encoder then fails on.
+      (add "-map" "0:V" "-map" "0:a?")
       (when (and (plist-get opts :subtitles) (member fmt '("mkv" "mp4")))
         (add "-map" "0:s?" "-c:s" "copy"))
       ;; Output.

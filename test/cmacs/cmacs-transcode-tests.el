@@ -13,6 +13,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'cmacs-transcode nil t)
 
 (defmacro cmacs-transcode-tests--skip-unless-loaded ()
@@ -33,8 +34,30 @@
     (should (equal (cmacs-transcode--video-args opts io '(:hw (none)))
                    '("-y" "-i" "/in/a.mp4" "-c:v" "libx265" "-crf" "26"
                      "-c:a" "libvorbis" "-q:a" "4"
-                     "-map" "0:v" "-map" "0:a?" "-map" "0:s?" "-c:s" "copy"
+                     "-map" "0:V" "-map" "0:a?" "-map" "0:s?" "-c:s" "copy"
                      "/out/a.mkv")))))
+
+(ert-deftest cmacs-transcode-test-video-skips-cover-art ()
+  "Video mapping and probes use capital V, so cover art is never encoded.
+Lowercase `v' also selects attached pictures; ffmpeg then tries to run
+the video encoder over the cover image and the job fails."
+  (cmacs-transcode-tests--skip-unless-loaded)
+  (let* ((opts '(:video-codec "h265" :audio-codec "vorbis" :format "mkv"
+                 :crf 26 :subtitles nil :preserve-color nil))
+         (io '(:in "/in/a.mkv" :out "/out/a.mkv" :same nil))
+         (args (cmacs-transcode--video-args opts io '(:hw (none))))
+         (probes nil))
+    (should (member "0:V" args))
+    (should-not (member "0:v" args))
+    (cl-letf (((symbol-function 'cmacs-transcode--ffprobe)
+               (lambda (_kind _in &rest probe-args)
+                 (push probe-args probes)
+                 nil)))
+      (cmacs-transcode--probe-width 'host "/in/a.mkv")
+      (cmacs-transcode--probe-color 'host "/in/a.mkv"))
+    (should (= (length probes) 2))
+    (dolist (probe probes)
+      (should (equal (cadr (member "-select_streams" probe)) "V:0")))))
 
 (ert-deftest cmacs-transcode-test-video-no-subtitles-webm ()
   "webm output and disabled subtitles omit the subtitle mapping."
@@ -46,7 +69,7 @@
     (should (equal (cmacs-transcode--video-args opts io '(:hw (none)))
                    '("-i" "/in/a.mkv" "-c:v" "libvpx-vp9" "-vf" "scale=1280x720"
                      "-crf" "30" "-c:a" "libopus" "-b:a" "128k"
-                     "-map" "0:v" "-map" "0:a?" "/out/a.webm")))))
+                     "-map" "0:V" "-map" "0:a?" "/out/a.webm")))))
 
 (ert-deftest cmacs-transcode-test-video-quality-preset ()
   "A nil CRF falls back to the named quality preset."
@@ -71,7 +94,7 @@
                    '("-y" "-vaapi_device" "/dev/dri/renderD128" "-i" "/in/a.mp4"
                      "-c:v" "hevc_vaapi" "-vf" "format=nv12|vaapi,hwupload"
                      "-crf" "26" "-c:a" "aac"
-                     "-map" "0:v" "-map" "0:a?" "/out/a.mp4")))))
+                     "-map" "0:V" "-map" "0:a?" "/out/a.mp4")))))
 
 (ert-deftest cmacs-transcode-test-video-vaapi-qp ()
   "VAAPI with a QP value emits -qp instead of -crf."
