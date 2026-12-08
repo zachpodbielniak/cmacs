@@ -232,6 +232,36 @@ An entry matches by the exact provider symbol first, then by the client
 type's own name, so it also applies to the default provider and to the
 @code{codex} alias.
 
+@subsection The turn suffix
+
+Every CLI provider ends each turn's prompt with an instruction to
+finish on a plain text answer, because a turn that ends on a tool call
+leaves the caller with no text.  @code{cmacs-ai-cli-turn-suffix} sets it
+wherever cmacs builds a CLI client: @code{nil} keeps ai-glib's
+@code{AI_CLI_CLIENT_DEFAULT_TURN_SUFFIX}, @code{""} sends nothing, any
+other string is sent verbatim (start it with two newlines).
+@code{cmacs-ai-client-set-turn-suffix} changes one live client from the
+next turn (@code{nil} restores the default) and
+@code{cmacs-ai-client-turn-suffix} returns the text actually sent; both
+refuse an HTTP provider.
+
+@subsection Cancelling a CLI's whole process tree
+
+A job a CLI started in a session of its own escapes the process group
+ai-glib kills on a cancel; it cannot leave a cgroup.
+@code{cmacs-ai-cli-cgroup} gives each CLI client a cgroup v2 directory
+@file{cmacs-ai-PID-N} of its own: @code{auto} under this Emacs's own
+cgroup (from @file{/proc/self/cgroup}), a directory under that cgroup,
+@code{nil} (the default) none.  The CLI joins it before it runs;
+cancelling a turn (@code{cmacs-ai-chat-cancel},
+@code{cmacs-ai-harness-cancel}) writes its @file{cgroup.kill}, and
+freeing the client kills what is left and removes the directory.  It
+needs a delegated cgroup (a systemd user session gives you one), so it
+is off by default; a group that cannot be made or that ai-glib refuses
+is one line in @file{*Messages*} and the CLI runs without one---a turn
+is never broken by it.  claude-tmux is skipped.
+@code{cmacs-ai-client-cgroup} returns a client's directory.
+
 @node CMacs AI Chat Buffers
 @section Chat Buffers
 
@@ -344,6 +374,18 @@ reopens an archived chat: it restores the transcript @emph{and}
 rebuilds the ai-glib session by replaying the visible turns, so the
 model keeps full prior context and further messages append to the
 same file.  Reopening an already-resumed chat just switches to it.
+
+@kbd{M-x cmacs-ai-chat-fork} opens a second chat that continues a
+@emph{copy} of this chat's CLI session: the same transcript, provider,
+model and directory, and a client that takes this chat's session id with
+ai-glib's @code{fork-session} set, so its first turn resumes that
+session as a new one (claude-code @code{--fork-session}, opencode
+@code{--fork}) and the original is left as it was.  The flag is
+one-shot; a failed turn keeps it for the next send.  A
+@code{user-error} on anything but claude-code and opencode, before the
+first answer, and while a turn is in flight.  From Lisp:
+@code{cmacs-ai-client-supports-fork-p}, @code{cmacs-ai-client-session-id},
+@code{cmacs-ai-client-fork-from} and @code{cmacs-ai-client-fork-pending-p}.
 
 Two things are intentionally not restored: tool-call / tool-result
 blocks are replayed as plain text turns only (the rebuilt session
@@ -1662,6 +1704,12 @@ Returns the server's bearer token; default auth-source, then
 @item cmacs-ai-cli-config-dirs
 Config directory per CLI provider, for a second account.  Default
 @code{nil}.
+@item cmacs-ai-cli-turn-suffix
+Text every CLI appends to each turn's prompt; @code{nil} (default) is
+ai-glib's own instruction, @code{""} none.
+@item cmacs-ai-cli-cgroup
+Run each CLI in a cgroup v2 of its own so a cancel ends everything it
+started: @code{nil} (default), @code{auto}, or a cgroup directory.
 @item cmacs-ai-search-api-key
 API key for Brave/Bing, or @code{nil} to read @code{BRAVE_API_KEY} /
 @code{BING_API_KEY} from the environment.

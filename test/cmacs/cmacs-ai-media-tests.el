@@ -29,6 +29,8 @@
 (defvar cmacs-ai-media-urls)
 (defvar cmacs-ai-media-comfyui-url)
 (defvar cmacs-ai-media-comfyui-workflow)
+(defvar cmacs-ai-media-acestep-url)
+(defvar cmacs-ai-media--songs)
 (defvar cmacs-ai-media-finished-functions)
 (defvar cmacs-ai-media-max-pending-per-owner)
 (defvar cmacs-ai-media--kept)
@@ -39,7 +41,8 @@
 
 (defvar cmacs-ai-media-tests--seen nil "Requests, newest first: (METHOD PATH BODY HEADERS).")
 (defvar cmacs-ai-media-tests--answer nil
-  "Function of METHOD and PATH: (STATUS . BODY), or `drop' to hang up.")
+  "Function of METHOD and PATH: (STATUS . BODY), or `drop' to hang up.
+\(STATUS BODY TYPE) answers with Content-Type TYPE instead of JSON.")
 
 (defun cmacs-ai-media-tests--filter (proc text)
   "Collect TEXT of the request on PROC, and answer when it is whole."
@@ -58,9 +61,12 @@
                            (funcall cmacs-ai-media-tests--answer method path))))
             (if (eq answer 'drop)
                 (delete-process proc)
-              (process-send-string
-               proc (format "HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
-                            (car answer) (string-bytes (cdr answer)) (cdr answer)))
+              (let ((body (if (consp (cdr answer)) (cadr answer) (cdr answer)))
+                    (type (if (consp (cdr answer)) (nth 2 answer)
+                            "application/json")))
+                (process-send-string
+                 proc (format "HTTP/1.1 %d X\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                              (car answer) type (string-bytes body) body)))
               (process-send-eof proc))))))))
 
 (defmacro cmacs-ai-media-tests--with-server (answer &rest body)
@@ -80,11 +86,13 @@
           (cmacs-ai-media-state-file (expand-file-name "state/jobs.json" dir))
           (cmacs-ai-media-directory (expand-file-name "media" dir))
           (cmacs-ai-media-comfyui-url url)
+          (cmacs-ai-media-acestep-url url)
+          (cmacs-ai-media--songs (make-hash-table :test #'equal))
           (cmacs-ai-media-comfyui-workflow nil)
           (cmacs-ai-media-urls (list (cons 'meshy url) (cons 'pixellab url)
                                      (cons 'higgsfield url))))
      (cl-letf (((symbol-function 'cmacs-ai-media--secret)
-                (lambda (service) (and (not (eq service 'comfyui))
+                (lambda (service) (and (cmacs-ai-media-charges-p service)
                                        (cons "key-id" "sk-test-secret")))))
        (unwind-protect (progn ,@body)
          (cmacs-ai-media-forget-clients)
@@ -706,6 +714,151 @@ changes its mind, so these run in an Emacs on a terminal:
     (let ((client (cmacs-ai-media--client-for 'meshy)))
       (cmacs-ai-media-tests--as-user t
         (should-error (cmacs-ai-media--approve client "text-to-3d" "x" nil "y"))))))
+
+;;;; ACE-Step: music on a server you run
+
+(defconst cmacs-ai-media-tests--plan
+  "[{\"caption\":\"slow synthwave\",\"lyrics\":\"la la\",\"bpm\":96,\"keyscale\":\"A minor\",\"duration\":30,\"audio_codes\":\"1,2,3\"}]"
+  "What ace-server answers for a finished lm job: an array, the plan first.")
+
+(defconst cmacs-ai-media-tests--song
+  "--XyZ\r\nContent-Type: audio/mpeg\r\n\r\nMP3BYTES\r\n--XyZ\r\nContent-Type: application/octet-stream\r\n\r\nLATENT\r\n--XyZ--\r\n"
+  "A synth job's result: multipart, the first part the audio.")
+
+(defun cmacs-ai-media-tests--acestep (method path)
+  "ace-server: lm is job 3, synth job 4, both done at once."
+  (cond ((and (equal method "POST") (equal path "/lm")) '(200 . "{\"id\":\"3\"}"))
+        ((and (equal method "POST") (equal path "/synth")) '(200 . "{\"id\":\"4\"}"))
+        ((equal path "/job?id=3&result=1") (cons 200 cmacs-ai-media-tests--plan))
+        ((equal path "/job?id=4&result=1")
+         (list 200 cmacs-ai-media-tests--song "multipart/mixed; boundary=XyZ"))
+        ((string-prefix-p "/job?id=" path) '(200 . "{\"status\":\"done\"}"))
+        ((equal path "/props") '(200 . "{\"models\":[]}"))
+        (t '(404 . "{\"error\":\"no\"}"))))
+
+(defun cmacs-ai-media-tests--body (path)
+  "The JSON body of the newest request to PATH, parsed."
+  (json-parse-string (nth 2 (cl-find path cmacs-ai-media-tests--seen
+                                     :key #'cadr :test #'equal))))
+
+(cmacs-ai-media-tests--deftest acestep-is-free-and-local
+  "ACE-Step is one of the servers you run: it charges nothing and
+can be probed and cancelled, and its submit needs no token."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--acestep
+    (should-not (cmacs-ai-media-charges-p 'acestep))
+    (should (memq 'acestep cmacs-ai-media-services))
+    (let ((abilities (cmacs-ai-media--abilities
+                      (cmacs-ai-media--client-for 'acestep))))
+      (should-not (memq 'charges abilities))
+      (should (memq 'probe abilities))
+      (should (memq 'cancel abilities))
+      (should (memq 'estimate abilities)))
+    ;; The same primitive every service goes through, with no token.
+    (let (answer)
+      (cmacs-ai-media--submit (cmacs-ai-media--client-for 'acestep) "synth"
+                              "a hum" "{\"operation\":\"synth\",\"duration\":5}"
+                              nil (lambda (a) (setq answer a)))
+      (cmacs-ai-media-tests--until (lambda () answer))
+      (should (equal "synth:4" (plist-get answer :id))))))
+
+(cmacs-ai-media-tests--deftest acestep-synth-runs
+  "A synth job is sent at once and its audio fetched as an mp3."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--acestep
+    (let ((job (cmacs-ai-media-create 'acestep "synth" "slow synthwave"
+                                      :params '((duration . 30)))))
+      (cmacs-ai-media-tests--until (lambda () (cmacs-ai-media-job-job-id job)))
+      (let ((body (cmacs-ai-media-tests--body "/synth")))
+        ;; The prompt is the caption; the operation picks the endpoint
+        ;; and is not sent.
+        (should (equal "slow synthwave" (gethash "caption" body)))
+        (should (equal 30 (gethash "duration" body)))
+        (should-not (gethash "operation" body)))
+      (cmacs-ai-media-check job)
+      (cmacs-ai-media-tests--until (lambda () (cmacs-ai-media-job-files job)))
+      (should (eq 'done (cmacs-ai-media-job-state job)))
+      (let ((file (cdr (assoc "audio" (cmacs-ai-media-job-files job)))))
+        (should (string-suffix-p ".mp3" file))
+        (should (equal "MP3BYTES" (with-temp-buffer
+                                    (set-buffer-multibyte nil)
+                                    (insert-file-contents-literally file)
+                                    (buffer-string)))))
+      (should (equal "free" (cmacs-ai-media--cost-text job))))))
+
+(cmacs-ai-media-tests--deftest acestep-song-composes-then-renders
+  "A song is an lm job, and when its plan is in, a synth job of it."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--acestep
+    (let ((lm (cmacs-ai-media-song "slow synthwave" "" 30)))
+      (should (equal "lm" (cmacs-ai-media-job-model lm)))
+      (cmacs-ai-media-tests--until (lambda () (cmacs-ai-media-job-job-id lm)))
+      (should (equal "" (gethash "lyrics" (cmacs-ai-media-tests--body "/lm"))))
+      (cmacs-ai-media-check lm)
+      ;; The plan arrives, and the render is asked for with it.
+      (cmacs-ai-media-tests--until (lambda () (= 2 (length cmacs-ai-media--jobs))))
+      (should (string-suffix-p ".json" (cdr (assoc "plan" (cmacs-ai-media-job-files lm)))))
+      (let ((synth (car cmacs-ai-media--jobs)))
+        (should (equal "synth" (cmacs-ai-media-job-model synth)))
+        (cmacs-ai-media-tests--until (lambda () (cmacs-ai-media-job-job-id synth)))
+        (let ((body (cmacs-ai-media-tests--body "/synth")))
+          (should (equal "1,2,3" (gethash "audio_codes" body)))
+          (should (equal 96 (gethash "bpm" body))))
+        (cmacs-ai-media-check synth)
+        (cmacs-ai-media-tests--until (lambda () (cmacs-ai-media-job-files synth)))
+        (should (assoc "audio" (cmacs-ai-media-job-files synth)))))
+    ;; Two POSTs, one each: nothing was sent twice.
+    (should (= 2 (cmacs-ai-media-tests--posts)))))
+
+(cmacs-ai-media-tests--deftest acestep-refuses-what-it-does-not-do
+  "ACE-Step takes no picture, and does song, lm and synth only."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--acestep
+    (should-error (cmacs-ai-media-create 'acestep "image" "x") :type 'user-error)
+    (should-error (cmacs-ai-media-create 'acestep nil "x") :type 'user-error)
+    (let ((png (expand-file-name "p.png" dir)))
+      (with-temp-file png (set-buffer-multibyte nil) (insert "\211PNG\r\n\032\n"))
+      (should-error (cmacs-ai-media-create 'acestep "synth" "x" :image png)
+                    :type 'user-error))
+    (accept-process-output nil 0.1)
+    (should (zerop (cmacs-ai-media-tests--posts)))))
+
+(cmacs-ai-media-tests--deftest acestep-probe-and-doctor
+  "The doctor asks ace-server, and says whether it answered."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--acestep
+    (let (answer)
+      (cmacs-ai-media--probe (cmacs-ai-media--client-for 'acestep)
+                             (lambda (a) (setq answer a)))
+      (cmacs-ai-media-tests--until (lambda () answer))
+      (should (plist-get answer :ok)))
+    (should (equal "/props" (cadr (car cmacs-ai-media-tests--seen))))
+    (should-error (cmacs-ai-media--probe (cmacs-ai-media--client-for 'comfyui)
+                                         #'ignore))
+    (let ((buffer (cmacs-ai-media-doctor)))
+      (unwind-protect
+          (progn
+            (cmacs-ai-media-tests--until
+             (lambda () (with-current-buffer buffer
+                          (string-search "acestep     answers" (buffer-string)))))
+            ;; It names whether a credential is set, never the credential.
+            (should-not (string-search "sk-test-secret"
+                                       (with-current-buffer buffer (buffer-string)))))
+        (kill-buffer buffer))))
+  ;; A server that is not there is said, not signalled.
+  (cmacs-ai-media-tests--with-server (lambda (_m _p) '(500 . "{\"error\":\"down\"}"))
+    (let (answer)
+      (cmacs-ai-media--probe (cmacs-ai-media--client-for 'acestep)
+                             (lambda (a) (setq answer a)))
+      (cmacs-ai-media-tests--until (lambda () answer))
+      (should (plist-get answer :error)))))
+
+(cmacs-ai-media-tests--deftest acestep-tool-submit-runs
+  "An agent's ACE-Step job runs at once, as ComfyUI's does."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--acestep
+    (cmacs-ai-media-tests--as-agent "t1"
+      (should (string-match-p
+               "is \\(submitting\\|queued\\)"
+               (cmacs-ai-media-tests--tool "media_submit" '(service . "acestep")
+                                           '(prompt . "a hum") '(model . "synth")))))
+    (cmacs-ai-media-tests--until (lambda () (= 1 (cmacs-ai-media-tests--posts))))
+    ;; It is the agent's job, not yours.
+    (should (cmacs-ai-media-job-owner (car cmacs-ai-media--jobs)))))
 
 (provide 'cmacs-ai-media-tests)
 

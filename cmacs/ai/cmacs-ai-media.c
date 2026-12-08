@@ -20,14 +20,16 @@ along with CMacs.  If not, see <https://www.gnu.org/licenses/>.
 SPDX-License-Identifier: AGPL-3.0-or-later
 
    ai-glib's AiMediaGenerator services: Higgsfield (images, video),
-   ComfyUI (your own server), Meshy (3D) and PixelLab (pixel art).  They
+   ComfyUI (your own server), Meshy (3D), PixelLab (pixel art) and ACE-Step
+   (music, on your own acestep.cpp ace-server).  They
    are job queues -- submit returns an id at once, the work happens
    elsewhere, and the results are URLs that expire -- so everything here
    is one request and one callback.  Nothing waits: waiting is a Lisp
    timer's work (lisp/cmacs/cmacs-ai-media.el).
 
-   Three of the four cost money, and one of them is not asked for a price
-   in advance.  So SUBMIT IS GATED, and gated here rather than in Lisp:
+   Three of the five cost money, and one of them is not asked for a price
+   in advance.  ComfyUI and ACE-Step are servers the user runs: they go
+   through the same submit, which asks them for no token.  So SUBMIT IS GATED, and gated here rather than in Lisp:
    the DEFUN that submits refuses a service that charges unless it is
    handed a one-time token, and the only DEFUN that makes one
    (`cmacs-ai-media--approve') asks the person, in words built here from
@@ -70,7 +72,8 @@ typedef enum
   SERVICE_HIGGSFIELD,
   SERVICE_COMFYUI,
   SERVICE_MESHY,
-  SERVICE_PIXELLAB
+  SERVICE_PIXELLAB,
+  SERVICE_ACESTEP
 } Service;
 
 typedef struct
@@ -100,16 +103,18 @@ service_name (Service s)
     case SERVICE_COMFYUI:    return "comfyui";
     case SERVICE_MESHY:      return "meshy";
     case SERVICE_PIXELLAB:   return "pixellab";
+    case SERVICE_ACESTEP:    return "acestep";
     }
   return "?";
 }
 
-/* Whether a job of this service can cost money.  ComfyUI is a server the
-   user runs; everything else charges, or might.  */
+/* Whether a job of this service can cost money.  ComfyUI and ACE-Step
+   are servers the user runs (ai-glib estimates both at 0, "no charge",
+   not "unknown"); everything else charges, or might.  */
 static gboolean
 service_charges (Service s)
 {
-  return s != SERVICE_COMFYUI;
+  return s != SERVICE_COMFYUI && s != SERVICE_ACESTEP;
 }
 
 static const gchar *
@@ -125,6 +130,8 @@ client_base_url (Client *c)
       return ai_meshy_client_get_base_url (AI_MESHY_CLIENT (c->gen));
     case SERVICE_PIXELLAB:
       return ai_pixellab_client_get_base_url (AI_PIXELLAB_CLIENT (c->gen));
+    case SERVICE_ACESTEP:
+      return ai_acestep_client_get_base_url (AI_ACESTEP_CLIENT (c->gen));
     }
   return "";
 }
@@ -160,11 +167,12 @@ plist_string (Lisp_Object plist, const char *key)
 DEFUN ("cmacs-ai-media--client", Fcmacs_ai_media__client,
        Scmacs_ai_media__client, 1, 2, 0,
        doc: /* Make a client of the media SERVICE; return its handle.
-SERVICE is `higgsfield', `comfyui', `meshy' or `pixellab'.  OPTIONS is a
-plist: :url (another base URL), :key and :secret (Higgsfield's two
-parts), :key alone (Meshy, PixelLab; ComfyUI's proxy token), :workflow
-\(ComfyUI's API-format JSON) and :timeout in seconds.  The key cannot be
-read back.  */)
+SERVICE is `higgsfield', `comfyui', `meshy', `pixellab' or `acestep'.
+OPTIONS is a plist: :url (another base URL), :key and :secret
+\(Higgsfield's two parts), :key alone (Meshy, PixelLab; the bearer token
+of a proxy in front of ComfyUI or ace-server), :workflow (ComfyUI's
+API-format JSON) and :timeout in seconds (ACE-Step: the deadline of each
+job, 0 for none).  The key cannot be read back.  */)
   (Lisp_Object service, Lisp_Object options)
 {
   Client *c;
@@ -238,6 +246,18 @@ read back.  */)
       if (seconds > 0)
         ai_pixellab_client_set_timeout (p, seconds);
     }
+  else if (EQ (service, intern ("acestep")))
+    {
+      AiAcestepClient *a = url != NULL ? ai_acestep_client_new_with_url (url)
+                                       : ai_acestep_client_new ();
+
+      c->service = SERVICE_ACESTEP;
+      c->gen = AI_MEDIA_GENERATOR (a);
+      if (key != NULL)
+        ai_acestep_client_set_api_key (a, key);
+      if (!NILP (timeout))
+        ai_acestep_client_set_timeout_seconds (a, seconds);
+    }
   else
     {
       g_free (c);
@@ -272,12 +292,14 @@ DEFUN ("cmacs-ai-media--client-free", Fcmacs_ai_media__client_free,
 DEFUN ("cmacs-ai-media--abilities", Fcmacs_ai_media__abilities,
        Scmacs_ai_media__abilities, 1, 1, 0,
        doc: /* What media client HANDLE's service can do, as a list of symbols.
-`charges', `estimate', `cancel', `upload', `balance'.  */)
+`charges', `estimate', `cancel', `upload', `balance', `probe'.  */)
   (Lisp_Object handle)
 {
   Client *c = client_get (handle);
   Lisp_Object out = Qnil;
 
+  if (c->service == SERVICE_ACESTEP)
+    out = Fcons (intern ("probe"), out);
   if (c->service == SERVICE_MESHY || c->service == SERVICE_PIXELLAB)
     out = Fcons (intern ("balance"), out);
   if (c->service == SERVICE_HIGGSFIELD || c->service == SERVICE_COMFYUI)
@@ -1052,6 +1074,10 @@ Uploading costs nothing, but it does send the file to the service.  */)
           call_answer (call, list2 (intern (":json"), build_string (json)));
         }
       break;
+    case SERVICE_ACESTEP:
+      call_fail (call, g_error_new (G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                                    "acestep takes no pictures"));
+      break;
     case SERVICE_MESHY:
       break;
     }
@@ -1115,6 +1141,36 @@ those the service knows, or (:error MESSAGE :code SYMBOL).  */)
   return Qnil;
 }
 
+/* ── Probe ──────────────────────────────────────────────────────── */
+
+static void
+on_probed (GObject *src, GAsyncResult *res, gpointer user)
+{
+  Call *call = user;
+  GError *err = NULL;
+
+  if (!ai_acestep_client_probe_finish (AI_ACESTEP_CLIENT (src), res, &err))
+    call_fail (call, err);
+  else
+    call_answer (call, list2 (intern (":ok"), Qt));
+}
+
+DEFUN ("cmacs-ai-media--probe", Fcmacs_ai_media__probe,
+       Scmacs_ai_media__probe, 2, 2, 0,
+       doc: /* Ask media client HANDLE's server whether it is there.
+Queues nothing and costs nothing.  CALLBACK gets (:ok t), or (:error
+MESSAGE :code SYMBOL).  Only ACE-Step answers this (GET /props).  */)
+  (Lisp_Object handle, Lisp_Object callback)
+{
+  Client *c = client_get (handle);
+
+  if (c->service != SERVICE_ACESTEP)
+    error ("cmacs-ai-media: %s cannot be probed", service_name (c->service));
+  ai_acestep_client_probe_async (AI_ACESTEP_CLIENT (c->gen), NULL, on_probed,
+                                 call_new (c, callback));
+  return Qnil;
+}
+
 void syms_of_cmacs_ai_media_defuns (void);
 void
 syms_of_cmacs_ai_media_defuns (void)
@@ -1133,6 +1189,7 @@ syms_of_cmacs_ai_media_defuns (void)
   defsubr (&Scmacs_ai_media__cancel);
   defsubr (&Scmacs_ai_media__picture);
   defsubr (&Scmacs_ai_media__balance);
+  defsubr (&Scmacs_ai_media__probe);
 }
 
 #endif /* HAVE_CMACS_AI */

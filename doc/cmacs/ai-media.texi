@@ -11,10 +11,12 @@
 @cindex Higgsfield
 @cindex Meshy
 @cindex PixelLab
+@cindex ACE-Step
+@cindex music generation
 
-Images, video, 3D models and pixel art from four job services: ComfyUI,
-which you run and which costs nothing, and Higgsfield, Meshy and
-PixelLab, which charge.  The manual is
+Images, video, 3D models, pixel art and music from five job services:
+ComfyUI and ACE-Step, which you run and which cost nothing, and
+Higgsfield, Meshy and PixelLab, which charge.  The manual is
 @file{doc_org/cmacs/cmacs-ai-media.org}.
 
 @findex cmacs-ai-media
@@ -29,6 +31,29 @@ In the list @kbd{a} approves a pending job, @kbd{r} refuses it, @kbd{+}
 asks for a new one, @kbd{x} cancels, @kbd{c} checks, @kbd{d} downloads
 what is missing, @kbd{o} opens a result, @kbd{i} links it in an Org
 buffer, @kbd{I} adds it to an imgedit buffer, @kbd{RET} shows everything.
+
+@findex cmacs-ai-media-song
+@findex cmacs-ai-media-render-plan
+@findex cmacs-ai-media-doctor
+@vindex cmacs-ai-media-acestep-url
+@vindex cmacs-ai-media-acestep-timeout
+@strong{ACE-Step} is music on acestep.cpp's @command{ace-server}
+(@code{cmacs-ai-media-acestep-url}, default
+@code{http://127.0.0.1:8080}; @code{cmacs-ai-media-acestep-timeout}
+bounds one job).  The job's model names the step: @code{lm} plans the
+song from the caption (lyrics, tempo, key and audio codes; result
+@file{plan.json}), @code{synth} renders a plan or a caption and duration
+to @file{audio.mp3}, and @code{song} is an @code{lm} job whose plan is
+rendered by a @code{synth} job when it is done.  The prompt is the
+caption; other parameters (@code{lyrics}, @code{duration},
+@code{vocal_language}, @dots{}) are the request body.  @kbd{M-x
+cmacs-ai-media-song} makes one from a caption, @kbd{M-x
+cmacs-ai-media-render-plan} renders a saved plan, and @kbd{M-x
+cmacs-ai-media-doctor} lists the services and asks ace-server whether it
+answers (@code{GET /props}, free).  An ACE-Step job goes through the same
+submit and the same C gate as ComfyUI's: it charges nothing, so it is
+asked for no token and starts at once.  There is no second path that
+submits.  ACE-Step takes no picture.
 
 @strong{A job that can cost money is never sent by asking for it.}
 Whoever asks -- you, an agent, an MCP client, D-Bus, @command{emacsctl}

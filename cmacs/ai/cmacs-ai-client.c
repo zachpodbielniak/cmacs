@@ -26,6 +26,10 @@
 #include <ai-glib.h>
 #include <glib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <glib/gstdio.h>
 
 /* ── Registry ───────────────────────────────────────────────────── */
 
@@ -197,6 +201,238 @@ cmacs_ai__apply_codex_transport (AiCodexCliClient *c)
     ai_codex_cli_client_set_transport (c, AI_CODEX_CLI_TRANSPORT_APP_SERVER);
 }
 
+/* ── CLI cgroups (`cmacs-ai-cli-cgroup') ─────────────────────────────
+ *
+ * ai-glib already stops a cancelled CLI's process group and every
+ * descendant it can still see (0.16.3).  A job that called setsid() and
+ * was reparented is out of reach of both; a cgroup is not, because
+ * membership is inherited and cannot be left without write access to
+ * the parent.  So a CLI client can be given a cgroup v2 directory of
+ * its own, made here when the client is built: the child joins it
+ * between fork and exec, and one write to cgroup.kill ends all of it.
+ *
+ * ai-glib refuses anything that is not a joinable cgroup v2 directory,
+ * which is every machine without a delegated cgroup -- so a refusal is
+ * logged and the client runs exactly as it would have without one.  A
+ * turn is never broken by this. */
+
+#define CMACS_AI_CGROUP_KEY        "cmacs-ai-cgroup"
+#define CMACS_AI_CGROUP_RMDIR_MS   (200)
+#define CMACS_AI_CGROUP_RMDIR_MAX  (25)
+
+typedef struct
+{
+  gchar *dir;     /* the cgroup directory, owned */
+  guint  tries;   /* rmdir attempts so far */
+} CmacsAiCgroup;
+
+static gint cmacs_ai__cgroup_serial;
+
+/* Put TEXT in *Messages*.  Through `safe_calln' because the callers
+ * promise not to signal, and `message' runs Lisp of its own. */
+static void
+cmacs_ai__cgroup_log (const gchar *text)
+{
+  safe_calln (intern ("message"), build_string ("cmacs-ai: %s"),
+              build_string (text));
+}
+
+/* This Emacs's own cgroup v2 directory, from /proc/self/cgroup's
+ * "0::PATH" line, or NULL.  Newly allocated. */
+static gchar *
+cmacs_ai__own_cgroup (void)
+{
+  g_autofree gchar *text = NULL;
+  g_auto (GStrv) lines = NULL;
+  gchar **l;
+
+  if (!g_file_get_contents ("/proc/self/cgroup", &text, NULL, NULL))
+    return NULL;
+  lines = g_strsplit (text, "\n", -1);
+  for (l = lines; *l != NULL; l++)
+    if (g_str_has_prefix (*l, "0::/"))
+      return g_build_filename ("/sys/fs/cgroup", *l + 3, NULL);
+  return NULL;
+}
+
+/* Write "1" to DIR/cgroup.kill.  Async-signal-free plain syscalls and
+ * no Lisp: this runs from a GObject finalizer, on whatever thread
+ * dropped the last reference. */
+static gboolean
+cmacs_ai__cgroup_write_kill (const gchar *dir)
+{
+  g_autofree gchar *path = g_build_filename (dir, "cgroup.kill", NULL);
+  gint fd;
+  gssize n;
+
+  fd = g_open (path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0);
+  if (fd < 0)
+    return FALSE;
+  n = write (fd, "1", 1);
+  g_close (fd, NULL);
+  return n == 1;
+}
+
+static void
+cmacs_ai__cgroup_free (gpointer data)
+{
+  CmacsAiCgroup *cg = data;
+
+  g_free (cg->dir);
+  g_free (cg);
+}
+
+/* Remove the directory once the kernel has emptied it.  cgroup.kill is
+ * asynchronous -- the processes are dying, not dead -- so the first
+ * rmdir after it can be EBUSY.  Bounded: a directory something else
+ * keeps alive is left behind rather than polled forever. */
+static gboolean
+cmacs_ai__cgroup_rmdir_retry (gpointer data)
+{
+  CmacsAiCgroup *cg = data;
+
+  if (g_rmdir (cg->dir) == 0 || errno == ENOENT
+      || ++cg->tries >= CMACS_AI_CGROUP_RMDIR_MAX)
+    return G_SOURCE_REMOVE;
+  return G_SOURCE_CONTINUE;
+}
+
+/* The client is going: end whatever it left running, then remove its
+ * directory. */
+static void
+cmacs_ai__cgroup_release (gpointer data)
+{
+  CmacsAiCgroup *cg = data;
+
+  cmacs_ai__cgroup_write_kill (cg->dir);
+  if (g_rmdir (cg->dir) == 0 || errno == ENOENT)
+    {
+      cmacs_ai__cgroup_free (cg);
+      return;
+    }
+  g_timeout_add_full (G_PRIORITY_LOW, CMACS_AI_CGROUP_RMDIR_MS,
+                      cmacs_ai__cgroup_rmdir_retry, cg,
+                      cmacs_ai__cgroup_free);
+}
+
+/* Give the CLI client PROV a cgroup of its own, when `cmacs-ai-cli-cgroup'
+ * asks for one: nil (none), `auto' (a child of this Emacs's own cgroup)
+ * or an absolute directory (a child of that cgroup).  Never signals. */
+static void
+cmacs_ai__apply_cli_cgroup (gpointer prov)
+{
+  Lisp_Object v;
+  g_autofree gchar *parent = NULL;
+  g_autofree gchar *dir = NULL;
+  g_autofree gchar *why = NULL;
+  g_autoptr (GError) gerror = NULL;
+  CmacsAiCgroup *cg;
+
+  if (!AI_IS_CLI_CLIENT (prov)
+      || g_object_get_data (G_OBJECT (prov), CMACS_AI_CGROUP_KEY) != NULL)
+    return;
+
+  v = find_symbol_value (intern ("cmacs-ai-cli-cgroup"));
+  if (BASE_EQ (v, Qunbound) || NILP (v))
+    return;
+
+  if (STRINGP (v))
+    {
+      Lisp_Object enc = ENCODE_FILE (v);
+
+      if (!g_path_is_absolute (SSDATA (enc)))
+        {
+          cmacs_ai__cgroup_log ("cmacs-ai-cli-cgroup: not an absolute "
+                                "directory; running without a cgroup");
+          return;
+        }
+      parent = g_strdup (SSDATA (enc));
+    }
+  else if (EQ (v, intern ("auto")))
+    {
+      parent = cmacs_ai__own_cgroup ();
+      if (parent == NULL)
+        {
+          cmacs_ai__cgroup_log ("cmacs-ai-cli-cgroup: this Emacs is in no "
+                                "cgroup v2; running without a cgroup");
+          return;
+        }
+    }
+  else
+    {
+      cmacs_ai__cgroup_log ("cmacs-ai-cli-cgroup: expected nil, `auto' or "
+                            "a directory; running without a cgroup");
+      return;
+    }
+
+  dir = g_strdup_printf ("%s/cmacs-ai-%ld-%d", parent, (long) getpid (),
+                         g_atomic_int_add (&cmacs_ai__cgroup_serial, 1));
+  if (g_mkdir (dir, 0755) != 0)
+    {
+      why = g_strdup_printf ("cmacs-ai-cli-cgroup: cannot make %s (%s); "
+                             "running without a cgroup",
+                             dir, g_strerror (errno));
+      cmacs_ai__cgroup_log (why);
+      return;
+    }
+
+  if (!ai_cli_client_set_cgroup (AI_CLI_CLIENT (prov), dir, &gerror))
+    {
+      g_rmdir (dir);
+      /* claude-tmux's CLI is the tmux server's child, out of any group
+       * of ours: it refuses every directory, and that is not news. */
+      if (!g_error_matches (gerror, AI_ERROR, AI_ERROR_NOT_SUPPORTED))
+        {
+          why = g_strdup_printf ("cmacs-ai-cli-cgroup: %s; running "
+                                 "without a cgroup",
+                                 gerror != NULL ? gerror->message
+                                                : "refused");
+          cmacs_ai__cgroup_log (why);
+        }
+      return;
+    }
+
+  cg = g_new0 (CmacsAiCgroup, 1);
+  cg->dir = g_steal_pointer (&dir);
+  g_object_set_data_full (G_OBJECT (prov), CMACS_AI_CGROUP_KEY, cg,
+                          cmacs_ai__cgroup_release);
+}
+
+const gchar *
+cmacs_ai_cli_cgroup (gpointer prov)
+{
+  CmacsAiCgroup *cg;
+
+  if (prov == NULL || !G_IS_OBJECT (prov))
+    return NULL;
+  cg = g_object_get_data (G_OBJECT (prov), CMACS_AI_CGROUP_KEY);
+  return cg != NULL ? cg->dir : NULL;
+}
+
+gboolean
+cmacs_ai_cli_cgroup_kill (gpointer prov)
+{
+  const gchar *dir = cmacs_ai_cli_cgroup (prov);
+
+  return dir != NULL && cmacs_ai__cgroup_write_kill (dir);
+}
+
+/* `cmacs-ai-cli-turn-suffix': nil leaves ai-glib's own instruction
+ * (AI_CLI_CLIENT_DEFAULT_TURN_SUFFIX), a string replaces it, "" sends
+ * none. */
+static void
+cmacs_ai__apply_cli_turn_suffix (gpointer prov)
+{
+  Lisp_Object v;
+
+  if (!AI_IS_CLI_CLIENT (prov))
+    return;
+  v = find_symbol_value (intern ("cmacs-ai-cli-turn-suffix"));
+  if (STRINGP (v))
+    ai_cli_client_set_turn_suffix (AI_CLI_CLIENT (prov),
+                                   SSDATA (ENCODE_UTF_8 (v)));
+}
+
 void
 cmacs_ai_apply_provider_settings (Lisp_Object sym, gpointer prov)
 {
@@ -220,6 +456,10 @@ cmacs_ai_apply_provider_settings (Lisp_Object sym, gpointer prov)
      * arrives here with no symbol at all and is a codex client all the
      * same. */
     cmacs_ai__apply_codex_transport (AI_CODEX_CLI_CLIENT (prov));
+
+  /* Every CLI client, whatever it was built from. */
+  cmacs_ai__apply_cli_turn_suffix (prov);
+  cmacs_ai__apply_cli_cgroup (prov);
 }
 
 void
@@ -846,6 +1086,164 @@ are "command", "skip-permissions" and "client-fs"; for codex,
   return out;
 }
 
+/* ── Fork, turn suffix, cgroup (ai-glib 0.17 - 0.18.3) ───────────── */
+
+/* HANDLE's client, or signal. */
+static gpointer
+cmacs_ai__client_arg (Lisp_Object handle)
+{
+  gpointer c;
+
+  CHECK_FIXNAT (handle);
+  c = cmacs_ai_client_lookup (XFIXNUM (handle));
+  if (c == NULL)
+    error ("cmacs-ai: bad client handle");
+  return c;
+}
+
+DEFUN ("cmacs-ai-client-supports-fork-p",
+       Fcmacs_ai_client_supports_fork_p,
+       Scmacs_ai_client_supports_fork_p, 1, 1, 0,
+       doc: /* Return t when HANDLE's CLI can resume its session as a copy.
+
+True for claude-code and opencode; nil for every other CLI and for any
+HTTP provider, which keeps no session of its own to copy.  */)
+  (Lisp_Object handle)
+{
+  gpointer c = cmacs_ai__client_arg (handle);
+
+  return (AI_IS_CLI_CLIENT (c)
+          && ai_cli_client_supports_fork (AI_CLI_CLIENT (c))) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-ai-client-session-id", Fcmacs_ai_client_session_id,
+       Scmacs_ai_client_session_id, 1, 1, 0,
+       doc: /* Return the CLI's own session id for HANDLE, or nil.
+
+Set by the CLI after its first turn; nil before that and for an HTTP
+provider.  */)
+  (Lisp_Object handle)
+{
+  gpointer c = cmacs_ai__client_arg (handle);
+  const gchar *id;
+
+  if (!AI_IS_CLI_CLIENT (c))
+    return Qnil;
+  id = ai_cli_client_get_session_id (AI_CLI_CLIENT (c));
+  return (id != NULL && *id != '\0') ? build_string (id) : Qnil;
+}
+
+DEFUN ("cmacs-ai-client-fork-from", Fcmacs_ai_client_fork_from,
+       Scmacs_ai_client_fork_from, 2, 2, 0,
+       doc: /* Make HANDLE's next turn continue a copy of SOURCE's CLI session.
+
+HANDLE and SOURCE are client handles of the same CLI.  HANDLE takes
+SOURCE's session id and its fork flag is set, so its next turn resumes
+that session as a new one (claude-code's --fork-session, opencode's
+--fork): SOURCE's own session is left as it was.  The flag is one-shot
+-- a turn that succeeds clears it and HANDLE then carries the copy's id
+-- and a turn that fails leaves both as they were, so the fork can be
+tried again.
+
+Signals a `user-error' when the CLI cannot fork, when the two are not
+the same CLI, or when SOURCE has no session yet (nothing was said in
+it).  Returns the session id forked from.  */)
+  (Lisp_Object handle, Lisp_Object source)
+{
+  gpointer c = cmacs_ai__client_arg (handle);
+  gpointer s = cmacs_ai__client_arg (source);
+  const gchar *id;
+
+  if (c == s)
+    xsignal1 (Quser_error,
+              build_string ("A session is forked into another client"));
+  if (!AI_IS_CLI_CLIENT (s) || !AI_IS_CLI_CLIENT (c))
+    xsignal1 (Quser_error,
+              build_string ("Only a CLI agent keeps a session to fork"));
+  if (G_OBJECT_TYPE (c) != G_OBJECT_TYPE (s))
+    xsignal1 (Quser_error,
+              build_string ("A session is forked into the same CLI"));
+  if (!ai_cli_client_supports_fork (AI_CLI_CLIENT (s)))
+    xsignal1 (Quser_error,
+              build_string ("This CLI cannot fork a session "
+                            "(claude-code and opencode can)"));
+  id = ai_cli_client_get_session_id (AI_CLI_CLIENT (s));
+  if (id == NULL || *id == '\0')
+    xsignal1 (Quser_error,
+              build_string ("Nothing to fork yet: the CLI has no session "
+                            "until its first answer"));
+
+  ai_cli_client_set_session_id (AI_CLI_CLIENT (c), id);
+  ai_cli_client_set_fork_session (AI_CLI_CLIENT (c), TRUE);
+  return build_string (id);
+}
+
+DEFUN ("cmacs-ai-client-fork-pending-p", Fcmacs_ai_client_fork_pending_p,
+       Scmacs_ai_client_fork_pending_p, 1, 1, 0,
+       doc: /* Return t when HANDLE's next turn will fork its CLI session.  */)
+  (Lisp_Object handle)
+{
+  gpointer c = cmacs_ai__client_arg (handle);
+
+  return (AI_IS_CLI_CLIENT (c)
+          && ai_cli_client_get_fork_session (AI_CLI_CLIENT (c))) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-ai-client-set-turn-suffix", Fcmacs_ai_client_set_turn_suffix,
+       Scmacs_ai_client_set_turn_suffix, 2, 2, 0,
+       doc: /* Set the text HANDLE's CLI appends to every turn's prompt.
+
+SUFFIX nil restores ai-glib's own instruction (always end a turn with a
+plain text answer); "" sends nothing; any other string is sent verbatim,
+so start it with two newlines to keep it apart from what you wrote.
+Takes effect from the next turn.  The default for new clients is
+`cmacs-ai-cli-turn-suffix'.
+
+Signals an error when HANDLE is an HTTP provider, which sends no such
+text.  */)
+  (Lisp_Object handle, Lisp_Object suffix)
+{
+  gpointer c = cmacs_ai__client_arg (handle);
+
+  if (!NILP (suffix))
+    CHECK_STRING (suffix);
+  if (!AI_IS_CLI_CLIENT (c))
+    error ("cmacs-ai: only a CLI client appends a turn suffix");
+  ai_cli_client_set_turn_suffix (AI_CLI_CLIENT (c),
+                                 NILP (suffix) ? NULL
+                                 : SSDATA (ENCODE_UTF_8 (suffix)));
+  return suffix;
+}
+
+DEFUN ("cmacs-ai-client-turn-suffix", Fcmacs_ai_client_turn_suffix,
+       Scmacs_ai_client_turn_suffix, 1, 1, 0,
+       doc: /* Return the text HANDLE's CLI actually appends to a turn.
+
+The default instruction when none was set, "" when it was set empty.
+nil for an HTTP provider.  */)
+  (Lisp_Object handle)
+{
+  gpointer c = cmacs_ai__client_arg (handle);
+
+  if (!AI_IS_CLI_CLIENT (c))
+    return Qnil;
+  return build_string (
+    ai_cli_client_get_effective_turn_suffix (AI_CLI_CLIENT (c)));
+}
+
+DEFUN ("cmacs-ai-client-cgroup", Fcmacs_ai_client_cgroup,
+       Scmacs_ai_client_cgroup, 1, 1, 0,
+       doc: /* Return the cgroup directory HANDLE's CLI runs in, or nil.
+
+nil unless `cmacs-ai-cli-cgroup' asked for one when the client was made
+and ai-glib accepted it.  */)
+  (Lisp_Object handle)
+{
+  const gchar *dir = cmacs_ai_cli_cgroup (cmacs_ai__client_arg (handle));
+
+  return dir != NULL ? DECODE_FILE (build_unibyte_string (dir)) : Qnil;
+}
+
 void syms_of_cmacs_ai_client_defuns (void);
 void
 syms_of_cmacs_ai_client_defuns (void)
@@ -867,6 +1265,13 @@ syms_of_cmacs_ai_client_defuns (void)
   defsubr (&Scmacs_ai_client_set_skip_permissions);
   defsubr (&Scmacs_ai_client_set_cli_option);
   defsubr (&Scmacs_ai_client_cli_option);
+  defsubr (&Scmacs_ai_client_supports_fork_p);
+  defsubr (&Scmacs_ai_client_session_id);
+  defsubr (&Scmacs_ai_client_fork_from);
+  defsubr (&Scmacs_ai_client_fork_pending_p);
+  defsubr (&Scmacs_ai_client_set_turn_suffix);
+  defsubr (&Scmacs_ai_client_turn_suffix);
+  defsubr (&Scmacs_ai_client_cgroup);
 }
 
 #endif /* HAVE_CMACS_AI */

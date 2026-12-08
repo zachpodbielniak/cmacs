@@ -693,6 +693,10 @@ DEFUN ("cmacs-ai-chat-cancel", Fcmacs_ai_chat_cancel,
    * cancelled an object the task had never seen, and the request ran to
    * completion every time.  */
   cmacs_ai_session_cancel_current (sess);
+  /* Then, for a CLI given a cgroup (`cmacs-ai-cli-cgroup'), end
+   * everything it started, including jobs that left its process group.
+   * A no-op for every other client.  */
+  cmacs_ai_cli_cgroup_kill (cmacs_ai_session_get_provider (sess));
   return Qt;
 }
 

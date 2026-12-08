@@ -28,6 +28,9 @@
 (require 'cmacs-ai)
 (require 'cmacs-ai-view)
 
+(declare-function cmacs-ai-client-supports-fork-p "cmacs-ai-client.c" (handle))
+(declare-function cmacs-ai-client-session-id "cmacs-ai-client.c" (handle))
+(declare-function cmacs-ai-client-fork-from "cmacs-ai-client.c" (handle source))
 (declare-function cmacs-ai-client-effective-model
                   "cmacs-ai-client.c" (handle))
 (declare-function cmacs-ai-client-provider-name
@@ -1556,17 +1559,20 @@ ROLE is the symbol `user' or `assistant'.  Returns the count appended."
       (cmacs-ai-session-append-message session (car turn) (cdr turn))
       (setq n (1+ n)))))
 
-(defun cmacs-ai-chat--restore (buf file)
+(defun cmacs-ai-chat--restore (buf file &optional text)
   "Populate BUF from archived chat FILE and rebuild its ai-glib session.
 Loads the saved transcript, appends a fresh `* Compose' sentinel,
 enables `cmacs-ai-chat-mode', recreates the session for the saved
 provider/model, and replays the conversation into it so the next
-turn carries full context.  Subsequent autosaves append to FILE."
+turn carries full context.  Subsequent autosaves append to FILE.
+
+With TEXT, the transcript is TEXT instead of FILE's contents, and FILE
+may be nil: the chat is then archived afresh, as a new one is."
   (with-current-buffer buf
     (let ((inhibit-read-only t)
           (cmacs-ai-chat--allow-history-edit t))
       (erase-buffer)
-      (insert-file-contents file)
+      (if text (insert text) (insert-file-contents file))
       (goto-char (point-max))
       (unless (bolp) (insert "\n"))
       ;; Ensure a blank separator precedes the compose sentinel, as in
@@ -1637,6 +1643,66 @@ chat just switches to its live buffer."
         (cmacs-ai-chat--restore buf file)
         (switch-to-buffer buf)
         buf))))
+
+;;;; Forking ---------------------------------------------------------
+;;
+;; A CLI agent keeps its own session -- its memory of every file it read
+;; and every tool it ran, which the Org transcript does not hold.  A fork
+;; starts a second chat that resumes a COPY of that session (ai-glib's
+;; AiCliClient:fork-session: claude-code --fork-session, opencode --fork),
+;; so the two conversations go their own ways from here and the original
+;; is left exactly as it was.
+
+(defvar-local cmacs-ai-chat--forked-from nil
+  "Name of the chat buffer this one was forked from, or nil.")
+
+(defun cmacs-ai-chat--fork-check (client)
+  "Signal a `user-error' unless CLIENT's CLI session can be forked now."
+  (unless (cmacs-ai-client-cli-p client)
+    (user-error "Only a CLI agent keeps a session to fork; %s is an HTTP provider"
+                cmacs-ai-chat-provider))
+  (unless (cmacs-ai-client-supports-fork-p client)
+    (user-error "%s cannot fork a session (claude-code and opencode can)"
+                cmacs-ai-chat-provider))
+  (unless (cmacs-ai-client-session-id client)
+    (user-error "Nothing to fork yet: the CLI has no session until its first answer"))
+  (when cmacs-ai-chat--assistant-marker
+    (user-error "Still answering -- %s first"
+                (substitute-command-keys "\\[cmacs-ai-chat-cancel-stream]"))))
+
+;;;###autoload
+(defun cmacs-ai-chat-fork ()
+  "Start a new chat that continues a copy of this chat's CLI session.
+
+The new buffer has this transcript and the same provider, model and
+directory.  Its first turn resumes the CLI's own session as a new one
+\(claude-code's --fork-session, opencode's --fork), so everything the
+agent remembers comes along and this chat's session is left untouched:
+the two go their own ways from here.  Only claude-code and opencode can
+fork; anything else is a `user-error', as is a chat with no answer yet."
+  (interactive)
+  (unless (and (derived-mode-p 'cmacs-ai-chat-mode) cmacs-ai-chat-session-pair)
+    (user-error "Not in a cmacs-ai chat buffer"))
+  (let* ((source (current-buffer))
+         (client (car cmacs-ai-chat-session-pair))
+         (_ (cmacs-ai-chat--fork-check client))
+         (text (buffer-substring-no-properties
+                (point-min) (cmacs-ai-chat--history-end)))
+         (buf (generate-new-buffer
+               (cmacs-ai-chat--buffer-name cmacs-ai-chat-provider
+                                           cmacs-ai-chat-directory))))
+    (condition-case err
+        (progn
+          (cmacs-ai-chat--restore buf nil text)
+          (with-current-buffer buf
+            (cmacs-ai-client-fork-from (car cmacs-ai-chat-session-pair) client)
+            (setq-local cmacs-ai-chat--forked-from (buffer-name source))))
+      (error (let ((cmacs-ai-chat-autosave nil)) (kill-buffer buf))
+             (signal (car err) (cdr err))))
+    (switch-to-buffer buf)
+    (message "cmacs-ai: forked from %s; the next turn continues a copy of its session"
+             (buffer-name source))
+    buf))
 
 ;;;; Cleanup --------------------------------------------------------
 

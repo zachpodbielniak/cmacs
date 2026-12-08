@@ -805,6 +805,178 @@ the next test would be worse than the bug."
               (should (string-match-p "TOOLS=mcp" out)))
           (delete-file script))))))
 
+;;;; Fork, turn suffix and cgroup, against a stand-in claude ---------
+;;
+;; A shell script plays claude: it records its argv and stdin, reads no
+;; longer than a second of silence (the harness leaves claude's stdin
+;; open for steering), and answers in stream-json with a session id --
+;; `sess-fork' when it was asked to fork, `sess-1' otherwise.  It runs in
+;; a child Emacs, because CLAUDE_CODE_PATH is read from the C
+;; environment, which `setenv' in this one does not change.
+
+(defconst cmacs-ai-harness-tests--stub-claude
+  "#!/bin/bash
+printf '%s\\n' \"$@\" >> \"$STUB_DIR/argv\"
+printf -- '--END--\\n' >> \"$STUB_DIR/argv\"
+while IFS= read -r -t 1 line; do printf '%s\\n' \"$line\" >> \"$STUB_DIR/stdin\"; done
+sid=sess-1
+for a in \"$@\"; do [[ $a == --fork-session ]] && sid=sess-fork; done
+printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"%s\"}\\n' \"$sid\"
+printf '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\\n'
+printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"hi\",\"stop_reason\":\"end_turn\",\"num_turns\":1,\"session_id\":\"%s\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\\n' \"$sid\"
+"
+  "A claude that answers once, saying whether it was asked to fork.")
+
+(defconst cmacs-ai-harness-tests--fork-script
+  '(progn
+     (require 'cmacs-ai-harness)
+     (defun stub-wait (pred)
+       (let ((n 0))
+         (while (and (< n 600) (not (funcall pred)))
+           (accept-process-output nil 0.05)
+           (setq n (1+ n)))
+         (funcall pred)))
+     (let* ((dir (getenv "STUB_DIR"))
+            (cmacs-ai-cli-turn-suffix "\n\nZZ-SUFFIX-ZZ")
+            (cmacs-ai-cli-cgroup (expand-file-name "not-a-cgroup" dir))
+            (h (progn (make-directory cmacs-ai-cli-cgroup t)
+                      (cmacs-ai-harness-new 'claude-code nil dir)))
+            (out nil))
+       (push (cons :cgroup (cmacs-ai-harness-cgroup h)) out)
+       (push (cons :suffix (cmacs-ai-harness-turn-suffix h)) out)
+       (push (cons :fork-before (condition-case e (progn (cmacs-ai-harness-fork h) 'forked)
+                                  (user-error (car e))))
+             out)
+       (cmacs-ai-harness-send-input h "first")
+       (push (cons :first (stub-wait (lambda () (and (cmacs-ai-harness-session-id h)
+                                                     (not (cmacs-ai-harness-busy-p h))))))
+             out)
+       (push (cons :parent-id (cmacs-ai-harness-session-id h)) out)
+       (let ((b (cmacs-ai-harness-fork h)))
+         (push (cons :pending (cmacs-ai-harness-fork-pending-p b)) out)
+         (push (cons :branch-id-before (cmacs-ai-harness-session-id b)) out)
+         (push (cons :branch-suffix (cmacs-ai-harness-turn-suffix b)) out)
+         (cmacs-ai-harness-send-input b "second")
+         (push (cons :second (stub-wait (lambda () (and (not (cmacs-ai-harness-fork-pending-p b))
+                                                        (not (cmacs-ai-harness-busy-p b))))))
+               out)
+         (push (cons :branch-id (cmacs-ai-harness-session-id b)) out)
+         (push (cons :parent-id-after (cmacs-ai-harness-session-id h)) out)
+         (cmacs-ai-harness-free b))
+       (cmacs-ai-harness-free h)
+       (princ (format "RESULT=%S\n" out))))
+  "What the child Emacs does: one turn, a fork, one turn on the fork.")
+
+(ert-deftest cmacs-ai-harness-test-fork-continues-a-copy ()
+  "A fork's first turn resumes the parent's CLI session with --fork-session.
+
+The parent keeps its id, the branch ends up with the copy's id and its
+one-shot flag cleared, the turn suffix reaches the prompt, and a cgroup
+ai-glib refuses leaves the session working without one."
+  (skip-unless (fboundp 'cmacs-ai-harness-fork))
+  (skip-unless (file-executable-p (expand-file-name invocation-name
+                                                    invocation-directory)))
+  (skip-unless (executable-find "bash"))
+  (let* ((emacs (expand-file-name invocation-name invocation-directory))
+         (lisp (expand-file-name "lisp" source-directory))
+         (dir (make-temp-file "cmacs-harness-fork" t))
+         (stub (expand-file-name "claude" dir))
+         (script (expand-file-name "run.el" dir))
+         (process-environment
+          (append (list (concat "CLAUDE_CODE_PATH=" stub)
+                        (concat "STUB_DIR=" dir))
+                  process-environment))
+         out result)
+    (unwind-protect
+        (progn
+          (with-temp-file stub (insert cmacs-ai-harness-tests--stub-claude))
+          (set-file-modes stub #o700)
+          (with-temp-file script
+            (insert ";;; -*- lexical-binding: nil; -*-\n"
+                    (format "%S\n" cmacs-ai-harness-tests--fork-script)))
+          (setq out (with-output-to-string
+                      (call-process emacs nil standard-output nil
+                                    "-Q" "--batch" "-L" lisp "-l" script)))
+          ;; Read, not matched to the end of a line: the suffix holds
+          ;; newlines.
+          (should (string-match "RESULT=" out))
+          (setq result (car (read-from-string out (match-end 0))))
+          (let ((argv (with-temp-buffer
+                        (insert-file-contents (expand-file-name "argv" dir))
+                        (split-string (buffer-string) "--END--\n" t)))
+                (stdin (with-temp-buffer
+                         (when (file-exists-p (expand-file-name "stdin" dir))
+                           (insert-file-contents (expand-file-name "stdin" dir)))
+                         (buffer-string))))
+            ;; The refused cgroup and the suffix.
+            (should-not (alist-get :cgroup result))
+            (should (equal "\n\nZZ-SUFFIX-ZZ" (alist-get :suffix result)))
+            (should (or (string-search "ZZ-SUFFIX-ZZ" stdin)
+                        (string-search "ZZ-SUFFIX-ZZ" (car argv))))
+            ;; Nothing to fork before the first answer.
+            (should (eq 'user-error (alist-get :fork-before result)))
+            (should (alist-get :first result))
+            (should (equal "sess-1" (alist-get :parent-id result)))
+            ;; The branch: armed, then the copy.
+            (should (alist-get :pending result))
+            (should (equal "sess-1" (alist-get :branch-id-before result)))
+            (should (equal "\n\nZZ-SUFFIX-ZZ" (alist-get :branch-suffix result)))
+            (should (alist-get :second result))
+            (should (equal "sess-fork" (alist-get :branch-id result)))
+            (should (equal "sess-1" (alist-get :parent-id-after result)))
+            ;; Exactly the second run asked to fork, resuming sess-1.
+            (should (= 2 (length argv)))
+            (should-not (string-search "--fork-session" (nth 0 argv)))
+            (should (string-search "--fork-session" (nth 1 argv)))
+            (should (string-search "sess-1" (nth 1 argv)))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-ai-harness-test-fork-refuses-what-cannot-fork ()
+  "An HTTP session and a CLI that cannot fork are `user-error's."
+  (skip-unless (fboundp 'cmacs-ai-harness-fork))
+  (cmacs-ai-harness-tests--with-session
+    (should-not (cmacs-ai-harness-supports-fork-p cmacs-ai-harness--handle))
+    (should-not (cmacs-ai-harness-session-id cmacs-ai-harness--handle))
+    (should-error (cmacs-ai-harness-fork cmacs-ai-harness--handle)
+                  :type 'user-error)
+    (should-error (cmacs-ai-harness-fork-session) :type 'user-error))
+  (let ((h (cmacs-ai-harness-new 'codex-cli nil temporary-file-directory)))
+    (unwind-protect
+        (progn
+          (should-not (cmacs-ai-harness-supports-fork-p h))
+          (should-error (cmacs-ai-harness-fork h) :type 'user-error))
+      (cmacs-ai-harness-free h)))
+  (let ((h (cmacs-ai-harness-new 'claude-code nil temporary-file-directory)))
+    (unwind-protect
+        (progn
+          (should (cmacs-ai-harness-supports-fork-p h))
+          ;; Supported, but nothing said yet.
+          (should-error (cmacs-ai-harness-fork h) :type 'user-error))
+      (cmacs-ai-harness-free h))))
+
+(ert-deftest cmacs-ai-harness-test-turn-suffix-is-settable ()
+  "The harness's turn suffix: settable, nil restores, HTTP refuses."
+  (skip-unless (fboundp 'cmacs-ai-harness-set-turn-suffix))
+  (let ((h (cmacs-ai-harness-new 'claude-code nil temporary-file-directory)))
+    (unwind-protect
+        (let ((default (cmacs-ai-harness-turn-suffix h)))
+          (should (string-prefix-p "\n\nIMPORTANT:" default))
+          (cmacs-ai-harness-set-turn-suffix h "")
+          (should (equal "" (cmacs-ai-harness-turn-suffix h)))
+          (cmacs-ai-harness-set-turn-suffix h nil)
+          (should (equal default (cmacs-ai-harness-turn-suffix h))))
+      (cmacs-ai-harness-free h)))
+  (cmacs-ai-harness-tests--with-session
+    (should-not (cmacs-ai-harness-turn-suffix cmacs-ai-harness--handle))
+    (should-error (cmacs-ai-harness-set-turn-suffix cmacs-ai-harness--handle "x"))))
+
+(ert-deftest cmacs-ai-harness-test-fork-command-is-bound ()
+  "The fork command is a command, on C-c C-f in a harness buffer."
+  (skip-unless (fboundp 'cmacs-ai-harness-fork-session))
+  (should (commandp 'cmacs-ai-harness-fork-session))
+  (should (eq 'cmacs-ai-harness-fork-session
+              (keymap-lookup cmacs-ai-harness-mode-map "C-c C-f"))))
+
 (provide 'cmacs-ai-harness-tests)
 
 ;;; cmacs-ai-harness-tests.el ends here

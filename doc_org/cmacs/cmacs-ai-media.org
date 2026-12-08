@@ -1,21 +1,22 @@
-#+title: CMacs media jobs: ComfyUI, Higgsfield, Meshy, PixelLab
-#+description: Images, video, 3D models and pixel art from job services, with a gate in C so that nothing which costs money is sent before a person has approved that exact request
+#+title: CMacs media jobs: ComfyUI, ACE-Step, Higgsfield, Meshy, PixelLab
+#+description: Images, video, 3D models, pixel art and music from job services, with a gate in C so that nothing which costs money is sent before a person has approved that exact request
 #+authors: Zach Podbielniak
-#+categories: cmacs ai media comfyui higgsfield meshy pixellab
+#+categories: cmacs ai media comfyui acestep higgsfield meshy pixellab
 #+created: 2026-11-30T21:00:00-05:00
-#+updated: 2026-11-30T21:00:00-05:00
-#+version: 1.0
+#+updated: 2026-12-07T22:30:00-05:00
+#+version: 1.1
 
 * What there is
 
 | Service    | Makes                                  | Costs                  | Says the price first |
 |------------+----------------------------------------+------------------------+----------------------|
 | ComfyUI    | Whatever your own workflow makes       | Nothing: you run it    | --                   |
+| ACE-Step   | Music: songs with lyrics, instrumentals | Nothing: you run it   | --                   |
 | Higgsfield | Images, video                          | Money                  | Yes, in dollars      |
 | Meshy      | 3D models, textures, rigs, animations  | Credits                | Yes, from its table  |
 | PixelLab   | Pixel-art sprites, characters, tiles   | Credits or generations | No                   |
 
-ComfyUI is free software on your own machine. The other three are hosted and proprietary; nothing in cmacs needs them.
+ComfyUI and ACE-Step ([[https://github.com/ServeurpersoCom/acestep.cpp][acestep.cpp]]'s =ace-server=, MIT) are free software on your own machine. The other three are hosted and proprietary; nothing in cmacs needs them.
 
 | Command                       | Does                                                        |
 |-------------------------------+-------------------------------------------------------------|
@@ -23,6 +24,9 @@ ComfyUI is free software on your own machine. The other three are hosted and pro
 | =M-x cmacs-ai-media-submit=   | Ask for a new one                                           |
 | =M-x cmacs-ai-media-approve=  | Spend money on a pending one, if you say yes                |
 | =M-x cmacs-ai-media-balance=  | What is left in the account (Meshy, PixelLab)               |
+| =M-x cmacs-ai-media-song=     | A song from a caption: ACE-Step composes it, then renders it |
+| =M-x cmacs-ai-media-render-plan= | Render an ACE-Step plan file (an lm job's =plan.json=) to audio |
+| =M-x cmacs-ai-media-doctor=   | What each service is, and whether ACE-Step answers          |
 
 [[file:images/media-jobs.png]]
 
@@ -38,7 +42,43 @@ machine api.pixellab.ai login pixellab password ...
 
 For ComfyUI set =cmacs-ai-media-comfyui-workflow= to a workflow exported with /Export (API)/. Its text widgets say where a request goes: ={{prompt}}=, ={{negative_prompt}}=, ={{seed}}=, ={{image}}=. =cmacs-ai-media-comfyui-url= is where the server is. A server behind a proxy that wants a token has it under the host =comfyui=.
 
-After changing a credential, a URL or the workflow, run =M-x cmacs-ai-media-forget-clients=.
+For ACE-Step start =ace-server= (=./build/ace-server --models ./models=, add =--keep-loaded= to keep the models in VRAM between jobs) and set =cmacs-ai-media-acestep-url= (default =http://127.0.0.1:8080=; a trailing =/v1= is dropped). ace-server has no authentication of its own; a key for a proxy in front of it goes under the host =acestep=. =cmacs-ai-media-acestep-timeout= bounds one job, queueing included (nil: ai-glib's 900 seconds; 0: none) -- the first job also loads the models, so it is the slow one.
+
+After changing a credential, a URL, the workflow or the ACE-Step timeout, run =M-x cmacs-ai-media-forget-clients=.
+
+* ACE-Step: music
+
+ai-glib 0.18's =AiAcestepClient= drives ace-server, a C++/GGML port of the ACE-Step 1.5 music model. A song is two queued jobs on the server, and in cmacs the job's /model/ names which:
+
+| Model   | Endpoint  | Does                                                                                         | Result                        |
+|---------+-----------+----------------------------------------------------------------------------------------------+-------------------------------|
+| =lm=    | =/lm=     | The model's language model plans the song from the caption: lyrics, tempo, key, duration and the audio codes | =plan= (=plan.json=)          |
+| =synth= | =/synth=  | Renders a plan -- or a caption and a duration, for an instrumental-only model -- to audio       | =audio= (=audio.mp3=)         |
+| =song=  | both      | An =lm= job; when it is done its plan is rendered by a =synth= job of its own                  | both rows                     |
+
+The prompt is the caption (a =caption= parameter wins); every other parameter is the JSON body, unchanged: =lyrics= (=""= lets the model write them, ="[Instrumental]"= makes none), =duration=, =vocal_language=, =bpm=, =keyscale=, =lm_model=, =synth_model= and whatever else ace-server takes. The model itself is not sent -- ace-server picks its models from the body.
+
+#+begin_src emacs-lisp
+;; Compose and render: two rows, both free.
+(cmacs-ai-media-song "melancholic synthwave, female vocals" "" 180)
+
+;; The two halves by hand.
+(cmacs-ai-media-create 'acestep "lm" "sea shanty about Emacs"
+                       :params '((lyrics . "") (duration . 120)))
+(cmacs-ai-media-render-plan "~/.local/share/cmacs/media/m.../plan.json")
+#+end_src
+
+A =song='s second half is started from =cmacs-ai-media-finished-functions= when the =lm= job is done and its plan downloaded. That link is in this Emacs only: after a restart the plan is still a file, and =M-x cmacs-ai-media-render-plan= renders it. =x= cancels a running ACE-Step job on the server (=POST /job?id=N&cancel=1=), so the GPU does not keep rendering a song nobody will collect. ACE-Step takes no picture.
+
+** The spend gate, for a server you run
+
+ACE-Step goes through the one submit every service goes through, =cmacs-ai-media--submit=, and the same gate in C decides it -- exactly as for ComfyUI. =service_charges()= is false for both (ai-glib estimates both at 0 micro-USD, "no charge", not "unknown"), so the submit asks for no token, and =cmacs-ai-media-charges-p= says the same in Lisp: the job is sent at once and its row says =free=. There is no second path that submits: =ai_acestep_client_compose_async()= and =_render_async()=, which would submit and wait on their own, are deliberately not exposed.
+
+The URL is the one thing to watch: like ComfyUI's, =cmacs-ai-media-acestep-url= is trusted to be a server you run. Pointing it at somebody else's paid service would make that service free as far as cmacs knows.
+
+** The doctor
+
+=M-x cmacs-ai-media-doctor= lists each service and asks ACE-Step's server whether it is there (=GET /props=, through =cmacs-ai-media--probe= and =ai_acestep_client_probe_async()=), which queues nothing and costs nothing. For the services that charge it says whether a credential is set, never what it is. Nothing is submitted.
 
 * The job buffer
 
@@ -99,7 +139,7 @@ It stops accidents, and every media tool. It is not a sandbox. Anything that can
 
 | Tool             | Does                                                                     |
 |------------------+--------------------------------------------------------------------------|
-| =media_submit=   | Asks for a job. Paid: it waits for you. ComfyUI: it starts               |
+| =media_submit=   | Asks for a job. Paid: it waits for you. ComfyUI, ACE-Step: it starts     |
 | =media_estimate= | What one would cost                                                      |
 | =media_list= =media_status= | How the caller's own jobs are doing                           |
 | =media_fetch=    | Where the files of a finished one are                                    |
@@ -116,6 +156,8 @@ An agent sees and cancels its own jobs only, and may have =cmacs-ai-media-max-pe
 
 ;; Runs at once, on your own server.
 (cmacs-ai-media-create 'comfyui nil "a cheerful robot librarian")
+(cmacs-ai-media-create 'acestep "synth" "rain on a tin roof, ambient"
+                       :params '((duration . 60)))
 
 (add-hook 'cmacs-ai-media-finished-functions
           (lambda (job)
@@ -123,10 +165,10 @@ An agent sees and cancels its own jobs only, and may have =cmacs-ai-media-max-pe
               (message "%S" (cmacs-ai-media-job-files job)))))
 #+end_src
 
-Any parameter the service's documentation names can go in =:params=; it is passed on untouched. What each takes is in ai-glib's =docs/providers/= (=comfyui.org=, =higgsfield.org=, =meshy.org=, =pixellab.org=).
+Any parameter the service's documentation names can go in =:params=; it is passed on untouched. What each takes is in ai-glib's =docs/providers/= (=comfyui.org=, =acestep.org=, =higgsfield.org=, =meshy.org=, =pixellab.org=).
 
 Every request is asynchronous and a timer asks how the jobs are doing, from two seconds apart to thirty. Meshy's text-to-3d is two tasks one after the other, which is why it is asked for in halves (above); should an id change while a job runs, the newest is the one kept.
 
 * Tests
 
-=test/cmacs/cmacs-ai-media-tests.el= runs against a server in the same Emacs, on loopback, with made-up credentials: nothing in it can reach a service. The tests that say yes to something run in a child Emacs on a pseudo-terminal, because the gate cannot be talked round in batch. *No paid job has been submitted with this code*; what a real service answers is as ai-glib's own tests and documentation have it.
+=test/cmacs/cmacs-ai-media-tests.el= runs against a server in the same Emacs, on loopback, with made-up credentials: nothing in it can reach a service. For ACE-Step that server plays ace-server: =/lm= answering a plan, =/synth= a multipart MP3, =/props= the probe -- no model, no GPU. The tests that say yes to something run in a child Emacs on a pseudo-terminal, because the gate cannot be talked round in batch. *No paid job has been submitted with this code*; what a real service answers is as ai-glib's own tests and documentation have it.

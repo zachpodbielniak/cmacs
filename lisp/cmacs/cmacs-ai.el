@@ -641,6 +641,55 @@ default provider."
                 :value-type (directory :tag "Config directory"))
   :group 'cmacs-ai)
 
+;;;; CLI turn suffix and cgroup (ai-glib 0.17.1 / 0.18.3)
+
+(defcustom cmacs-ai-cli-turn-suffix nil
+  "Text every CLI agent appends to each turn's prompt, or nil.
+
+Every CLI provider (claude-code, opencode, claude-tmux, grok-build,
+antigravity, cursor) ends a turn's prompt with an instruction to always
+finish on a plain text answer, because a turn that ends on a tool call
+leaves the caller with no text at all.  nil keeps that instruction
+\(ai-glib's `AI_CLI_CLIENT_DEFAULT_TURN_SUFFIX'); an empty string sends
+none; any other string replaces it verbatim -- start it with two
+newlines to keep it apart from what you wrote.
+
+Applied when a client is built (a chat, `cmacs-ai-call', the agent
+harness).  `cmacs-ai-client-set-turn-suffix' and
+`cmacs-ai-harness-set-turn-suffix' change one live session."
+  :type '(choice (const :tag "ai-glib's default instruction" nil)
+                 (const :tag "None" "")
+                 (string :tag "This text"))
+  :group 'cmacs-ai)
+
+(defcustom cmacs-ai-cli-cgroup nil
+  "Run each CLI agent in a cgroup v2 of its own, so a cancel ends all of it.
+
+ai-glib already stops a cancelled CLI's process group and every
+descendant it can see.  A job that called setsid() and was reparented
+escapes both; it cannot leave a cgroup.  With a cgroup, cancelling a
+turn (a chat's \\[cmacs-ai-chat-cancel-stream], the harness's
+\\[cmacs-ai-harness-kill]) writes the group's cgroup.kill, and freeing
+the client kills and removes the group.
+
+  nil        no cgroup (the default: needs a delegated cgroup v2).
+  `auto'     a child of this Emacs's own cgroup, read from
+             /proc/self/cgroup.  Works under a systemd user session,
+             where the user owns the cgroup Emacs runs in.
+  DIRECTORY  a child of that cgroup v2 directory, which you own and in
+             which no controllers are enabled.
+
+The group is made when the client is built, named
+cmacs-ai-PID-N.  Anything that does not work -- no cgroup v2, a
+directory you cannot write, a group ai-glib refuses -- is a line in
+*Messages* and the CLI runs as it would have without one: a turn is
+never broken by this.  claude-tmux is skipped (its CLI is the tmux
+server's child, out of any group of ours)."
+  :type '(choice (const :tag "No cgroup" nil)
+                 (const :tag "Child of Emacs's own cgroup" auto)
+                 (directory :tag "Child of this cgroup"))
+  :group 'cmacs-ai)
+
 ;;;; cmacs MCP bridge: exposes cmacs's own MCP tool surface as
 ;;;; additional ai-glib tool callbacks on each chat buffer's executor.
 ;;;; The bridge is the INBOUND mirror of the outbound `ai_*' MCP tools

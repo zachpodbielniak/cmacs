@@ -23,11 +23,14 @@
 
 ;;; Commentary:
 
-;; Four services that make media as queued jobs: ComfyUI (a server you
-;; run), and Higgsfield, Meshy and PixelLab (which charge).
+;; Five services that make media as queued jobs: ComfyUI and ACE-Step
+;; (servers you run: images, and music on acestep.cpp's ace-server), and
+;; Higgsfield, Meshy and PixelLab (which charge).
 ;;
 ;;   M-x cmacs-ai-media           the jobs, whatever submitted them
 ;;   M-x cmacs-ai-media-submit    a new one
+;;   M-x cmacs-ai-media-song      a song: ACE-Step composes, then renders
+;;   M-x cmacs-ai-media-doctor    what each service is, and whether it answers
 ;;
 ;; A JOB THAT COSTS MONEY IS NEVER SUBMITTED BY SUBMITTING IT.  Whoever
 ;; asks -- you, an agent, an MCP client, D-Bus, emacsctl, a keyboard
@@ -62,6 +65,7 @@
 (declare-function cmacs-ai-media--cancel "cmacs-ai-media.c" (handle id callback))
 (declare-function cmacs-ai-media--picture "cmacs-ai-media.c" (handle file type callback))
 (declare-function cmacs-ai-media--balance "cmacs-ai-media.c" (handle callback))
+(declare-function cmacs-ai-media--probe "cmacs-ai-media.c" (handle callback))
 (declare-function auth-source-search "auth-source" (&rest spec))
 (declare-function cmacs-evil-setup-mode-map "cmacs-evil" (map &optional mode states))
 (declare-function cmacs-imgedit-add-layer-from-file "cmacs-imgedit-defuns.c" (handle path &optional name))
@@ -87,6 +91,19 @@ Its text widgets say where a request goes: {{prompt}}, {{negative_prompt}},
 {{seed}}, {{image}}."
   :type '(choice (const nil) file))
 
+(defcustom cmacs-ai-media-acestep-url "http://127.0.0.1:8080"
+  "Where your acestep.cpp ace-server is (ACE-Step music).
+A trailing /v1 is dropped.  ace-server has no authentication of its
+own; a key for a proxy in front of it goes in auth-source under the
+host `cmacs-ai-media-auth-hosts' names for `acestep'."
+  :type 'string)
+
+(defcustom cmacs-ai-media-acestep-timeout nil
+  "Seconds one ACE-Step job may take, queueing included, or nil.
+nil is ai-glib's 900; 0 is no deadline.  The first job also loads the
+models, so it is the slow one."
+  :type '(choice (const :tag "ai-glib default (900)" nil) natnum))
+
 (defcustom cmacs-ai-media-urls nil
   "Other base URLs for the services, an alist of (SERVICE . URL).
 For a proxy, or a test.  Nil uses each service's own."
@@ -94,7 +111,8 @@ For a proxy, or a test.  Nil uses each service's own."
 
 (defcustom cmacs-ai-media-auth-hosts
   '((higgsfield . "api.higgsfield.ai") (meshy . "api.meshy.ai")
-    (pixellab . "api.pixellab.ai") (comfyui . "comfyui"))
+    (pixellab . "api.pixellab.ai") (comfyui . "comfyui")
+    (acestep . "acestep"))
   "The auth-source host each service's credential is under.
 For Higgsfield the login is the key id and the password its secret; for
 the others the password is the key.  A ~/.authinfo.gpg line:
@@ -124,8 +142,11 @@ the others the password is the key.  A ~/.authinfo.gpg line:
   "Functions called with a job when it is finished, whatever way it ended."
   :type 'hook)
 
-(defconst cmacs-ai-media-services '(comfyui higgsfield meshy pixellab)
+(defconst cmacs-ai-media-services '(comfyui acestep higgsfield meshy pixellab)
   "The services.")
+
+(defconst cmacs-ai-media-local-services '(comfyui acestep)
+  "The services that are servers you run, and charge nothing.")
 
 (defconst cmacs-ai-media-models
   '((higgsfield "higgsfield-ai/soul/v2/standard" "higgsfield-ai/soul/standard"
@@ -137,7 +158,8 @@ the others the password is the key.  A ~/.authinfo.gpg line:
            "rig" "animate")
     (pixellab "image" "bitforge" "rotate" "inpaint" "animate" "character-4"
               "character-8" "character-animate" "tileset-topdown"
-              "tileset-sidescroller" "isometric-tile" "map-object"))
+              "tileset-sidescroller" "isometric-tile" "map-object")
+    (acestep "song" "lm" "synth"))
   "Some of what each service makes.  Higgsfield has many more.")
 
 ;;;; Jobs
@@ -174,9 +196,9 @@ running, done, failed, cancelled."
 
 (defun cmacs-ai-media-charges-p (service)
   "Non-nil when a job of SERVICE can cost money.
-Only ComfyUI, which you run, does not.  A service nothing is known of
-does: not knowing the price is not knowing that there is none."
-  (not (eq service 'comfyui)))
+Only ComfyUI and ACE-Step, which you run, do not.  A service nothing is
+known of does: not knowing the price is not knowing that there is none."
+  (not (memq service cmacs-ai-media-local-services)))
 
 (defconst cmacs-ai-media--kept
   '(id service model prompt params image state job-id owner created updated price
@@ -341,15 +363,16 @@ Look in the service's own list of jobs."
   "A client of SERVICE, made from what auth-source says."
   (or (alist-get service cmacs-ai-media--clients)
       (let* ((secret (cmacs-ai-media--secret service))
-             (url (if (eq service 'comfyui)
-                      cmacs-ai-media-comfyui-url
-                    (alist-get service cmacs-ai-media-urls)))
+             (url (pcase service
+                    ('comfyui cmacs-ai-media-comfyui-url)
+                    ('acestep cmacs-ai-media-acestep-url)
+                    (_ (alist-get service cmacs-ai-media-urls))))
              (workflow (and (eq service 'comfyui) cmacs-ai-media-comfyui-workflow
                             (file-readable-p cmacs-ai-media-comfyui-workflow)
                             (with-temp-buffer
                               (insert-file-contents cmacs-ai-media-comfyui-workflow)
                               (buffer-string)))))
-        (when (and (null secret) (not (eq service 'comfyui)))
+        (when (and (null secret) (cmacs-ai-media-charges-p service))
           (user-error "No credential for %s: add one to ~/.authinfo.gpg, machine %s"
                       service (alist-get service cmacs-ai-media-auth-hosts)))
         (setf (alist-get service cmacs-ai-media--clients)
@@ -357,6 +380,8 @@ Look in the service's own list of jobs."
                service
                (append (and url (list :url url))
                        (and workflow (list :workflow workflow))
+                       (and (eq service 'acestep) cmacs-ai-media-acestep-timeout
+                            (list :timeout cmacs-ai-media-acestep-timeout))
                        (and secret
                             (if (eq service 'higgsfield)
                                 (list :key (car secret) :secret (cdr secret))
@@ -364,7 +389,8 @@ Look in the service's own list of jobs."
 
 (defun cmacs-ai-media-forget-clients ()
   "Forget the clients made, so the next job asks auth-source again.
-Run this after changing a credential, a URL or the ComfyUI workflow."
+Run this after changing a credential, a URL, the ComfyUI workflow or the
+ACE-Step timeout."
   (interactive)
   (dolist (c cmacs-ai-media--clients)
     (ignore-errors (cmacs-ai-media--client-free (cdr c))))
@@ -438,11 +464,70 @@ It is a job of its own, with its own price and its own approval."
     (cmacs-ai-media-create 'meshy "text-to-3d" nil
                            :params `((mode . "refine") (preview_task_id . ,task)))))
 
+(defun cmacs-ai-media--acestep-params (operation json)
+  "JSON, an object of ACE-Step parameters, saying OPERATION.
+ACE-Step's operation is a parameter; here it is the job's model, so it
+is shown where a model is and the two cannot disagree."
+  (let ((params (if json (json-parse-string json)
+                  (make-hash-table :test #'equal))))
+    (puthash "operation" operation params)
+    (json-serialize params)))
+
+(defvar cmacs-ai-media--songs (make-hash-table :test #'equal)
+  "Ids of ACE-Step lm jobs whose plan is to be rendered when they are done.
+In this Emacs only: after a restart the plan is a file, and
+`cmacs-ai-media-render-plan' renders it.")
+
+(defun cmacs-ai-media--plan (file)
+  "The ACE-Step plan in FILE, a hash table.
+ace-server answers an lm job with an array whose first element is the
+plan."
+  (let ((v (with-temp-buffer
+             (insert-file-contents file)
+             (json-parse-buffer))))
+    (when (and (vectorp v) (> (length v) 0))
+      (setq v (aref v 0)))
+    (unless (hash-table-p v)
+      (user-error "%s holds no ACE-Step plan" file))
+    v))
+
+(defun cmacs-ai-media-render-plan (file &optional owner)
+  "Render the ACE-Step plan in FILE to audio, as a new synth job.
+OWNER is who asked, nil for you.  Return the job."
+  (interactive
+   (list (read-file-name "Plan (an lm job's plan.json): " cmacs-ai-media-directory
+                         nil t)))
+  (let ((plan (cmacs-ai-media--plan file)))
+    (remhash "operation" plan)
+    (cmacs-ai-media-create 'acestep "synth" nil
+                           :params (json-serialize plan) :owner owner)))
+
+(defun cmacs-ai-media--render-song (job)
+  "When JOB is the lm half of a song and is done, render its plan.
+On `cmacs-ai-media-finished-functions'."
+  (when (gethash (cmacs-ai-media-job-id job) cmacs-ai-media--songs)
+    (remhash (cmacs-ai-media-job-id job) cmacs-ai-media--songs)
+    (let ((file (cdr (assoc "plan" (cmacs-ai-media-job-files job)))))
+      (if (and (eq 'done (cmacs-ai-media-job-state job)) file)
+          (condition-case err
+              (cmacs-ai-media-render-plan file (cmacs-ai-media-job-owner job))
+            (error
+             (setf (cmacs-ai-media-job-message job)
+                   (concat "not rendered: " (error-message-string err)))
+             (cmacs-ai-media--redraw)))
+        (setf (cmacs-ai-media-job-message job)
+              (or (cmacs-ai-media-job-message job) "no plan to render"))))))
+
 (cl-defun cmacs-ai-media-create (service model prompt &key params image owner)
   "Make a job of SERVICE: MODEL, PROMPT, and PARAMS, an alist or a JSON object.
 IMAGE is a picture to start from, a file name.  OWNER is who asked, nil
-for you.  A ComfyUI job is submitted; one that can cost money waits for
-`cmacs-ai-media-approve'.  Return the job."
+for you.  A ComfyUI or ACE-Step job is submitted; one that can cost
+money waits for `cmacs-ai-media-approve'.  Return the job.
+
+For ACE-Step MODEL is the operation: \"lm\" (the language model writes
+the song out: lyrics, tempo, key and its audio codes), \"synth\" (render
+a plan, or a caption and a duration, to audio) or \"song\" (both: an lm
+job whose plan is rendered by a synth job when it is done)."
   (cmacs-ai-media--ensure)
   (unless (memq service cmacs-ai-media-services)
     (user-error "There is no media service %s (%s)" service
@@ -450,6 +535,13 @@ for you.  A ComfyUI job is submitted; one that can cost money waits for
   (when (and (not (eq service 'comfyui))
              (or (not (stringp model)) (string-empty-p model)))
     (user-error "%s needs a model" service))
+  (when (and (eq service 'acestep)
+             (not (member model (cdr (assq 'acestep cmacs-ai-media-models)))))
+    (user-error "ACE-Step does %s, not %s"
+                (string-join (cdr (assq 'acestep cmacs-ai-media-models)) ", ")
+                model))
+  (when (and image (eq service 'acestep))
+    (user-error "ACE-Step takes no picture"))
   (when (and owner
              (>= (cl-count-if (lambda (j) (and (equal owner (cmacs-ai-media-job-owner j))
                                                (eq 'pending (cmacs-ai-media-job-state j))))
@@ -464,6 +556,11 @@ for you.  A ComfyUI job is submitted; one that can cost money waits for
                         params))
                      (t (json-serialize params))))
          (json (cmacs-ai-media--one-charge service model json))
+         (song (and (eq service 'acestep) (equal model "song")))
+         (model (if song "lm" model))
+         (json (if (eq service 'acestep)
+                   (cmacs-ai-media--acestep-params model json)
+                 json))
          (job (cmacs-ai-media-job--make
                :id (format "m%s-%d" (format-time-string "%y%m%d%H%M%S")
                            (cl-incf cmacs-ai-media--sequence))
@@ -476,6 +573,10 @@ for you.  A ComfyUI job is submitted; one that can cost money waits for
                                      (and owner (eq service 'comfyui))))
     (push job cmacs-ai-media--jobs)
     (cmacs-ai-media--save)
+    (when song
+      (puthash (cmacs-ai-media-job-id job) t cmacs-ai-media--songs)
+      (add-hook 'cmacs-ai-media-finished-functions
+                #'cmacs-ai-media--render-song))
     (if (cmacs-ai-media-charges-p service)
         (progn
           ;; Meshy's table is local; asking Higgsfield sends it the prompt,
@@ -779,6 +880,8 @@ two Emacsen that share the list think its state is."
            (match-string 1 url))
           ((string-match "\\.\\([A-Za-z0-9]\\{2,5\\}\\)\\'" path)
            (downcase (match-string 1 path)))
+          ((equal name "plan") "json")
+          ((equal name "audio") "mp3")
           ((string-match-p "glb" name) "glb")
           ((string-match-p "fbx" name) "fbx")
           ((string-match-p "spritesheet" name) "zip")
@@ -870,8 +973,8 @@ A pending job is refused instead: nothing was ever sent."
 (defun cmacs-ai-media-submit (service model prompt &optional image params)
   "Ask SERVICE for a job of MODEL from PROMPT.
 IMAGE is a picture to start from and PARAMS the service's own parameters,
-a JSON object.  ComfyUI's runs at once; one that can cost money waits in
-\\[cmacs-ai-media] for you to approve it."
+a JSON object.  ComfyUI's and ACE-Step's run at once; one that can cost
+money waits in \\[cmacs-ai-media] for you to approve it."
   (interactive
    (let* ((service (intern (completing-read "Service: " cmacs-ai-media-services nil t)))
           (model (unless (eq service 'comfyui)
@@ -882,9 +985,10 @@ a JSON object.  ComfyUI's runs at once; one that can cost money waits in
                                (and (use-region-p)
                                     (buffer-substring-no-properties
                                      (region-beginning) (region-end)))))
-          (image (when (or current-prefix-arg
-                           (member model '("image-to-3d" "rotate" "animate" "inpaint"))
-                           (string-match-p "image-to" (or model "")))
+          (image (when (and (not (eq service 'acestep))
+                            (or current-prefix-arg
+                                (member model '("image-to-3d" "rotate" "animate" "inpaint"))
+                                (string-match-p "image-to" (or model ""))))
                    (read-file-name "Picture to start from: " nil nil t)))
           (size (cmacs-ai-media--size service model))
           (extra (read-string "Parameters (JSON object, empty: none): ")))
@@ -915,6 +1019,76 @@ a JSON object.  ComfyUI's runs at once; one that can cost money waits in
                                     (cmacs-ai-media--price answer))
                                (plist-get answer :status)))
                    ", "))))))
+
+;;;; ACE-Step songs
+
+;;;###autoload
+(defun cmacs-ai-media-song (caption &optional lyrics duration)
+  "Make a song from CAPTION on your ACE-Step server.
+LYRICS empty lets the model write them; \"[Instrumental]\" makes none.
+DURATION is in seconds.  ACE-Step's language model plans the song (an
+lm job), and its plan is rendered to audio (a synth job) when it is
+done; both are rows in \\[cmacs-ai-media], and charge nothing."
+  (interactive
+   (list (read-string "Song (caption): ")
+         (read-string "Lyrics (empty: the model writes them): ")
+         (read-number "Seconds: " 120)))
+  (let ((job (cmacs-ai-media-create
+              'acestep "song" caption
+              :params `((lyrics . ,(or lyrics ""))
+                        ,@(and duration `((duration . ,duration)))))))
+    (when (called-interactively-p 'any) (cmacs-ai-media))
+    job))
+
+;;;; Doctor
+
+(defun cmacs-ai-media--doctor-line (buffer text)
+  "Add TEXT as a line at the end of BUFFER, if it is still there."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (save-excursion (goto-char (point-max)) (insert text "\n"))))))
+
+;;;###autoload
+(defun cmacs-ai-media-doctor ()
+  "Say what each media service is, and whether the ones you run answer.
+Asks ACE-Step's server (GET /props), which queues nothing and costs
+nothing; says whether a credential is set for each service that charges,
+never what it is.  Nothing is submitted."
+  (interactive)
+  (cmacs-ai-media--ensure)
+  (let ((buffer (get-buffer-create "*Media doctor*")))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t)) (erase-buffer))
+      (special-mode))
+    (cmacs-ai-media--doctor-line
+     buffer (format "comfyui     %s  (yours, free)%s" cmacs-ai-media-comfyui-url
+                    (if cmacs-ai-media-comfyui-workflow
+                        (format ", workflow %s" cmacs-ai-media-comfyui-workflow)
+                      ", no workflow set")))
+    (cmacs-ai-media--doctor-line
+     buffer (format "acestep     %s  (yours, free)  asking..." cmacs-ai-media-acestep-url))
+    (condition-case err
+        (cmacs-ai-media--probe
+         (cmacs-ai-media--client-for 'acestep)
+         (lambda (answer)
+           (cmacs-ai-media--doctor-line
+            buffer (if (plist-get answer :ok)
+                       "acestep     answers"
+                     (format "acestep     does not answer: %s"
+                             (plist-get answer :error))))))
+      (error (cmacs-ai-media--doctor-line
+              buffer (format "acestep     %s" (error-message-string err)))))
+    (dolist (service '(higgsfield meshy pixellab))
+      (cmacs-ai-media--doctor-line
+       buffer (format "%-11s %s  (charges)  %s" service
+                      (or (alist-get service cmacs-ai-media-urls) "its own URL")
+                      (if (ignore-errors (cmacs-ai-media--secret service))
+                          "credential set"
+                        (format "no credential (machine %s in ~/.authinfo.gpg)"
+                                (alist-get service cmacs-ai-media-auth-hosts))))))
+    (when (called-interactively-p 'any) (display-buffer buffer))
+    buffer))
 
 ;;;; The job buffer
 

@@ -68,6 +68,10 @@
 (declare-function cmacs-ai-harness-set-process-timeout "cmacs-ai-harness.c")
 (declare-function cmacs-ai-harness-set-background-wait "cmacs-ai-harness.c")
 (declare-function cmacs-ai-harness-set-env "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-supports-fork-p "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-session-id "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-fork "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-set-turn-suffix "cmacs-ai-harness.c")
 (declare-function cmacs-brigade--codex-overlay "cmacs-brigade-run")
 (declare-function cmacs-ai-harness-executor "cmacs-ai-harness.c")
 (declare-function cmacs-ai-harness-set-local-tools "cmacs-ai-harness.c")
@@ -252,6 +256,19 @@ Ignored for providers that are not CLI wrappers."
   :type '(choice (const :tag "ai-glib default (30 minutes)" nil)
                  (const :tag "As long as the CLI runs" 0)
                  natnum)
+  :group 'cmacs-ai-harness)
+
+(defcustom cmacs-ai-harness-turn-suffix nil
+  "Text a harness CLI appends to each turn's prompt, or nil.
+
+nil leaves what `cmacs-ai-cli-turn-suffix' gave the client when it was
+built (by default ai-glib's own instruction to end every turn on a
+plain text answer).  A string replaces it for harness sessions only; an
+empty string sends none.  Ignored for providers that are not CLI
+wrappers."
+  :type '(choice (const :tag "As `cmacs-ai-cli-turn-suffix' says" nil)
+                 (const :tag "None" "")
+                 (string :tag "This text"))
   :group 'cmacs-ai-harness)
 
 (defcustom cmacs-ai-harness-native-context-limit 65536
@@ -1100,7 +1117,12 @@ rather than in the buffer."
              (fboundp 'cmacs-ai-harness-set-background-wait))
     (ignore-errors
       (cmacs-ai-harness-set-background-wait
-       cmacs-ai-harness--handle cmacs-ai-harness-background-wait))))
+       cmacs-ai-harness--handle cmacs-ai-harness-background-wait)))
+  (when (and (stringp cmacs-ai-harness-turn-suffix)
+             (fboundp 'cmacs-ai-harness-set-turn-suffix))
+    (ignore-errors
+      (cmacs-ai-harness-set-turn-suffix
+       cmacs-ai-harness--handle cmacs-ai-harness-turn-suffix))))
 
 (defun cmacs-ai-harness-switch-provider (provider &optional model)
   "Move this session onto PROVIDER, optionally pinning MODEL.
@@ -1190,6 +1212,40 @@ Settings are kept: provider, model, system prompt, working directory."
     (message "cmacs-ai-harness: fresh session on %s"
              (or (cmacs-ai-harness-provider-name cmacs-ai-harness--handle)
                  "this provider"))))
+
+(defun cmacs-ai-harness-fork-session ()
+  "Open a new harness that continues a copy of this session's CLI session.
+
+The new buffer runs in the same directory on the same provider and
+model, with this session's message history and settings.  Its first
+turn resumes the wrapped CLI's own session as a new one (claude-code's
+--fork-session, opencode's --fork), so everything the agent remembers
+comes along and this session is left exactly as it was: the two go
+their own ways from here.  Tools are wired afresh for the new buffer.
+
+Only claude-code and opencode can fork; anything else is a
+`user-error', as is a session with no answer yet."
+  (interactive)
+  (unless cmacs-ai-harness--handle
+    (user-error "Not in a harness buffer"))
+  (when (cmacs-ai-harness-busy-p cmacs-ai-harness--handle)
+    (user-error "Still working -- %s to stop it first"
+                (substitute-command-keys "\\[cmacs-ai-harness-kill]")))
+  (unless (cmacs-ai-harness-supports-fork-p cmacs-ai-harness--handle)
+    (user-error "%s cannot fork a session (claude-code and opencode can)"
+                (or cmacs-ai-harness--provider "This provider")))
+  (unless (cmacs-ai-harness-session-id cmacs-ai-harness--handle)
+    (user-error "Nothing to fork yet: the CLI has no session until its first answer"))
+  (let* ((source (current-buffer))
+         (handle (cmacs-ai-harness-fork cmacs-ai-harness--handle))
+         (buf (cmacs-ai-harness--start cmacs-ai-harness--provider nil
+                                       default-directory handle)))
+    (with-current-buffer buf
+      (cmacs-ai-harness--insert-note
+       (format "Forked from %s: the next turn continues a copy of its session."
+               (buffer-name source))
+       'shadow))
+    buf))
 
 (defun cmacs-ai-harness--show-text (name text)
   "Show TEXT in a read-only buffer called NAME."
@@ -1300,6 +1356,7 @@ the model that receives it."
     (define-key m (kbd "C-c C-r") #'cmacs-ai-harness-reset-session)
     (define-key m (kbd "C-c C-u") #'cmacs-ai-harness-usage)
     (define-key m (kbd "C-c C-n") #'cmacs-ai-harness-show-native-session)
+    (define-key m (kbd "C-c C-f") #'cmacs-ai-harness-fork-session)
     m)
   "Keymap for `cmacs-ai-harness-mode'.")
 
@@ -1349,8 +1406,9 @@ provider and carries the old CLI's own history across,
 \\[cmacs-ai-harness-reset-session] starts genuinely fresh (which
 clearing the buffer does not -- a CLI keeps its own session id),
 \\[cmacs-ai-harness-show-native-session] shows what the wrapped CLI
-remembers, and \\[cmacs-ai-harness-usage] asks the provider what it has
-been spending.
+remembers, \\[cmacs-ai-harness-fork-session] opens a second session on
+a copy of the CLI's own (claude-code and opencode), and
+\\[cmacs-ai-harness-usage] asks the provider what it has been spending.
 
 The transcript above the prompt is read-only and is owned by the library:
 it is redrawn from ai-glib's blocks, not edited in place."
@@ -1524,8 +1582,10 @@ final tool call would fail in a way that reads as a cmacs bug."
 
 ;;;; Entry points -----------------------------------------------------
 
-(defun cmacs-ai-harness--start (provider model directory)
-  "Open a harness buffer on PROVIDER/MODEL running in DIRECTORY."
+(defun cmacs-ai-harness--start (provider model directory &optional handle)
+  "Open a harness buffer on PROVIDER/MODEL running in DIRECTORY.
+With HANDLE, a session already made (`cmacs-ai-harness-fork'), the
+buffer adopts it instead of making one."
   (unless (fboundp 'cmacs-ai-harness-new)
     (user-error "This cmacs was built without --with-cmacs-ai"))
   (let* ((dir (or directory default-directory))
@@ -1538,9 +1598,10 @@ final tool call would fail in a way that reads as a cmacs bug."
                                            cmacs-ai-harness-provider))
       (setq default-directory (file-name-as-directory dir))
       (setq cmacs-ai-harness--handle
-            (cmacs-ai-harness-new (or provider cmacs-ai-harness-provider)
-                                  (or model cmacs-ai-harness-model)
-                                  dir))
+            (or handle
+                (cmacs-ai-harness-new (or provider cmacs-ai-harness-provider)
+                                      (or model cmacs-ai-harness-model)
+                                      dir)))
       ;; The provider symbol may have been nil ("use the default"); ask
       ;; what was actually built so the export file name says so.
       (unless cmacs-ai-harness--provider

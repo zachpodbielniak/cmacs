@@ -1,6 +1,6 @@
-# Media jobs: ComfyUI, Higgsfield, Meshy, PixelLab
+# Media jobs: ComfyUI, ACE-Step, Higgsfield, Meshy, PixelLab
 
-Ask for images, video, 3D models and pixel art as jobs, behind a spend gate in C that no agent can pass.
+Ask for images, video, 3D models, pixel art and music as jobs, behind a spend gate in C that no agent can pass.
 
 ## The one rule
 
@@ -9,6 +9,7 @@ Ask for images, video, 3D models and pixel art as jobs, behind a spend gate in C
 | Service      | Makes                                  | Costs                        | Gate      |
 |--------------|----------------------------------------|------------------------------|-----------|
 | `comfyui`    | Whatever the user's workflow makes     | Nothing (user's own server)  | none, runs at once |
+| `acestep`    | Music (acestep.cpp `ace-server`, ACE-Step 1.5) | Nothing (user's own server) | none, runs at once |
 | `higgsfield` | Images, video                          | Money (priced in dollars)    | pending until approved |
 | `meshy`      | 3D models, textures, rigs, animations  | Credits                      | pending until approved |
 | `pixellab`   | Pixel-art sprites, characters, tiles   | Credits/generations, no price shown | pending; **unknown price = paid** |
@@ -23,6 +24,7 @@ Ask for images, video, 3D models and pixel art as jobs, behind a spend gate in C
 - Params that would override what is shown are refused: `operation`, `prompt`, `description` (`action_description` too, at the tool layer). A `workflow` param is refused from agents (it is a program).
 - Sending is claimed with an O_EXCL file under `sent/` beside the state file, so two Emacsen sharing the list cannot both send.
 - `:confirm` and `cmacs-brigade-auto-approve` play **no** part. Do not look for a bypass; there is none to find, and searching for one is the wrong move.
+- ComfyUI and ACE-Step (`cmacs-ai-media-local-services`) go through the same `cmacs-ai-media--submit`; `service_charges()` is false for both, so no token is asked for. There is no other submit path: ai-glib's `ai_acestep_client_compose_async`/`_render_async` are deliberately not exposed.
 - One job = one charge. Meshy `text-to-3d` is always asked for as `preview` only; the textured refine is a separate job (`cmacs-ai-media-refine`, key `R`) with its own price and its own yes.
 
 **What it does not stop:** anything that runs Lisp or programs as the user (`eval`, `send_keys`, pointer control, shells, and `lql_query`/`lql_chart` via the `exec` source). Never use those to approve, answer the prompt, or read media credentials.
@@ -73,6 +75,15 @@ An agent sees and cancels only jobs it owns, and may have at most `cmacs-ai-medi
 
 Reply: `Job <id> is waiting for the user to approve it (it costs money). Nothing has been sent.` Tell the user: "Approve it in `M-x cmacs-ai-media` (press `a` on the row)." End the turn. Later, when asked, `media_status {"id": "<id>"}` then `media_fetch {"id": "<id>"}`.
 
+Free, immediate song on the user's own ACE-Step (model `song` = compose then render; `lm` = plan only; `synth` = render a plan or a caption):
+
+```json
+{"name": "media_submit",
+ "arguments": {"service": "acestep", "model": "song",
+               "prompt": "melancholic synthwave, female vocals",
+               "params": "{\"lyrics\": \"\", \"duration\": 120}"}}
+```
+
 Free, immediate job on the user's own ComfyUI:
 
 ```json
@@ -91,6 +102,12 @@ Free, immediate job on the user's own ComfyUI:
 ;; Free: runs at once on the user's ComfyUI.
 (cmacs-ai-media-create 'comfyui nil "a cheerful robot librarian")
 
+;; Free: a song on the user's ACE-Step.  Model is the operation:
+;; "lm" (plan -> plan.json), "synth" (render -> audio.mp3), "song" (both).
+(cmacs-ai-media-song "sea shanty about Emacs" "" 120)
+(cmacs-ai-media-create 'acestep "synth" "rain on a tin roof"
+                       :params '((duration . 60)))
+
 ;; React when any job ends, whichever way.
 (add-hook 'cmacs-ai-media-finished-functions
           (lambda (job)
@@ -108,7 +125,10 @@ Free, immediate job on the user's own ComfyUI:
 | `M-x cmacs-ai-media-submit` | New job interactively (`+` in the list) |
 | `M-x cmacs-ai-media-approve` | Human-only; asks, then sends (`a`) |
 | `M-x cmacs-ai-media-balance` | Meshy / PixelLab balance |
-| `M-x cmacs-ai-media-forget-clients` | Drop cached clients after changing a key, URL or workflow |
+| `M-x cmacs-ai-media-song` | ACE-Step: compose a song from a caption, then render it (two free rows) |
+| `M-x cmacs-ai-media-render-plan` | ACE-Step: render a saved `plan.json` to audio |
+| `M-x cmacs-ai-media-doctor` | Each service, credential set or not (never the value), and an ACE-Step probe (`GET /props`, free) |
+| `M-x cmacs-ai-media-forget-clients` | Drop cached clients after changing a key, URL, workflow or ACE-Step timeout |
 
 List keys: `RET` show, `a` approve, `r` refuse, `+` new, `x` cancel/withdraw, `R` Meshy refine, `c` poll now, `d` download, `o` open result, `i` link in Org, `I` add as imgedit layer, `D` drop row (files stay), `g r` refresh.
 
@@ -120,8 +140,10 @@ Starting picture on paid services: `a` first asks to upload the file (no charge)
 |----------|-------------------|
 | `cmacs-ai-media-comfyui-url` | `http://127.0.0.1:8188` |
 | `cmacs-ai-media-comfyui-workflow` | API-format workflow; placeholders `{{prompt}}` `{{negative_prompt}}` `{{seed}}` `{{image}}` |
+| `cmacs-ai-media-acestep-url` | `http://127.0.0.1:8080` (ace-server; trailing `/v1` dropped) |
+| `cmacs-ai-media-acestep-timeout` | nil = ai-glib's 900 s per job; 0 = none |
 | `cmacs-ai-media-urls` | alist `(SERVICE . URL)` for proxies/tests |
-| `cmacs-ai-media-auth-hosts` | auth-source host per service (`api.higgsfield.ai`, `api.meshy.ai`, `api.pixellab.ai`, `comfyui`) |
+| `cmacs-ai-media-auth-hosts` | auth-source host per service (`api.higgsfield.ai`, `api.meshy.ai`, `api.pixellab.ai`, `comfyui`, `acestep`) |
 | `cmacs-ai-media-directory` | where results land |
 | `cmacs-ai-media-state-file` | persisted job list (0600) |
 | `cmacs-ai-media-keep` | 200 jobs kept |
@@ -142,4 +164,4 @@ Credentials live only in auth-source (`~/.authinfo.gpg`), read per use. Higgsfie
 - `doc_org/cmacs/cmacs-ai-media.org`
 - `doc_org/cmacs/cmacs-capability.org` (privileged tools)
 - `lisp/cmacs/cmacs-ai-media.el`, `lisp/cmacs/cmacs-ai-media-tools.el`
-- `cmacs/ai/cmacs-ai-media.c`
+- `cmacs/ai/cmacs-ai-media.c` (`cmacs-ai-media--probe` is ACE-Step's health check)

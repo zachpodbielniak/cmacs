@@ -22,6 +22,8 @@ How to configure and drive `cmacs-ai` (`--with-cmacs-ai`, gate on `IS-CMACS-AI`)
 
 - **Defaults:** `cmacs-ai-default-provider` (`'claude`), `cmacs-ai-default-model` (nil means the provider's own default), `cmacs-ai-system-prompt`.
 - **Second accounts for CLI providers:** `cmacs-ai-cli-config-dirs` maps a provider to a config directory, for example `((codex-cli . "~/.codex-work"))`.
+- **Turn suffix (every CLI):** `cmacs-ai-cli-turn-suffix` -- nil keeps ai-glib's "always end with a plain text answer" instruction (`AI_CLI_CLIENT_DEFAULT_TURN_SUFFIX`), `""` sends none, a string replaces it. Live: `(cmacs-ai-client-set-turn-suffix HANDLE SUFFIX)`, `(cmacs-ai-client-turn-suffix HANDLE)` (text actually sent); HTTP clients refuse.
+- **Cgroup per CLI:** `cmacs-ai-cli-cgroup` nil (default) / `auto` (child of Emacs's own cgroup) / a cgroup v2 dir. Cancel (`cmacs-ai-chat-cancel`, `cmacs-ai-harness-cancel`) then writes `cgroup.kill`, ending jobs that left the process group. Failure to make/join is one `*Messages*` line and the CLI runs without one -- never breaks a turn. `(cmacs-ai-client-cgroup HANDLE)` / `(cmacs-ai-harness-cgroup H)` return the dir or nil.
 - **Model names:** `claude-code` accepts `ollama/NAME`, which runs a local model through the claude CLI. `cmacs-ai-read-model-timeout` bounds how long model completion waits.
 - **`grok` and `grok-build` are different backends.** `grok-build` and `opencode` carry no cmacs MCP tools.
 
@@ -45,6 +47,7 @@ The keys are `:base-url`, `:model`, `:api-key`, `:api-key-env`, `:image-model` a
 
 - **Opening a chat:** `M-x cmacs-ai-chat`, `cmacs-ai-chat-with-provider`, `cmacs-ai-chat-with-provider-in-directory`, `cmacs-ai-chat-here`. A CLI agent's directory decides which `CLAUDE.md` and project it sees.
 - **Resuming:** `cmacs-ai-resume-chat` reopens a chat and replays its visible turns into a new session.
+- **Forking:** `M-x cmacs-ai-chat-fork` (claude-code, opencode only) opens a new chat with the same transcript whose first turn resumes a COPY of this chat's CLI session (`--fork-session` / `--fork`); the original is untouched. `user-error` on other providers, before the first answer, or mid-turn. Lisp: `cmacs-ai-client-supports-fork-p`, `cmacs-ai-client-session-id`, `(cmacs-ai-client-fork-from HANDLE SOURCE)`, `cmacs-ai-client-fork-pending-p` (one-shot flag; a failed turn keeps it).
 - **Saving:** chats autosave to `cmacs-ai-chat-dir` (controlled by `cmacs-ai-chat-autosave` and `cmacs-ai-chat-save-name-format`).
 - **The transcript is sealed** with a `read-only` text property. Do not try to edit history above `* Compose`.
 
@@ -103,8 +106,9 @@ Answers stream into a result window (`cmacs-ai-output.el`). Its session stays al
 ## The harness (agent sessions)
 
 - **What it is:** `M-x cmacs-ai-harness`, `cmacs-ai-harness-with-provider`, `-with-provider-in-directory`. The transcript belongs to ai-glib. It has grouped tool calls, `/commands` and `@path` mentions.
-- **Keys:** `C-c C-c` send (steers a running turn), `C-c C-k` cancel or clear, `C-c C-p` switch provider (carries CLI history), `C-c C-r` reset, `C-c C-e`/`C-c E` export Org/markdown, `C-c C-u` usage.
-- **Settings:** `cmacs-ai-harness-provider`, `cmacs-ai-harness-model`, `cmacs-ai-harness-enable-tools`, `cmacs-ai-harness-cli-tool-allowlist`.
+- **Keys:** `C-c C-c` send (steers a running turn), `C-c C-k` cancel or clear, `C-c C-p` switch provider (carries CLI history), `C-c C-r` reset, `C-c C-f` fork (`cmacs-ai-harness-fork-session`: a second harness on a copy of the CLI session; claude-code/opencode), `C-c C-e`/`C-c E` export Org/markdown, `C-c C-u` usage.
+- **Settings:** `cmacs-ai-harness-provider`, `cmacs-ai-harness-model`, `cmacs-ai-harness-enable-tools`, `cmacs-ai-harness-cli-tool-allowlist`, `cmacs-ai-harness-turn-suffix` (overrides `cmacs-ai-cli-turn-suffix` for harness sessions).
+- **Fork from Lisp:** `(cmacs-ai-harness-fork H)` returns a new handle (history, prompt, dir, settings copied; tools re-wired by the caller); `cmacs-ai-harness-supports-fork-p`, `cmacs-ai-harness-session-id`, `cmacs-ai-harness-fork-pending-p`; `cmacs-ai-harness-set-turn-suffix` / `cmacs-ai-harness-turn-suffix`.
 
 ## One-shot calls: `cmacs-ai-call`
 

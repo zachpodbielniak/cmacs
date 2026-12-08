@@ -33,7 +33,8 @@
 ;;
 ;; An agent may not name a picture for a service that is not your own
 ;; machine -- that is a way to send one of your files out -- nor hand
-;; ComfyUI a workflow, which is a program.
+;; ComfyUI a workflow, which is a program.  ACE-Step, the other server
+;; the user runs, takes no picture at all.
 
 ;;; Code:
 
@@ -115,17 +116,19 @@ The same answer whether it is someone else's or does not exist."
       text)))
 
 (cmacs-brigade-deftool media-submit
-  "Ask for an image, a video, a 3D model or pixel art from a media
-service: comfyui (the user's own server), higgsfield (images, video),
-meshy (3D: text-to-3d, image-to-3d, ...) or pixellab (image, character-8,
-tileset-topdown, ...).  Returns the job's id.  A comfyui job starts at
-once.  Any other costs money and WAITS FOR THE USER to approve it in the
+  "Ask for an image, a video, a 3D model, pixel art or music from a media
+service: comfyui (the user's own server), acestep (music on the user's
+own ACE-Step server: model song, lm or synth; the prompt is the
+caption), higgsfield (images, video), meshy (3D: text-to-3d,
+image-to-3d, ...) or pixellab (image, character-8, tileset-topdown,
+...).  Returns the job's id.  A comfyui or acestep job starts at once.
+Any other costs money and WAITS FOR THE USER to approve it in the
 editor; tell them it is there, do not wait for it in a loop, and do not
 ask again.  Look at it later with media_status and take the files with
 media_fetch."
-  ((service string "comfyui, higgsfield, meshy or pixellab")
+  ((service string "comfyui, acestep, higgsfield, meshy or pixellab")
    (prompt string "What to make")
-   (model string "The model or operation; not for comfyui" :optional t)
+   (model string "The model or operation; not for comfyui; for acestep song, lm or synth" :optional t)
    (params string "The service's own parameters, a JSON object as text" :optional t)
    (image string "A picture to start from, a file name; comfyui only" :optional t))
   :group 'media :destructive t
@@ -154,7 +157,7 @@ media_fetch."
 (cmacs-brigade-deftool media-estimate
   "What a media job would cost, without asking for it.  Some services do
 not say."
-  ((service string "higgsfield, meshy, pixellab or comfyui")
+  ((service string "higgsfield, meshy, pixellab, comfyui or acestep")
    (model string "The model or operation")
    (prompt string "The prompt")
    (params string "The service's own parameters, a JSON object as text" :optional t))

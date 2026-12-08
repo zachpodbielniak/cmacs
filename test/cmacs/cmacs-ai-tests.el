@@ -2120,5 +2120,161 @@ because a typo that bills somewhere else is worse than a failure."
   (let ((cmacs-ai-openai-compatible-endpoints nil))
     (should-error (cmacs-ai-client-new 'no-such-provider-here))))
 
+;;;; CLI fork, turn suffix, cgroup (ai-glib 0.17 - 0.18.3) -------
+
+(defvar cmacs-ai-cli-cgroup)
+(defvar cmacs-ai-cli-turn-suffix)
+(defvar cmacs-ai-chat-autosave)
+(defvar cmacs-ai-chat-enable-tools)
+(defvar cmacs-ai-chat--forked-from)
+;;
+;; No CLI runs here: the session id a CLI would report is set through
+;; the generic property setter, which is all a fork reads.
+
+(defconst cmacs-ai-tests--default-turn-suffix
+  "\n\nIMPORTANT: Always include a plain text response. Tool use is fine, but you MUST provide a text summary of your work when finished. Never end your turn on tool calls alone."
+  "ai-glib's AI_CLI_CLIENT_DEFAULT_TURN_SUFFIX, byte for byte.")
+
+(defmacro cmacs-ai-tests--with-clients (bindings &rest body)
+  "Bind each (VAR PROVIDER) of BINDINGS to a new client, freed after BODY."
+  (declare (indent 1))
+  `(let ,(mapcar (lambda (b) (list (car b) `(cmacs-ai-client-new ',(cadr b))))
+                 bindings)
+     (unwind-protect (progn ,@body)
+       ,@(mapcar (lambda (b) `(cmacs-ai-client-free ,(car b))) bindings))))
+
+(ert-deftest cmacs-ai-test-fork-support-is-per-cli ()
+  "claude-code and opencode fork; other CLIs and HTTP providers do not."
+  (skip-unless (fboundp 'cmacs-ai-client-supports-fork-p))
+  (cmacs-ai-tests--with-clients ((cc claude-code) (oc opencode)
+                                 (cx codex-cli) (ol ollama))
+    (should (cmacs-ai-client-supports-fork-p cc))
+    (should (cmacs-ai-client-supports-fork-p oc))
+    (should-not (cmacs-ai-client-supports-fork-p cx))
+    (should-not (cmacs-ai-client-supports-fork-p ol))
+    (should-not (cmacs-ai-client-session-id ol))))
+
+(ert-deftest cmacs-ai-test-fork-from-copies-the-session-once ()
+  "A fork takes the source's session id and arms the one-shot flag.
+The source keeps its own session; the refusals are `user-error's."
+  (skip-unless (fboundp 'cmacs-ai-client-fork-from))
+  (cmacs-ai-tests--with-clients ((a claude-code) (b claude-code)
+                                 (o opencode) (cx codex-cli) (cx2 codex-cli)
+                                 (ol ollama))
+    ;; Nothing said yet: nothing to fork.
+    (should-error (cmacs-ai-client-fork-from b a) :type 'user-error)
+    (should (cmacs-ai-client-set-cli-option a "session-id" "sess-1"))
+    (should (equal "sess-1" (cmacs-ai-client-session-id a)))
+    (should-not (cmacs-ai-client-fork-pending-p b))
+    (should (equal "sess-1" (cmacs-ai-client-fork-from b a)))
+    (should (equal "sess-1" (cmacs-ai-client-session-id b)))
+    (should (cmacs-ai-client-fork-pending-p b))
+    ;; The source is not marked: only the branch forks.
+    (should-not (cmacs-ai-client-fork-pending-p a))
+    (should (equal "sess-1" (cmacs-ai-client-session-id a)))
+    ;; Into itself, across CLIs, from a CLI that cannot, from HTTP.
+    (should-error (cmacs-ai-client-fork-from a a) :type 'user-error)
+    (should-error (cmacs-ai-client-fork-from o a) :type 'user-error)
+    (cmacs-ai-client-set-cli-option cx "session-id" "codex-1")
+    (should-error (cmacs-ai-client-fork-from cx2 cx) :type 'user-error)
+    (should-error (cmacs-ai-client-fork-from ol a) :type 'user-error)
+    (should-not (cmacs-ai-client-fork-pending-p cx2))))
+
+(ert-deftest cmacs-ai-test-turn-suffix-default-set-and-cleared ()
+  "nil is ai-glib's instruction, \"\" is none, a string is sent verbatim."
+  (skip-unless (fboundp 'cmacs-ai-client-turn-suffix))
+  (cmacs-ai-tests--with-clients ((cc claude-code) (ol ollama))
+    (should (equal cmacs-ai-tests--default-turn-suffix
+                   (cmacs-ai-client-turn-suffix cc)))
+    (cmacs-ai-client-set-turn-suffix cc "")
+    (should (equal "" (cmacs-ai-client-turn-suffix cc)))
+    (cmacs-ai-client-set-turn-suffix cc "\n\nEnd on one word.")
+    (should (equal "\n\nEnd on one word." (cmacs-ai-client-turn-suffix cc)))
+    (cmacs-ai-client-set-turn-suffix cc nil)
+    (should (equal cmacs-ai-tests--default-turn-suffix
+                   (cmacs-ai-client-turn-suffix cc)))
+    ;; An HTTP provider sends no such text, and says so.
+    (should-not (cmacs-ai-client-turn-suffix ol))
+    (should-error (cmacs-ai-client-set-turn-suffix ol "x"))))
+
+(ert-deftest cmacs-ai-test-turn-suffix-option-reaches-new-clients ()
+  "`cmacs-ai-cli-turn-suffix' is applied wherever a CLI client is built."
+  (skip-unless (fboundp 'cmacs-ai-client-turn-suffix))
+  (let ((cmacs-ai-cli-turn-suffix "\n\nBe brief."))
+    (cmacs-ai-tests--with-clients ((cc claude-code) (oc opencode))
+      (should (equal "\n\nBe brief." (cmacs-ai-client-turn-suffix cc)))
+      (should (equal "\n\nBe brief." (cmacs-ai-client-turn-suffix oc)))))
+  (let ((cmacs-ai-cli-turn-suffix nil))
+    (cmacs-ai-tests--with-clients ((cc claude-code))
+      (should (equal cmacs-ai-tests--default-turn-suffix
+                     (cmacs-ai-client-turn-suffix cc))))))
+
+(ert-deftest cmacs-ai-test-cgroup-failure-degrades-to-none ()
+  "A cgroup ai-glib refuses is logged, removed, and the client still works.
+A temporary directory is no cgroup v2, which is exactly the machine
+without delegation: nothing may break, and nothing may be left behind."
+  (skip-unless (fboundp 'cmacs-ai-client-cgroup))
+  (let* ((parent (make-temp-file "cmacs-ai-cgroup" t))
+         (cmacs-ai-cli-cgroup parent)
+         (said nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'message)
+                   (lambda (fmt &rest args)
+                     (push (apply #'format fmt args) said))))
+          (cmacs-ai-tests--with-clients ((cc claude-code) (ol ollama))
+          (should-not (cmacs-ai-client-cgroup cc))
+          (should-not (cmacs-ai-client-cgroup ol))
+          ;; The child it made for the refused group is gone again.
+          (should-not (directory-files parent nil "\\`cmacs-ai-"))
+          (should (cl-some (lambda (m) (string-match-p "cmacs-ai-cli-cgroup:" m))
+                           said))
+          ;; The client is whole: settings and a fork still work.
+          (should (equal cmacs-ai-tests--default-turn-suffix
+                         (cmacs-ai-client-turn-suffix cc)))))
+      (delete-directory parent t))))
+
+(ert-deftest cmacs-ai-test-cgroup-bad-setting-degrades-to-none ()
+  "A relative directory or an unknown symbol is a message, not an error."
+  (skip-unless (fboundp 'cmacs-ai-client-cgroup))
+  (dolist (setting '("relative/dir" bogus))
+    (let ((cmacs-ai-cli-cgroup setting))
+      (cmacs-ai-tests--with-clients ((cc claude-code))
+        (should-not (cmacs-ai-client-cgroup cc))))))
+
+(ert-deftest cmacs-ai-test-chat-fork-opens-a-branch ()
+  "`cmacs-ai-chat-fork' copies the transcript and arms the CLI fork.
+And refuses, with a `user-error', where there is nothing to fork."
+  (skip-unless (fboundp 'cmacs-ai-chat-fork))
+  (let ((cmacs-ai-chat-autosave nil)
+        (cmacs-ai-chat-enable-tools nil)
+        (src (cmacs-ai-chat-open 'claude-code))
+        (http (cmacs-ai-chat-open 'ollama))
+        branch)
+    (unwind-protect
+        (progn
+          (with-current-buffer http
+            (should-error (cmacs-ai-chat-fork) :type 'user-error))
+          (with-current-buffer src
+            ;; No answer yet: no session.
+            (should-error (cmacs-ai-chat-fork) :type 'user-error)
+            (cmacs-ai-client-set-cli-option (car cmacs-ai-chat-session-pair)
+                                            "session-id" "sess-chat")
+            (setq branch (cmacs-ai-chat-fork)))
+          (should (buffer-live-p branch))
+          (should-not (eq branch src))
+          (with-current-buffer branch
+            (should (eq major-mode 'cmacs-ai-chat-mode))
+            (should (eq 'claude-code cmacs-ai-chat-provider))
+            (should (equal (buffer-name src) cmacs-ai-chat--forked-from))
+            (let ((client (car cmacs-ai-chat-session-pair)))
+              (should (equal "sess-chat" (cmacs-ai-client-session-id client)))
+              (should (cmacs-ai-client-fork-pending-p client))))
+          ;; The original is not forked.
+          (with-current-buffer src
+            (should-not (cmacs-ai-client-fork-pending-p
+                         (car cmacs-ai-chat-session-pair)))))
+      (dolist (b (list src http branch))
+        (when (buffer-live-p b) (kill-buffer b))))))
+
 (provide 'cmacs-ai-tests)
 ;;; cmacs-ai-tests.el ends here

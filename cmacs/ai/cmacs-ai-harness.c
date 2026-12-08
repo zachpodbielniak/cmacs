@@ -86,6 +86,11 @@ typedef struct
 
   guint                 executor_handle;   /* 0 until asked for */
 
+  /* The provider symbol's name the session was built from, or NULL for
+   * the configured default: a fork builds its own provider from it, so
+   * a named endpoint or account is the same in the branch. */
+  gchar                *provider_name;
+
   gulong                sig_items;
   gulong                sig_block;
   gulong                sig_busy;
@@ -123,6 +128,7 @@ cmacs_ai_harness__free (gpointer data)
   g_clear_object (&h->commands);
   g_clear_object (&h->registry);
   g_clear_object (&h->conversation);
+  g_free (h->provider_name);
   g_free (h);
 }
 
@@ -387,48 +393,22 @@ cmacs_ai_harness__make_provider (Lisp_Object provider_sym,
   return prov;
 }
 
-/* ── DEFUNs: lifecycle ──────────────────────────────────────────── */
-
-DEFUN ("cmacs-ai-harness-new", Fcmacs_ai_harness_new,
-       Scmacs_ai_harness_new, 0, 3, 0,
-       doc: /* Create an agentic harness session.  Returns an integer handle.
-
-PROVIDER is a provider symbol or nil for the configured default.  MODEL
-is a model string or nil.  DIRECTORY is the working directory the agent
-runs in, or nil for `default-directory'.
-
-The working directory is not cosmetic: it is what CLAUDE.md, .claude,
-the project's own command files and every relative path a tool touches
-resolve against.  An agent started in the wrong directory is a
-different agent.
-
-Free with `cmacs-ai-harness-free'.  */)
-  (Lisp_Object provider, Lisp_Object model, Lisp_Object directory)
+/* Register CONVERSATION (taking it) as a new harness session built from
+ * the provider symbol PROVIDER_NAME (NULL: the default), give it the
+ * harness layer, and return its handle. */
+static guint
+cmacs_ai_harness__adopt (AiConversation *conversation,
+                         const gchar    *provider_name)
 {
   CmacsAiHarness *h;
-  g_autoptr (GObject) prov = NULL;
   guint handle;
-
-  if (!NILP (provider)) CHECK_SYMBOL (provider);
-  if (!NILP (model)) CHECK_STRING (model);
-  if (!NILP (directory)) CHECK_STRING (directory);
-
-  prov = cmacs_ai_harness__make_provider (provider, model);
-
-  if (prov == NULL)
-    error ("cmacs-ai-harness: could not build that provider");
 
   cmacs_ai_harness__table_init ();
 
   h = g_new0 (CmacsAiHarness, 1);
   h->handle = cmacs_ai__next_harness++;
-  h->conversation = ai_conversation_new (prov);
-
-  if (!NILP (directory))
-    {
-      Lisp_Object enc = ENCODE_FILE (Fexpand_file_name (directory, Qnil));
-      ai_conversation_set_working_directory (h->conversation, SSDATA (enc));
-    }
+  h->conversation = conversation;
+  h->provider_name = g_strdup (provider_name);
 
   /* The harness layer: the commands, skills and agents other tools keep
    * on disk, plus completion over them.  Scanning reads the user's
@@ -447,7 +427,51 @@ Free with `cmacs-ai-harness-free'.  */)
   handle = h->handle;
   g_hash_table_replace (cmacs_ai__harnesses,
                         GUINT_TO_POINTER (handle), h);
+  return handle;
+}
 
+/* ── DEFUNs: lifecycle ──────────────────────────────────────────── */
+
+DEFUN ("cmacs-ai-harness-new", Fcmacs_ai_harness_new,
+       Scmacs_ai_harness_new, 0, 3, 0,
+       doc: /* Create an agentic harness session.  Returns an integer handle.
+
+PROVIDER is a provider symbol or nil for the configured default.  MODEL
+is a model string or nil.  DIRECTORY is the working directory the agent
+runs in, or nil for `default-directory'.
+
+The working directory is not cosmetic: it is what CLAUDE.md, .claude,
+the project's own command files and every relative path a tool touches
+resolve against.  An agent started in the wrong directory is a
+different agent.
+
+Free with `cmacs-ai-harness-free'.  */)
+  (Lisp_Object provider, Lisp_Object model, Lisp_Object directory)
+{
+  AiConversation *conversation;
+  g_autoptr (GObject) prov = NULL;
+  guint handle;
+
+  if (!NILP (provider)) CHECK_SYMBOL (provider);
+  if (!NILP (model)) CHECK_STRING (model);
+  if (!NILP (directory)) CHECK_STRING (directory);
+
+  prov = cmacs_ai_harness__make_provider (provider, model);
+
+  if (prov == NULL)
+    error ("cmacs-ai-harness: could not build that provider");
+
+  conversation = ai_conversation_new (prov);
+
+  if (!NILP (directory))
+    {
+      Lisp_Object enc = ENCODE_FILE (Fexpand_file_name (directory, Qnil));
+      ai_conversation_set_working_directory (conversation, SSDATA (enc));
+    }
+
+  handle = cmacs_ai_harness__adopt (conversation,
+                                    NILP (provider) ? NULL
+                                    : SSDATA (SYMBOL_NAME (provider)));
   return make_uint (handle);
 }
 
@@ -672,6 +696,10 @@ DEFUN ("cmacs-ai-harness-cancel", Fcmacs_ai_harness_cancel,
   if (!ai_conversation_get_busy (h->conversation)) return Qnil;
 
   ai_conversation_cancel (h->conversation);
+  /* A CLI given a cgroup (`cmacs-ai-cli-cgroup') is ended whole: what it
+   * started in a session of its own too.  After the cancel, so the run
+   * reads as cancelled rather than as a CLI that died. */
+  cmacs_ai_cli_cgroup_kill (ai_conversation_get_provider (h->conversation));
   return Qt;
 }
 
@@ -1328,6 +1356,8 @@ left untouched in both cases.  */)
     error ("cmacs-ai-harness: %s",
            gerror ? gerror->message : "could not switch provider");
 
+  g_free (h->provider_name);
+  h->provider_name = g_strdup (SSDATA (SYMBOL_NAME (provider)));
   return Qt;
 }
 
@@ -1634,6 +1664,196 @@ Signals an error when HANDLE is not a CLI session.  */)
   return milliseconds;
 }
 
+DEFUN ("cmacs-ai-harness-supports-fork-p",
+       Fcmacs_ai_harness_supports_fork_p,
+       Scmacs_ai_harness_supports_fork_p, 1, 1, 0,
+       doc: /* Return t when HANDLE's CLI can resume its session as a copy.
+
+True for claude-code and opencode, which `cmacs-ai-harness-fork' needs;
+nil for any other CLI and for an HTTP provider.  */)
+  (Lisp_Object handle)
+{
+  CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+
+  return (prov != NULL && AI_IS_CLI_CLIENT (prov)
+          && ai_cli_client_supports_fork (AI_CLI_CLIENT (prov))) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-ai-harness-session-id", Fcmacs_ai_harness_session_id,
+       Scmacs_ai_harness_session_id, 1, 1, 0,
+       doc: /* Return the wrapped CLI's own session id for HANDLE, or nil.
+
+nil before the CLI's first answer and for an HTTP provider.  */)
+  (Lisp_Object handle)
+{
+  CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+  const gchar *id;
+
+  if (prov == NULL || !AI_IS_CLI_CLIENT (prov))
+    return Qnil;
+  id = ai_cli_client_get_session_id (AI_CLI_CLIENT (prov));
+  return (id != NULL && *id != '\0') ? build_string (id) : Qnil;
+}
+
+DEFUN ("cmacs-ai-harness-fork", Fcmacs_ai_harness_fork,
+       Scmacs_ai_harness_fork, 1, 1, 0,
+       doc: /* Start a new harness session forked from HANDLE's CLI session.
+
+Returns the new session's handle.  The new session is a branch: it has
+HANDLE's completed message history, system prompt, working directory and
+settings, a fresh provider of the same kind and model, and the wrapped
+CLI's own session id with its fork flag set -- so its first turn resumes
+that session as a copy (claude-code's --fork-session, opencode's --fork)
+and HANDLE's own session is left exactly as it was.
+
+The branch has its own transcript and executor: custom tools, the MCP
+config and any `cmacs-ai-harness-set-env' variables are not carried, so
+callers re-wire tools on it as after `cmacs-ai-harness-reset'.
+
+Signals a `user-error' when HANDLE's CLI cannot fork (only claude-code
+and opencode can) or has no session yet, and an error while a turn is in
+flight.  */)
+  (Lisp_Object handle)
+{
+  CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+  g_autoptr (GObject) fresh = NULL;
+  g_autoptr (GError) gerror = NULL;
+  g_autofree gchar *id = NULL;
+  g_autofree gchar *name = NULL;
+  AiConversation *branch;
+  const gchar *model;
+  Lisp_Object model_obj = Qnil;
+
+  if (ai_conversation_get_busy (h->conversation))
+    error ("cmacs-ai-harness: cannot fork while a turn is in flight");
+  if (prov == NULL || !AI_IS_CLI_CLIENT (prov)
+      || !ai_cli_client_supports_fork (AI_CLI_CLIENT (prov)))
+    xsignal1 (Quser_error,
+              build_string ("This session's CLI cannot fork a session "
+                            "(claude-code and opencode can)"));
+  id = g_strdup (ai_cli_client_get_session_id (AI_CLI_CLIENT (prov)));
+  if (id == NULL || *id == '\0')
+    xsignal1 (Quser_error,
+              build_string ("Nothing to fork yet: the CLI has no session "
+                            "until its first answer"));
+
+  /* The same provider symbol and model, so the branch is built exactly
+   * as the parent was: account, endpoint, cgroup and turn suffix come
+   * from the same settings. */
+  name = g_strdup (h->provider_name);
+  model = ai_cli_client_get_model (AI_CLI_CLIENT (prov));
+  if (model != NULL && *model != '\0')
+    model_obj = build_string (model);
+  fresh = cmacs_ai_harness__make_provider (name != NULL ? intern (name) : Qnil,
+                                           model_obj);
+  if (fresh == NULL)
+    error ("cmacs-ai-harness: could not build a provider for the fork");
+
+  /* ai_conversation_fork clears every resume flag on FRESH so a branch
+   * cannot touch the parent's native session by accident; the fork is
+   * asked for deliberately afterwards, and is one-shot. */
+  branch = ai_conversation_fork (h->conversation, fresh, &gerror);
+  if (branch == NULL)
+    {
+      /* error() longjmps past the autoptr cleanups: release first. */
+      Lisp_Object msg = build_string (gerror != NULL ? gerror->message
+                                                     : "could not fork");
+      g_clear_object (&fresh);
+      g_clear_error (&gerror);
+      g_clear_pointer (&id, g_free);
+      g_clear_pointer (&name, g_free);
+      error ("cmacs-ai-harness: %s", SSDATA (msg));
+    }
+
+  ai_cli_client_set_session_id (AI_CLI_CLIENT (fresh), id);
+  ai_cli_client_set_fork_session (AI_CLI_CLIENT (fresh), TRUE);
+
+  ai_conversation_set_import_native_context (branch,
+    ai_conversation_get_import_native_context (h->conversation));
+  ai_conversation_set_native_context_limit (branch,
+    ai_conversation_get_native_context_limit (h->conversation));
+  {
+    const gchar *suffix = ai_cli_client_get_turn_suffix (AI_CLI_CLIENT (prov));
+    if (suffix != NULL)
+      ai_cli_client_set_turn_suffix (AI_CLI_CLIENT (fresh), suffix);
+  }
+  ai_cli_client_set_process_timeout_ms (AI_CLI_CLIENT (fresh),
+    ai_cli_client_get_process_timeout_ms (AI_CLI_CLIENT (prov)));
+  ai_cli_client_set_background_wait_ms (AI_CLI_CLIENT (fresh),
+    ai_cli_client_get_background_wait_ms (AI_CLI_CLIENT (prov)));
+
+  return make_uint (cmacs_ai_harness__adopt (branch, name));
+}
+
+DEFUN ("cmacs-ai-harness-fork-pending-p", Fcmacs_ai_harness_fork_pending_p,
+       Scmacs_ai_harness_fork_pending_p, 1, 1, 0,
+       doc: /* Return t when HANDLE's next turn will fork its CLI session.  */)
+  (Lisp_Object handle)
+{
+  CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+
+  return (prov != NULL && AI_IS_CLI_CLIENT (prov)
+          && ai_cli_client_get_fork_session (AI_CLI_CLIENT (prov)))
+    ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-ai-harness-set-turn-suffix",
+       Fcmacs_ai_harness_set_turn_suffix,
+       Scmacs_ai_harness_set_turn_suffix, 2, 2, 0,
+       doc: /* Set the text HANDLE's CLI appends to every turn's prompt.
+
+SUFFIX nil restores ai-glib's own instruction, "" sends none, any other
+string is sent verbatim from the next turn.  Signals an error when
+HANDLE is not a CLI session.  */)
+  (Lisp_Object handle, Lisp_Object suffix)
+{
+  CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+
+  if (!NILP (suffix))
+    CHECK_STRING (suffix);
+  if (prov == NULL || !AI_IS_CLI_CLIENT (prov))
+    error ("cmacs-ai-harness: not a CLI session");
+  ai_cli_client_set_turn_suffix (AI_CLI_CLIENT (prov),
+                                 NILP (suffix) ? NULL
+                                 : SSDATA (ENCODE_UTF_8 (suffix)));
+  return suffix;
+}
+
+DEFUN ("cmacs-ai-harness-turn-suffix", Fcmacs_ai_harness_turn_suffix,
+       Scmacs_ai_harness_turn_suffix, 1, 1, 0,
+       doc: /* Return the text HANDLE's CLI actually appends to a turn, or nil.
+
+nil for an HTTP provider.  */)
+  (Lisp_Object handle)
+{
+  CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+
+  if (prov == NULL || !AI_IS_CLI_CLIENT (prov))
+    return Qnil;
+  return build_string (
+    ai_cli_client_get_effective_turn_suffix (AI_CLI_CLIENT (prov)));
+}
+
+DEFUN ("cmacs-ai-harness-cgroup", Fcmacs_ai_harness_cgroup,
+       Scmacs_ai_harness_cgroup, 1, 1, 0,
+       doc: /* Return the cgroup directory HANDLE's CLI runs in, or nil.
+
+See `cmacs-ai-cli-cgroup'.  */)
+  (Lisp_Object handle)
+{
+  CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
+  const gchar *dir =
+    cmacs_ai_cli_cgroup (ai_conversation_get_provider (h->conversation));
+
+  return dir != NULL ? DECODE_FILE (build_unibyte_string (dir)) : Qnil;
+}
+
 DEFUN ("cmacs-ai-harness-reset", Fcmacs_ai_harness_reset,
        Scmacs_ai_harness_reset, 1, 1, 0,
        doc: /* Start a genuinely fresh session on HANDLE's current provider.
@@ -1838,6 +2058,13 @@ syms_of_cmacs_ai_harness (void)
   staticpro (&Vcmacs_ai__harness_callbacks);
 
   defsubr (&Scmacs_ai_harness_new);
+  defsubr (&Scmacs_ai_harness_supports_fork_p);
+  defsubr (&Scmacs_ai_harness_session_id);
+  defsubr (&Scmacs_ai_harness_fork);
+  defsubr (&Scmacs_ai_harness_fork_pending_p);
+  defsubr (&Scmacs_ai_harness_set_turn_suffix);
+  defsubr (&Scmacs_ai_harness_turn_suffix);
+  defsubr (&Scmacs_ai_harness_cgroup);
   defsubr (&Scmacs_ai_harness_free);
   defsubr (&Scmacs_ai_harness_set_callback);
   defsubr (&Scmacs_ai_harness_send_input);

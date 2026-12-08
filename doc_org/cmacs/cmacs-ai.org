@@ -110,6 +110,62 @@ The harness's codex tool overlay and the brigade's codex worker build a
 start it from the configured =codex-cli= directory, so the account's
 =auth.json= is the one linked in.
 
+** The turn suffix
+
+Every CLI provider (claude-code, opencode, claude-tmux, grok-build,
+antigravity, cursor) ends each turn's prompt with one instruction --
+always finish on a plain text answer -- because a turn that ends on a
+tool call leaves the caller with no text at all.  ai-glib 0.17.1 made
+it a property, =AiCliClient:turn-suffix=, and
+=cmacs-ai-cli-turn-suffix= sets it wherever cmacs builds a CLI client
+(chats, =cmacs-ai-call=, =cmacs-ai-prompt-sync=, the harness):
+
+| Value          | What each turn's prompt ends with                         |
+|----------------+------------------------------------------------------------|
+| nil (default)  | ai-glib's =AI_CLI_CLIENT_DEFAULT_TURN_SUFFIX=, unchanged     |
+| =""=           | nothing                                                    |
+| any string     | that string, verbatim -- start it with two newlines        |
+
+For one live client, =(cmacs-ai-client-set-turn-suffix HANDLE SUFFIX)=
+(nil restores the default) takes effect from the next turn, and
+=(cmacs-ai-client-turn-suffix HANDLE)= returns the text actually sent.
+Both refuse an HTTP provider, which sends no such text.  The harness
+has its own override, =cmacs-ai-harness-turn-suffix=.
+
+** Cancelling a CLI's whole process tree
+
+ai-glib stops a cancelled CLI's process group and every descendant it
+can still see.  A job that called =setsid()= and was reparented --
+Claude Code runs each Bash command in a session of its own -- escapes
+both.  It cannot leave a cgroup.  =cmacs-ai-cli-cgroup= gives every CLI
+client a cgroup v2 directory of its own (ai-glib 0.18.3,
+=ai_cli_client_set_cgroup=):
+
+| Value       | The client's cgroup                                        |
+|-------------+-------------------------------------------------------------|
+| nil         | none (the default)                                           |
+| =auto=      | =cmacs-ai-PID-N= under this Emacs's own cgroup, read from =/proc/self/cgroup= |
+| a directory | =cmacs-ai-PID-N= under that cgroup v2 directory, which you own and which enables no controllers |
+
+The directory is made when the client is built.  The CLI joins it
+between fork and exec, so nothing it starts is ever outside it.
+Cancelling a turn -- =C-c C-k= in a chat (=cmacs-ai-chat-cancel=) or a
+harness (=cmacs-ai-harness-cancel=) -- writes the group's
+=cgroup.kill= after the cancel, and freeing the client kills what is
+left and removes the directory (retried for a few seconds while the
+kernel empties it).
+
+It is off by default because it needs a /delegated/ cgroup.  Under a
+systemd user session you own the cgroup Emacs runs in, and =auto=
+works; on a machine without cgroup v2 or without delegation it cannot.
+Either way nothing breaks: a group that cannot be made, or that ai-glib
+refuses (not cgroup v2, not writable, a symlink, a regular file), is
+one line in =*Messages*= -- =cmacs-ai: cmacs-ai-cli-cgroup: ...;
+running without a cgroup= -- and the CLI runs exactly as it would have
+without one.  A turn is never broken by this.  claude-tmux is skipped
+silently: its CLI is the tmux server's child, out of any group of ours.
+=(cmacs-ai-client-cgroup HANDLE)= returns a client's directory, or nil.
+
 ** Your own OpenAI-compatible servers
 
 =openai-compatible= talks to anything speaking OpenAI's Chat Completions
@@ -244,6 +300,32 @@ an archived chat: it restores the transcript *and* rebuilds the
 ai-glib session by replaying the visible turns, so the model keeps
 full prior context and further messages append to the same file.
 Picking an already-open resumed chat just switches to it.
+
+** Forking a chat
+
+=M-x cmacs-ai-chat-fork= opens a second chat that continues a /copy/
+of this chat's CLI session.  A CLI agent keeps far more than the Org
+transcript -- every file it read, every tool it ran -- and a fork keeps
+all of it: the new buffer has this transcript and the same provider,
+model and directory, and its client takes this chat's session id with
+ai-glib's =AiCliClient:fork-session= set.  Its first turn resumes that
+session as a new one (claude-code =--resume ID --fork-session=,
+opencode =--session ID --fork=) and the original chat's session is left
+exactly as it was; the two go their own ways from there.
+
+The flag is one-shot: a turn that succeeds clears it and the new chat
+then carries the copy's id; a turn that fails leaves both as they were,
+so the next send tries the same fork again.  The new chat is archived
+afresh, not into the original's file.
+
+A =user-error= on anything but claude-code and opencode (claude-tmux
+cannot: its transcript reader would read the copied history as the
+new turn; an HTTP provider keeps no session to copy), on a chat with
+no answer yet, and while a turn is in flight.  From Lisp:
+=cmacs-ai-client-supports-fork-p=, =cmacs-ai-client-session-id=,
+=(cmacs-ai-client-fork-from HANDLE SOURCE)= and
+=cmacs-ai-client-fork-pending-p=.  The harness has the same thing on
+=C-c C-f=.
 
 Two things are intentionally not restored: tool-call / tool-result
 blocks are replayed as plain text turns only (the rebuilt session
@@ -1624,6 +1706,8 @@ built-ins do (see /Tool use/).  Default nil = full trust.
 | =cmacs-ai-libresearch-url=      | =http://127.0.0.1:8087=      |
 | =cmacs-ai-libresearch-token-function= | auth-source, then =LIBRESEARCH_TOKEN= |
 | =cmacs-ai-cli-config-dirs=      | nil (each CLI's default account) |
+| =cmacs-ai-cli-turn-suffix=      | nil (ai-glib's own instruction) |
+| =cmacs-ai-cli-cgroup=           | nil (no cgroup; =auto= or a cgroup v2 directory) |
 | =cmacs-ai-chat-inline-images=   | t                            |
 | =cmacs-ai-chat-image-max-width= | 800 (px)                     |
 | =cmacs-ai-chat-dir=             | =$XDG_DATA_HOME/cmacs-ai/= (archive + resume pool) |

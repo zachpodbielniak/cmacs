@@ -52,6 +52,7 @@ different agent.
 @item @kbd{C-c C-p} @tab switch provider, carrying the old CLI's own history
 @item @kbd{C-c C-r} @tab reset: a genuinely fresh session on the same provider
 @item @kbd{C-c C-n} @tab show what the wrapped CLI remembers
+@item @kbd{C-c C-f} @tab fork: a second harness continuing a copy of the CLI's own session (claude-code, opencode)
 @item @kbd{C-c C-u} @tab ask the provider what it has been spending
 @item @kbd{TAB} @tab complete a @code{/command} or an @code{@@path}
 @end multitable
@@ -175,6 +176,58 @@ empty and the agent does not.
 forgets tool approvals, todos and agent results, and gives the session a
 new executor---so tools are re-wired afterwards, which the command does
 for you.  Provider, model, system prompt and working directory are kept.
+
+@subsection Forking a session
+
+@kbd{C-c C-f} (@code{cmacs-ai-harness-fork-session}) opens a second
+harness buffer that continues a @emph{copy} of the wrapped CLI's own
+session.  The new session's first turn resumes the original's session
+id with ai-glib's @code{AiCliClient:fork-session} set, which claude-code
+passes as @code{--resume ID --fork-session} and opencode as
+@code{--session ID --fork}.  The CLI starts a new session holding the
+whole of the original and continues that; the original is left exactly
+as it was.
+
+The branch has the completed message history, system prompt, working
+directory, native-context settings, turn suffix and deadlines, on a
+fresh provider built from the same provider symbol and model---so a
+named endpoint, a second account and a cgroup come out the same.  It has
+its own transcript and executor; the MCP config and environment are
+re-wired for the new buffer, as after a reset.
+
+The fork flag is one-shot: a turn that succeeds clears it and the branch
+then carries the copy's id; a turn that fails leaves both as they were,
+so the fork can be tried again.  It is a @code{user-error} on a CLI that
+cannot fork (anything but claude-code and opencode, claude-tmux
+included, and every HTTP provider), before the CLI's first answer, and
+while a turn is in flight.  From Lisp: @code{cmacs-ai-harness-supports-fork-p},
+@code{cmacs-ai-harness-session-id}, @code{cmacs-ai-harness-fork} (returns
+the new handle) and @code{cmacs-ai-harness-fork-pending-p}.  Chat buffers
+have @code{cmacs-ai-chat-fork}.
+
+@subsection The turn suffix
+
+Every CLI ends each turn's prompt with an instruction to finish on a
+plain text answer.  @code{cmacs-ai-cli-turn-suffix} sets it for every
+CLI client cmacs builds and @code{cmacs-ai-harness-turn-suffix}
+overrides it for harness sessions: nil keeps ai-glib's
+@code{AI_CLI_CLIENT_DEFAULT_TURN_SUFFIX}, @code{""} sends nothing, any
+other string is sent verbatim.  @code{cmacs-ai-harness-set-turn-suffix}
+changes a live session from the next turn; @code{cmacs-ai-harness-turn-suffix}
+returns the text actually sent.
+
+@subsection Cancelling the whole tree
+
+A job a CLI started in a session of its own escapes the process group
+ai-glib kills on a cancel; it cannot leave a cgroup.  With
+@code{cmacs-ai-cli-cgroup} set (@code{auto}: a child of this Emacs's own
+cgroup; a directory: a child of that one), each CLI client gets a cgroup
+v2 directory @file{cmacs-ai-PID-N} when it is built, the CLI joins it
+before it runs, @kbd{C-c C-k} writes its @file{cgroup.kill} after
+cancelling, and freeing the session kills and removes it.  Off by
+default, because it needs a delegated cgroup; a group that cannot be
+made or joined is one line in @file{*Messages*} and the CLI runs without
+one.  @code{cmacs-ai-harness-cgroup} returns a session's directory.
 
 @subsection What the CLI remembers
 
@@ -433,6 +486,9 @@ positions shift when blocks are removed and ids do not.
 @item @code{cmacs-ai-harness-native-context-limit} @tab byte ceiling on what is carried
 @item @code{cmacs-ai-harness-process-timeout} @tab ms for one CLI run; 0 removes the deadline
 @item @code{cmacs-ai-harness-background-wait} @tab ms to wait for work a CLI left running after it answered; 0 waits as long as it runs
+@item @code{cmacs-ai-harness-turn-suffix} @tab text the CLI appends to each turn's prompt, harness sessions only; nil keeps @code{cmacs-ai-cli-turn-suffix}
+@item @code{cmacs-ai-cli-turn-suffix} @tab the same for every CLI client; nil is ai-glib's own instruction, @code{""} none
+@item @code{cmacs-ai-cli-cgroup} @tab run each CLI in a cgroup v2 of its own (@code{auto} or a directory), so a cancel ends everything it started
 @end multitable
 
 Faces are one per ai-glib style role.  The library's tags are

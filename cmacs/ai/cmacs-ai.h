@@ -88,14 +88,32 @@ extern bool cmacs_ai_acp_symbol_p (Lisp_Object sym);
  * not carry, in one call so no construction site can apply half of it:
  * a named OpenAI-compatible endpoint's URL and key, a named ACP agent's
  * command line and permission flags, and `cmacs-ai-codex-transport' on
- * a codex client.  Each part is a no-op for a provider it does not
- * concern, and SYM may be Qnil (the configured default provider).
- * Never signals.
+ * a codex client, and for every CLI client `cmacs-ai-cli-turn-suffix'
+ * and `cmacs-ai-cli-cgroup'.  Each part is a no-op for a provider it
+ * does not concern, and SYM may be Qnil (the configured default
+ * provider).  Never signals: a cgroup that cannot be made or joined is
+ * a line in *Messages* and the client runs without one.
  *
  * cmacs_ai_apply_endpoint_settings is the older name for the first
  * third and now simply calls this, so a site written against it gets
  * the rest too. */
 extern void cmacs_ai_apply_provider_settings (Lisp_Object sym, gpointer prov);
+
+/* ── CLI cgroups (`cmacs-ai-cli-cgroup', ai-glib 0.18.3) ─────────────
+ *
+ * When the variable asks for one, every CLI client is given a cgroup v2
+ * directory of its own (ai_cli_client_set_cgroup), so the CLI and every
+ * job it starts -- including one that called setsid() and left the
+ * process group ai-glib already kills -- can be ended with one write to
+ * cgroup.kill.  The directory is made when the client is built and
+ * killed and removed when the client is finalized.
+ *
+ * cmacs_ai_cli_cgroup returns PROV's directory, or NULL when it has
+ * none.  cmacs_ai_cli_cgroup_kill writes cgroup.kill; it is what a
+ * cancel calls after cancelling, and is a no-op (FALSE) for a client
+ * with no cgroup.  Neither touches Lisp, so either is safe anywhere. */
+extern const gchar *cmacs_ai_cli_cgroup (gpointer prov);
+extern gboolean cmacs_ai_cli_cgroup_kill (gpointer prov);
 
 /* ── Errors worth telling apart (cmacs-ai-stream.c) ──────────────────
  *
