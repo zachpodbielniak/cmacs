@@ -436,7 +436,7 @@ or Nheko: one pack)."
       (insert (propertize (format "Showing matches for “%s” -- C-c C-k shows all\n"
                                   cmacs-stickers--filter)
                           'face 'warning)))
-    (insert (propertize "RET insert  p paste  w copy  i import  e export  n new pack  a add  t tag  f favourite  d remove  ? help\n\n"
+    (insert (propertize "RET insert  p paste  w copy  i import  e export  c new pack  a add  t tag  f favourite  d remove  ? help\n\n"
                         'face 'cmacs-stickers-dim))
     (if (null cols)
         (insert "The library is empty.\n\n"
@@ -508,8 +508,10 @@ or Nheko: one pack)."
   "v" #'cmacs-stickers-view-at-point
   "TAB" #'cmacs-stickers-toggle-section
   "<backtab>" #'cmacs-stickers-toggle-all
-  "n" #'cmacs-stickers-new-pack
-  "N" #'cmacs-stickers-new-collection
+  ;; c / C and g r, not n / N / g: those are Evil motions (search and
+  ;; the g prefix), and this map is promoted over Evil's normal state.
+  "c" #'cmacs-stickers-new-pack
+  "C" #'cmacs-stickers-new-collection
   "a" #'cmacs-stickers-add-images
   "A" #'cmacs-stickers-add-from-clipboard
   "t" #'cmacs-stickers-tag-at-point
@@ -527,7 +529,7 @@ or Nheko: one pack)."
   "-" #'cmacs-stickers-smaller
   "<right>" #'cmacs-stickers-next
   "<left>" #'cmacs-stickers-previous
-  "g" #'cmacs-stickers-revert
+  "g r" #'cmacs-stickers-revert
   "?" #'cmacs-stickers-help)
 
 (define-derived-mode cmacs-stickers-mode special-mode "Stickers"

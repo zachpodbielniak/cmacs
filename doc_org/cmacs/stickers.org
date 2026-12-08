@@ -55,7 +55,7 @@ Opened from a buffer, it remembers that buffer: Return on a sticker inserts it t
 | =v= | open the image file |
 | =i= | import a zip (file or URL) |
 | =e= | export the pack or collection at point: =pack=, =export= (the app's backup) or =matrix= |
-| =n=, =N= | new pack, new collection |
+| =c=, =C= | new pack, new collection |
 | =a= | add image files to a pack (the marked files, from Dired) |
 | =A= | add the image on the clipboard |
 | =t= | name, tags and mood of the sticker at point |
@@ -66,10 +66,10 @@ Opened from a buffer, it remembers that buffer: Return on a sticker inserts it t
 | =d= | move the sticker, pack or collection at point to the trash |
 | =s=, =C-c C-k= | show only matches; show everything |
 | =+=, =-= | bigger, smaller thumbnails |
-| =g= | re-read the library |
+| =g r= | re-read the library |
 | =?= | this list |
 
-Under Evil the same keys work in normal state (=cmacs-evil-setup-mode-map=).
+Under Evil the same keys work in normal state (=cmacs-evil-setup-mode-map=). The map leaves =n=, =N= and =g= to Evil (search and the =g= prefix), which is why making packs is =c= / =C= and re-reading is =g r=, as in Magit.
 
 An image format this Emacs cannot decode (a build without GIF support, say) is shown through the library's own PNG thumbnail, which gowl makes for every format a pack may hold.
 
@@ -83,7 +83,7 @@ An image format this Emacs cannot decode (a build without GIF support, say) is s
 
 * Making your own
 
-- =n= in the manager (or =M-x cmacs-stickers-new-pack=), then =a= to add images: stills over 512 px on the long side are scaled to 512, as libresticker's packs are; animations are kept as they are.
+- =c= in the manager (or =M-x cmacs-stickers-new-pack=), then =a= to add images: stills over 512 px on the long side are scaled to 512, as libresticker's packs are; animations are kept as they are.
 - =A= adds the clipboard's image (through =gowl-sticker add --from-clipboard=, which needs =wl-paste=).
 - Super+space → Stickers → /Make a sticker from a screen region/ (=M-x cmacs-stickers-add-screenshot=): drag a region; when the screenshot lands in =cmacs-stickers-screenshot-directory= (match gowl's screenshot =save-directory=), it asks for the pack and name.
 - In the image editor, =M-x cmacs-imgedit-save-as-sticker= saves the image you are editing into a pack.

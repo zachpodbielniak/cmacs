@@ -14665,13 +14665,14 @@ headings, each pack a grid of thumbnails.  @key{RET} inserts the sticker
 at point into the buffer the manager was opened from; @kbd{p} pastes it
 into the gowl window you focus next; @kbd{w} copies it; @kbd{i} imports;
 @kbd{e} exports the pack or collection at point (@samp{pack},
-@samp{export} or @samp{matrix}); @kbd{n} and @kbd{N} make a pack and a
+@samp{export} or @samp{matrix}); @kbd{c} and @kbd{C} make a pack and a
 collection; @kbd{a} adds image files (stills over 512 pixels are scaled
 down) and @kbd{A} the clipboard's image; @kbd{t} sets name, tags and
 mood; @kbd{f} toggles a favourite; @kbd{r} renames; @kbd{m} moves to
 another pack; @kbd{M-<left>} and @kbd{M-<right>} reorder (the first
 sticker is a pack's cover); @kbd{d} moves to the trash; @kbd{s} filters;
-@kbd{+} and @kbd{-} resize the thumbnails; @kbd{g} re-reads.
+@kbd{+} and @kbd{-} resize the thumbnails; @kbd{g r} re-reads.  The map leaves @kbd{n}, @kbd{N} and @kbd{g} to
+Evil (search and the @kbd{g} prefix), as Magit does.
 
 @section Inserting into buffers
 
