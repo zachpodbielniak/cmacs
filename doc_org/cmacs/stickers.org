@@ -3,8 +3,8 @@
 #+authors: Zach Podbielniak
 #+categories: cmacs gowl
 #+created: 2026-12-04T01:50:00-05:00
-#+updated: 2026-12-04T09:30:00-05:00
-#+version: 1.1.0
+#+updated: 2026-12-08T10:00:00-05:00
+#+version: 1.2.0
 
 * Overview
 
@@ -92,7 +92,7 @@ An image format this Emacs cannot decode (a build without GIF support, say) is s
 
 When you choose a sticker from Super+space, gowl's =stickers= module looks at the window that had focus and either:
 
-- *pastes* -- the sticker goes on the clipboard as its own type, as PNG and as a file URI, the paste chord is pressed, and the old clipboard comes back; the paste is gabbrev's, so it never lands in a password window or in a window you switched to meanwhile (it copies instead);
+- *pastes* -- the sticker goes on the clipboard as its own type, as PNG and as the file -- handed over through the document portal, so a Flatpak application gets the real file and not an empty one (a bare file URI only when no portal is running; see gowl's /The file form/) -- the paste chord is pressed, and the old clipboard comes back; the paste is gabbrev's, so it never lands in a password window or in a window you switched to meanwhile (it copies instead);
 - *copies* -- the sticker stays on the clipboard and a toast says why it did not paste; or
 - *inserts into Emacs* -- for Emacs's own frames.
 

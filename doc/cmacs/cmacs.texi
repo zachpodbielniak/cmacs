@@ -14687,8 +14687,9 @@ an Emacs frame has focus inserts it the same way.
 
 @kbd{Super+space}, then @samp{;} and part of a name, then @key{RET}: gowl's
 @samp{stickers} module pastes the sticker into the window you were in ---
-its own type, a PNG and a file URI on the clipboard, the paste chord
-pressed, the old clipboard put back --- or only copies it there.  The
+its own type, a PNG and the file on the clipboard (the file through the
+document portal, so a Flatpak application can open it; a bare file URI
+only when no portal runs), the paste chord pressed, the old clipboard put back --- or only copies it there.  The
 rules are Elisp; use @code{setopt} or Customize so a change reaches the
 running module at once:
 

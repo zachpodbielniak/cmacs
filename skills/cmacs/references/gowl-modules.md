@@ -97,6 +97,7 @@ What each gowl module does under `cmacs --gowl`, how to turn it on and configure
 - Super+space menu prefixes: `;` searches stickers, `:` searches emoji. Direct keys: `cmacs-gowl-stickers-key` (Super+semicolon), `cmacs-gowl-emoji-key` (Super+Ctrl+period).
 - Paste vs copy-only rules: `cmacs-gowl-stickers-paste-mode`, `-copy-only-apps`, `-copy-only-apps-extra`, `-paste-apps`; `cmacs-gowl-stickers-deny-app` / `-allow-app` / `-rule-test`. Emoji: `cmacs-gowl-emoji-skin-tone`, `-paste-mode`, `-custom-file` (`~/.config/gowl/emoji.yaml`), `cmacs-gowl-emoji-doctor`.
 - In Emacs: `M-x cmacs-stickers` (manager), `cmacs-stickers-pick`, `cmacs-stickers-import`, `cmacs-emoji-insert`.
+- Clipboard forms of a sticker: its own type, a PNG twin, and the file as a document-portal FileTransfer key (`application/vnd.portal.filetransfer`, libgowl `gowl_file_transfer_start()`), so Flatpak apps get the real file; a bare `text/uri-list` only when no portal is reachable (a Flatpak app attaches an empty file from that). Never both.
 - MCP: `sticker_search`, `sticker_collections`, `sticker_import`, `emoji_search`. Agents never paste or insert.
 
 ## Text fields of other windows
