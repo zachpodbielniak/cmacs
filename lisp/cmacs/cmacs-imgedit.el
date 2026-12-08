@@ -101,6 +101,26 @@ libregnum backend are available; nil falls back to the insert-image path.")
   "Font height (px) used by the text tool."
   :type 'integer)
 
+(defcustom cmacs-imgedit-antialias nil
+  "Non-nil draws rectangles, circles and ellipses anti-aliased.
+Each new editor buffer starts with this; \\[cmacs-imgedit-toggle-antialias]
+switches the current one.  Anti-aliased shapes are signed distance
+fields with a one-pixel coverage ramp, smooth at any size, but their
+edge pixels are blends of the colour and what is under it -- colours
+outside the palette, which pixel art does not want.  Hence off by
+default."
+  :type 'boolean)
+
+(defcustom cmacs-imgedit-resize-filter 'lanczos3
+  "Filter `cmacs-imgedit-resize-image' shrinks with.
+`lanczos3' keeps line art and text sharpest, `mitchell' is softer with
+less ringing, `box' averages, `bilinear' is the old fast path and
+`nearest' keeps hard pixels.  Small images (128 px or less) are always
+resized nearest-neighbour unless the command is given a prefix
+argument, which asks."
+  :type '(choice (const lanczos3) (const mitchell) (const box)
+                 (const bilinear) (const nearest)))
+
 ;; --------------------------------------------------------------------------
 ;; Rendering (composited document -> native Emacs image)
 ;; --------------------------------------------------------------------------
@@ -291,6 +311,26 @@ Falls back to window-relative coordinates if the object geometry is missing."
    (lambda () (cmacs-imgedit-draw-circle cmacs-imgedit--handle cx cy radius
                                          (and filled t)
                                          cmacs-imgedit--brush-size))))
+
+(defun cmacs-imgedit-draw-rounded-rect-cmd (x y w h radius filled)
+  "Draw a rectangle X Y W H with corners of RADIUS; FILLED with prefix arg.
+Always anti-aliased."
+  (interactive (list (read-number "x: ") (read-number "y: ")
+                     (read-number "width: ") (read-number "height: ")
+                     (read-number "corner radius: " 4)
+                     current-prefix-arg))
+  (cmacs-imgedit--apply-color)
+  (cmacs-imgedit--with-undo
+   (lambda () (cmacs-imgedit-draw-rounded-rect cmacs-imgedit--handle x y w h
+                                               radius (and filled t)
+                                               cmacs-imgedit--brush-size))))
+
+(defun cmacs-imgedit-toggle-antialias ()
+  "Switch anti-aliased rectangles, circles and ellipses in this buffer."
+  (interactive)
+  (let ((on (not (cmacs-imgedit-antialias-p cmacs-imgedit--handle))))
+    (cmacs-imgedit-set-antialias cmacs-imgedit--handle on)
+    (message "Anti-aliased shapes %s" (if on "on" "off"))))
 
 (defun cmacs-imgedit-draw-arrow-cmd (x1 y1 x2 y2)
   "Draw an arrow from X1,Y1 to X2,Y2 (head at the end point)."
@@ -1195,16 +1235,38 @@ GTK clipboard (any compositor / X11), then `wl-paste'."
   (interactive (list (read-number "Blur radius: " 2)))
   (cmacs-imgedit--with-edit (cmacs-imgedit-blur cmacs-imgedit--handle radius)))
 
+(defun cmacs-imgedit-gaussian-blur-layer (radius &optional sigma)
+  "Gaussian-blur the active layer by RADIUS pixels (SIGMA: RADIUS / 2).
+Smoother than the box blur of `cmacs-imgedit-blur-layer': no square
+artefacts around bright spots."
+  (interactive (list (read-number "Gaussian radius: " 4)
+                     (and current-prefix-arg (read-number "Sigma: " 2.0))))
+  (cmacs-imgedit--with-edit
+   (cmacs-imgedit-gaussian-blur cmacs-imgedit--handle radius sigma)))
+
 (defun cmacs-imgedit-bloom-layer ()
   "Apply a bloom glow to the active layer."
   (interactive)
   (cmacs-imgedit--with-edit (cmacs-imgedit-bloom cmacs-imgedit--handle)))
 
-(defun cmacs-imgedit-noise-layer (amplitude)
-  "Overlay noise of AMPLITUDE on the active layer."
-  (interactive (list (read-number "Noise amplitude (0..1): " 0.2)))
+(defun cmacs-imgedit-noise-layer (amplitude &optional kind frequency seed)
+  "Overlay noise of AMPLITUDE on the active layer.
+KIND is `value' (the default), `simplex' or `fbm' (fractal simplex);
+FREQUENCY scales it (1: features about 16 px across for simplex and
+fBm) and SEED picks the pattern.  Interactively a prefix argument asks
+for KIND, FREQUENCY and SEED."
+  (interactive
+   (let ((amp (read-number "Noise amplitude (0..1): " 0.2)))
+     (if current-prefix-arg
+         (list amp
+               (intern (completing-read "Noise: " '("value" "simplex" "fbm")
+                                        nil t nil nil "fbm"))
+               (read-number "Frequency: " 1.0)
+               (read-number "Seed: " 1))
+       (list amp))))
   (cmacs-imgedit--with-edit
-   (cmacs-imgedit-noise cmacs-imgedit--handle amplitude 1.0 1)))
+   (cmacs-imgedit-noise cmacs-imgedit--handle amplitude (or frequency 1.0)
+                        (or seed 1) kind)))
 
 (defun cmacs-imgedit-threshold-layer (level)
   "Threshold the active layer to black/white at LEVEL."
@@ -1271,15 +1333,36 @@ GTK clipboard (any compositor / X11), then `wl-paste'."
 
 ;; ── Geometric transforms + gradient ────────────────────────────────────
 
-(defun cmacs-imgedit-resize-image (width height)
-  "Resize the whole document to WIDTH x HEIGHT."
-  (interactive (list (read-number "New width: " (cmacs-imgedit-width
-                                                 cmacs-imgedit--handle))
-                     (read-number "New height: " (cmacs-imgedit-height
-                                                  cmacs-imgedit--handle))))
-  (cmacs-imgedit--with-edit
-   (cmacs-imgedit-resize cmacs-imgedit--handle width height
-                         (<= (cmacs-imgedit-width cmacs-imgedit--handle) 128)))
+(defun cmacs-imgedit--filter-arg (filter)
+  "The NEAREST argument of `cmacs-imgedit-resize' for FILTER."
+  (pcase filter
+    ('bilinear nil)
+    ('nearest t)
+    (_ filter)))
+
+(defun cmacs-imgedit-resize-image (width height &optional filter)
+  "Resize the whole document to WIDTH x HEIGHT with FILTER.
+FILTER is a symbol of `cmacs-imgedit-resize-filter' (that option when
+nil, except that a document of 128 px or less keeps hard pixels with
+`nearest').  Interactively a prefix argument asks for the filter."
+  (interactive
+   (list (read-number "New width: " (cmacs-imgedit-width
+                                     cmacs-imgedit--handle))
+         (read-number "New height: " (cmacs-imgedit-height
+                                      cmacs-imgedit--handle))
+         (and current-prefix-arg
+              (intern (completing-read
+                       "Filter: " '("lanczos3" "mitchell" "box" "bilinear"
+                                    "nearest")
+                       nil t nil nil
+                       (symbol-name cmacs-imgedit-resize-filter))))))
+  (let ((filter (or filter
+                    (if (<= (cmacs-imgedit-width cmacs-imgedit--handle) 128)
+                        'nearest
+                      cmacs-imgedit-resize-filter))))
+    (cmacs-imgedit--with-edit
+     (cmacs-imgedit-resize cmacs-imgedit--handle width height
+                           (cmacs-imgedit--filter-arg filter))))
   (cmacs-imgedit--maybe-refit))
 
 (defun cmacs-imgedit-crop-image (x y width height)
@@ -2246,6 +2329,8 @@ sprite zoom, so scale down as the image grows."
     (setq cmacs-imgedit--handle handle
           cmacs-imgedit--path path
           cmacs-imgedit--zoom (cmacs-imgedit--fit-zoom handle))
+    (when (fboundp 'cmacs-imgedit-set-antialias)
+      (cmacs-imgedit-set-antialias handle cmacs-imgedit-antialias))
     (cmacs-imgedit--apply-color)
     (setq header-line-format
           '(:eval (format " imgedit v%d %dx%d  tool=%s  fg=%s  brush=%d  zoom=%dx  [mouse-1 draw, mouse-3/menu key: menu, D diagnose]"

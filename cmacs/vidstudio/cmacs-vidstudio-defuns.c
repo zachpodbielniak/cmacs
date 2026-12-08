@@ -1107,20 +1107,317 @@ DEFUN ("cmacs-vidstudio-frame-pixel", Fcmacs_vidstudio_frame_pixel,
 
 DEFUN ("cmacs-vidstudio-export-video", Fcmacs_vidstudio_export_video,
        Scmacs_vidstudio_export_video, 2, 3, 0,
-       doc: /* Export to PATH with CODEC (0 h264,1 vp9,2 h265,3 prores).  */)
+       doc: /* Export to PATH with CODEC (0 h264,1 vp9,2 h265,3 prores,4 av1).
+Return the name of the ffmpeg encoder that ran ("libx264",
+"h264_nvenc", ...), or t when the exporter did not report one.  An
+ffmpeg with no usable encoder for CODEC signals `cmacs-vidstudio-error'
+with a message naming the encoders it tried.  */)
   (Lisp_Object handle, Lisp_Object path, Lisp_Object codec)
 {
   char *err = NULL;
+  char *encoder = NULL;
+  Lisp_Object result;
 
   CHECK_STRING (path);
   if (!cmacs_vidstudio_proj_export_video (vs_lookup (handle), SSDATA (path),
-                                          vs_int (codec, 0), &err))
+                                          vs_int (codec, 0), &encoder, &err))
     {
       Lisp_Object msg = build_string (err ? err : "video export failed");
       g_free (err);
+      g_free (encoder);
       xsignal1 (Qcmacs_vidstudio_error, msg);
     }
-  return Qt;
+  result = encoder != NULL ? build_string (encoder) : Qt;
+  g_free (encoder);
+  return result;
+}
+
+DEFUN ("cmacs-vidstudio-set-export-threads",
+       Fcmacs_vidstudio_set_export_threads,
+       Scmacs_vidstudio_set_export_threads, 2, 2, 0,
+       doc: /* Set the encoder THREADS of the next video export.
+nil or 0 is the default (the CPU count, capped at 16).  Only libvpx-vp9
+(CODEC 1) takes it -- with row multithreading and tile columns; the
+other encoders thread themselves and ignore it.  */)
+  (Lisp_Object handle, Lisp_Object threads)
+{
+  cmacs_vidstudio_proj_set_export_threads (vs_lookup (handle),
+                                           vs_int (threads, 0));
+  return threads;
+}
+
+DEFUN ("cmacs-vidstudio-export-threads", Fcmacs_vidstudio_export_threads,
+       Scmacs_vidstudio_export_threads, 1, 1, 0,
+       doc: /* Return the next export's encoder thread count (0 = default).  */)
+  (Lisp_Object handle)
+{
+  return make_fixnum (cmacs_vidstudio_proj_export_threads
+                        (vs_lookup (handle)));
+}
+
+/* ── Skeleton2D clips ─────────────────────────────────────────────────── */
+
+/* A string argument or NULL (nil). */
+static const char *
+vs_opt_str (Lisp_Object v)
+{
+  if (NILP (v))
+    return NULL;
+  CHECK_STRING (v);
+  return SSDATA (v);
+}
+
+/* Tri-state flag: nil keeps (-1), t sets (1), anything else clears (0). */
+static int
+vs_tristate (Lisp_Object v)
+{
+  if (NILP (v))
+    return -1;
+  return EQ (v, Qt) ? 1 : 0;
+}
+
+/* Signal ERR (g_free'd) or DFLT. */
+static AVOID
+vs_fail (char *err, const char *dflt)
+{
+  Lisp_Object msg = build_string (err ? err : dflt);
+  g_free (err);
+  xsignal1 (Qcmacs_vidstudio_error, msg);
+}
+
+/* A NULL-terminated string vector as a list (the vector is freed). */
+static Lisp_Object
+vs_strv_list (char **v)
+{
+  Lisp_Object out = Qnil;
+  ptrdiff_t i, n = v ? (ptrdiff_t) g_strv_length (v) : 0;
+
+  for (i = n - 1; i >= 0; i--)
+    out = Fcons (build_string (v[i]), out);
+  g_strfreev (v);
+  return out;
+}
+
+DEFUN ("cmacs-vidstudio-add-skeleton2d-clip",
+       Fcmacs_vidstudio_add_skeleton2d_clip,
+       Scmacs_vidstudio_add_skeleton2d_clip, 3, 5, 0,
+       doc: /* Append a 2D skeleton character from the .rskel2d file PATH.
+The clip plays ANIMATION, the name of one of the skeleton's clips (nil
+for the setup pose), for DURATION frames (nil: one pass of the
+animation, or 3 seconds for the setup pose).  The root bone sits at the
+frame's top-left corner at scale 1 until
+`cmacs-vidstudio-set-skeleton2d-placement' moves it.  Return the clip id.  */)
+  (Lisp_Object handle, Lisp_Object track, Lisp_Object path,
+   Lisp_Object animation, Lisp_Object duration)
+{
+  char *err = NULL;
+  gint id;
+
+  CHECK_FIXNUM (track);
+  CHECK_STRING (path);
+  id = cmacs_vidstudio_proj_add_skeleton2d_clip (vs_lookup (handle),
+                                                 (guint) XFIXNUM (track),
+                                                 SSDATA (path),
+                                                 vs_opt_str (animation),
+                                                 vs_int (duration, 0), &err);
+  if (id < 0)
+    vs_fail (err, "could not add the skeleton");
+  return make_fixnum (id);
+}
+
+DEFUN ("cmacs-vidstudio-set-skeleton2d-playback",
+       Fcmacs_vidstudio_set_skeleton2d_playback,
+       Scmacs_vidstudio_set_skeleton2d_playback, 2, 5, 0,
+       doc: /* Set what skeleton2d clip CLIP plays and how.
+ANIMATION is a clip name of the skeleton, "" for the setup pose, or
+nil to keep it.  SPEED multiplies the animation's time (nil keeps it).
+LOOP t loops the animation, nil keeps the current setting, anything
+else (such as `off') plays it once and holds the last pose.  Return t,
+or nil when CLIP is not a skeleton2d clip or has no such animation.  */)
+  (Lisp_Object handle, Lisp_Object clip, Lisp_Object animation,
+   Lisp_Object speed, Lisp_Object loop)
+{
+  CHECK_FIXNUM (clip);
+  return cmacs_vidstudio_proj_set_skeleton2d_playback
+           (vs_lookup (handle), (gint) XFIXNUM (clip),
+            vs_opt_str (animation), vs_dbl (speed, 0.0),
+            vs_tristate (loop)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-vidstudio-set-skeleton2d-placement",
+       Fcmacs_vidstudio_set_skeleton2d_placement,
+       Scmacs_vidstudio_set_skeleton2d_placement, 4, 6, 0,
+       doc: /* Place skeleton2d clip CLIP's root bone at X, Y (frame pixels).
+SCALE is a uniform scale (nil: 1).  FLIP-X t mirrors the character,
+nil keeps the current mirroring, anything else (`off') unmirrors it.
+The clip's own transform and keyframes still apply on top.  */)
+  (Lisp_Object handle, Lisp_Object clip, Lisp_Object x, Lisp_Object y,
+   Lisp_Object scale, Lisp_Object flip_x)
+{
+  CHECK_FIXNUM (clip);
+  return cmacs_vidstudio_proj_set_skeleton2d_placement
+           (vs_lookup (handle), (gint) XFIXNUM (clip), vs_dbl (x, 0.0),
+            vs_dbl (y, 0.0), vs_dbl (scale, 1.0), vs_tristate (flip_x))
+         ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-vidstudio-skeleton2d-blink", Fcmacs_vidstudio_skeleton2d_blink,
+       Scmacs_vidstudio_skeleton2d_blink, 3, 7, 0,
+       doc: /* Make skeleton2d clip CLIP blink automatically.
+SLOT is the slot whose attachment has the `blink_l' / `blink_r' blend
+shapes; nil or "" removes the blink.  A blink starts every MIN to MAX
+seconds (default 2 to 6), takes DURATION seconds (default 0.15) and the
+intervals come from SEED (default 1), so a render is reproducible.  The
+blink only closes the eyes further than the animation does.  Return t,
+or nil when an argument is out of range.  */)
+  (Lisp_Object handle, Lisp_Object clip, Lisp_Object slot, Lisp_Object min,
+   Lisp_Object max, Lisp_Object duration, Lisp_Object seed)
+{
+  CHECK_FIXNUM (clip);
+  return cmacs_vidstudio_proj_set_skeleton2d_blink
+           (vs_lookup (handle), (gint) XFIXNUM (clip), vs_opt_str (slot),
+            vs_dbl (min, 2.0), vs_dbl (max, 6.0), vs_dbl (duration, 0.15),
+            (guint32) vs_int (seed, 1)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-vidstudio-skeleton2d-breathe",
+       Fcmacs_vidstudio_skeleton2d_breathe,
+       Scmacs_vidstudio_skeleton2d_breathe, 3, 5, 0,
+       doc: /* Make skeleton2d clip CLIP breathe.
+SLOT is the slot whose attachment has a `breathe' blend shape; nil or
+"" removes it.  The weight swings with PERIOD seconds (default 4) up to
+AMOUNT (default 0.5), added to the animation's.  Return t, or nil when
+an argument is out of range.  */)
+  (Lisp_Object handle, Lisp_Object clip, Lisp_Object slot,
+   Lisp_Object period, Lisp_Object amount)
+{
+  CHECK_FIXNUM (clip);
+  return cmacs_vidstudio_proj_set_skeleton2d_breathe
+           (vs_lookup (handle), (gint) XFIXNUM (clip), vs_opt_str (slot),
+            vs_dbl (period, 4.0), vs_dbl (amount, 0.5)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-vidstudio-skeleton2d-lip-sync",
+       Fcmacs_vidstudio_skeleton2d_lip_sync,
+       Scmacs_vidstudio_skeleton2d_lip_sync, 3, 8, 0,
+       doc: /* Drive skeleton2d clip CLIP's mouth SLOT from speech.
+AUDIO-ID is an audio clip of the project (from
+`cmacs-vidstudio-add-audio-file'): the line is timed by where that clip
+sits on the timeline, and without PHONEME-FILE its loudness opens the
+`A' mouth shape (THRESHOLD is the RMS level, 0..1 of full scale, at
+which the mouth opens; default 0.03).  PHONEME-FILE is a forced
+alignment -- `start,end,phoneme' CSV or a YAML list of
+{start, end, phoneme} -- and gives every viseme; without AUDIO-ID it
+starts at clip second START (default 0).  CROSSFADE is the seconds each
+change of mouth shape blends over (default 0.06; 0 snaps).  With
+neither AUDIO-ID nor PHONEME-FILE lip sync is switched off.  Return the
+number of viseme keys written.  */)
+  (Lisp_Object handle, Lisp_Object clip, Lisp_Object slot,
+   Lisp_Object audio_id, Lisp_Object phoneme_file, Lisp_Object start,
+   Lisp_Object threshold, Lisp_Object crossfade)
+{
+  char *err = NULL;
+  gint n;
+
+  CHECK_FIXNUM (clip);
+  n = cmacs_vidstudio_proj_set_skeleton2d_lip_sync
+        (vs_lookup (handle), (gint) XFIXNUM (clip), vs_int (audio_id, -1),
+         vs_opt_str (phoneme_file), vs_opt_str (slot), vs_dbl (start, 0.0),
+         vs_dbl (threshold, 0.03), vs_dbl (crossfade, -1.0), &err);
+  if (n < 0)
+    vs_fail (err, "lip sync failed");
+  return make_fixnum (n);
+}
+
+DEFUN ("cmacs-vidstudio-add-skeleton2d-shape-key",
+       Fcmacs_vidstudio_add_skeleton2d_shape_key,
+       Scmacs_vidstudio_add_skeleton2d_shape_key, 6, 6, 0,
+       doc: /* Key blend shape SHAPE of SLOT to WEIGHT at clip second TIME.
+WEIGHT is 0..1; between keys it is interpolated linearly, and it acts on
+whatever attachment SLOT shows (one without that shape ignores it).
+Standard names are the mouth visemes ("A" "E" "I" "O" "U" "MBP"
+"FV" "L" "WQ" "rest" ...) and "blink_l", "blink_r", "squint",
+"wide", "look_left", ...  Return t, or nil for a bad argument.  */)
+  (Lisp_Object handle, Lisp_Object clip, Lisp_Object slot, Lisp_Object shape,
+   Lisp_Object time, Lisp_Object weight)
+{
+  CHECK_FIXNUM (clip);
+  CHECK_STRING (slot);
+  CHECK_STRING (shape);
+  CHECK_NUMBER (time);
+  CHECK_NUMBER (weight);
+  return cmacs_vidstudio_proj_add_skeleton2d_shape_key
+           (vs_lookup (handle), (gint) XFIXNUM (clip), SSDATA (slot),
+            SSDATA (shape), XFLOATINT (time), XFLOATINT (weight))
+         ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-vidstudio-clear-skeleton2d-shape-keys",
+       Fcmacs_vidstudio_clear_skeleton2d_shape_keys,
+       Scmacs_vidstudio_clear_skeleton2d_shape_keys, 2, 2, 0,
+       doc: /* Remove every hand-set shape key of skeleton2d clip CLIP.  */)
+  (Lisp_Object handle, Lisp_Object clip)
+{
+  CHECK_FIXNUM (clip);
+  return cmacs_vidstudio_proj_clear_skeleton2d_shape_keys
+           (vs_lookup (handle), (gint) XFIXNUM (clip)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-vidstudio-skeleton2d-file-info",
+       Fcmacs_vidstudio_skeleton2d_file_info,
+       Scmacs_vidstudio_skeleton2d_file_info, 1, 1, 0,
+       doc: /* Describe the .rskel2d file PATH.
+Return (:animations NAMES :slots NAMES :bones COUNT).  */)
+  (Lisp_Object path)
+{
+  char **anims = NULL, **slots = NULL;
+  guint bones = 0;
+  char *err = NULL;
+  Lisp_Object a, sl;
+
+  CHECK_STRING (path);
+  if (!cmacs_vidstudio_proj_skeleton2d_file_info (SSDATA (path), &anims,
+                                                  &slots, &bones, &err))
+    vs_fail (err, "could not load the skeleton");
+  a = vs_strv_list (anims);
+  sl = vs_strv_list (slots);
+  return listn (6, intern_c_string (":animations"), a,
+               intern_c_string (":slots"), sl,
+               intern_c_string (":bones"), make_fixnum (bones));
+}
+
+DEFUN ("cmacs-vidstudio-skeleton2d-info", Fcmacs_vidstudio_skeleton2d_info,
+       Scmacs_vidstudio_skeleton2d_info, 2, 2, 0,
+       doc: /* Describe skeleton2d clip CLIP, or return nil for another clip.
+The plist has :animation (nil = setup pose) :speed :loop :x :y :scale
+:flip-x :lip-keys (viseme keys, 0 without lip sync) :procedural-layers
+and :shape-keys.  */)
+  (Lisp_Object handle, Lisp_Object clip)
+{
+  char *anim = NULL;
+  double speed = 1.0, x = 0.0, y = 0.0, scale = 1.0;
+  gboolean loop = FALSE, flip = FALSE;
+  guint lip = 0, proc = 0, keys = 0;
+  Lisp_Object a;
+
+  CHECK_FIXNUM (clip);
+  if (!cmacs_vidstudio_proj_skeleton2d_state (vs_lookup (handle),
+                                              (gint) XFIXNUM (clip), &anim,
+                                              &speed, &loop, &x, &y, &scale,
+                                              &flip, &lip, &proc, &keys))
+    return Qnil;
+  a = anim ? build_string (anim) : Qnil;
+  g_free (anim);
+  return listn (20, intern_c_string (":animation"), a,
+                intern_c_string (":speed"), make_float (speed),
+                intern_c_string (":loop"), loop ? Qt : Qnil,
+                intern_c_string (":x"), make_float (x),
+                intern_c_string (":y"), make_float (y),
+                intern_c_string (":scale"), make_float (scale),
+                intern_c_string (":flip-x"), flip ? Qt : Qnil,
+                intern_c_string (":lip-keys"), make_fixnum (lip),
+                intern_c_string (":procedural-layers"), make_fixnum (proc),
+                intern_c_string (":shape-keys"), make_fixnum (keys));
 }
 
 DEFUN ("cmacs-vidstudio-export-gif", Fcmacs_vidstudio_export_gif,
@@ -1201,6 +1498,18 @@ syms_of_cmacs_vidstudio_defuns (void)
   defsubr (&Scmacs_vidstudio_set_video_rate);
   defsubr (&Scmacs_vidstudio_set_video_loop);
   defsubr (&Scmacs_vidstudio_set_export_quality);
+  defsubr (&Scmacs_vidstudio_set_export_threads);
+  defsubr (&Scmacs_vidstudio_export_threads);
+  defsubr (&Scmacs_vidstudio_add_skeleton2d_clip);
+  defsubr (&Scmacs_vidstudio_set_skeleton2d_playback);
+  defsubr (&Scmacs_vidstudio_set_skeleton2d_placement);
+  defsubr (&Scmacs_vidstudio_skeleton2d_blink);
+  defsubr (&Scmacs_vidstudio_skeleton2d_breathe);
+  defsubr (&Scmacs_vidstudio_skeleton2d_lip_sync);
+  defsubr (&Scmacs_vidstudio_add_skeleton2d_shape_key);
+  defsubr (&Scmacs_vidstudio_clear_skeleton2d_shape_keys);
+  defsubr (&Scmacs_vidstudio_skeleton2d_file_info);
+  defsubr (&Scmacs_vidstudio_skeleton2d_info);
   defsubr (&Scmacs_vidstudio_export_still);
   defsubr (&Scmacs_vidstudio_serialize);
   defsubr (&Scmacs_vidstudio_add_keyframe);

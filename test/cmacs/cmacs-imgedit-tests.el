@@ -13,6 +13,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 
 (defmacro cmacs-imgedit-tests--skip-unless ()
   "Skip the test unless the image editor is available."
@@ -517,6 +518,148 @@ itself instead of drawing a dot at the press position."
           (cmacs-imgedit-onion-skin h nil)
           (should (cmacs-imgedit-pixel-at h 2 2)))
       (cmacs-imgedit-free h))))
+
+;; ── libregnum 0.14: SDF shapes, Gaussian blur, filtered resize, noise ──
+
+(defun cmacs-imgedit-tests--reds (h w ht)
+  "The distinct red values of the W x HT document H."
+  (let (vals)
+    (dotimes (y ht)
+      (dotimes (x w)
+        (cl-pushnew (car (cmacs-imgedit-pixel-at h x y)) vals)))
+    vals))
+
+(ert-deftest cmacs-imgedit-tests-antialias-shapes ()
+  "Anti-aliased shapes get partial edge pixels; aliased ones never do."
+  (cmacs-imgedit-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-imgedit-set-antialias))
+  (dolist (draw (list (lambda (h) (cmacs-imgedit-draw-circle h 8 8 5 t 1))
+                      (lambda (h) (cmacs-imgedit-draw-ellipse h 8 8 6 4 t 1))
+                      (lambda (h) (cmacs-imgedit-draw-circle h 8 8 5 nil 2))))
+    (cmacs-imgedit-tests--with-doc h 16 16
+      (cmacs-imgedit-fill h 255 255 255 255)
+      (cmacs-imgedit-set-color h 0 0 0 255)
+      (should-not (cmacs-imgedit-antialias-p h))
+      (funcall draw h)
+      ;; Aliased: every pixel is the colour or the background.
+      (should (null (cl-set-difference (cmacs-imgedit-tests--reds h 16 16)
+                                       '(0 255)))))
+    (cmacs-imgedit-tests--with-doc h 16 16
+      (cmacs-imgedit-fill h 255 255 255 255)
+      (cmacs-imgedit-set-color h 0 0 0 255)
+      (cmacs-imgedit-set-antialias h t)
+      (should (cmacs-imgedit-antialias-p h))
+      (funcall draw h)
+      ;; Anti-aliased: edge pixels are greys in between, alpha stays opaque
+      ;; (OVER onto an opaque background), and far pixels are untouched.
+      (should (cl-some (lambda (v) (< 0 v 255))
+                       (cmacs-imgedit-tests--reds h 16 16)))
+      (should (= (nth 3 (cmacs-imgedit-pixel-at h 8 3)) 255))
+      (should (equal (cmacs-imgedit-pixel-at h 0 0) '(255 255 255 255)))))
+  ;; A filled AA disc is solid in the middle.
+  (cmacs-imgedit-tests--with-doc h 16 16
+    (cmacs-imgedit-set-color h 0 0 0 255)
+    (cmacs-imgedit-set-antialias h t)
+    (cmacs-imgedit-draw-circle h 8 8 5 t 1)
+    (should (equal (cmacs-imgedit-pixel-at h 8 8) '(0 0 0 255)))))
+
+(ert-deftest cmacs-imgedit-tests-rounded-rect ()
+  "A rounded rectangle leaves its corners and fills its middle."
+  (cmacs-imgedit-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-imgedit-draw-rounded-rect))
+  (cmacs-imgedit-tests--with-doc h 20 20
+    (cmacs-imgedit-fill h 255 255 255 255)
+    (cmacs-imgedit-set-color h 0 0 255 255)
+    (cmacs-imgedit-draw-rounded-rect h 2 2 16 16 6 t)
+    (should (equal (cmacs-imgedit-pixel-at h 10 10) '(0 0 255 255)))
+    (should (equal (cmacs-imgedit-pixel-at h 10 3) '(0 0 255 255)))
+    ;; The corner pixel is outside the rounding.
+    (should (equal (cmacs-imgedit-pixel-at h 2 2) '(255 255 255 255)))
+    (should (equal (cmacs-imgedit-pixel-at h 19 19) '(255 255 255 255)))))
+
+(ert-deftest cmacs-imgedit-tests-gaussian-blur ()
+  "A Gaussian blur spreads a dot symmetrically and keeps the far field."
+  (cmacs-imgedit-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-imgedit-gaussian-blur))
+  (cmacs-imgedit-tests--with-doc h 15 15
+    (cmacs-imgedit-fill h 255 255 255 255)
+    (cmacs-imgedit-set-pixel h 7 7 0 0 0 255)
+    (should (cmacs-imgedit-gaussian-blur h 3))
+    (let ((c (car (cmacs-imgedit-pixel-at h 7 7)))
+          (l (car (cmacs-imgedit-pixel-at h 6 7)))
+          (r (car (cmacs-imgedit-pixel-at h 8 7)))
+          (u (car (cmacs-imgedit-pixel-at h 7 6)))
+          (d (car (cmacs-imgedit-pixel-at h 7 8))))
+      (should (< 0 c 255))                ; the dot spread out
+      (should (< c l 255))                ; and fell off around it
+      (should (= l r))                    ; symmetrically
+      (should (= u d))
+      (should (= l u)))
+    (should (equal (cmacs-imgedit-pixel-at h 0 0) '(255 255 255 255))))
+  ;; Nothing to do is not an error.
+  (cmacs-imgedit-tests--with-doc h 4 4
+    (should-not (cmacs-imgedit-gaussian-blur h 0))))
+
+(ert-deftest cmacs-imgedit-tests-filtered-resize ()
+  "Box / Lanczos shrinking averages in linear light; nearest stays crisp."
+  (cmacs-imgedit-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-imgedit-gaussian-blur)) ; a 0.14 build
+  (let ((checker
+         (lambda (h)
+           (cmacs-imgedit-fill h 255 255 255 255)
+           (dotimes (y 32)
+             (dotimes (x 32)
+               (when (= (% (+ x y) 2) 0)
+                 (cmacs-imgedit-set-pixel h x y 0 0 0 255)))))))
+    (dolist (filter '(box mitchell lanczos3 "lanczos3"))
+      (cmacs-imgedit-tests--with-doc h 32 32
+        (funcall checker h)
+        (cmacs-imgedit-resize h 8 8 filter)
+        (should (= (cmacs-imgedit-width h) 8))
+        (should (= (cmacs-imgedit-height h) 8))
+        ;; A 1-px checkerboard is half the light: sRGB ~188, not 128.
+        (let ((v (car (cmacs-imgedit-pixel-at h 4 4))))
+          (should (<= 175 v 200)))))
+    ;; A remainder after the whole-factor step is resized bilinearly.
+    (cmacs-imgedit-tests--with-doc h 32 32
+      (funcall checker h)
+      (cmacs-imgedit-resize h 10 6 'lanczos3)
+      (should (= (cmacs-imgedit-width h) 10))
+      (should (= (cmacs-imgedit-height h) 6)))
+    ;; Nearest keeps hard pixels.
+    (cmacs-imgedit-tests--with-doc h 32 32
+      (funcall checker h)
+      (cmacs-imgedit-resize h 16 16 t)
+      (should (memq (car (cmacs-imgedit-pixel-at h 3 3)) '(0 255))))))
+
+(ert-deftest cmacs-imgedit-tests-procedural-noise ()
+  "Simplex and fBm noise vary the layer, keep alpha and are seeded."
+  (cmacs-imgedit-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-imgedit-gaussian-blur)) ; a 0.14 build
+  (dolist (kind '(simplex fbm))
+    (let ((a (cmacs-imgedit-new 24 24))
+          (b (cmacs-imgedit-new 24 24)))
+      (unwind-protect
+          (progn
+            (dolist (h (list a b))
+              (cmacs-imgedit-fill h 128 128 128 200)
+              (cmacs-imgedit-noise h 1.0 2.0 42 kind))
+            (should (> (length (cmacs-imgedit-tests--reds a 24 24)) 4))
+            (should (= (nth 3 (cmacs-imgedit-pixel-at a 5 5)) 200))
+            ;; Same seed, same field.
+            (dotimes (i 24)
+              (should (equal (cmacs-imgedit-pixel-at a i (- 23 i))
+                             (cmacs-imgedit-pixel-at b i (- 23 i))))))
+        (cmacs-imgedit-free a)
+        (cmacs-imgedit-free b))))
+  ;; Zero amplitude changes nothing.
+  (cmacs-imgedit-tests--with-doc h 8 8
+    (cmacs-imgedit-fill h 100 150 200 255)
+    (cmacs-imgedit-noise h 0.0 1.0 1 'simplex)
+    (should (equal (cmacs-imgedit-pixel-at h 3 3) '(100 150 200 255))))
+  (cmacs-imgedit-tests--with-doc h 4 4
+    (should-error (cmacs-imgedit-noise h 0.2 1.0 1 'perlin)
+                  :type 'cmacs-imgedit-error)))
 
 (provide 'cmacs-imgedit-tests)
 ;;; cmacs-imgedit-tests.el ends here

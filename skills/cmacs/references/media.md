@@ -40,7 +40,9 @@ Model DEFUNs. Layers are indexed bottom-up from 0, and colours are RGBA 0-255.
 |---|---|
 | Documents | `cmacs-imgedit-new W H`, `-open PATH`, `-save HANDLE PATH`, `-export-png-bytes`, `-free` |
 | Layers | `-add-layer HANDLE &optional NAME`, `-n-layers`, `-set-active-layer` |
-| Drawing | `-set-color H R G B A`, `-fill`, `-draw-line`, `-draw-arrow`, `-draw-rect H X Y W H FILLED THICK`, `-draw-circle H CX CY R FILLED THICK`, `-draw-text H X Y TEXT &optional SIZE`, `-flood-fill` |
+| Drawing | `-set-color H R G B A`, `-fill`, `-draw-line`, `-draw-arrow`, `-draw-rect H X Y W H FILLED THICK`, `-draw-circle H CX CY R FILLED THICK`, `-draw-rounded-rect H X Y W H RADIUS &optional FILLED THICK` (always anti-aliased), `-draw-text H X Y TEXT &optional SIZE`, `-flood-fill` |
+| Anti-aliasing | `-set-antialias H ON`, `-antialias-p H`: rect/circle/ellipse as SDFs with a 1-px coverage ramp. Off by default (pixel art); option `cmacs-imgedit-antialias` |
+| Filters (0.14) | `-gaussian-blur H RADIUS &optional SIGMA` (CPU `LrgBlur`), `-noise H &optional AMP FREQ SEED KIND OCTAVES` (KIND `value`, `simplex`, `fbm`), `-resize H W H FILTER` (FILTER nil bilinear, `box`/`mitchell`/`lanczos3` linear-light downsample, other non-nil nearest) |
 | Undo | `-push-undo` before an edit, then `-undo` / `-redo` |
 
 MCP tools. All need `handle*` except `imgedit_new` and `imgedit_open`.
@@ -51,11 +53,11 @@ MCP tools. All need `handle*` except `imgedit_new` and `imgedit_open`.
 | `imgedit_open` | `path*`. Returns a handle and the size |
 | `imgedit_info` | Read-only |
 | `imgedit_set_color` | `r* g* b*`, `a` |
-| `imgedit_draw_shape` | `shape*` (line, arrow, rect, circle, ellipse), `x1* y1*`, `x2 y2 filled thickness` |
+| `imgedit_draw_shape` | `shape*` (line, arrow, rect, circle, ellipse, rounded-rect), `x1* y1*`, `x2 y2 filled thickness antialias radius` |
 | `imgedit_draw_text` | `x* y* text*`, `size` |
 | `imgedit_adjust` | `kind*` (brightness, contrast, saturation, threshold or posterize with `amount`; invert, ...) |
-| `imgedit_filter` | `kind*` (blur or pixelate with `radius`; sharpen, edge, emboss, bloom) |
-| `imgedit_transform` | `kind*` (flip-h, flip-v, rotate-cw, rotate-ccw) |
+| `imgedit_filter` | `kind*` (blur, gaussian or pixelate with `radius`; gaussian `sigma`; noise with `noise` value/simplex/fbm, `amplitude`, `frequency`; sharpen, edge, emboss, bloom) |
+| `imgedit_transform` | `kind*` (flip-h, flip-v, rotate-cw, rotate-ccw, resize with `width height filter` lanczos3/mitchell/box/bilinear/nearest) |
 | `imgedit_add_layer` | `name` |
 | `imgedit_undo` | none |
 | `imgedit_save` | `path*`. Flattens; the format follows the extension |
@@ -88,7 +90,9 @@ Model DEFUNs:
 | Transitions and effects | `-set-transition H CLIP TYPE OVERLAP EASING`, `-add-effect H CLIP TYPE` |
 | Editing | `-split-clip` |
 | Audio | `-add-audio-file` |
-| Output | `-export-still H FRAME PATH`, `-export-video H PATH &optional CODEC` (0 h264, 1 vp9, 2 h265, 3 prores), `-export-gif` |
+| Output | `-export-still H FRAME PATH`, `-export-video H PATH &optional CODEC` (0 h264, 1 vp9, 2 h265, 3 prores, 4 av1; returns the encoder that ran, signals when ffmpeg has none for CODEC), `-set-export-threads H N` (vp9 only), `-export-gif` |
+| Skeleton2D (0.14) | `-add-skeleton2d-clip H TRACK PATH &optional ANIM DUR` (`.rskel2d` rig), `-set-skeleton2d-placement H CLIP X Y &optional SCALE FLIP`, `-set-skeleton2d-playback H CLIP &optional ANIM SPEED LOOP`, `-skeleton2d-blink H CLIP SLOT ...`, `-skeleton2d-breathe H CLIP SLOT ...`, `-skeleton2d-lip-sync H CLIP SLOT &optional AUDIO-ID PHONEME-FILE START THRESHOLD CROSSFADE`, `-add-skeleton2d-shape-key H CLIP SLOT SHAPE TIME WEIGHT`, `-skeleton2d-info`, `-skeleton2d-file-info PATH` |
+| Talking head | `M-x cmacs-vidstudio-talking-head`: TTS (`cmacs-piper-synthesize-to-file`) → audio lane → character lip-synced by loudness + blinking. For full visemes pass a forced aligner's `start,end,phoneme` CSV as PHONEME-FILE |
 | Decode state | `-clip-ready-p`: video decodes in the background |
 
 MCP tools. All need `handle*` except `vidstudio_new`.
@@ -105,7 +109,9 @@ MCP tools. All need `handle*` except `vidstudio_new`.
 | `vidstudio_add_audio` | `path*`, `from_frame volume` |
 | `vidstudio_split` | `clip* at_frame*` |
 | `vidstudio_render_frame` | `frame* path*`. Writes a PNG preview you can look at |
-| `vidstudio_export` | `path*`, `format` (mp4 or gif). Waits for pending decodes |
+| `vidstudio_export` | `path*`, `format` (mp4 or gif), `codec` (h264, h265, vp9, av1, prores), `threads`. Waits for pending decodes; answers `exported (encoder NAME)` |
+| `vidstudio_add_skeleton2d_clip` | `track* path*`, `animation duration_frames x y scale blink_slot breathe_slot`. Returns `clip N` |
+| `vidstudio_lip_sync` | `clip* slot*`, `audio_id phoneme_file start`. Neither source switches it off |
 
 Example: two colour cards joined by a dissolve, exported as a GIF.
 

@@ -93,6 +93,18 @@
                   (handle horizontal))
 (declare-function cmacs-imgedit-rotate "cmacs-imgedit-defuns.c"
                   (handle clockwise))
+(declare-function cmacs-imgedit-gaussian-blur "cmacs-imgedit-defuns.c"
+                  (handle radius &optional sigma))
+(declare-function cmacs-imgedit-noise "cmacs-imgedit-defuns.c"
+                  (handle &optional amplitude frequency seed kind octaves))
+(declare-function cmacs-imgedit-resize "cmacs-imgedit-defuns.c"
+                  (handle width height &optional nearest))
+(declare-function cmacs-imgedit-set-antialias "cmacs-imgedit-defuns.c"
+                  (handle on))
+(declare-function cmacs-imgedit-antialias-p "cmacs-imgedit-defuns.c"
+                  (handle))
+(declare-function cmacs-imgedit-draw-rounded-rect "cmacs-imgedit-defuns.c"
+                  (handle x y w h radius &optional filled thickness))
 
 (defun cmacs-imgedit-tools--int (value what &optional default)
   "Return VALUE as an integer, DEFAULT when it is nil, else signal for WHAT."
@@ -175,40 +187,61 @@ The message is the C handler's: WHAT must be A|B|C."
 (cmacs-brigade-deftool imgedit-draw-shape
     "Draw on the active layer (one undo step).  SHAPE: line|arrow (x1,y1 \
 -> x2,y2), rect (corners x1,y1 / x2,y2), circle (centre x1,y1, radius \
-x2), ellipse (centre x1,y1, radii x2,y2).  FILLED for \
-rect/circle/ellipse."
+x2), ellipse (centre x1,y1, radii x2,y2), rounded-rect (corners, RADIUS \
+corners; always anti-aliased).  FILLED for \
+rect/circle/ellipse/rounded-rect.  ANTIALIAS draws a rect, circle or \
+ellipse with smooth (SDF) edges."
     ((handle integer "Document handle")
-     (shape string "line, arrow, rect, circle or ellipse")
+     (shape string "line, arrow, rect, circle, ellipse or rounded-rect")
      (x1 integer "First x")
      (y1 integer "First y")
      (x2 integer "Second x, or the radius (default 0)" :optional t)
      (y2 integer "Second y, or the y radius (default 0)" :optional t)
-     (filled boolean "Fill a rect, circle or ellipse" :optional t)
-     (thickness integer "Stroke width in pixels (default 1)" :optional t))
+     (filled boolean "Fill a rect, circle, ellipse or rounded-rect"
+             :optional t)
+     (thickness integer "Stroke width in pixels (default 1)" :optional t)
+     (antialias boolean "Smooth edges for this shape (default: the \
+document's setting)" :optional t)
+     (radius integer "Corner radius of a rounded-rect (default 4)"
+             :optional t))
   :group 'imgedit
   :destructive t
   :undo 'cmacs-brigade-undo-capture-imgedit-edit
   :example "emacsctl tool imgedit draw-shape --handle 1 --shape rect \
 --x1 10 --y1 10 --x2 90 --y2 60 --filled true"
-  (let ((h (cmacs-imgedit-tools--int handle "handle"))
-        (shape (cmacs-imgedit-tools--choice
-                shape "shape" '("line" "arrow" "rect" "circle" "ellipse")))
-        (x1 (cmacs-imgedit-tools--int x1 "x1"))
-        (y1 (cmacs-imgedit-tools--int y1 "y1"))
-        (x2 (cmacs-imgedit-tools--int x2 "x2" 0))
-        (y2 (cmacs-imgedit-tools--int y2 "y2" 0))
-        (th (cmacs-imgedit-tools--int thickness "thickness" 1))
-        (filled (and filled t)))
+  (let* ((h (cmacs-imgedit-tools--int handle "handle"))
+         (shape (cmacs-imgedit-tools--choice
+                 shape "shape" '("line" "arrow" "rect" "circle" "ellipse"
+                                 "rounded-rect")))
+         (x1 (cmacs-imgedit-tools--int x1 "x1"))
+         (y1 (cmacs-imgedit-tools--int y1 "y1"))
+         (x2 (cmacs-imgedit-tools--int x2 "x2" 0))
+         (y2 (cmacs-imgedit-tools--int y2 "y2" 0))
+         (th (cmacs-imgedit-tools--int thickness "thickness" 1))
+         (rad (cmacs-imgedit-tools--int radius "radius" 4))
+         (filled (and filled t))
+         ;; Only an explicit ANTIALIAS overrides the document, and only
+         ;; for this one shape.
+         (was (and antialias (fboundp 'cmacs-imgedit-antialias-p)
+                   (cmacs-imgedit-antialias-p h))))
     (cmacs-imgedit-push-undo h)
-    (pcase shape
-      ("line" (cmacs-imgedit-draw-line h x1 y1 x2 y2 th))
-      ("arrow" (cmacs-imgedit-draw-arrow h x1 y1 x2 y2 th))
-      ;; The tool takes two corners; the primitive takes a corner and a
-      ;; size.
-      ("rect" (cmacs-imgedit-draw-rect h x1 y1 (- x2 x1) (- y2 y1) filled th))
-      ;; x2 is the radius.
-      ("circle" (cmacs-imgedit-draw-circle h x1 y1 x2 filled th))
-      ("ellipse" (cmacs-imgedit-draw-ellipse h x1 y1 x2 y2 filled th)))
+    (when antialias
+      (cmacs-imgedit-set-antialias h t))
+    (unwind-protect
+        (pcase shape
+          ("line" (cmacs-imgedit-draw-line h x1 y1 x2 y2 th))
+          ("arrow" (cmacs-imgedit-draw-arrow h x1 y1 x2 y2 th))
+          ;; The tool takes two corners; the primitive takes a corner and
+          ;; a size.
+          ("rect" (cmacs-imgedit-draw-rect h x1 y1 (- x2 x1) (- y2 y1)
+                                           filled th))
+          ;; x2 is the radius.
+          ("circle" (cmacs-imgedit-draw-circle h x1 y1 x2 filled th))
+          ("ellipse" (cmacs-imgedit-draw-ellipse h x1 y1 x2 y2 filled th))
+          ("rounded-rect" (cmacs-imgedit-draw-rounded-rect
+                           h x1 y1 (- x2 x1) (- y2 y1) rad filled th)))
+      (when antialias
+        (cmacs-imgedit-set-antialias h was)))
     "drawn"))
 
 (cmacs-brigade-deftool imgedit-adjust
@@ -244,48 +277,85 @@ invert|grayscale."
     "ok"))
 
 (cmacs-brigade-deftool imgedit-filter
-    "Filter the active layer.  KIND: blur|pixelate (RADIUS) or \
-sharpen|edge|emboss|bloom."
+    "Filter the active layer.  KIND: blur|pixelate (RADIUS), gaussian \
+(RADIUS, optional SIGMA), noise (AMPLITUDE, FREQUENCY, NOISE \
+value|simplex|fbm) or sharpen|edge|emboss|bloom."
     ((handle integer "Document handle")
      (kind string "Which filter")
-     (radius integer "Radius for blur and pixelate (default 2)" :optional t))
+     (radius integer "Radius for blur, gaussian and pixelate (default 2)"
+             :optional t)
+     (sigma number "Gaussian standard deviation (default radius / 2)"
+            :optional t)
+     (noise string "Noise field: value (default), simplex or fbm"
+            :optional t)
+     (amplitude number "Noise strength 0..1 (default 0.2)" :optional t)
+     (frequency number "Noise scale; 1 = features about 16 px (default 1)"
+                :optional t))
   :group 'imgedit
   :destructive t
   :undo 'cmacs-brigade-undo-capture-imgedit-edit
   :example "emacsctl tool imgedit filter --handle 1 --kind blur --radius 4"
   (let ((h (cmacs-imgedit-tools--int handle "handle"))
         (kind (cmacs-imgedit-tools--choice
-               kind "kind" '("blur" "pixelate" "sharpen" "edge" "emboss"
-                             "bloom")))
-        (radius (cmacs-imgedit-tools--int radius "radius" 2)))
+               kind "kind" '("blur" "gaussian" "pixelate" "sharpen" "edge"
+                             "emboss" "bloom" "noise")))
+        (radius (cmacs-imgedit-tools--int radius "radius" 2))
+        (field (if (or (null noise) (string-empty-p noise)) "value"
+                 (cmacs-imgedit-tools--choice
+                  noise "noise" '("value" "simplex" "fbm")))))
+    (dolist (n (list (cons sigma "sigma") (cons amplitude "amplitude")
+                     (cons frequency "frequency")))
+      (unless (or (null (car n)) (numberp (car n)))
+        (error "%s must be a number" (cdr n))))
     (cmacs-imgedit-push-undo h)
     (pcase kind
       ("blur" (cmacs-imgedit-blur h radius))
+      ("gaussian" (cmacs-imgedit-gaussian-blur h radius sigma))
       ("pixelate" (cmacs-imgedit-pixelate h radius))
       ("sharpen" (cmacs-imgedit-sharpen h))
       ("edge" (cmacs-imgedit-edge-detect h))
       ("emboss" (cmacs-imgedit-emboss h))
-      ("bloom" (cmacs-imgedit-bloom h)))
+      ("bloom" (cmacs-imgedit-bloom h))
+      ("noise" (cmacs-imgedit-noise h (or amplitude 0.2) (or frequency 1.0)
+                                    1 (intern field))))
     "ok"))
 
 (cmacs-brigade-deftool imgedit-transform
     "Transform the whole document.  KIND: \
-flip-h|flip-v|rotate-cw|rotate-ccw."
+flip-h|flip-v|rotate-cw|rotate-ccw, or resize to WIDTH x HEIGHT with \
+FILTER lanczos3 (default)|mitchell|box|bilinear|nearest."
     ((handle integer "Document handle")
-     (kind string "Which transform"))
+     (kind string "Which transform")
+     (width integer "New width, for resize" :optional t)
+     (height integer "New height, for resize" :optional t)
+     (filter string "Resize filter (default lanczos3)" :optional t))
   :group 'imgedit
   :destructive t
   :undo 'cmacs-brigade-undo-capture-imgedit-edit
   :example "emacsctl tool imgedit transform --handle 1 --kind rotate-cw"
   (let ((h (cmacs-imgedit-tools--int handle "handle"))
         (kind (cmacs-imgedit-tools--choice
-               kind "kind" '("flip-h" "flip-v" "rotate-cw" "rotate-ccw"))))
-    (cmacs-imgedit-push-undo h)
-    (pcase kind
-      ("flip-h" (cmacs-imgedit-flip h t))
-      ("flip-v" (cmacs-imgedit-flip h nil))
-      ("rotate-cw" (cmacs-imgedit-rotate h t))
-      ("rotate-ccw" (cmacs-imgedit-rotate h nil)))
+               kind "kind" '("flip-h" "flip-v" "rotate-cw" "rotate-ccw"
+                             "resize"))))
+    (when (equal kind "resize")
+      (unless (and (integerp width) (> width 0)
+                   (integerp height) (> height 0))
+        (error "resize needs a positive width and height")))
+    (let ((flt (if (or (null filter) (string-empty-p filter)) "lanczos3"
+                 (cmacs-imgedit-tools--choice
+                  filter "filter" '("lanczos3" "mitchell" "box" "bilinear"
+                                    "nearest")))))
+      (cmacs-imgedit-push-undo h)
+      (pcase kind
+        ("flip-h" (cmacs-imgedit-flip h t))
+        ("flip-v" (cmacs-imgedit-flip h nil))
+        ("rotate-cw" (cmacs-imgedit-rotate h t))
+        ("rotate-ccw" (cmacs-imgedit-rotate h nil))
+        ("resize" (cmacs-imgedit-resize h width height
+                                        (pcase flt
+                                          ("bilinear" nil)
+                                          ("nearest" t)
+                                          (_ (intern flt)))))))
     "ok"))
 
 (cmacs-brigade-deftool imgedit-draw-text

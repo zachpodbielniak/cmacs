@@ -186,9 +186,13 @@ extern gboolean cmacs_vidstudio_proj_frame_pixel (CmacsVidProject *p, int frame,
                                                   guint8 *g, guint8 *b,
                                                   guint8 *a);
 
-/* Export (synchronous).  CODEC: 0 h264, 1 vp9, 2 h265, 3 prores. */
+/* Export (synchronous).  CODEC: 0 h264, 1 vp9, 2 h265, 3 prores, 4 av1.
+   On success *ENCODER_OUT (if non-NULL) is the ffmpeg encoder that ran
+   (g_malloc'd, may be NULL).  ffmpeg without an encoder for CODEC fails
+   with a message saying so. */
 extern gboolean cmacs_vidstudio_proj_export_video (CmacsVidProject *p,
                                                    const char *path, int codec,
+                                                   char **encoder_out,
                                                    char **error_msg);
 extern gboolean cmacs_vidstudio_proj_export_gif (CmacsVidProject *p,
                                                  const char *path,
@@ -238,6 +242,11 @@ extern gboolean cmacs_vidstudio_proj_set_video_loop (CmacsVidProject *p,
 /* Export quality (applied to the next video export). */
 extern void cmacs_vidstudio_proj_set_export_quality (CmacsVidProject *p,
                                                      int crf, int bitrate_kbps);
+/* Encoder threads for the next video export (libvpx-vp9 uses them; other
+   encoders thread themselves).  0 = the CPU count, capped at 16. */
+extern void cmacs_vidstudio_proj_set_export_threads (CmacsVidProject *p,
+                                                     int threads);
+extern int cmacs_vidstudio_proj_export_threads (CmacsVidProject *p);
 /* Render one FRAME straight to PATH (PNG/JPG by extension). */
 extern gboolean cmacs_vidstudio_proj_export_still (CmacsVidProject *p,
                                                    int frame, const char *path,
@@ -293,6 +302,55 @@ extern gboolean cmacs_vidstudio_proj_clear_keyframes (CmacsVidProject *p,
                                                       gint clip_id, int param);
 extern gint cmacs_vidstudio_proj_keyframe_count (CmacsVidProject *p,
                                                  gint clip_id);
+
+/* ── Skeleton2D clips (libregnum 0.14) ──────────────────────────────────
+   A .rskel2d character playing ANIMATION (NULL / "" = setup pose).
+   DURATION <= 0 means one pass of the animation. */
+extern gint cmacs_vidstudio_proj_add_skeleton2d_clip (CmacsVidProject *p,
+                                                      guint track,
+                                                      const char *path,
+                                                      const char *animation,
+                                                      int duration,
+                                                      char **error_msg);
+/* ANIMATION NULL keeps it ("" = setup pose); SPEED <= 0 keeps it;
+   LOOP < 0 keeps it. */
+extern gboolean cmacs_vidstudio_proj_set_skeleton2d_playback
+  (CmacsVidProject *p, gint clip_id, const char *animation, double speed,
+   int loop);
+/* Root at (X, Y) in frame pixels, uniform SCALE; FLIP_X < 0 keeps it. */
+extern gboolean cmacs_vidstudio_proj_set_skeleton2d_placement
+  (CmacsVidProject *p, gint clip_id, double x, double y, double scale,
+   int flip_x);
+/* Procedural layers.  SLOT NULL / "" removes the layer. */
+extern gboolean cmacs_vidstudio_proj_set_skeleton2d_blink
+  (CmacsVidProject *p, gint clip_id, const char *slot, double min_interval,
+   double max_interval, double duration, guint32 seed);
+extern gboolean cmacs_vidstudio_proj_set_skeleton2d_breathe
+  (CmacsVidProject *p, gint clip_id, const char *slot, double period,
+   double amount);
+/* Lip sync the mouth SLOT from audio clip AUDIO_ID (loudness) and/or a
+   PHONEME_FILE (.csv or YAML alignment).  With an audio clip the line is
+   timed by where that clip sits; a file alone starts at clip second
+   START.  Returns the viseme key count, 0 when switched off (no source),
+   or -1 with *ERROR_MSG. */
+extern gint cmacs_vidstudio_proj_set_skeleton2d_lip_sync
+  (CmacsVidProject *p, gint clip_id, gint audio_id, const char *phoneme_file,
+   const char *slot, double start, double threshold, double crossfade,
+   char **error_msg);
+/* A blend-shape weight key (clip seconds, weight 0..1). */
+extern gboolean cmacs_vidstudio_proj_add_skeleton2d_shape_key
+  (CmacsVidProject *p, gint clip_id, const char *slot, const char *shape,
+   double time, double weight);
+extern gboolean cmacs_vidstudio_proj_clear_skeleton2d_shape_keys
+  (CmacsVidProject *p, gint clip_id);
+/* Animation and slot names (g_strfreev) and bone count of a .rskel2d. */
+extern gboolean cmacs_vidstudio_proj_skeleton2d_file_info
+  (const char *path, char ***animations, char ***slots, guint *bones,
+   char **error_msg);
+extern gboolean cmacs_vidstudio_proj_skeleton2d_state
+  (CmacsVidProject *p, gint clip_id, char **animation, double *speed,
+   gboolean *loop, double *x, double *y, double *scale, gboolean *flip,
+   guint *lip_keys, guint *proc_layers, guint *shape_keys);
 
 /* Serialize the project to a versioned, Lisp-readable S-expression
    (g_malloc'd; caller g_free's).  Load is an Elisp replay of the add-* DEFUNs. */

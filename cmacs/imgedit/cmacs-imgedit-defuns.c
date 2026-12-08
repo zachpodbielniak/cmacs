@@ -13,6 +13,8 @@
 
 #ifdef HAVE_CMACS_IMGEDIT
 
+#include <string.h>
+
 #include "lisp.h"
 #include "coding.h"             /* ENCODE_UTF_8 for the text tool */
 #include "buffer.h"             /* CHECK_BUFFER for viewport-bind */
@@ -668,16 +670,56 @@ DEFUN ("cmacs-imgedit-flip", Fcmacs_imgedit_flip, Scmacs_imgedit_flip, 1, 2, 0,
   return Qnil;
 }
 
+/* The name of V when it is a symbol or a string, else NULL. */
+static const char *
+ie_name (Lisp_Object v)
+{
+  if (SYMBOLP (v) && !NILP (v))
+    return SSDATA (SYMBOL_NAME (v));
+  if (STRINGP (v))
+    return SSDATA (v);
+  return NULL;
+}
+
+/* A resample filter name -> 0 box, 1 mitchell, 2 lanczos3, or -1. */
+static int
+ie_resample_filter (Lisp_Object v)
+{
+  const char *n = ie_name (v);
+
+  if (n == NULL)
+    return -1;
+  if (strcmp (n, "box") == 0)
+    return 0;
+  if (strcmp (n, "mitchell") == 0)
+    return 1;
+  if (strcmp (n, "lanczos3") == 0 || strcmp (n, "lanczos") == 0)
+    return 2;
+  return -1;
+}
+
 DEFUN ("cmacs-imgedit-resize", Fcmacs_imgedit_resize, Scmacs_imgedit_resize,
        3, 4, 0,
        doc: /* Resize the whole document to WIDTH x HEIGHT.
-NEAREST non-nil uses nearest-neighbour (crisp for pixel art).  */)
+NEAREST selects the filter: nil is bilinear; the symbol `box',
+`mitchell' or `lanczos3' (or that name as a string) shrinks every layer
+through libregnum's linear-light `lrg_image_downsample' with that
+filter (the best quality for photos, line art and text; enlarging with
+one of them is bilinear); any other non-nil value is nearest-neighbour
+(crisp for pixel art).  */)
   (Lisp_Object handle, Lisp_Object width, Lisp_Object height,
    Lisp_Object nearest)
 {
+  int filter;
+
   CHECK_FIXNAT (width); CHECK_FIXNAT (height);
-  cmacs_imgedit_doc_resize (ie_lookup (handle), XFIXNUM (width),
-                            XFIXNUM (height), !NILP (nearest));
+  filter = ie_resample_filter (nearest);
+  if (filter >= 0)
+    cmacs_imgedit_doc_resize_filtered (ie_lookup (handle), XFIXNUM (width),
+                                       XFIXNUM (height), filter);
+  else
+    cmacs_imgedit_doc_resize (ie_lookup (handle), XFIXNUM (width),
+                              XFIXNUM (height), !NILP (nearest));
   return Qnil;
 }
 
@@ -802,14 +844,98 @@ DEFUN ("cmacs-imgedit-bloom", Fcmacs_imgedit_bloom, Scmacs_imgedit_bloom,
 }
 
 DEFUN ("cmacs-imgedit-noise", Fcmacs_imgedit_noise, Scmacs_imgedit_noise,
-       1, 4, 0,
-       doc: /* Overlay noise on the active layer (AMPLITUDE FREQUENCY SEED).  */)
+       1, 6, 0,
+       doc: /* Overlay noise on the active layer (AMPLITUDE FREQUENCY SEED).
+AMPLITUDE is the strength (0..1, default 0.2), FREQUENCY the scale
+(default 1.0) and SEED the seed (default 1).  KIND picks the field: nil
+or `value' is graylib's value noise; `simplex' is libregnum's 2D simplex
+noise and `fbm' band-limited fractal Brownian motion of it, with OCTAVES
+octaves (default 5).  For `simplex' and `fbm' a FREQUENCY of 1 gives
+features about 16 pixels across, and a noise value of zero leaves a
+pixel unchanged (overlay blend); alpha is kept.  */)
   (Lisp_Object handle, Lisp_Object amplitude, Lisp_Object frequency,
-   Lisp_Object seed)
+   Lisp_Object seed, Lisp_Object kind, Lisp_Object octaves)
 {
-  cmacs_imgedit_doc_noise (ie_lookup (handle), ie_dbl (amplitude, 0.2),
-                           ie_dbl (frequency, 1.0),
-                           (guint32) ie_int (seed, 1));
+  const char *k = ie_name (kind);
+  int code = 0;
+
+  if (k != NULL && strcmp (k, "simplex") == 0)
+    code = 1;
+  else if (k != NULL && strcmp (k, "fbm") == 0)
+    code = 2;
+  else if (k != NULL && strcmp (k, "value") != 0)
+    xsignal2 (Qcmacs_imgedit_error,
+              build_string ("noise KIND must be value, simplex or fbm"),
+              kind);
+  cmacs_imgedit_doc_noise_ex (ie_lookup (handle), code,
+                              ie_dbl (amplitude, 0.2),
+                              ie_dbl (frequency, 1.0),
+                              (guint32) ie_int (seed, 1),
+                              ie_int (octaves, 5));
+  return Qnil;
+}
+
+DEFUN ("cmacs-imgedit-gaussian-blur", Fcmacs_imgedit_gaussian_blur,
+       Scmacs_imgedit_gaussian_blur, 2, 3, 0,
+       doc: /* Gaussian-blur the active layer by RADIUS pixels.
+SIGMA is the standard deviation in pixels (nil or 0: RADIUS / 2).  Runs
+libregnum's LrgBlur on the CPU post-processing stack, which has none of
+the box blur's square artefacts.  Return t, or nil when there is no
+editable layer or RADIUS is not positive.  */)
+  (Lisp_Object handle, Lisp_Object radius, Lisp_Object sigma)
+{
+  char *err = NULL;
+  CmacsImgeditDoc *d = ie_lookup (handle);
+
+  if (cmacs_imgedit_doc_gaussian_blur (d, ie_int (radius, 0),
+                                       ie_dbl (sigma, 0.0), &err))
+    return Qt;
+  if (err != NULL)
+    {
+      Lisp_Object msg = build_string (err);
+      g_free (err);
+      xsignal1 (Qcmacs_imgedit_error, msg);
+    }
+  return Qnil;
+}
+
+DEFUN ("cmacs-imgedit-set-antialias", Fcmacs_imgedit_set_antialias,
+       Scmacs_imgedit_set_antialias, 2, 2, 0,
+       doc: /* Draw rectangles, circles and ellipses anti-aliased when ON.
+Anti-aliased shapes are signed distance fields with analytic one-pixel
+edge coverage (libregnum's `lrg_image_canvas_fill_sdf_rect'); the edge
+pixels are partly covered, so they blend with what is under them
+through the draw blend mode.  Off (the default) keeps hard pixel edges,
+which pixel art needs.  */)
+  (Lisp_Object handle, Lisp_Object on)
+{
+  cmacs_imgedit_doc_set_antialias (ie_lookup (handle), !NILP (on));
+  return on;
+}
+
+DEFUN ("cmacs-imgedit-antialias-p", Fcmacs_imgedit_antialias_p,
+       Scmacs_imgedit_antialias_p, 1, 1, 0,
+       doc: /* Return t when HANDLE draws its shapes anti-aliased.  */)
+  (Lisp_Object handle)
+{
+  return cmacs_imgedit_doc_antialias (ie_lookup (handle)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-imgedit-draw-rounded-rect", Fcmacs_imgedit_draw_rounded_rect,
+       Scmacs_imgedit_draw_rounded_rect, 6, 8, 0,
+       doc: /* Draw a rectangle X Y W H with corners rounded by RADIUS.
+FILLED non-nil fills it, else it is stroked THICKNESS pixels wide
+(default 1).  Always anti-aliased (a signed distance field), whatever
+`cmacs-imgedit-set-antialias' says.  */)
+  (Lisp_Object handle, Lisp_Object x, Lisp_Object y, Lisp_Object w,
+   Lisp_Object h, Lisp_Object radius, Lisp_Object filled,
+   Lisp_Object thickness)
+{
+  cmacs_imgedit_doc_draw_rounded_rect (ie_lookup (handle), ie_int (x, 0),
+                                       ie_int (y, 0), ie_int (w, 0),
+                                       ie_int (h, 0), ie_int (radius, 0),
+                                       !NILP (filled),
+                                       ie_int (thickness, 1));
   return Qnil;
 }
 
@@ -1169,6 +1295,10 @@ syms_of_cmacs_imgedit_defuns (void)
   defsubr (&Scmacs_imgedit_blur);
   defsubr (&Scmacs_imgedit_bloom);
   defsubr (&Scmacs_imgedit_noise);
+  defsubr (&Scmacs_imgedit_gaussian_blur);
+  defsubr (&Scmacs_imgedit_set_antialias);
+  defsubr (&Scmacs_imgedit_antialias_p);
+  defsubr (&Scmacs_imgedit_draw_rounded_rect);
   defsubr (&Scmacs_imgedit_slice_grid);
   defsubr (&Scmacs_imgedit_onion_skin);
   defsubr (&Scmacs_imgedit_palette);

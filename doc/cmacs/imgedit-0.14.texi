@@ -1,0 +1,110 @@
+@c imgedit-0.14.texi --- imgedit additions from libregnum 0.14
+@c Copyright (C) 2026 Zach Podbielniak
+@c SPDX-License-Identifier: AGPL-3.0-or-later
+@c Sections only: included at the end of the CMacs Imgedit chapter.
+
+@section Anti-aliasing, Gaussian blur, filtered resize, and noise
+
+@cindex imgedit, anti-aliasing
+@cindex imgedit, signed distance fields
+These come from libregnum 0.14 and work headless.
+
+@subheading Anti-aliased (SDF) shapes
+
+Rectangles, circles and ellipses can be drawn as signed distance
+fields: the exact distance to the shape (@code{lrg_sdf2_box},
+@code{_circle}, @code{_ellipse}, @code{_round_box}) is evaluated at
+every pixel centre of its bounding box and turned into a one-pixel
+coverage ramp by @code{lrg_image_canvas_fill_sdf_rect}.  A stroke is
+the band of the stroke width straddling the outline, so it has the
+footprint of the aliased stroke.  Edge pixels go through the draw blend
+mode (OVER by default).
+
+@table @code
+@item (cmacs-imgedit-set-antialias @var{handle} @var{on})
+@itemx (cmacs-imgedit-antialias-p @var{handle})
+Switch anti-aliasing of @code{cmacs-imgedit-draw-rect},
+@code{-draw-circle} and @code{-draw-ellipse} for one document.  Circles
+and ellipses are centred on the middle of pixel (@var{cx}, @var{cy}).
+@item (cmacs-imgedit-draw-rounded-rect @var{handle} @var{x} @var{y} @var{w} @var{h} @var{radius} &optional @var{filled} @var{thickness})
+A rectangle with corners carved in by @var{radius}; always
+anti-aliased.
+@end table
+
+@vindex cmacs-imgedit-antialias
+@findex cmacs-imgedit-toggle-antialias
+@findex cmacs-imgedit-draw-rounded-rect-cmd
+The option @code{cmacs-imgedit-antialias} (default @code{nil}) is each
+new buffer's setting; @kbd{M-x cmacs-imgedit-toggle-antialias} flips
+the current buffer's, and @kbd{M-x cmacs-imgedit-draw-rounded-rect-cmd}
+draws a rounded rectangle.  Anti-aliasing is off by default because
+partly covered edge pixels are colours outside a sprite's palette,
+which pixel art must not get.
+
+@subheading Gaussian blur
+
+@findex cmacs-imgedit-gaussian-blur-layer
+@code{(cmacs-imgedit-gaussian-blur @var{handle} @var{radius} &optional
+@var{sigma})} blurs the active layer with a libregnum @code{LrgBlur}
+(separable, 2@var{radius}+1 taps, @var{sigma} default @var{radius}/2)
+run in an @code{LrgPostProcessor} on the CPU
+(@code{lrg_post_processor_apply_to_image}; no GL context needed).  It
+returns @code{t}, or @code{nil} when there is no editable layer or
+@var{radius} is not positive.  Unlike the box blur it leaves no square
+halo.  Command: @kbd{M-x cmacs-imgedit-gaussian-blur-layer} (a prefix
+argument asks for @var{sigma}).
+
+@subheading High-quality resize
+
+@code{(cmacs-imgedit-resize @var{handle} @var{w} @var{h}
+@var{filter})}: the fourth argument also takes the symbols @code{box},
+@code{mitchell} or @code{lanczos3} (or those names as strings).  Each
+layer is shrunk by @code{lrg_image_downsample} --- in linear light, on
+premultiplied alpha, with the filter's ringing clamped --- by the
+largest whole factor (at most 16) that keeps it at least
+@var{w}x@var{h}; a remaining step under 2x, and any enlargement, is
+bilinear.  @code{nil} is still bilinear, any other non-@code{nil} value
+nearest-neighbour.
+
+@vindex cmacs-imgedit-resize-filter
+@kbd{M-x cmacs-imgedit-resize-image} uses @code{cmacs-imgedit-resize-filter}
+(default @code{lanczos3}); documents of 128 pixels or less are still
+resized nearest-neighbour, and a prefix argument asks for the filter.
+
+@subheading Procedural noise
+
+@code{(cmacs-imgedit-noise @var{handle} &optional @var{amplitude}
+@var{frequency} @var{seed} @var{kind} @var{octaves})}: @var{kind}
+@code{nil} or @code{value} is the original value-noise overlay;
+@code{simplex} is @code{lrg_noise_simplex2} and @code{fbm} band-limited
+fractal Brownian motion of it (@code{lrg_noise_fbm2}, @var{octaves}
+default 5).  For those two, @var{frequency} 1 gives features about 16
+pixels across, the field is overlay-blended onto the colour with
+strength @var{amplitude} (a noise value of zero leaves a pixel
+unchanged), alpha is kept, and the same @var{seed} gives the same
+field.  @kbd{M-x cmacs-imgedit-noise-layer} with a prefix argument
+asks for the kind, frequency and seed.
+
+@subheading Blend modes in graylib
+
+graylib now honours blend modes in its raylib-backed draw primitives,
+so a shape drawn with a non-OVER @code{cmacs-imgedit-set-draw-blend}
+mode blends instead of overwriting.  No imgedit test had encoded the
+old behaviour; all pass unchanged.
+
+@subheading Agent tools
+
+@code{imgedit_draw_shape} gained the shape @code{rounded-rect} and the
+optional parameters @code{antialias} (for that one shape) and
+@code{radius}; @code{imgedit_filter} the kinds @code{gaussian} and
+@code{noise} with @code{sigma}, @code{noise}
+(@code{value}|@code{simplex}|@code{fbm}), @code{amplitude} and
+@code{frequency}; @code{imgedit_transform} the kind @code{resize} with
+@code{width}, @code{height} and @code{filter}
+(@code{lanczos3}|@code{mitchell}|@code{box}|@code{bilinear}|@code{nearest}).
+
+@example
+emacsctl tool imgedit filter --handle 1 --kind gaussian --radius 4
+emacsctl tool imgedit transform --handle 1 --kind resize \
+    --width 128 --height 128 --filter lanczos3
+@end example

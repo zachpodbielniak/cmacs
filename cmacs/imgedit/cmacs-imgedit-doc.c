@@ -20,6 +20,7 @@ struct CmacsImgeditDoc
   LrgImageDocument *doc;
   GrlImageBlendMode draw_blend;  /* blend mode for canvas drawing tools */
   GrlColor          draw_color;  /* current colour for the shape tools */
+  gboolean          antialias;   /* rect/circle/ellipse via SDF coverage */
   guint8           *sel;         /* w*h selection mask (255=in), or NULL */
   int               sel_w, sel_h;
 };
@@ -329,6 +330,114 @@ cmacs_imgedit_doc_set_pixel (CmacsImgeditDoc *d, int x, int y,
   lrg_image_document_mark_dirty (d->doc);
 }
 
+/* ── Anti-aliased shapes (signed distance fields, libregnum 0.14) ───────
+ * One closure describes every shape: a box, a rounded box, a circle or an
+ * ellipse centred on (CX, CY) in image pixel space, optionally hollowed
+ * into a stroke of width STROKE straddling the outline (|d| - stroke/2).
+ * lrg_image_canvas_fill_sdf_rect() turns the distance into one-pixel
+ * coverage ramps; the pixels go through the tool blend mode, so with the
+ * default OVER the soft edge composites over what is already there. */
+enum { IE_SDF_BOX = 0, IE_SDF_ROUND_BOX, IE_SDF_CIRCLE, IE_SDF_ELLIPSE };
+
+typedef struct
+{
+  int    kind;
+  gfloat cx, cy;      /* centre */
+  gfloat ab[2];       /* half extents / radii */
+  gfloat radius;      /* corner radius (round box) */
+  gfloat stroke;      /* 0 = filled */
+} IeSdfShape;
+
+static gfloat
+ie_sdf_eval (const gfloat p[2], gpointer user_data)
+{
+  const IeSdfShape *s = user_data;
+  gfloat q[2];
+  gfloat dist;
+
+  q[0] = p[0] - s->cx;
+  q[1] = p[1] - s->cy;
+  switch (s->kind)
+    {
+    case IE_SDF_ROUND_BOX:
+      dist = lrg_sdf2_round_box (q, s->ab, s->radius);
+      break;
+    case IE_SDF_CIRCLE:
+      dist = lrg_sdf2_circle (q, s->ab[0]);
+      break;
+    case IE_SDF_ELLIPSE:
+      dist = lrg_sdf2_ellipse (q, s->ab);
+      break;
+    default:
+      dist = lrg_sdf2_box (q, s->ab);
+      break;
+    }
+  /* A stroke is the band of half its width either side of the outline. */
+  if (s->stroke > 0.0f)
+    dist = fabsf (dist) - s->stroke * 0.5f;
+  return dist;
+}
+
+/* Rasterise one SDF shape onto IMG in the current colour and tool blend. */
+static void
+ie_sdf_draw (CmacsImgeditDoc *d, GrlImage *img, int kind, double cx,
+             double cy, double ax, double ay, double radius, int stroke)
+{
+  g_autoptr (LrgImageCanvas) c = NULL;
+  IeSdfShape shape;
+  double grow;
+  int x0, y0, x1, y1;
+
+  shape.kind = kind;
+  shape.cx = (gfloat) cx;
+  shape.cy = (gfloat) cy;
+  shape.ab[0] = (gfloat) ax;
+  shape.ab[1] = (gfloat) ay;
+  shape.radius = (gfloat) radius;
+  shape.stroke = (gfloat) (stroke > 0 ? stroke : 0);
+
+  /* Visit only the bounding box, grown by half the stroke plus the
+     one-pixel coverage ramp, so a small shape on a big canvas is cheap. */
+  grow = (double) shape.stroke * 0.5 + 2.0;
+  x0 = (int) floor (cx - ax - grow);
+  y0 = (int) floor (cy - ay - grow);
+  x1 = (int) ceil (cx + ax + grow);
+  y1 = (int) ceil (cy + ay + grow);
+
+  c = lrg_image_canvas_new_for_image (img);
+  lrg_image_canvas_set_blend_mode (c, d->draw_blend);
+  lrg_image_canvas_fill_sdf_rect (c, x0, y0, x1 - x0, y1 - y0, ie_sdf_eval,
+                                  &shape, &d->draw_color);
+  lrg_image_document_mark_dirty (d->doc);
+}
+
+void
+cmacs_imgedit_doc_set_antialias (CmacsImgeditDoc *d, gboolean on)
+{
+  if (d)
+    d->antialias = on;
+}
+
+gboolean
+cmacs_imgedit_doc_antialias (CmacsImgeditDoc *d)
+{
+  return d ? d->antialias : FALSE;
+}
+
+void
+cmacs_imgedit_doc_draw_rounded_rect (CmacsImgeditDoc *d, int x, int y,
+                                     int w, int h, int radius,
+                                     gboolean filled, int thickness)
+{
+  GrlImage *img = editable_image (d);
+
+  if (img == NULL || w <= 0 || h <= 0)
+    return;
+  /* Rounded corners only exist as a distance field: always anti-aliased. */
+  ie_sdf_draw (d, img, IE_SDF_ROUND_BOX, x + w * 0.5, y + h * 0.5, w * 0.5,
+               h * 0.5, MAX (0, radius), filled ? 0 : MAX (1, thickness));
+}
+
 void
 cmacs_imgedit_doc_set_color (CmacsImgeditDoc *d,
                              guint8 r, guint8 g, guint8 b, guint8 a)
@@ -381,6 +490,15 @@ cmacs_imgedit_doc_draw_rect (CmacsImgeditDoc *d, int x, int y, int w, int h,
 
   if (img == NULL)
     return;
+  if (d->antialias)
+    {
+      /* Same outline as the aliased path: the box spans [x, x+w] and a
+         stroke straddles that edge. */
+      ie_sdf_draw (d, img, IE_SDF_BOX, x + w * 0.5, y + h * 0.5,
+                   ABS (w) * 0.5, ABS (h) * 0.5, 0.0,
+                   filled ? 0 : MAX (1, thickness));
+      return;
+    }
   c = lrg_image_canvas_new_for_image (img);
   lrg_image_canvas_set_blend_mode (c, d->draw_blend);
   if (filled)
@@ -407,6 +525,13 @@ cmacs_imgedit_doc_draw_circle (CmacsImgeditDoc *d, int cx, int cy, int radius,
 
   if (img == NULL)
     return;
+  if (d->antialias)
+    {
+      /* Centred on the middle of pixel (CX, CY), like the raster disc. */
+      ie_sdf_draw (d, img, IE_SDF_CIRCLE, cx + 0.5, cy + 0.5, radius, radius,
+                   0.0, filled ? 0 : MAX (1, thickness));
+      return;
+    }
   c = lrg_image_canvas_new_for_image (img);
   lrg_image_canvas_set_blend_mode (c, d->draw_blend);
   if (filled)
@@ -476,6 +601,12 @@ cmacs_imgedit_doc_draw_ellipse (CmacsImgeditDoc *d, int cx, int cy,
 
   if (img == NULL || rx <= 0 || ry <= 0)
     return;
+  if (d->antialias)
+    {
+      ie_sdf_draw (d, img, IE_SDF_ELLIPSE, cx + 0.5, cy + 0.5, rx, ry, 0.0,
+                   filled ? 0 : MAX (1, thickness));
+      return;
+    }
   /* These draw on the raw image (no canvas), so apply the tool blend
      mode there for consistency with the canvas-based shapes. */
   prev = grl_image_get_blend_mode (img);
@@ -1136,6 +1267,162 @@ cmacs_imgedit_doc_noise (CmacsImgeditDoc *d, double amplitude,
   if (img == NULL) return;
   grl_image_apply_noise (img, GRL_NOISE_BLEND_OVERLAY, (gfloat) amplitude,
                          (gfloat) frequency, seed);
+  lrg_image_document_mark_dirty (d->doc);
+}
+
+static guint8 *ie_layer_buf (CmacsImgeditDoc *d, int *w, int *h, gsize *n);
+
+/* Gaussian blur through libregnum's CPU post-processing stack: an LrgBlur
+   (separable, 2 RADIUS + 1 taps per pass, renormalised Gaussian of
+   SIGMA, 0 = radius / 2) in an LrgPostProcessor, applied straight to the
+   layer image (lrg_post_processor_apply_to_image needs no GL context).
+   Unlike the box blur it has no square ringing artefacts.  Colour and
+   alpha are filtered independently, as the box blur does. */
+gboolean
+cmacs_imgedit_doc_gaussian_blur (CmacsImgeditDoc *d, int radius, double sigma,
+                                 char **error_msg)
+{
+  GrlImage *img = editable_image (d);
+  g_autoptr (LrgPostProcessor) pp = NULL;
+  g_autoptr (LrgBlur) blur = NULL;
+  g_autoptr (GError) err = NULL;
+
+  if (img == NULL || radius <= 0)
+    return FALSE;
+  pp = lrg_post_processor_new ((guint) grl_image_get_width (img),
+                               (guint) grl_image_get_height (img));
+  blur = lrg_blur_new ();
+  lrg_blur_set_radius (blur, (guint) radius);
+  lrg_blur_set_sigma (blur, (gfloat) (sigma > 0.0 ? sigma : 0.0));
+  lrg_post_processor_add_effect (pp, LRG_POST_EFFECT (blur));
+  if (!lrg_post_processor_apply_to_image (pp, img, 0.0f, &err))
+    {
+      if (error_msg)
+        *error_msg = g_strdup (err ? err->message : "gaussian blur failed");
+      return FALSE;
+    }
+  lrg_image_document_mark_dirty (d->doc);
+  return TRUE;
+}
+
+/* High-quality resize.  FILTER is 0 box, 1 Mitchell, 2 Lanczos-3
+   (LrgResampleFilter).  lrg_image_downsample() only shrinks by a whole
+   factor, so each layer is first shrunk in linear light by the largest
+   factor that keeps it at least WxH, and the remaining (< 2x) step, if
+   any, is the ordinary bilinear resize.  Enlarging has nothing to gain
+   from these filters and takes the bilinear path alone.  Every layer is
+   resampled from its ORIGINAL pixels before the document changes size. */
+void
+cmacs_imgedit_doc_resize_filtered (CmacsImgeditDoc *d, int w, int h,
+                                   int filter)
+{
+  LrgResampleFilter f;
+  GPtrArray *scaled;
+  guint i, n;
+
+  if (d == NULL || w <= 0 || h <= 0)
+    return;
+  switch (filter)
+    {
+    case 0:  f = LRG_RESAMPLE_FILTER_BOX; break;
+    case 1:  f = LRG_RESAMPLE_FILTER_MITCHELL; break;
+    default: f = LRG_RESAMPLE_FILTER_LANCZOS3; break;
+    }
+  n = lrg_image_document_get_n_layers (d->doc);
+  scaled = g_ptr_array_new_with_free_func (g_object_unref);
+
+  /* 1. Resample every layer from its current pixels. */
+  for (i = 0; i < n; i++)
+    {
+      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
+      GrlImage *src = l ? lrg_image_layer_get_image (l) : NULL;
+      GrlImage *out = NULL;
+      int sw, sh, factor;
+
+      if (src == NULL)
+        {
+          g_ptr_array_add (scaled, NULL);
+          continue;
+        }
+      sw = grl_image_get_width (src);
+      sh = grl_image_get_height (src);
+      factor = MIN (sw / w, sh / h);
+      factor = CLAMP (factor, 1, LRG_IMAGE_DOWNSAMPLE_MAX_FACTOR);
+      if (factor >= 2)
+        out = lrg_image_downsample (src, (guint) factor, f);
+      if (out == NULL)
+        out = grl_image_copy (src);
+      if (grl_image_get_width (out) != w || grl_image_get_height (out) != h)
+        grl_image_resize (out, w, h);
+      g_ptr_array_add (scaled, out);
+    }
+
+  /* 2. Resize the document (its own fast path sets the new size), then
+        put the filtered pixels in place of what it produced. */
+  lrg_image_document_resize (d->doc, w, h, TRUE);
+  for (i = 0; i < n && i < scaled->len; i++)
+    {
+      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
+      GrlImage *img = g_ptr_array_index (scaled, i);
+      if (l != NULL && img != NULL)
+        lrg_image_layer_set_image (l, img);
+    }
+  g_ptr_array_unref (scaled);
+  lrg_image_document_mark_dirty (d->doc);
+}
+
+/* Procedural noise from libregnum's lrg-noise.h.  KIND 1 is simplex,
+   2 band-limited fBm of simplex (OCTAVES, lacunarity 2, gain 0.5; the
+   footprint is one pixel in noise space, so octaves finer than a pixel
+   fade out instead of aliasing).  Noise space is pixel * FREQUENCY / 16,
+   so FREQUENCY 1 gives features about 16 pixels across.  The field is
+   overlay-blended onto RGB with strength AMPLITUDE (0..1): a noise value
+   of 0 leaves a pixel unchanged.  Alpha is preserved.  KIND 0 is the
+   original value-noise overlay (cmacs_imgedit_doc_noise). */
+void
+cmacs_imgedit_doc_noise_ex (CmacsImgeditDoc *d, int kind, double amplitude,
+                            double frequency, guint32 seed, int octaves)
+{
+  int w, h, x, y, c;
+  gsize n;
+  guint8 *p;
+  gfloat scale, amt;
+
+  if (kind <= 0)
+    {
+      cmacs_imgedit_doc_noise (d, amplitude, frequency, seed);
+      return;
+    }
+  p = ie_layer_buf (d, &w, &h, &n);
+  if (p == NULL)
+    return;
+  scale = (gfloat) ((frequency > 0.0 ? frequency : 1.0) / 16.0);
+  amt = (gfloat) CLAMP (amplitude, 0.0, 1.0);
+  if (octaves < 1)
+    octaves = 5;
+  for (y = 0; y < h; y++)
+    for (x = 0; x < w; x++)
+      {
+        gsize i = ((gsize) y * (gsize) w + (gsize) x) * 4;
+        gfloat nx = ((gfloat) x + 0.5f) * scale;
+        gfloat ny = ((gfloat) y + 0.5f) * scale;
+        gfloat v = (kind == 1)
+                   ? lrg_noise_simplex2 (nx, ny, seed)
+                   : lrg_noise_fbm2 (nx, ny, octaves, 2.0f, 0.5f, scale,
+                                     seed);
+        gfloat b = 0.5f + 0.5f * v;   /* blend layer, 0.5 = neutral */
+
+        if (i + 3 >= n)
+          break;
+        for (c = 0; c < 3; c++)
+          {
+            gfloat a = p[i + c] / 255.0f;
+            gfloat o = (a < 0.5f) ? 2.0f * a * b
+                                  : 1.0f - 2.0f * (1.0f - a) * (1.0f - b);
+            gfloat r = a + (o - a) * amt;
+            p[i + c] = (guint8) CLAMP ((int) (r * 255.0f + 0.5f), 0, 255);
+          }
+      }
   lrg_image_document_mark_dirty (d->doc);
 }
 

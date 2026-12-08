@@ -14,6 +14,7 @@
 #include "cmacs-vidstudio-proj.h"
 #include <libregnum.h>
 #include <string.h>
+#include <math.h>
 
 /* Animatable parameter codes (cmacs_vidstudio_proj_add_keyframe `param'). */
 enum
@@ -40,7 +41,49 @@ typedef struct
 /* Clip kind, recorded for save/load (the LrgReelClip alone can't reproduce
    its creation params portably). */
 enum { CMACS_VID_KIND_SOLID = 0, CMACS_VID_KIND_IMAGE, CMACS_VID_KIND_VIDEO,
-       CMACS_VID_KIND_TEXT };
+       CMACS_VID_KIND_TEXT, CMACS_VID_KIND_SKEL2D };
+
+/* One blend-shape weight key on a skeleton2d clip (clip-relative seconds). */
+typedef struct
+{
+  char  *slot;
+  char  *shape;
+  double time;
+  double weight;
+} VidShapeKey;
+
+/* The state behind a skeleton2d clip's pose callback.  Owned by the
+   LrgReelSkeleton2DClip (freed by the pose func's destroy notify), so a
+   split's tail -- which shares the clip -- shares it too; VidSeg.skel is a
+   borrowed pointer, valid while the seg holds its clip ref.  Every field
+   is written on the main thread between renders and only read by the
+   callback, which libregnum runs under its skeleton render lock. */
+typedef struct
+{
+  guint    seg_id;          /* the seg that created it (lip timing anchor) */
+  char    *animation;       /* NULL = setup pose */
+  /* Procedural layers (rebuilt from this config on every change). */
+  LrgSkeleton2DProcedural *proc;
+  char    *blink_slot;
+  double   blink_min, blink_max, blink_dur;
+  guint32  blink_seed;
+  char    *breathe_slot;
+  double   breathe_period, breathe_amount;
+  /* Lip sync: viseme keys in their own clip, applied at clip time +
+     lip_offset (seconds into the line). */
+  LrgSkeleton2DClip *lips;
+  gint     lip_audio_id;    /* -1 = none */
+  char    *lip_file;        /* phoneme alignment (.csv / YAML), or NULL */
+  char    *lip_slot;
+  double   lip_start;       /* clip second the line starts (file only) */
+  double   lip_threshold;
+  double   lip_crossfade;
+  double   lip_offset;      /* derived; see skel_refresh_lip_offset */
+  guint    lip_keys;
+  /* Shape-weight keys set by hand, applied at clip time. */
+  LrgSkeleton2DClip *shapes;
+  GArray  *shape_keys;      /* of VidShapeKey, for serialization */
+} VidSkel;
 
 typedef struct
 {
@@ -59,6 +102,7 @@ typedef struct
   char               *asset;    /* image/video path or text string */
   guint8              col[4];   /* solid / text colour */
   double              in_sec, out_sec;   /* video slice */
+  VidSkel            *skel;     /* skeleton2d clips only; borrowed */
 } VidSeg;
 
 /* One animatable channel = a keyframe curve for a (param, effect, prop). */
@@ -103,6 +147,7 @@ struct CmacsVidProject
   int        export_crf;        /* video CRF quality; <0 = exporter default */
   int        export_bitrate;    /* video bitrate kbps; <=0 = unset */
   char      *export_preset;     /* x264/x265 preset word; NULL = default */
+  int        export_threads;    /* encoder threads; 0 = exporter default */
   GArray      *audio;           /* of VidAudioSeg */
   LrgWaveData *mixed;           /* cached mix, or NULL (invalidated on edit) */
   gboolean     audio_dirty;
@@ -118,6 +163,8 @@ static void seg_meta (CmacsVidProject *p, gint id, int kind, const char *asset,
                       guint8 r, guint8 g, guint8 b, guint8 a,
                       double in, double out);
 static void proj_apply_animation (CmacsVidProject *p, int global_frame);
+static void skel_refresh_lip_offset (CmacsVidProject *p, VidSkel *k);
+static VidAudioSeg *find_audio (CmacsVidProject *p, gint id);
 static gboolean proj_has_keyframes (CmacsVidProject *p);
 static gboolean proj_has_video (CmacsVidProject *p);
 static gboolean proj_render_to_exporter (CmacsVidProject *p,
@@ -596,6 +643,504 @@ cmacs_vidstudio_proj_add_image_clip (CmacsVidProject *p, guint track,
   }
 }
 
+
+/* ══════════════════════════════════════════════════════════════════════
+ * Skeleton2D clips (libregnum 0.14): a .rskel2d character playing one of
+ * its animations, with procedural blink/breathe, lip sync and hand-keyed
+ * blend-shape weights layered on top in the clip's pose callback.
+ * ══════════════════════════════════════════════════════════════════════ */
+
+static void
+vidshapekey_clear (gpointer p)
+{
+  VidShapeKey *k = p;
+  g_clear_pointer (&k->slot, g_free);
+  g_clear_pointer (&k->shape, g_free);
+}
+
+static void
+vidskel_free (gpointer data)
+{
+  VidSkel *k = data;
+
+  if (k == NULL)
+    return;
+  g_free (k->animation);
+  g_clear_object (&k->proc);
+  g_free (k->blink_slot);
+  g_free (k->breathe_slot);
+  g_clear_object (&k->lips);
+  g_free (k->lip_file);
+  g_free (k->lip_slot);
+  g_clear_object (&k->shapes);
+  g_clear_pointer (&k->shape_keys, g_array_unref);
+  g_free (k);
+}
+
+/* The pose callback: runs after the clip's own animation, before the
+   skeleton is placed and drawn.  Order matters: lip visemes and hand
+   keys set weights, then the procedural layers mix over them (a blink
+   takes the larger weight, breathing adds). */
+static void
+skel_pose (LrgReelSkeleton2DClip *clip, LrgSkeleton2D *skel, gdouble seconds,
+           gpointer user_data)
+{
+  VidSkel *k = user_data;
+
+  (void) clip;
+  if (k->lips != NULL)
+    {
+      gdouble t = seconds + k->lip_offset;
+      /* Outside the line the animation keeps the mouth. */
+      if (t >= 0.0 && t <= (gdouble) lrg_skeleton2d_clip_get_duration (k->lips))
+        lrg_skeleton2d_clip_apply (k->lips, skel, (gfloat) t, 1.0f);
+    }
+  if (k->shapes != NULL)
+    lrg_skeleton2d_clip_apply (k->shapes, skel, (gfloat) seconds, 1.0f);
+  if (k->proc != NULL
+      && lrg_skeleton2d_procedural_get_layer_count (k->proc) > 0)
+    lrg_skeleton2d_procedural_apply (k->proc, skel, seconds);
+}
+
+/* Seconds into the spoken line at clip second 0.  Linked to an audio
+   clip, the line starts where that clip starts on the timeline (and
+   plays from its trim-start); a phoneme file alone starts at
+   lip_start. */
+static void
+skel_refresh_lip_offset (CmacsVidProject *p, VidSkel *k)
+{
+  double off = -k->lip_start;
+
+  if (k->lip_audio_id >= 0)
+    {
+      VidAudioSeg *a = find_audio (p, k->lip_audio_id);
+      gint start = cmacs_vidstudio_proj_clip_start_frame (p, (gint) k->seg_id);
+      if (a != NULL && start >= 0 && p->fps > 0.0)
+        off = (start - a->from_frame) / p->fps + a->trim_start;
+    }
+  k->lip_offset = off;
+}
+
+static VidSkel *
+skel_of (CmacsVidProject *p, gint clip_id)
+{
+  VidTrack *t = NULL;
+  guint si = 0;
+
+  if (!find_seg (p, clip_id, &t, &si))
+    return NULL;
+  return g_array_index (t->segs, VidSeg, si).skel;
+}
+
+static LrgReelSkeleton2DClip *
+skel_clip (CmacsVidProject *p, gint clip_id)
+{
+  VidTrack *t = NULL;
+  guint si = 0;
+  LrgReelClip *c;
+
+  if (!find_seg (p, clip_id, &t, &si))
+    return NULL;
+  c = g_array_index (t->segs, VidSeg, si).clip;
+  return LRG_IS_REEL_SKELETON2D_CLIP (c) ? LRG_REEL_SKELETON2D_CLIP (c) : NULL;
+}
+
+gint
+cmacs_vidstudio_proj_add_skeleton2d_clip (CmacsVidProject *p, guint track,
+                                          const char *path,
+                                          const char *animation, int duration,
+                                          char **error_msg)
+{
+  LrgReelSkeleton2DClip *clip;
+  LrgSkeleton2DClip *anim;
+  g_autoptr (GError) err = NULL;
+  VidSkel *k;
+  gint id;
+
+  if (p == NULL || path == NULL)
+    {
+      if (error_msg)
+        *error_msg = g_strdup ("no project/path");
+      return -1;
+    }
+  if (animation != NULL && *animation == '\0')
+    animation = NULL;
+  clip = lrg_reel_skeleton2d_clip_new_from_file (path, animation, &err);
+  if (clip == NULL)
+    {
+      if (error_msg)
+        *error_msg = g_strdup (err ? err->message
+                                   : "could not load the skeleton");
+      return -1;
+    }
+  /* Default length: one pass of the animation (at least one frame), or
+     append_clip's 3 s for the setup pose. */
+  anim = lrg_reel_skeleton2d_clip_get_animation (clip);
+  if (duration <= 0 && anim != NULL)
+    duration = MAX (1, (int) ceil ((double) lrg_skeleton2d_clip_get_duration
+                                     (anim) * p->fps));
+
+  k = g_new0 (VidSkel, 1);
+  k->animation = g_strdup (animation);
+  k->lip_audio_id = -1;
+  k->lip_threshold = 0.03;
+  k->lip_crossfade = LRG_LIP_SYNC_DEFAULT_CROSSFADE;
+  k->proc = lrg_skeleton2d_procedural_new ();
+  lrg_reel_skeleton2d_clip_set_pose_func (clip, skel_pose, k, vidskel_free);
+
+  id = append_clip (p, track, LRG_REEL_CLIP (clip), duration);
+  if (id < 0)
+    {
+      if (error_msg)
+        *error_msg = g_strdup ("no such track");
+      return -1;                /* append_clip dropped the clip and K */
+    }
+  seg_meta (p, id, CMACS_VID_KIND_SKEL2D, path, 0, 0, 0, 0, 0, 0);
+  k->seg_id = (guint) id;
+  {
+    VidTrack *t = NULL;
+    guint si = 0;
+    if (find_seg (p, id, &t, &si))
+      g_array_index (t->segs, VidSeg, si).skel = k;
+  }
+  return id;
+}
+
+gboolean
+cmacs_vidstudio_proj_set_skeleton2d_playback (CmacsVidProject *p,
+                                              gint clip_id,
+                                              const char *animation,
+                                              double speed, int loop)
+{
+  LrgReelSkeleton2DClip *c = skel_clip (p, clip_id);
+  VidSkel *k = skel_of (p, clip_id);
+
+  if (c == NULL || k == NULL)
+    return FALSE;
+  if (animation != NULL)
+    {
+      /* "" returns to the setup pose. */
+      if (*animation == '\0')
+        lrg_reel_skeleton2d_clip_set_animation (c, NULL);
+      else if (!lrg_reel_skeleton2d_clip_set_animation_name (c, animation))
+        return FALSE;
+      g_free (k->animation);
+      k->animation = *animation ? g_strdup (animation) : NULL;
+    }
+  if (speed > 0.0)
+    lrg_reel_skeleton2d_clip_set_speed (c, speed);
+  if (loop >= 0)
+    lrg_reel_skeleton2d_clip_set_loop (c, loop != 0);
+  p->dirty = TRUE;
+  return TRUE;
+}
+
+gboolean
+cmacs_vidstudio_proj_set_skeleton2d_placement (CmacsVidProject *p,
+                                               gint clip_id, double x,
+                                               double y, double scale,
+                                               int flip_x)
+{
+  LrgReelSkeleton2DClip *c = skel_clip (p, clip_id);
+
+  if (c == NULL)
+    return FALSE;
+  lrg_reel_skeleton2d_clip_set_placement (c, x, y, scale > 0.0 ? scale : 1.0);
+  if (flip_x >= 0)
+    lrg_reel_skeleton2d_clip_set_flip_x (c, flip_x != 0);
+  p->dirty = TRUE;
+  return TRUE;
+}
+
+/* Rebuild the procedural layers from K's configuration. */
+static gboolean
+skel_rebuild_proc (VidSkel *k)
+{
+  gboolean ok = TRUE;
+
+  lrg_skeleton2d_procedural_clear (k->proc);
+  if (k->blink_slot != NULL)
+    ok &= lrg_skeleton2d_procedural_add_blink (k->proc, k->blink_slot,
+                                               (gfloat) k->blink_min,
+                                               (gfloat) k->blink_max,
+                                               (gfloat) k->blink_dur,
+                                               k->blink_seed);
+  if (k->breathe_slot != NULL)
+    ok &= lrg_skeleton2d_procedural_add_breathe (k->proc, k->breathe_slot,
+                                                 (gfloat) k->breathe_period,
+                                                 (gfloat) k->breathe_amount);
+  return ok;
+}
+
+gboolean
+cmacs_vidstudio_proj_set_skeleton2d_blink (CmacsVidProject *p, gint clip_id,
+                                           const char *slot,
+                                           double min_interval,
+                                           double max_interval,
+                                           double duration, guint32 seed)
+{
+  VidSkel *k = skel_of (p, clip_id);
+  char *old_slot;
+  double om, ox, od;
+  guint32 os;
+
+  if (k == NULL)
+    return FALSE;
+  old_slot = k->blink_slot;
+  om = k->blink_min; ox = k->blink_max; od = k->blink_dur; os = k->blink_seed;
+  k->blink_slot = (slot != NULL && *slot) ? g_strdup (slot) : NULL;
+  k->blink_min = min_interval;
+  k->blink_max = max_interval;
+  k->blink_dur = duration;
+  k->blink_seed = seed;
+  if (!skel_rebuild_proc (k))
+    {
+      /* Out-of-range arguments: keep what was there. */
+      g_free (k->blink_slot);
+      k->blink_slot = old_slot;
+      k->blink_min = om; k->blink_max = ox; k->blink_dur = od;
+      k->blink_seed = os;
+      skel_rebuild_proc (k);
+      return FALSE;
+    }
+  g_free (old_slot);
+  p->dirty = TRUE;
+  return TRUE;
+}
+
+gboolean
+cmacs_vidstudio_proj_set_skeleton2d_breathe (CmacsVidProject *p, gint clip_id,
+                                             const char *slot, double period,
+                                             double amount)
+{
+  VidSkel *k = skel_of (p, clip_id);
+  char *old_slot;
+  double op, oa;
+
+  if (k == NULL)
+    return FALSE;
+  old_slot = k->breathe_slot;
+  op = k->breathe_period; oa = k->breathe_amount;
+  k->breathe_slot = (slot != NULL && *slot) ? g_strdup (slot) : NULL;
+  k->breathe_period = period;
+  k->breathe_amount = amount;
+  if (!skel_rebuild_proc (k))
+    {
+      g_free (k->breathe_slot);
+      k->breathe_slot = old_slot;
+      k->breathe_period = op; k->breathe_amount = oa;
+      skel_rebuild_proc (k);
+      return FALSE;
+    }
+  g_free (old_slot);
+  p->dirty = TRUE;
+  return TRUE;
+}
+
+gint
+cmacs_vidstudio_proj_set_skeleton2d_lip_sync (CmacsVidProject *p,
+                                              gint clip_id, gint audio_id,
+                                              const char *phoneme_file,
+                                              const char *slot,
+                                              double start, double threshold,
+                                              double crossfade,
+                                              char **error_msg)
+{
+  VidSkel *k = skel_of (p, clip_id);
+  g_autoptr (LrgLipSync) ls = NULL;
+  g_autoptr (GError) err = NULL;
+  LrgSkeleton2DClip *lips;
+  guint n;
+
+#define LIP_FAIL(msg)                                         \
+  do {                                                        \
+    if (error_msg)                                            \
+      *error_msg = g_strdup (err ? err->message : (msg));     \
+    return -1;                                                \
+  } while (0)
+
+  if (k == NULL)
+    LIP_FAIL ("not a skeleton2d clip");
+  /* No source: switch lip sync off. */
+  if (audio_id < 0 && (phoneme_file == NULL || *phoneme_file == '\0'))
+    {
+      g_clear_object (&k->lips);
+      g_clear_pointer (&k->lip_file, g_free);
+      k->lip_audio_id = -1;
+      k->lip_keys = 0;
+      p->dirty = TRUE;
+      return 0;
+    }
+  if (slot == NULL || *slot == '\0')
+    LIP_FAIL ("lip sync needs the mouth slot's name");
+  if (threshold <= 0.0)
+    threshold = 0.03;
+  if (crossfade < 0.0)
+    crossfade = LRG_LIP_SYNC_DEFAULT_CROSSFADE;
+
+  if (phoneme_file != NULL && *phoneme_file != '\0')
+    {
+      /* A forced alignment (or a TTS engine's phonemes) tells the
+         vowels apart; the audio clip, if any, only places it. */
+      ls = lrg_lip_sync_new ();
+      if (!lrg_lip_sync_load_file (ls, phoneme_file, &err))
+        LIP_FAIL ("could not read the phoneme file");
+    }
+  else
+    {
+      /* Loudness only: the A shape opens on every loud stretch. */
+      VidAudioSeg *a = find_audio (p, audio_id);
+      g_autoptr (LrgWaveData) wave = NULL;
+
+      if (a == NULL)
+        LIP_FAIL ("no such audio clip");
+      if (a->wave != NULL)
+        wave = g_object_ref (a->wave);
+      else if (a->source_path != NULL)
+        wave = lrg_wave_data_new_from_file (a->source_path, &err);
+      if (wave == NULL)
+        LIP_FAIL ("could not read the audio clip");
+      ls = lrg_lip_sync_new_from_wave (wave, p->fps, (gfloat) threshold);
+      if (ls == NULL)
+        LIP_FAIL ("the audio clip is empty");
+    }
+  if (audio_id >= 0 && find_audio (p, audio_id) == NULL)
+    LIP_FAIL ("no such audio clip");
+
+  lips = lrg_skeleton2d_clip_new ("cmacs-lip-sync");
+  lrg_skeleton2d_clip_set_loop (lips, FALSE);
+  n = lrg_lip_sync_write_clip (ls, lips, slot, (gfloat) crossfade);
+
+  g_clear_object (&k->lips);
+  k->lips = lips;
+  g_free (k->lip_file);
+  k->lip_file = (phoneme_file != NULL && *phoneme_file)
+                ? g_strdup (phoneme_file) : NULL;
+  g_free (k->lip_slot);
+  k->lip_slot = g_strdup (slot);
+  k->lip_audio_id = audio_id >= 0 ? audio_id : -1;
+  k->lip_start = start;
+  k->lip_threshold = threshold;
+  k->lip_crossfade = crossfade;
+  k->lip_keys = n;
+  skel_refresh_lip_offset (p, k);
+  p->dirty = TRUE;
+  return (gint) n;
+#undef LIP_FAIL
+}
+
+gboolean
+cmacs_vidstudio_proj_add_skeleton2d_shape_key (CmacsVidProject *p,
+                                               gint clip_id, const char *slot,
+                                               const char *shape, double time,
+                                               double weight)
+{
+  VidSkel *k = skel_of (p, clip_id);
+  VidShapeKey key;
+
+  if (k == NULL || slot == NULL || shape == NULL || time < 0.0)
+    return FALSE;
+  if (k->shapes == NULL)
+    {
+      k->shapes = lrg_skeleton2d_clip_new ("cmacs-shape-keys");
+      lrg_skeleton2d_clip_set_loop (k->shapes, FALSE);
+      k->shape_keys = g_array_new (FALSE, TRUE, sizeof (VidShapeKey));
+      g_array_set_clear_func (k->shape_keys, vidshapekey_clear);
+    }
+  lrg_skeleton2d_clip_add_shape_key (k->shapes, slot, shape, (gfloat) time,
+                                     (gfloat) CLAMP (weight, 0.0, 1.0),
+                                     LRG_SKELETON2D_CURVE_LINEAR);
+  key.slot = g_strdup (slot);
+  key.shape = g_strdup (shape);
+  key.time = time;
+  key.weight = CLAMP (weight, 0.0, 1.0);
+  g_array_append_val (k->shape_keys, key);
+  p->dirty = TRUE;
+  return TRUE;
+}
+
+gboolean
+cmacs_vidstudio_proj_clear_skeleton2d_shape_keys (CmacsVidProject *p,
+                                                  gint clip_id)
+{
+  VidSkel *k = skel_of (p, clip_id);
+
+  if (k == NULL)
+    return FALSE;
+  g_clear_object (&k->shapes);
+  g_clear_pointer (&k->shape_keys, g_array_unref);
+  p->dirty = TRUE;
+  return TRUE;
+}
+
+/* Strings of SKEL in a NULL-terminated, g_strfreev-able vector. */
+static char **
+skel_names (LrgSkeleton2D *skel, gboolean slots)
+{
+  GPtrArray *out = g_ptr_array_new ();
+  guint i, n;
+
+  n = slots ? lrg_skeleton2d_get_slot_count (skel)
+            : lrg_skeleton2d_get_clip_count (skel);
+  for (i = 0; i < n; i++)
+    {
+      const char *name
+        = slots ? lrg_skeleton2d_get_slot_name (skel, (gint) i)
+                : lrg_skeleton2d_clip_get_name (lrg_skeleton2d_get_clip_at
+                                                  (skel, i));
+      g_ptr_array_add (out, g_strdup (name ? name : ""));
+    }
+  g_ptr_array_add (out, NULL);
+  return (char **) g_ptr_array_free (out, FALSE);
+}
+
+gboolean
+cmacs_vidstudio_proj_skeleton2d_file_info (const char *path,
+                                           char ***animations,
+                                           char ***slots, guint *bones,
+                                           char **error_msg)
+{
+  g_autoptr (LrgSkeleton2D) skel = NULL;
+  g_autoptr (GError) err = NULL;
+
+  skel = lrg_skeleton2d_new_from_file (path, &err);
+  if (skel == NULL)
+    {
+      if (error_msg)
+        *error_msg = g_strdup (err ? err->message
+                                   : "could not load the skeleton");
+      return FALSE;
+    }
+  *animations = skel_names (skel, FALSE);
+  *slots = skel_names (skel, TRUE);
+  *bones = lrg_skeleton2d_get_bone_count (skel);
+  return TRUE;
+}
+
+gboolean
+cmacs_vidstudio_proj_skeleton2d_state (CmacsVidProject *p, gint clip_id,
+                                       char **animation, double *speed,
+                                       gboolean *loop, double *x, double *y,
+                                       double *scale, gboolean *flip,
+                                       guint *lip_keys, guint *proc_layers,
+                                       guint *shape_keys)
+{
+  LrgReelSkeleton2DClip *c = skel_clip (p, clip_id);
+  VidSkel *k = skel_of (p, clip_id);
+
+  if (c == NULL || k == NULL)
+    return FALSE;
+  *animation = g_strdup (k->animation);
+  *speed = lrg_reel_skeleton2d_clip_get_speed (c);
+  *loop = lrg_reel_skeleton2d_clip_get_loop (c);
+  lrg_reel_skeleton2d_clip_get_placement (c, x, y, scale);
+  *flip = lrg_reel_skeleton2d_clip_get_flip_x (c);
+  *lip_keys = k->lips != NULL ? k->lip_keys : 0;
+  *proc_layers = lrg_skeleton2d_procedural_get_layer_count (k->proc);
+  *shape_keys = k->shape_keys != NULL ? k->shape_keys->len : 0;
+  return TRUE;
+}
+
 gint
 cmacs_vidstudio_proj_add_video_clip (CmacsVidProject *p, guint track,
                                      const char *path, double in_sec,
@@ -957,6 +1502,19 @@ cmacs_vidstudio_proj_set_export_quality (CmacsVidProject *p, int crf,
   if (p == NULL) return;
   p->export_crf = crf;           /* <0 keeps the exporter default */
   p->export_bitrate = bitrate_kbps;
+}
+
+void
+cmacs_vidstudio_proj_set_export_threads (CmacsVidProject *p, int threads)
+{
+  if (p == NULL) return;
+  p->export_threads = threads > 0 ? threads : 0;   /* 0 = CPU count, <= 16 */
+}
+
+int
+cmacs_vidstudio_proj_export_threads (CmacsVidProject *p)
+{
+  return p ? p->export_threads : 0;
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -1543,6 +2101,105 @@ serialize_effects (GString *o, LrgReelClip *clip)
 /* ── Serialization (a versioned, Lisp-readable S-expression) ─────────────
    The Elisp side replays this by calling the add-* DEFUNs, so only the
    creation descriptors + post-creation setters need to be emitted. */
+/* Position of audio clip ID among the segs the serializer writes (those
+   with a source path), or -1: what a reloaded project refers to it by,
+   since ids are reassigned on load. */
+static int
+audio_serial_index (CmacsVidProject *p, gint id)
+{
+  guint i;
+  int n = 0;
+
+  for (i = 0; i < p->audio->len; i++)
+    {
+      VidAudioSeg *a = &g_array_index (p->audio, VidAudioSeg, i);
+      if (a->source_path == NULL)
+        continue;
+      if (a->id == (guint) id)
+        return n;
+      n++;
+    }
+  return -1;
+}
+
+/* Append a quoted, escaped string (or nil) to O. */
+static void
+append_qstr (GString *o, const char *str)
+{
+  char *e;
+
+  if (str == NULL)
+    {
+      g_string_append (o, " nil");
+      return;
+    }
+  e = g_strescape (str, NULL);
+  g_string_append_printf (o, " \"%s\"", e);
+  g_free (e);
+}
+
+/* The skeleton2d part of a clip: playback, placement, procedural layers,
+   lip sync and shape keys.  Loaded by `cmacs-vidstudio--replay-clip'. */
+static void
+serialize_skel (CmacsVidProject *p, GString *o, VidSeg *s)
+{
+  VidSkel *k = s->skel;
+  LrgReelSkeleton2DClip *c = LRG_REEL_SKELETON2D_CLIP (s->clip);
+  gdouble x = 0.0, y = 0.0, sc = 1.0;
+  guint i;
+
+  lrg_reel_skeleton2d_clip_get_placement (c, &x, &y, &sc);
+  g_string_append (o, " (skel2d");
+  append_qstr (o, k->animation);
+  g_string_append_printf (o, " %g %s %g %g %g %s)",
+                          lrg_reel_skeleton2d_clip_get_speed (c),
+                          lrg_reel_skeleton2d_clip_get_loop (c) ? "t" : "nil",
+                          x, y, sc,
+                          lrg_reel_skeleton2d_clip_get_flip_x (c) ? "t" : "nil");
+  if (k->blink_slot != NULL)
+    {
+      g_string_append (o, " (blink");
+      append_qstr (o, k->blink_slot);
+      g_string_append_printf (o, " %g %g %g %u)", k->blink_min, k->blink_max,
+                              k->blink_dur, k->blink_seed);
+    }
+  if (k->breathe_slot != NULL)
+    {
+      g_string_append (o, " (breathe");
+      append_qstr (o, k->breathe_slot);
+      g_string_append_printf (o, " %g %g)", k->breathe_period,
+                              k->breathe_amount);
+    }
+  if (k->lips != NULL)
+    {
+      int ai = k->lip_audio_id >= 0
+               ? audio_serial_index (p, k->lip_audio_id) : -1;
+      /* (lipsync AUDIO-INDEX FILE SLOT START THRESHOLD CROSSFADE) */
+      g_string_append (o, " (lipsync");
+      if (ai >= 0)
+        g_string_append_printf (o, " %d", ai);
+      else
+        g_string_append (o, " nil");
+      append_qstr (o, k->lip_file);
+      append_qstr (o, k->lip_slot);
+      g_string_append_printf (o, " %g %g %g)", k->lip_start,
+                              k->lip_threshold, k->lip_crossfade);
+    }
+  if (k->shape_keys != NULL && k->shape_keys->len > 0)
+    {
+      g_string_append (o, " (shape-keys");
+      for (i = 0; i < k->shape_keys->len; i++)
+        {
+          VidShapeKey *sk = &g_array_index (k->shape_keys, VidShapeKey, i);
+          g_string_append (o, " (");
+          append_qstr (o, sk->slot);
+          append_qstr (o, sk->shape);
+          g_string_append_printf (o, " %g %g)", sk->time, sk->weight);
+        }
+      g_string_append_c (o, ')');
+    }
+}
+
 char *
 cmacs_vidstudio_proj_serialize (CmacsVidProject *p)
 {
@@ -1607,6 +2264,8 @@ cmacs_vidstudio_proj_serialize (CmacsVidProject *p)
                                       tx, ty, tsx, tsy, trot);
           }
           serialize_effects (o, s->clip);
+          if (s->skel != NULL)
+            serialize_skel (p, o, s);
           if (s->keys != NULL && s->keys->len > 0)
             {
               g_string_append (o, " (keyframes");
@@ -1877,6 +2536,7 @@ cmacs_vidstudio_proj_split_clip (CmacsVidProject *p, gint clip_id, int at_frame)
   memcpy (tail.col, s->col, sizeof tail.col);
   tail.in_sec = s->in_sec;
   tail.out_sec = s->out_sec;
+  tail.skel = s->skel;        /* the shared clip owns it */
 
   s->duration = at_frame;
   lrg_reel_clip_set_duration_in_frames (s->clip, at_frame);
@@ -1946,6 +2606,7 @@ cmacs_vidstudio_proj_remove_clip (CmacsVidProject *p, gint clip_id,
       s = &g_array_index (t->segs, VidSeg, si);
       g_clear_object (&s->trans);
       g_clear_object (&s->clip);
+      s->skel = NULL;           /* freed with the clip it belonged to */
       s->clip = LRG_REEL_CLIP (lrg_reel_solid_clip_new (&clear));
       lrg_reel_clip_set_duration_in_frames (s->clip, s->duration);
       s->trans_overlap = 0;
@@ -2043,6 +2704,18 @@ proj_rebuild (CmacsVidProject *p)
         }
       lrg_reel_add_clip (p->reel, LRG_REEL_CLIP (series));
       g_object_unref (series);  /* the reel holds its own ref */
+    }
+  /* A timeline edit may have moved a lip-synced clip against its audio. */
+  for (ti = 0; ti < p->tracks->len; ti++)
+    {
+      VidTrack *t = g_ptr_array_index (p->tracks, ti);
+      guint i;
+      for (i = 0; i < t->segs->len; i++)
+        {
+          VidSeg *s = &g_array_index (t->segs, VidSeg, i);
+          if (s->skel != NULL && s->skel->seg_id == s->id)
+            skel_refresh_lip_offset (p, s->skel);
+        }
     }
   p->dirty = FALSE;
 }
@@ -2239,7 +2912,8 @@ proj_wait_video_clips (CmacsVidProject *p)
 
 gboolean
 cmacs_vidstudio_proj_export_video (CmacsVidProject *p, const char *path,
-                                   int codec, char **error_msg)
+                                   int codec, char **encoder_out,
+                                   char **error_msg)
 {
   LrgReelRenderer *r;
   LrgReelVideoExporter *ex;
@@ -2268,6 +2942,9 @@ cmacs_vidstudio_proj_export_video (CmacsVidProject *p, const char *path,
     lrg_reel_video_exporter_set_crf (ex, p->export_crf);
   if (p->export_bitrate > 0)
     lrg_reel_video_exporter_set_bitrate (ex, p->export_bitrate);
+  /* libvpx-vp9 threads (others thread themselves and ignore it). */
+  if (p->export_threads > 0)
+    lrg_reel_video_exporter_set_threads (ex, p->export_threads);
   /* Mux the mixed audio lane into the video, if any. */
   if (p->audio != NULL && p->audio->len > 0)
     {
@@ -2277,7 +2954,25 @@ cmacs_vidstudio_proj_export_video (CmacsVidProject *p, const char *path,
     }
   ok = proj_render_to_exporter (p, r, LRG_REEL_EXPORTER (ex), &err);
   if (!ok && error_msg)
-    *error_msg = g_strdup (err ? err->message : "export failed");
+    {
+      /* ffmpeg is there but has no encoder for this codec: say so and
+         what to do, instead of an opaque export failure. */
+      if (err != NULL
+          && g_error_matches (err, LRG_REEL_EXPORTER_ERROR,
+                              LRG_REEL_EXPORTER_ERROR_ENCODER_NOT_FOUND))
+        *error_msg = g_strdup_printf ("no usable encoder for this codec: %s"
+                                      " -- pick another codec",
+                                      err->message);
+      else
+        *error_msg = g_strdup (err ? err->message : "export failed");
+    }
+  /* The encoder begin() picked (the first candidate ffmpeg lists that
+     passed a trial encode), so a caller can say which one ran. */
+  if (ok && encoder_out != NULL)
+    {
+      const char *enc = lrg_reel_video_exporter_get_encoder (ex);
+      *encoder_out = enc ? g_strdup (enc) : NULL;
+    }
   g_object_unref (ex);
   g_object_unref (r);
   return ok;

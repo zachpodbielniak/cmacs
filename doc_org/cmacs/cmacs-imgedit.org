@@ -145,6 +145,100 @@ flips apply to the whole document.
   DEFUNs (~cmacs-imgedit-move-layer~, ~-set-layer-name~, ~-duplicate-layer~,
   ~-set-layer-blend~) are now surfaced in the menu.
 
+** Anti-aliasing, Gaussian blur, filtered resize and noise (libregnum 0.14)
+
+*** Anti-aliased (SDF) shapes
+Rectangles, circles and ellipses can be drawn as *signed distance
+fields*: the shape's exact distance (=lrg_sdf2_box= / =_circle= /
+=_ellipse= / =_round_box=) is evaluated at every pixel centre of its
+bounding box and turned into a one-pixel coverage ramp
+(=lrg_image_canvas_fill_sdf_rect=), so edges are smooth at any size and
+angle.  A stroke is the band of THICKNESS straddling the outline
+(=|d| - t/2=), so an anti-aliased outline has the same footprint as the
+aliased one.  The edge pixels go through the draw blend mode (OVER by
+default), i.e. they composite over what is already on the layer.
+
+- ~(cmacs-imgedit-set-antialias HANDLE ON)~ / ~(cmacs-imgedit-antialias-p HANDLE)~
+  switch it per document; ~cmacs-imgedit-draw-rect~ / ~-draw-circle~ /
+  ~-draw-ellipse~ then draw anti-aliased.  Circles and ellipses are
+  centred on the middle of pixel (CX, CY), like the raster disc.
+- ~(cmacs-imgedit-draw-rounded-rect HANDLE X Y W H RADIUS &optional FILLED THICKNESS)~
+  -- corners carved in by RADIUS; always anti-aliased (there is no
+  raster rounded rectangle).
+- ~cmacs-imgedit-antialias~ (defcustom, default nil) is each new
+  buffer's setting; ~M-x cmacs-imgedit-toggle-antialias~ flips the
+  current one; ~M-x cmacs-imgedit-draw-rounded-rect-cmd~ draws one.
+- *Why not the default*: anti-aliasing is strictly better for
+  illustration and annotation, but not for pixel art -- partly covered
+  edge pixels are new colours outside the sprite's palette, and a
+  sprite editor must not invent them.  Off keeps the old, exact output.
+
+*** Gaussian blur
+- ~(cmacs-imgedit-gaussian-blur HANDLE RADIUS &optional SIGMA)~ → t, or
+  nil when there is no editable layer / RADIUS is not positive.  Runs a
+  libregnum =LrgBlur= (separable, 2·RADIUS+1 taps, SIGMA default
+  RADIUS/2, renormalised) in an =LrgPostProcessor= on the CPU
+  (=lrg_post_processor_apply_to_image=; no GL context, so it works
+  headless).  Unlike the box blur (~cmacs-imgedit-blur~, still there) it
+  has no square halo around bright spots.  Colour and alpha are filtered
+  independently, as the box blur does.
+- ~M-x cmacs-imgedit-gaussian-blur-layer~ (prefix argument asks for
+  SIGMA); =imgedit_filter= kind =gaussian= (optional =sigma=).
+
+*** High-quality resize
+- ~(cmacs-imgedit-resize HANDLE W H FILTER)~: the fourth argument, once
+  only NEAREST, now also takes a filter symbol (or its name as a string):
+  =box=, =mitchell= or =lanczos3=.  Every layer is shrunk with
+  =lrg_image_downsample= -- sRGB decoded to linear light, alpha
+  premultiplied, filtered in floats, ringing clamped -- by the largest
+  whole factor (≤ 16) that keeps it at least W×H; any remaining step
+  under 2× is bilinear, and so is enlarging (the filters only shrink).
+  A one-pixel black/white checkerboard shrinks to the grey the eye sees
+  (sRGB ≈ 188), not 128.  nil is still bilinear, any other non-nil
+  value nearest-neighbour.
+- ~M-x cmacs-imgedit-resize-image~ uses ~cmacs-imgedit-resize-filter~
+  (default =lanczos3=) -- documents of 128 px or less keep hard pixels
+  (nearest), as before; a prefix argument asks for the filter.
+  =imgedit_transform= kind =resize= with =width=, =height= and =filter=
+  (lanczos3|mitchell|box|bilinear|nearest).
+
+*** Procedural noise
+- ~(cmacs-imgedit-noise HANDLE &optional AMPLITUDE FREQUENCY SEED KIND OCTAVES)~:
+  KIND nil / =value= is graylib's value-noise overlay (as before);
+  =simplex= is libregnum's 2D simplex noise (=lrg_noise_simplex2=) and
+  =fbm= band-limited fractal Brownian motion of it (=lrg_noise_fbm2=,
+  OCTAVES default 5, lacunarity 2, gain 0.5, footprint one pixel so
+  octaves finer than a pixel fade out instead of aliasing).  For
+  simplex/fBm noise space is pixel × FREQUENCY / 16 (FREQUENCY 1 ≈
+  16-px features), the field is overlay-blended onto RGB with strength
+  AMPLITUDE (0..1; a noise value of 0 leaves a pixel unchanged) and
+  alpha is kept.  Deterministic per SEED.
+- ~M-x cmacs-imgedit-noise-layer~ (prefix argument asks for KIND,
+  FREQUENCY, SEED); =imgedit_filter= kind =noise= with =noise=
+  (value|simplex|fbm), =amplitude=, =frequency=.
+
+*** Blend modes and graylib (no expectation changed)
+graylib (a36019ce) now honours blend modes in its raylib-backed draw
+primitives (the =composite_layer= fast path), so a shape drawn with
+~cmacs-imgedit-set-draw-blend~ set to multiply / screen / ... blends
+instead of overwriting.  Every existing imgedit test passed unchanged on
+the new graylib -- none had encoded the old behaviour, because they draw
+with the default OVER and composite layers through the CPU compositor.
+
+#+begin_src elisp
+(let ((h (cmacs-imgedit-new 256 256)))
+  (cmacs-imgedit-fill h 240 240 240 255)
+  (cmacs-imgedit-set-antialias h t)
+  (cmacs-imgedit-set-color h 30 90 200 255)
+  (cmacs-imgedit-draw-circle h 128 128 80 t 1)          ; smooth disc
+  (cmacs-imgedit-draw-rounded-rect h 40 40 176 176 24 nil 3)
+  (cmacs-imgedit-noise h 0.15 2.0 7 'fbm)               ; paper grain
+  (cmacs-imgedit-gaussian-blur h 2)
+  (cmacs-imgedit-resize h 64 64 'lanczos3)              ; crisp thumbnail
+  (cmacs-imgedit-save h "/tmp/badge.png")
+  (cmacs-imgedit-free h))
+#+end_src
+
 ** Annotation workflow (screenshots)
 
 #+begin_src
@@ -366,6 +460,10 @@ bottom-to-top from 0.  Colours are RGBA bytes (0..255).
 - ~(cmacs-imgedit-draw-rect HANDLE X Y W H FILLED THICKNESS)~.
 - ~(cmacs-imgedit-draw-circle HANDLE CX CY RADIUS FILLED THICKNESS)~.
 - ~(cmacs-imgedit-draw-ellipse HANDLE CX CY RX RY &optional FILLED THICKNESS)~.
+- ~(cmacs-imgedit-draw-rounded-rect HANDLE X Y W H RADIUS &optional FILLED THICKNESS)~
+  (always anti-aliased), ~(cmacs-imgedit-set-antialias HANDLE ON)~,
+  ~(cmacs-imgedit-antialias-p HANDLE)~ -- see *Anti-aliasing, Gaussian
+  blur, filtered resize and noise*.
 - ~(cmacs-imgedit-draw-text HANDLE X Y TEXT &optional SIZE)~ — engine
   TrueType font, or the embedded bitmap font when headless.
 - ~(cmacs-imgedit-flood-fill HANDLE X Y R G B A TOLERANCE)~.
@@ -395,8 +493,22 @@ bottom-to-top from 0.  Colours are RGBA bytes (0..255).
 With =--with-cmacs-mcp=, the server exposes typed tools over the model API
 (the =eval= tool reaches everything else): =imgedit_new=, =imgedit_open=,
 =imgedit_save=, =imgedit_info= (read-only), =imgedit_set_color=,
-=imgedit_draw_shape= (line/arrow/rect/circle/ellipse), =imgedit_draw_text=,
-=imgedit_add_layer=, =imgedit_undo=.  All headless — an agent can annotate
+=imgedit_draw_shape= (line/arrow/rect/circle/ellipse/rounded-rect;
+optional =antialias= for that one shape and =radius= for the rounded
+corners), =imgedit_draw_text=, =imgedit_adjust=, =imgedit_filter=
+(blur/gaussian/pixelate/noise/sharpen/edge/emboss/bloom; optional
+=sigma=, =noise=, =amplitude=, =frequency=), =imgedit_transform=
+(flips, rotations, and =resize= with =width=, =height=, =filter=),
+=imgedit_add_layer=, =imgedit_undo=.
+
+#+begin_example
+emacsctl tool imgedit draw-shape --handle 1 --shape circle --x1 32 --y1 32 \
+    --x2 20 --filled true --antialias true
+emacsctl tool imgedit filter --handle 1 --kind gaussian --radius 4 --sigma 1.5
+emacsctl tool imgedit filter --handle 1 --kind noise --noise fbm --amplitude 0.2
+emacsctl tool imgedit transform --handle 1 --kind resize --width 128 --height 128 \
+    --filter lanczos3
+#+end_example  All headless — an agent can annotate
 a screenshot or compose a sprite with no display.
 
 * 3D editor round-trip

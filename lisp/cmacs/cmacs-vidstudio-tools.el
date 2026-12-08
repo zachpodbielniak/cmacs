@@ -5,7 +5,9 @@
 
 ;;; Commentary:
 
-;; The eleven `vidstudio_*' tools, written once.
+;; The `vidstudio_*' tools, written once: the eleven that were C
+;; handlers, plus `vidstudio_add_skeleton2d_clip' and
+;; `vidstudio_lip_sync' (libregnum 0.14), which never were.
 ;;
 ;; They used to be handlers in cmacs/mcp/cmacs-mcp-tools-vidstudio.c
 ;; that evaluated a printf-built Lisp form.  Here they are
@@ -94,6 +96,21 @@
                   (handle frame))
 (declare-function cmacs-vidstudio-serialize "cmacs-vidstudio-defuns.c"
                   (handle))
+(declare-function cmacs-vidstudio-add-skeleton2d-clip
+                  "cmacs-vidstudio-defuns.c"
+                  (handle track path &optional animation duration))
+(declare-function cmacs-vidstudio-set-skeleton2d-placement
+                  "cmacs-vidstudio-defuns.c"
+                  (handle clip x y &optional scale flip-x))
+(declare-function cmacs-vidstudio-skeleton2d-blink "cmacs-vidstudio-defuns.c"
+                  (handle clip slot &optional min max duration seed))
+(declare-function cmacs-vidstudio-skeleton2d-breathe
+                  "cmacs-vidstudio-defuns.c"
+                  (handle clip slot &optional period amount))
+(declare-function cmacs-vidstudio-skeleton2d-lip-sync
+                  "cmacs-vidstudio-defuns.c"
+                  (handle clip slot &optional audio-id phoneme-file start
+                          threshold crossfade))
 
 (defconst cmacs-vidstudio-tools--export-timeout 3600
   "Seconds `vidstudio_export' may run before its child is killed.
@@ -104,15 +121,27 @@ An encode is minutes of work for a long timeline, so this is far above
   "(let* ((src (getenv \"CMACS_VIDSTUDIO_EXPORT_SRC\")) \
 \(out (getenv \"CMACS_VIDSTUDIO_EXPORT_OUT\")) \
 \(gif (equal (getenv \"CMACS_VIDSTUDIO_EXPORT_FORMAT\") \"gif\")) \
+\(codec (string-to-number \
+\(or (getenv \"CMACS_VIDSTUDIO_EXPORT_CODEC\") \"0\"))) \
+\(threads (string-to-number \
+\(or (getenv \"CMACS_VIDSTUDIO_EXPORT_THREADS\") \"0\"))) \
 \(data (with-temp-buffer (insert-file-contents src) \
 \(read (current-buffer)))) \
 \(h (cmacs-vidstudio--build-from-sexp data))) \
 \(if gif (cmacs-vidstudio-export-gif h out) \
-\(cmacs-vidstudio-export-video h out 0)))"
+\(when (fboundp 'cmacs-vidstudio-set-export-threads) \
+\(cmacs-vidstudio-set-export-threads h threads)) \
+\(princ (format \"\\nCMACS-VIDSTUDIO-ENCODER=%s\\n\" \
+\(cmacs-vidstudio-export-video h out codec)))))"
   "What the export child evaluates.
-A constant: the project file, the destination and the format reach the
-child through its environment, so no caller-supplied text is ever read
-as Lisp.")
+A constant: the project file, the destination, the format, the codec
+and the thread count reach the child through its environment, so no
+caller-supplied text is ever read as Lisp.  A video export prints the
+encoder ffmpeg ran, which the tool's answer reports.")
+
+(defconst cmacs-vidstudio-tools--codecs
+  '(("h264" . 0) ("vp9" . 1) ("h265" . 2) ("prores" . 3) ("av1" . 4))
+  "`vidstudio_export' codec names and the export primitive's codes.")
 
 (defun cmacs-vidstudio-tools--int (value what &optional default)
   "Return VALUE as an integer, DEFAULT when it is nil, else signal for WHAT."
@@ -339,11 +368,26 @@ preview)."
     (write-region png nil path nil 'silent)
     (format "wrote %d bytes" (length png))))
 
-(defun cmacs-vidstudio-tools--export (done handle path gif)
+(defun cmacs-vidstudio-tools--exported (log)
+  "The success answer: \"exported\", naming the encoder LOG reports."
+  (let ((enc (and (buffer-live-p log)
+                  (with-current-buffer log
+                    (goto-char (point-min))
+                    (and (re-search-forward
+                          "^CMACS-VIDSTUDIO-ENCODER=\\(.+\\)$" nil t)
+                         (match-string-no-properties 1))))))
+    (if (and enc (not (equal enc "t")))
+        (format "exported (encoder %s)" enc)
+      "exported")))
+
+(defun cmacs-vidstudio-tools--export (done handle path gif
+                                           &optional codec threads)
   "Export project HANDLE to PATH in a child Emacs, then call DONE.
-GIF non-nil exports an animated GIF, otherwise H.264.  DONE receives
-\"exported\", or a string starting \"Error: \" -- the registry's
-convention for a failure reported from a callback."
+GIF non-nil exports an animated GIF, otherwise a video with CODEC (an
+export-primitive code, default 0 = H.264) encoded with THREADS (VP9
+only; nil or 0 = automatic).  DONE receives \"exported\" -- naming the
+ffmpeg encoder that ran, for a video -- or a string starting \"Error: \"
+-- the registry's convention for a failure reported from a callback."
   (unless (fboundp 'cmacs-vidstudio-serialize)
     (error "This build cannot serialize projects for a background export"))
   (require 'cmacs-vidstudio)
@@ -371,7 +415,11 @@ convention for a failure reported from a callback."
                (append (list (concat "CMACS_VIDSTUDIO_EXPORT_SRC=" src)
                              (concat "CMACS_VIDSTUDIO_EXPORT_OUT=" path)
                              (concat "CMACS_VIDSTUDIO_EXPORT_FORMAT="
-                                     (if gif "gif" "mp4")))
+                                     (if gif "gif" "mp4"))
+                             (format "CMACS_VIDSTUDIO_EXPORT_CODEC=%d"
+                                     (or codec 0))
+                             (format "CMACS_VIDSTUDIO_EXPORT_THREADS=%d"
+                                     (or threads 0)))
                        process-environment)))
           (setq proc
                 (make-process
@@ -385,7 +433,8 @@ convention for a failure reported from a callback."
                      (if (and (eq (process-status p) 'exit)
                               (zerop (process-exit-status p))
                               (file-exists-p path))
-                         (funcall finish "exported")
+                         (funcall finish
+                                  (cmacs-vidstudio-tools--exported log))
                        (funcall
                         finish
                         (format "Error: export failed: %s"
@@ -413,24 +462,105 @@ convention for a failure reported from a callback."
 
 (cmacs-brigade-deftool vidstudio-export
     "Export the timeline.  FORMAT mp4 (H.264) or gif.  Waits for any \
-in-flight clip decodes, so output always has real frames."
+in-flight clip decodes, so output always has real frames.  A video \
+export answers with the ffmpeg encoder that ran; CODEC picks h264 \
+(default), h265, vp9, av1 or prores and THREADS the VP9 encoder's \
+threads."
     ((handle integer "Project handle")
      (path string "Destination file")
-     (format string "mp4 (the default) or gif" :optional t))
+     (format string "mp4 (the default) or gif" :optional t)
+     (codec string "h264 (default), h265, vp9, av1 or prores" :optional t)
+     (threads integer "Encoder threads for vp9 (default 0: CPU count)"
+              :optional t))
   :group 'vidstudio
   :destructive t
   :undo '(irreversible "an export is written by ffmpeg after the call")
   :async t
   :timeout cmacs-vidstudio-tools--export-timeout
   :example "emacsctl tool vidstudio export --handle 1 --path ~/Videos/out.mp4"
-  (let ((fmt (if (or (null format) (string-empty-p format)) "mp4" format)))
+  (let ((fmt (if (or (null format) (string-empty-p format)) "mp4" format))
+        (code (if (or (null codec) (string-empty-p codec)) 0
+                (or (cdr (assoc codec cmacs-vidstudio-tools--codecs))
+                    (error "codec must be h264|h265|vp9|av1|prores")))))
     (unless (member fmt '("mp4" "gif"))
       (error "format must be mp4|gif"))
     (cmacs-vidstudio-tools--export
      done
      (cmacs-vidstudio-tools--int handle "handle")
      (cmacs-vidstudio-tools--path path "path")
-     (equal fmt "gif"))))
+     (equal fmt "gif")
+     code
+     (cmacs-vidstudio-tools--int threads "threads" 0))))
+
+(cmacs-brigade-deftool vidstudio-add-skeleton2d-clip
+    "Append a 2D skeleton character (.rskel2d PATH) to TRACK playing \
+ANIMATION (omit for the setup pose) for DURATION_FRAMES (omit: one \
+pass).  X, Y and SCALE place its root bone in frame pixels.  \
+BLINK_SLOT makes it blink (eye blend shapes); BREATHE_SLOT makes it \
+breathe.  Returns the clip id; vidstudio_lip_sync drives its mouth."
+    ((handle integer "Project handle")
+     (track integer "Track index")
+     (path string ".rskel2d skeleton file")
+     (animation string "One of the skeleton's animations" :optional t)
+     (duration-frames integer "Length in frames (default: one pass)"
+                      :optional t)
+     (x number "Root bone x in frame pixels (default: centre)" :optional t)
+     (y number "Root bone y in frame pixels (default: 85% down)"
+        :optional t)
+     (scale number "Uniform scale (default 1)" :optional t)
+     (blink-slot string "Slot with blink_l/blink_r shapes" :optional t)
+     (breathe-slot string "Slot with a breathe shape" :optional t))
+  :group 'vidstudio
+  :destructive t
+  :undo '(irreversible "the vidstudio project model has no undo")
+  :example "emacsctl tool vidstudio add-skeleton2d-clip --handle 1 \
+--track 0 --path ~/rigs/fox.rskel2d --animation idle --blink-slot eyes"
+  (let* ((h (cmacs-vidstudio-tools--int handle "handle"))
+         (id (cmacs-vidstudio-add-skeleton2d-clip
+              h (cmacs-vidstudio-tools--int track "track")
+              (cmacs-vidstudio-tools--path path "path")
+              (and animation (not (string-empty-p animation)) animation)
+              (and duration-frames
+                   (cmacs-vidstudio-tools--int duration-frames
+                                               "duration_frames")))))
+    (cmacs-vidstudio-set-skeleton2d-placement
+     h id
+     (cmacs-vidstudio-tools--num x "x" (/ (cmacs-vidstudio-width h) 2.0))
+     (cmacs-vidstudio-tools--num y "y" (* (cmacs-vidstudio-height h) 0.85))
+     (cmacs-vidstudio-tools--num scale "scale" 1.0))
+    (when (and blink-slot (not (string-empty-p blink-slot)))
+      (cmacs-vidstudio-skeleton2d-blink h id blink-slot))
+    (when (and breathe-slot (not (string-empty-p breathe-slot)))
+      (cmacs-vidstudio-skeleton2d-breathe h id breathe-slot))
+    (format "clip %d" id)))
+
+(cmacs-brigade-deftool vidstudio-lip-sync
+    "Drive skeleton2d CLIP's mouth SLOT from speech: AUDIO_ID (an audio \
+clip from vidstudio_add_audio; times the line, and alone its loudness \
+opens the mouth) and/or PHONEME_FILE (start,end,phoneme CSV or YAML \
+alignment, full visemes; alone it starts at clip second START).  \
+Neither switches lip sync off.  Returns the viseme key count."
+    ((handle integer "Project handle")
+     (clip integer "Skeleton2d clip id")
+     (slot string "The mouth slot's name")
+     (audio-id integer "Audio clip id" :optional t)
+     (phoneme-file string "Phoneme alignment file" :optional t)
+     (start number "Clip second a phoneme file starts at (default 0)"
+            :optional t))
+  :group 'vidstudio
+  :destructive t
+  :undo '(irreversible "the vidstudio project model has no undo")
+  :example "emacsctl tool vidstudio lip-sync --handle 1 --clip 3 \
+--slot mouth --audio-id 4"
+  (format "%d viseme keys"
+          (cmacs-vidstudio-skeleton2d-lip-sync
+           (cmacs-vidstudio-tools--int handle "handle")
+           (cmacs-vidstudio-tools--int clip "clip")
+           slot
+           (and audio-id (cmacs-vidstudio-tools--int audio-id "audio_id"))
+           (and phoneme-file (not (string-empty-p phoneme-file))
+                (cmacs-vidstudio-tools--path phoneme-file "phoneme_file"))
+           (cmacs-vidstudio-tools--num start "start" 0.0))))
 
 (provide 'cmacs-vidstudio-tools)
 

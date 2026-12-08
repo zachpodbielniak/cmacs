@@ -705,6 +705,9 @@ clip the user right-clicked on the timeline strip.")
                    (cmacs-vidstudio--sx 'out clip)))
                (3 (apply #'cmacs-vidstudio-add-text-clip handle track asset dur
                          color))
+               (4 (cmacs-vidstudio-add-skeleton2d-clip
+                   handle track asset
+                   (nth 1 (assq 'skel2d (cdr clip))) dur))
                (_ nil))))
     (when (and id (>= id 0))
       ;; Re-apply a video clip's on-timeline duration when it diverges from the
@@ -742,10 +745,58 @@ clip the user right-clicked on the timeline strip.")
       (dolist (k (cdr (assq 'keyframes (cdr clip))))
         ;; k = (PARAM EIDX FRAME VALUE EASING [PROP])
         (cmacs-vidstudio-add-keyframe handle id (nth 0 k) (nth 2 k) (nth 3 k)
-                                      (nth 4 k) (nth 1 k) (nth 5 k))))
+                                      (nth 4 k) (nth 1 k) (nth 5 k)))
+      (when (= kind 4)
+        (cmacs-vidstudio--replay-skeleton2d handle id clip)))
     ;; The new clip's id (nil when the kind is unknown), so paste and
     ;; duplicate can select and place the copy.
     id))
+
+;; ── Skeleton2D clips: save/load ──────────────────────────────────────
+
+(defvar cmacs-vidstudio--deferred-lipsync nil
+  "Non-nil while a project is being rebuilt from its file.
+Then it is a cons whose cdr collects (CLIP-ID . LIPSYNC-FORM): a lip
+sync that names an audio clip can only be restored once the audio lane
+is, which `cmacs-vidstudio--build-from-sexp' does after the tracks.")
+
+(defun cmacs-vidstudio--apply-lipsync (handle id form audio-ids)
+  "Restore the lip sync FORM on clip ID of HANDLE.
+FORM is (lipsync AUDIO-INDEX FILE SLOT START THRESHOLD CROSSFADE);
+AUDIO-IDS maps an audio index to the audio clip id it got on load (nil:
+read the lane as it is now, for paste and duplicate)."
+  (pcase-let ((`(,_ ,ai ,file ,slot ,start ,thr ,xf) form))
+    (let ((audio (and (integerp ai)
+                      (if audio-ids
+                          (nth ai audio-ids)
+                        (car (cmacs-vidstudio-audio-at handle ai))))))
+      (when (or audio file)
+        (cmacs-vidstudio-skeleton2d-lip-sync handle id slot audio file
+                                             start thr xf)))))
+
+(defun cmacs-vidstudio--replay-skeleton2d (handle id clip)
+  "Restore the skeleton2d settings of CLIP sexp onto clip ID of HANDLE."
+  (let ((sk (cdr (assq 'skel2d (cdr clip))))
+        (bl (cdr (assq 'blink (cdr clip))))
+        (br (cdr (assq 'breathe (cdr clip))))
+        (lip (assq 'lipsync (cdr clip))))
+    (when sk                  ; (ANIM SPEED LOOP X Y SCALE FLIP)
+      (cmacs-vidstudio-set-skeleton2d-playback handle id nil (nth 1 sk)
+                                               (if (nth 2 sk) t 'off))
+      (cmacs-vidstudio-set-skeleton2d-placement handle id (nth 3 sk)
+                                                (nth 4 sk) (nth 5 sk)
+                                                (if (nth 6 sk) t 'off)))
+    (when bl                  ; (SLOT MIN MAX DURATION SEED)
+      (apply #'cmacs-vidstudio-skeleton2d-blink handle id bl))
+    (when br                  ; (SLOT PERIOD AMOUNT)
+      (apply #'cmacs-vidstudio-skeleton2d-breathe handle id br))
+    (dolist (k (cdr (assq 'shape-keys (cdr clip))))
+      (apply #'cmacs-vidstudio-add-skeleton2d-shape-key handle id k))
+    (when lip
+      (if cmacs-vidstudio--deferred-lipsync
+          (push (cons id lip) (cdr cmacs-vidstudio--deferred-lipsync))
+        (ignore-errors
+          (cmacs-vidstudio--apply-lipsync handle id lip nil))))))
 
 (defun cmacs-vidstudio--build-from-sexp (data)
   "Create a project HANDLE from parsed DATA; unknown keys are ignored."
@@ -753,6 +804,8 @@ clip the user right-clicked on the timeline strip.")
          (h (cmacs-vidstudio--sx 'height data))
          (fps (cmacs-vidstudio--sx 'fps data))
          (handle (cmacs-vidstudio-new (or w 1280) (or h 720) (or fps 30.0)))
+         (cmacs-vidstudio--deferred-lipsync (list :deferred))
+         (audio-ids nil)
          (ti 0))
     (dolist (tr (cdr (assq 'tracks (cdr data))))
       (when (eq (car-safe tr) 'track)
@@ -765,7 +818,8 @@ clip the user right-clicked on the timeline strip.")
       (when (eq (car-safe seg) 'seg)
         (let ((src (cmacs-vidstudio--sx 'source seg)))
           (when src
-            (ignore-errors
+            (push
+             (ignore-errors
               (if (cmacs-vidstudio--sx 'extract seg)
                   ;; audio was extracted from a video: re-extract on load
                   (cmacs-vidstudio-add-audio-extract-file
@@ -775,7 +829,16 @@ clip the user right-clicked on the timeline strip.")
                  handle src (or (cmacs-vidstudio--sx 'from seg) 0)
                  (or (cmacs-vidstudio--sx 'volume seg) 1.0)
                  (or (cmacs-vidstudio--sx 'trim-start seg) 0.0)
-                 (or (cmacs-vidstudio--sx 'trim-end seg) 0.0))))))))
+                 (or (cmacs-vidstudio--sx 'trim-end seg) 0.0))))
+             audio-ids)))))
+    ;; Lip syncs timed by an audio clip, now that the lane exists.  An
+    ;; index whose audio failed to load maps to nil (loudness is lost,
+    ;; a phoneme file still applies).
+    (setq audio-ids (nreverse audio-ids))
+    (dolist (pending (nreverse (cdr cmacs-vidstudio--deferred-lipsync)))
+      (ignore-errors
+        (cmacs-vidstudio--apply-lipsync handle (car pending) (cdr pending)
+                                        (or audio-ids '(nil)))))
     handle))
 
 (defun cmacs-vidstudio-save-as (file)
@@ -852,6 +915,201 @@ The keyframe frame is the playhead minus the clip's start."
   (cmacs-vidstudio--render))
 
 ;; ── Audio commands ─────────────────────────────────────────────────────
+
+;; --------------------------------------------------------------------------
+;; Skeleton2D characters: animation, procedural blink/breathe, lip sync
+;; --------------------------------------------------------------------------
+
+(defcustom cmacs-vidstudio-skeleton2d-mouth-slot "mouth"
+  "Slot whose attachment carries the mouth (viseme) blend shapes.
+The default for lip sync and `cmacs-vidstudio-talking-head'."
+  :type 'string)
+
+(defcustom cmacs-vidstudio-skeleton2d-eye-slot "eyes"
+  "Slot whose attachment carries the `blink_l' / `blink_r' shapes.
+`cmacs-vidstudio-talking-head' makes the character blink with it; nil
+turns that off."
+  :type '(choice (const :tag "No blinking" nil) string))
+
+(defcustom cmacs-vidstudio-lip-sync-threshold 0.03
+  "Loudness (RMS, 0..1 of full scale) at which an audio lip sync opens
+the mouth.  0.02 to 0.05 suits normalised speech."
+  :type 'number)
+
+(defcustom cmacs-vidstudio-talking-head-voice nil
+  "Voice `cmacs-vidstudio-talking-head' speaks with.
+A piper voice file name (\"en_US-amy-low.onnx\"), any voice the
+`cmacs-speech' TTS engine knows, or nil for the configured one."
+  :type '(choice (const :tag "Configured voice" nil) string))
+
+(defcustom cmacs-vidstudio-talking-head-directory
+  (locate-user-emacs-file "vidstudio-speech/")
+  "Directory `cmacs-vidstudio-talking-head' writes its spoken lines to.
+They must outlive the session: a saved project refers to them by name."
+  :type 'directory)
+
+(defun cmacs-vidstudio--read-skeleton-animation (file)
+  "Read one of FILE's animation names, \"\" for the setup pose."
+  (let ((names (plist-get (cmacs-vidstudio-skeleton2d-file-info
+                           (expand-file-name file))
+                          :animations)))
+    (completing-read "Animation (empty = setup pose): " names nil t)))
+
+(defun cmacs-vidstudio-add-skeleton2d (file animation seconds)
+  "Append the 2D skeleton character FILE (.rskel2d) to the active track.
+It plays ANIMATION (\"\" for the setup pose) for SECONDS (0: one pass of
+the animation) and stands in the middle of the frame, near the bottom."
+  (interactive
+   (let ((f (read-file-name "Skeleton (.rskel2d): " nil nil t)))
+     (list f (cmacs-vidstudio--read-skeleton-animation f)
+           (read-number "Seconds (0 = one pass): " 0))))
+  (let* ((h cmacs-vidstudio--handle)
+         (id (cmacs-vidstudio-add-skeleton2d-clip
+              h cmacs-vidstudio--active-track (expand-file-name file)
+              (and (not (equal animation "")) animation)
+              (and (> seconds 0) (cmacs-vidstudio--secs-to-frames seconds)))))
+    (cmacs-vidstudio-set-skeleton2d-placement
+     h id (/ (cmacs-vidstudio-width h) 2.0)
+     (* (cmacs-vidstudio-height h) 0.85) 1.0)
+    (message "Added skeleton clip #%d" id)
+    (cmacs-vidstudio--render)
+    id))
+
+(defun cmacs-vidstudio-skeleton2d-place (clip x y scale flip)
+  "Put skeleton CLIP's root at X, Y with SCALE; FLIP mirrors it."
+  (interactive (list (cmacs-vidstudio--read-clip)
+                     (read-number "Root x: " 0) (read-number "Root y: " 0)
+                     (read-number "Scale: " 1.0)
+                     (y-or-n-p "Mirror horizontally? ")))
+  (unless (cmacs-vidstudio-set-skeleton2d-placement
+           cmacs-vidstudio--handle clip x y scale (if flip t 'off))
+    (user-error "Clip %d is not a skeleton clip" clip))
+  (cmacs-vidstudio--render))
+
+(defun cmacs-vidstudio-skeleton2d-playback (clip animation speed loop)
+  "Make skeleton CLIP play ANIMATION at SPEED, looping when LOOP."
+  (interactive
+   (let* ((clip (cmacs-vidstudio--read-clip)))
+     (list clip (read-string "Animation (empty = setup pose): ")
+           (read-number "Speed: " 1.0) (y-or-n-p "Loop? "))))
+  (unless (cmacs-vidstudio-set-skeleton2d-playback
+           cmacs-vidstudio--handle clip animation speed (if loop t 'off))
+    (user-error "Clip %d is not a skeleton clip with animation %S"
+                clip animation))
+  (cmacs-vidstudio--render))
+
+(defun cmacs-vidstudio-skeleton2d-set-blink (clip slot)
+  "Make skeleton CLIP blink with the eye shapes of SLOT (\"\" stops it)."
+  (interactive (list (cmacs-vidstudio--read-clip)
+                     (read-string "Eye slot (empty = no blinking): "
+                                  cmacs-vidstudio-skeleton2d-eye-slot)))
+  (unless (cmacs-vidstudio-skeleton2d-blink cmacs-vidstudio--handle clip
+                                            slot)
+    (user-error "Could not set a blink on clip %d" clip))
+  (cmacs-vidstudio--render))
+
+(defun cmacs-vidstudio-skeleton2d-set-breathe (clip slot period amount)
+  "Make skeleton CLIP breathe through SLOT's `breathe' shape."
+  (interactive (list (cmacs-vidstudio--read-clip)
+                     (read-string "Breathing slot (empty = none): ")
+                     (read-number "Period (seconds): " 4.0)
+                     (read-number "Amount (0..1): " 0.5)))
+  (unless (cmacs-vidstudio-skeleton2d-breathe cmacs-vidstudio--handle clip
+                                              slot period amount)
+    (user-error "Could not set breathing on clip %d" clip))
+  (cmacs-vidstudio--render))
+
+(defun cmacs-vidstudio-skeleton2d-lip-sync-cmd (clip slot audio phonemes)
+  "Lip sync skeleton CLIP's mouth SLOT to AUDIO and/or PHONEMES.
+AUDIO is an audio clip id (nil for none): the line is timed by where it
+sits, and alone its loudness opens the mouth.  PHONEMES is a
+start,end,phoneme CSV or YAML alignment file for full visemes."
+  (interactive
+   (list (cmacs-vidstudio--read-clip)
+         (read-string "Mouth slot: " cmacs-vidstudio-skeleton2d-mouth-slot)
+         (let ((n (read-number "Audio clip id (-1 = none): " -1)))
+           (and (>= n 0) n))
+         (let ((f (read-file-name "Phoneme file (empty = loudness only): "
+                                  nil "")))
+           (and (not (string-empty-p f)) (expand-file-name f)))))
+  (let ((n (cmacs-vidstudio-skeleton2d-lip-sync
+            cmacs-vidstudio--handle clip slot audio phonemes 0.0
+            cmacs-vidstudio-lip-sync-threshold)))
+    (message "Lip sync: %d viseme keys" n)
+    (cmacs-vidstudio--render)))
+
+(defun cmacs-vidstudio-skeleton2d-key-shape (clip slot shape seconds weight)
+  "Key blend SHAPE of SLOT on skeleton CLIP to WEIGHT at SECONDS."
+  (interactive (list (cmacs-vidstudio--read-clip)
+                     (read-string "Slot: ")
+                     (completing-read
+                      "Shape: " '("A" "E" "I" "O" "U" "MBP" "FV" "L" "WQ"
+                                  "CDGKNRSTYZ" "rest" "blink_l" "blink_r"
+                                  "squint" "wide" "look_left" "look_right"
+                                  "look_up" "look_down" "brow_up"))
+                     (read-number "At clip second: " 0.0)
+                     (read-number "Weight (0..1): " 1.0)))
+  (unless (cmacs-vidstudio-add-skeleton2d-shape-key
+           cmacs-vidstudio--handle clip slot shape seconds weight)
+    (user-error "Could not key %s on clip %d" shape clip))
+  (cmacs-vidstudio--render))
+
+(declare-function cmacs-piper-synthesize-to-file "cmacs-piper"
+                  (text file &optional voice))
+
+(defun cmacs-vidstudio-talking-head (text skeleton &optional animation)
+  "Make the 2D character SKELETON say TEXT, appended to the active track.
+TEXT is spoken with the TTS engine (`cmacs-vidstudio-talking-head-voice')
+into a WAV under `cmacs-vidstudio-talking-head-directory', which is put
+on the audio lane where the clip starts; the character plays ANIMATION
+for the length of the line, its mouth
+(`cmacs-vidstudio-skeleton2d-mouth-slot') follows the loudness of the
+speech, and it blinks with `cmacs-vidstudio-skeleton2d-eye-slot'.  The
+synthesis waits for the engine.  Return the clip id."
+  (interactive
+   (let ((f (read-file-name "Skeleton (.rskel2d): " nil nil t)))
+     (list (read-string "Say: ") f
+           (cmacs-vidstudio--read-skeleton-animation f))))
+  (require 'cmacs-piper)
+  (let* ((h cmacs-vidstudio--handle)
+         (track cmacs-vidstudio--active-track)
+         (dir (file-name-as-directory
+               (expand-file-name cmacs-vidstudio-talking-head-directory)))
+         (wav (progn (make-directory dir t)
+                     (make-temp-file (expand-file-name "line-" dir) nil
+                                     ".wav")))
+         ;; An appended clip starts where the track ends now.
+         (start (cmacs-vidstudio-track-total-frames h track))
+         audio frames id)
+    (unless (cmacs-piper-synthesize-to-file text wav
+                                            cmacs-vidstudio-talking-head-voice)
+      (user-error "Speech synthesis wrote nothing"))
+    (setq audio (cmacs-vidstudio-add-audio-file h wav start 1.0 0.0 0.0))
+    (setq frames (nth 2 (cmacs-vidstudio-audio-at
+                         h (1- (cmacs-vidstudio-audio-count h)))))
+    (setq id (cmacs-vidstudio-add-skeleton2d-clip
+              h track (expand-file-name skeleton)
+              (and animation (not (equal animation "")) animation)
+              (max 1 (or frames 0))))
+    (cmacs-vidstudio-set-skeleton2d-playback h id nil nil t)
+    (cmacs-vidstudio-set-skeleton2d-placement
+     h id (/ (cmacs-vidstudio-width h) 2.0) (* (cmacs-vidstudio-height h) 0.85)
+     1.0)
+    (cmacs-vidstudio-skeleton2d-lip-sync
+     h id cmacs-vidstudio-skeleton2d-mouth-slot audio nil 0.0
+     cmacs-vidstudio-lip-sync-threshold)
+    (when cmacs-vidstudio-skeleton2d-eye-slot
+      (cmacs-vidstudio-skeleton2d-blink h id
+                                        cmacs-vidstudio-skeleton2d-eye-slot))
+    (when (called-interactively-p 'interactive)
+      (cmacs-vidstudio--render))
+    id))
+
+(defun cmacs-vidstudio-set-export-threads-cmd (threads)
+  "Encode the next VP9 export with THREADS threads (0 = CPU count)."
+  (interactive (list (read-number "Encoder threads (0 = auto): " 0)))
+  (cmacs-vidstudio-set-export-threads cmacs-vidstudio--handle threads)
+  (message "Export threads: %s" (if (zerop threads) "auto" threads)))
 
 (defun cmacs-vidstudio-add-audio (file start volume)
   "Add audio FILE at START seconds with VOLUME onto the audio lane."

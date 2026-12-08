@@ -13,6 +13,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 ;; Some tests use the Elisp layer's helpers (cmacs-vidstudio--build-from-sexp,
 ;; --cache-ppm) rather than only the C DEFUNs (which live in the dump).  Load
 ;; it so `make check-cmacs' -- which does not -l the subsystem -- has them.
@@ -538,6 +539,278 @@ safe no-op on an already-resolved clip and refresh-all never errors."
               ;; refresh-all never errors
               (cmacs-vidstudio-refresh-video-duration p nil))))
       (delete-file mp4))))
+
+;; ── Skeleton2D characters (libregnum 0.14) ────────────────────────────
+
+(defconst cmacs-vidstudio-tests--face
+  "rskel2d: 2
+name: face
+bones:
+  - name: root
+    length: 10
+slots:
+  - name: mouth
+    bone: root
+    attachment: mouth
+    color: [1, 0, 0, 1]
+skins:
+  - name: default
+    attachments:
+      - slot: mouth
+        name: mouth
+        vertices:
+          - [0, 0, 0, 0]
+          - [20, 0, 1, 0]
+          - [0, 6, 0, 1]
+          - [20, 6, 1, 1]
+        weights:
+          - [root, 1]
+          - [root, 1]
+          - [root, 1]
+          - [root, 1]
+        triangles:
+          - [0, 1, 2]
+          - [1, 3, 2]
+        shapes:
+          - name: A
+            offsets:
+              - [2, 0, 14]
+              - [3, 0, 14]
+animations:
+  - name: idle
+    duration: 1
+"
+  "A red 20x6 mouth whose `A' blend shape drops its lower edge 14 px.
+Placed at (10, 10): pixel (20, 13) is always red, (20, 24) only while
+the mouth is open.")
+
+(defmacro cmacs-vidstudio-tests--with-face (file &rest body)
+  "Bind FILE to a temporary .rskel2d of the test face and run BODY."
+  (declare (indent 1))
+  `(let ((,file (make-temp-file "cmvs-face" nil ".rskel2d"
+                                cmacs-vidstudio-tests--face)))
+     (unwind-protect (progn ,@body)
+       (delete-file ,file))))
+
+(defun cmacs-vidstudio-tests--red-p (p frame x y)
+  "Non-nil when FRAME of P is (mostly) red at X, Y."
+  (let ((px (cmacs-vidstudio-frame-pixel p frame x y)))
+    (and px (> (nth 0 px) 200) (< (nth 1 px) 60))))
+
+(defun cmacs-vidstudio-tests--face-project (p file)
+  "Black background on track 0, the face from FILE on track 1 at (10, 10)."
+  (cmacs-vidstudio-add-solid-clip p 0 10 0 0 0 255)
+  (cmacs-vidstudio-add-track p)
+  (let ((id (cmacs-vidstudio-add-skeleton2d-clip p 1 file "idle")))
+    (should (cmacs-vidstudio-set-skeleton2d-placement p id 10 10 1.0))
+    id))
+
+(defun cmacs-vidstudio-tests--write-wav (file seconds loud-until)
+  "Write a mono 16-bit 8 kHz WAV FILE, SECONDS long, loud until LOUD-UNTIL."
+  (let* ((rate 8000) (n (round (* seconds rate)))
+         (data (make-string (* 2 n) 0)))
+    (dotimes (i n)
+      (let* ((v (if (< (/ (float i) rate) loud-until)
+                    (round (* 20000 (sin (/ (* 2 float-pi 220 i) rate))))
+                  0))
+             (u (logand v #xffff)))
+        (aset data (* 2 i) (logand u #xff))
+        (aset data (1+ (* 2 i)) (ash u -8))))
+    (cl-flet ((le32 (x) (unibyte-string (logand x #xff) (logand (ash x -8) #xff)
+                                        (logand (ash x -16) #xff)
+                                        (logand (ash x -24) #xff)))
+              (le16 (x) (unibyte-string (logand x #xff)
+                                        (logand (ash x -8) #xff))))
+      (let ((coding-system-for-write 'binary))
+        (with-temp-file file
+          (set-buffer-multibyte nil)
+          (insert "RIFF" (le32 (+ 36 (* 2 n))) "WAVEfmt " (le32 16)
+                  (le16 1) (le16 1) (le32 rate) (le32 (* 2 rate)) (le16 2)
+                  (le16 16) "data" (le32 (* 2 n)) data))))))
+
+(ert-deftest cmacs-vidstudio-tests-skeleton2d-file-info ()
+  "The file describes its animations, slots and bones."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-vidstudio-skeleton2d-file-info))
+  (cmacs-vidstudio-tests--with-face f
+    (let ((info (cmacs-vidstudio-skeleton2d-file-info f)))
+      (should (equal (plist-get info :animations) '("idle")))
+      (should (equal (plist-get info :slots) '("mouth")))
+      (should (= (plist-get info :bones) 1))))
+  (should-error (cmacs-vidstudio-skeleton2d-file-info "/nonexistent.rskel2d")
+                :type 'cmacs-vidstudio-error))
+
+(ert-deftest cmacs-vidstudio-tests-skeleton2d-clip ()
+  "A skeleton clip renders, defaults to one pass, and is placeable."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-vidstudio-add-skeleton2d-clip))
+  (cmacs-vidstudio-tests--with-face f
+    (cmacs-vidstudio-tests--with-proj p 48 48 10.0
+      (let ((id (cmacs-vidstudio-tests--face-project p f)))
+        ;; One pass of the 1 s animation at 10 fps.
+        (should (= (cmacs-vidstudio-clip-duration p id) 10))
+        (should (cmacs-vidstudio-tests--red-p p 0 20 13))
+        (should-not (cmacs-vidstudio-tests--red-p p 0 20 24))
+        (should-not (cmacs-vidstudio-tests--red-p p 0 5 5))
+        (let ((info (cmacs-vidstudio-skeleton2d-info p id)))
+          (should (equal (plist-get info :animation) "idle"))
+          (should (= (plist-get info :x) 10.0))
+          (should (= (plist-get info :lip-keys) 0)))
+        ;; Playback: unknown animation refused, setup pose accepted.
+        (should-not (cmacs-vidstudio-set-skeleton2d-playback p id "nope"))
+        (should (cmacs-vidstudio-set-skeleton2d-playback p id "" 2.0 'off))
+        (let ((info (cmacs-vidstudio-skeleton2d-info p id)))
+          (should-not (plist-get info :animation))
+          (should (= (plist-get info :speed) 2.0))
+          (should-not (plist-get info :loop)))
+        ;; Not a skeleton clip.
+        (should-not (cmacs-vidstudio-skeleton2d-info p 0))
+        (should-not (cmacs-vidstudio-set-skeleton2d-placement p 0 1 1))))))
+
+(ert-deftest cmacs-vidstudio-tests-skeleton2d-shape-key ()
+  "A keyed `A' weight opens the mouth; clearing the keys closes it."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-vidstudio-add-skeleton2d-shape-key))
+  (cmacs-vidstudio-tests--with-face f
+    (cmacs-vidstudio-tests--with-proj p 48 48 10.0
+      (let ((id (cmacs-vidstudio-tests--face-project p f)))
+        (should (cmacs-vidstudio-add-skeleton2d-shape-key p id "mouth" "A"
+                                                         0.0 1.0))
+        (should (cmacs-vidstudio-tests--red-p p 0 20 24))
+        (should (= (plist-get (cmacs-vidstudio-skeleton2d-info p id)
+                              :shape-keys)
+                   1))
+        (should (cmacs-vidstudio-clear-skeleton2d-shape-keys p id))
+        (should-not (cmacs-vidstudio-tests--red-p p 0 20 24))))))
+
+(ert-deftest cmacs-vidstudio-tests-skeleton2d-lip-sync-phonemes ()
+  "A phoneme alignment opens the mouth on a vowel and closes it after."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-vidstudio-skeleton2d-lip-sync))
+  (cmacs-vidstudio-tests--with-face f
+    (let ((csv (make-temp-file "cmvs-phon" nil ".csv"
+                               "start,end,phoneme\n0,0.5,AA\n0.5,1,sil\n")))
+      (unwind-protect
+          (cmacs-vidstudio-tests--with-proj p 48 48 10.0
+            (let ((id (cmacs-vidstudio-tests--face-project p f)))
+              ;; Crossfade 0: stepped keys, so frame 2 is fully open.
+              (should (> (cmacs-vidstudio-skeleton2d-lip-sync
+                          p id "mouth" nil csv 0.0 nil 0.0)
+                         0))
+              (should (cmacs-vidstudio-tests--red-p p 2 20 24))
+              (should-not (cmacs-vidstudio-tests--red-p p 8 20 24))
+              ;; START shifts the line later on the clip.
+              (cmacs-vidstudio-skeleton2d-lip-sync p id "mouth" nil csv 0.5
+                                                   nil 0.0)
+              (should-not (cmacs-vidstudio-tests--red-p p 2 20 24))
+              (should (cmacs-vidstudio-tests--red-p p 7 20 24))
+              ;; No source switches it off.
+              (should (= (cmacs-vidstudio-skeleton2d-lip-sync p id "mouth")
+                         0))
+              (should-not (cmacs-vidstudio-tests--red-p p 7 20 24))
+              ;; A mouth slot is required.
+              (should-error (cmacs-vidstudio-skeleton2d-lip-sync
+                             p id nil nil csv)
+                            :type 'cmacs-vidstudio-error)))
+        (delete-file csv)))))
+
+(ert-deftest cmacs-vidstudio-tests-skeleton2d-lip-sync-audio ()
+  "An audio clip's loudness opens the mouth, timed by its placement."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-vidstudio-skeleton2d-lip-sync))
+  (cmacs-vidstudio-tests--with-face f
+    (let ((wav (make-temp-file "cmvs-line" nil ".wav")))
+      (unwind-protect
+          (cmacs-vidstudio-tests--with-proj p 48 48 10.0
+            (cmacs-vidstudio-tests--write-wav wav 1.0 0.5)
+            (let* ((id (cmacs-vidstudio-tests--face-project p f))
+                   (aid (cmacs-vidstudio-add-audio-file p wav 0 1.0 0.0
+                                                        0.0)))
+              (should (> (cmacs-vidstudio-skeleton2d-lip-sync
+                          p id "mouth" aid nil nil 0.03 0.0)
+                         0))
+              (should (cmacs-vidstudio-tests--red-p p 2 20 24))
+              (should-not (cmacs-vidstudio-tests--red-p p 8 20 24))
+              (should (> (plist-get (cmacs-vidstudio-skeleton2d-info p id)
+                                    :lip-keys)
+                         0))
+              ;; Round trip: the lip sync comes back once the audio lane
+              ;; is rebuilt, still driving the mouth.
+              (let* ((data (car (read-from-string
+                                 (cmacs-vidstudio-serialize p))))
+                     (p2 (cmacs-vidstudio--build-from-sexp data)))
+                (unwind-protect
+                    (let ((id2 (cmacs-vidstudio-clip-at p2 1 0)))
+                      (should (> (plist-get
+                                  (cmacs-vidstudio-skeleton2d-info p2 id2)
+                                  :lip-keys)
+                                 0))
+                      (should (cmacs-vidstudio-tests--red-p p2 2 20 24))
+                      (should-not (cmacs-vidstudio-tests--red-p p2 8 20 24))
+                      (should (string= (cmacs-vidstudio-serialize p)
+                                       (cmacs-vidstudio-serialize p2))))
+                  (cmacs-vidstudio-free p2)))))
+        (delete-file wav)))))
+
+(ert-deftest cmacs-vidstudio-tests-skeleton2d-procedural ()
+  "Blink and breathe layers are added, validated and removed."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-vidstudio-skeleton2d-blink))
+  (cmacs-vidstudio-tests--with-face f
+    (cmacs-vidstudio-tests--with-proj p 48 48 10.0
+      (let ((id (cmacs-vidstudio-tests--face-project p f)))
+        (should (cmacs-vidstudio-skeleton2d-blink p id "mouth" 1.0 2.0 0.2
+                                                  7))
+        (should (cmacs-vidstudio-skeleton2d-breathe p id "mouth" 3.0 0.4))
+        (should (= (plist-get (cmacs-vidstudio-skeleton2d-info p id)
+                              :procedural-layers)
+                   2))
+        ;; Out of range (max below min) is refused and changes nothing.
+        (should-not (cmacs-vidstudio-skeleton2d-blink p id "mouth" 3.0 1.0))
+        (should (= (plist-get (cmacs-vidstudio-skeleton2d-info p id)
+                              :procedural-layers)
+                   2))
+        ;; Rendering with the layers on is fine.
+        (should (cmacs-vidstudio-tests--red-p p 5 20 13))
+        ;; Saved and restored.
+        (let ((sexp (cmacs-vidstudio-serialize p)))
+          (should (string-match-p "(blink \"mouth\" 1 2 0.2 7)" sexp))
+          (should (string-match-p "(breathe \"mouth\" 3 0.4)" sexp)))
+        (should (cmacs-vidstudio-skeleton2d-blink p id nil))
+        (should (cmacs-vidstudio-skeleton2d-breathe p id ""))
+        (should (= (plist-get (cmacs-vidstudio-skeleton2d-info p id)
+                              :procedural-layers)
+                   0))))))
+
+(ert-deftest cmacs-vidstudio-tests-export-threads ()
+  "The export thread count is a project setting."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (fboundp 'cmacs-vidstudio-set-export-threads))
+  (cmacs-vidstudio-tests--with-proj p 16 16 10.0
+    (should (= (cmacs-vidstudio-export-threads p) 0))
+    (cmacs-vidstudio-set-export-threads p 4)
+    (should (= (cmacs-vidstudio-export-threads p) 4))
+    (cmacs-vidstudio-set-export-threads p nil)
+    (should (= (cmacs-vidstudio-export-threads p) 0))))
+
+(ert-deftest cmacs-vidstudio-tests-export-reports-encoder ()
+  "A video export answers with the encoder ffmpeg ran."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (executable-find "ffmpeg"))
+  (cmacs-vidstudio-tests--with-proj p 32 32 10.0
+    (cmacs-vidstudio-add-solid-clip p 0 5 0 128 255 255)
+    (let ((out (make-temp-file "cmvs-enc" nil ".mp4")))
+      (unwind-protect
+          (let ((enc (condition-case err
+                         (cmacs-vidstudio-export-video p out 0)
+                       (cmacs-vidstudio-error
+                        ;; An ffmpeg with no H.264 encoder says so.
+                        (should (string-match-p "encoder" (cadr err)))
+                        nil))))
+            (when enc
+              (should (stringp enc))
+              (should (string-match-p "264" enc))))
+        (delete-file out)))))
 
 (provide 'cmacs-vidstudio-tests)
 ;;; cmacs-vidstudio-tests.el ends here

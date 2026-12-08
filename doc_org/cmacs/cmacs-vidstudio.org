@@ -372,8 +372,177 @@ A flat *audio lane* mixes into the video export and can be exported on its own
   background decode finished (non-video clips: always t).
 - ~(cmacs-vidstudio-frame-pixel HANDLE FRAME X Y)~ → ~(R G B A)~ (tests).
 - ~(cmacs-vidstudio-export-video HANDLE PATH &optional CODEC)~ — 0 h264, 1 vp9,
-  2 h265, 3 prores.
+  2 h265, 3 prores, 4 av1; returns the encoder that ran (see *Export:
+  threads and the encoder that ran*).
 - ~(cmacs-vidstudio-export-gif HANDLE PATH)~.
+
+* Skeleton2D characters, lip sync and procedural motion (libregnum 0.14)
+
+A *skeleton2d clip* is a 2D character rig -- a =.rskel2d= file of bones,
+slots, skinned-mesh attachments and animations, written by libregnum's
+skeleton editor -- playing on the timeline as an =LrgReelSkeleton2DClip=.
+Each frame is posed from scratch (the clip's animation at clip time x
+speed, looped or held), then cmacs's *pose callback* layers three things
+on top, in this order:
+
+1. *Lip sync* -- viseme weight keys (the mouth blend shapes =A= =E= =I=
+   =O= =U= =MBP= =FV= =L= =WQ= =CDGKNRSTYZ= =rest=) written by
+   =LrgLipSync= into a private clip and applied at /line time/.
+2. *Hand-keyed blend-shape weights* -- any shape of any slot, at clip
+   time.
+3. *Procedural layers* (=LrgSkeleton2DProcedural=) -- an automatic
+   *blink* (=blink_l= / =blink_r=, only ever closing the eyes further
+   than the animation does) and *breathing* (a =breathe= shape whose
+   weight swings with a period, added to the animation's).
+
+A blend-shape weight acts on whatever attachment the slot shows; an
+attachment without that shape ignores it, so a character without, say,
+blink shapes simply never blinks.
+
+** Adding a character
+- ~(cmacs-vidstudio-add-skeleton2d-clip HANDLE TRACK PATH &optional ANIMATION DURATION)~
+  → clip id.  ANIMATION is one of the skeleton's clips (nil: setup pose);
+  DURATION nil is one pass of the animation (3 s for the setup pose).
+  The root bone sits at the frame's top-left at scale 1 until placed.
+- ~(cmacs-vidstudio-set-skeleton2d-placement HANDLE CLIP X Y &optional SCALE FLIP-X)~
+  -- root bone at X, Y frame pixels; FLIP-X =t= mirrors, =nil= keeps,
+  anything else (='off=) unmirrors.  The clip's own transform and
+  keyframes still apply on top.
+- ~(cmacs-vidstudio-set-skeleton2d-playback HANDLE CLIP &optional ANIMATION SPEED LOOP)~
+  -- ANIMATION =""= is the setup pose, nil keeps; SPEED multiplies
+  animation time; LOOP =t= loops, nil keeps, ='off= plays once and holds.
+  Returns nil for an unknown animation.
+- ~(cmacs-vidstudio-skeleton2d-file-info PATH)~ →
+  =(:animations NAMES :slots NAMES :bones N)= (completion, tests).
+- ~(cmacs-vidstudio-skeleton2d-info HANDLE CLIP)~ → =(:animation :speed
+  :loop :x :y :scale :flip-x :lip-keys :procedural-layers :shape-keys)=,
+  nil for a clip of another kind.
+
+Commands: ~cmacs-vidstudio-add-skeleton2d~ (file, animation with
+completion, seconds; places the character mid-frame near the bottom),
+~cmacs-vidstudio-skeleton2d-place~, ~cmacs-vidstudio-skeleton2d-playback~.
+
+** Lip sync
+- ~(cmacs-vidstudio-skeleton2d-lip-sync HANDLE CLIP SLOT &optional AUDIO-ID PHONEME-FILE START THRESHOLD CROSSFADE)~
+  → number of viseme keys written.
+  - *Audio only* (AUDIO-ID from ~cmacs-vidstudio-add-audio-file~): the
+    loudness fallback, =lrg_lip_sync_new_from_wave= -- every loud
+    stretch (windowed RMS at or above THRESHOLD, default 0.03 of full
+    scale, analysed at the project fps) opens the =A= shape, quiet
+    stretches are =rest=.  It does not tell vowels apart.
+  - *Phonemes* (PHONEME-FILE): a forced alignment, =start,end,phoneme=
+    CSV (a non-numeric first row is a header) or a YAML list of
+    ={start, end, phoneme}= -- ARPAbet (=AA=, =HH=, =M= ...) or viseme
+    names; every viseme is keyed.
+  - *Both*: the phonemes give the shapes, the audio clip gives the timing.
+  - *Timing*: tied to an audio clip, line second 0 is where that clip
+    starts on the timeline (plus its trim-start) -- it is recomputed on
+    every rebuild, so moving the character keeps it in sync.  A phoneme
+    file alone starts at clip second START (default 0).
+  - CROSSFADE (seconds, default 0.06) blends each change of mouth shape;
+    0 snaps (stepped keys).
+  - With neither source, lip sync is switched off (returns 0).  Outside
+    the line the animation keeps the mouth.
+- Command ~cmacs-vidstudio-skeleton2d-lip-sync-cmd~; options
+  ~cmacs-vidstudio-skeleton2d-mouth-slot~ (default ="mouth"=) and
+  ~cmacs-vidstudio-lip-sync-threshold~.
+
+** Talking head (text → speech → lip-synced character)
+~M-x cmacs-vidstudio-talking-head~ (also callable:
+~(cmacs-vidstudio-talking-head TEXT SKELETON &optional ANIMATION)~) does
+the whole chain in one step:
+
+1. speaks TEXT with ~cmacs-piper-synthesize-to-file~ (the =cmacs-speech=
+   TTS engine: piper, or sherpa when configured; voice
+   ~cmacs-vidstudio-talking-head-voice~) into a WAV under
+   ~cmacs-vidstudio-talking-head-directory~ (kept: a saved project refers
+   to it by name);
+2. adds it to the audio lane at the end of the active track;
+3. appends the character for exactly the line's length, looping
+   ANIMATION, placed mid-frame;
+4. lip-syncs ~cmacs-vidstudio-skeleton2d-mouth-slot~ to that audio clip
+   (loudness), and makes it blink with
+   ~cmacs-vidstudio-skeleton2d-eye-slot~ (nil: no blinking).
+
+The synthesis waits for the engine (seconds for a sentence).  Neither
+piper nor sherpa's TTS reports phoneme timings, so this is the loudness
+lip sync; for real visemes, align the WAV with a forced aligner (Montreal
+Forced Aligner, Gentle, ...), export =start,end,phoneme= CSV and run
+~(cmacs-vidstudio-skeleton2d-lip-sync H CLIP "mouth" AUDIO-ID "line.csv")~.
+
+#+begin_src elisp
+;; In a vidstudio editor buffer (M-x cmacs-vidstudio):
+(cmacs-vidstudio-talking-head "Hello from cmacs!"
+                              "~/rigs/fox.rskel2d" "idle")
+#+end_src
+
+** Procedural blink and breathe
+- ~(cmacs-vidstudio-skeleton2d-blink HANDLE CLIP SLOT &optional MIN MAX DURATION SEED)~
+  -- a blink every MIN..MAX seconds (default 2..6) lasting DURATION
+  (0.15), intervals from SEED (1) so every render is identical.  SLOT
+  nil or =""= removes it.  Returns nil (and changes nothing) for
+  out-of-range values.
+- ~(cmacs-vidstudio-skeleton2d-breathe HANDLE CLIP SLOT &optional PERIOD AMOUNT)~
+  -- PERIOD seconds (4), weight up to AMOUNT (0.5).
+- Commands ~cmacs-vidstudio-skeleton2d-set-blink~,
+  ~cmacs-vidstudio-skeleton2d-set-breathe~; option
+  ~cmacs-vidstudio-skeleton2d-eye-slot~ (default ="eyes"=).
+
+** Blend-shape weights (shape keys)
+- ~(cmacs-vidstudio-add-skeleton2d-shape-key HANDLE CLIP SLOT SHAPE TIME WEIGHT)~
+  -- WEIGHT (0..1) of SHAPE on SLOT at clip second TIME, linear between
+  keys; ~(cmacs-vidstudio-clear-skeleton2d-shape-keys HANDLE CLIP)~.
+- Command ~cmacs-vidstudio-skeleton2d-key-shape~ (completes the standard
+  shape-sheet names: visemes, =blink_l= =blink_r= =squint= =wide=
+  =look_left= =look_right= =look_up= =look_down= =brow_up=).
+- Not exposed: authoring the shapes themselves (=lrg_skinned_sprite_*shape*=,
+  =LrgShapeSheet=).  That is rig editing -- vertex offsets per shape --
+  which belongs to libregnum's skeleton editor (=M-x cmacs-lrgeditor=),
+  not to a timeline; vidstudio only drives the weights a rig already has.
+
+** Saving
+A skeleton2d clip saves as kind 4 with the file as its asset plus
+=(skel2d ANIM SPEED LOOP X Y SCALE FLIP)=, =(blink ...)=, =(breathe ...)=,
+=(lipsync AUDIO-INDEX FILE SLOT START THRESHOLD CROSSFADE)= and
+=(shape-keys (SLOT SHAPE TIME WEIGHT) ...)=.  AUDIO-INDEX is the audio
+clip's position in the saved lane (ids are reassigned on load), so the
+loader restores lip syncs after the audio lane.  A split's tail shares
+the original's rig state (it shares the clip).
+
+** Example
+#+begin_src elisp
+(let* ((p (cmacs-vidstudio-new 640 360 30.0))
+       (bg (cmacs-vidstudio-add-solid-clip p 0 90 20 30 60 255))
+       (_ (cmacs-vidstudio-add-track p))
+       (fox (cmacs-vidstudio-add-skeleton2d-clip
+             p 1 "~/rigs/fox.rskel2d" "idle" 90))
+       (line (cmacs-vidstudio-add-audio-file p "~/lines/hello.wav" 0)))
+  (cmacs-vidstudio-set-skeleton2d-placement p fox 320 300 1.5)
+  (cmacs-vidstudio-skeleton2d-lip-sync p fox "mouth" line)
+  (cmacs-vidstudio-skeleton2d-blink p fox "eyes")
+  (cmacs-vidstudio-skeleton2d-breathe p fox "body" 4.0 0.3)
+  (cmacs-vidstudio-add-skeleton2d-shape-key p fox "brows" "brow_up" 1.0 0.0)
+  (cmacs-vidstudio-add-skeleton2d-shape-key p fox "brows" "brow_up" 1.5 1.0)
+  (cmacs-vidstudio-export-video p "/tmp/fox.mp4"))   ; => "libx264"
+#+end_src
+
+* Export: threads and the encoder that ran (libregnum 0.14)
+
+- ~(cmacs-vidstudio-export-video HANDLE PATH &optional CODEC)~ now returns
+  the *name of the ffmpeg encoder that ran* (="libx264"=, ="h264_nvenc"=,
+  ="libsvtav1"= ...; t if the exporter reported none).  libregnum picks
+  the first candidate of CODEC that ffmpeg lists *and* that passes a
+  trial encode.  An ffmpeg with no usable encoder for CODEC signals
+  =cmacs-vidstudio-error= with "no usable encoder for this codec: ...
+  (tried ...) -- pick another codec", instead of a bare failure.
+- ~(cmacs-vidstudio-set-export-threads HANDLE THREADS)~ /
+  ~(cmacs-vidstudio-export-threads HANDLE)~ -- encoder threads for the
+  next export; nil/0 = the CPU count capped at 16.  Only libvpx-vp9
+  (CODEC 1) uses it (with row multithreading and tile columns); the
+  other encoders thread themselves.  Command
+  ~cmacs-vidstudio-set-export-threads-cmd~.
+- The ~vidstudio_export~ tool answers ="exported (encoder libx264)"= and
+  takes optional =codec= (h264|h265|vp9|av1|prores) and =threads=.
 
 * MCP tools
 
@@ -382,8 +551,25 @@ With =--with-cmacs-mcp=, the server exposes typed tools over the model API:
 layout incl. a =decoding= marker), =vidstudio_add_track=,
 =vidstudio_add_clip= (video/image/solid/text), =vidstudio_set_transition=,
 =vidstudio_add_effect=, =vidstudio_split=, =vidstudio_render_frame=
-(writes a PNG an agent can view), =vidstudio_export= (mp4/gif).  All
+(writes a PNG an agent can view), =vidstudio_export= (mp4/gif; answers
+with the encoder that ran; optional =codec= and =threads=).  All
 headless — an agent can cut a video end-to-end.
+
+Two registry tools (libregnum 0.14, never C handlers):
+=vidstudio_add_skeleton2d_clip= (handle, track, path, optional
+animation, duration_frames, x, y, scale, blink_slot, breathe_slot →
+="clip N"=) and =vidstudio_lip_sync= (handle, clip, slot, optional
+audio_id, phoneme_file, start → ="N viseme keys"=).  Both are
+destructive with an =irreversible= undo decision, like every other
+vidstudio edit (the project model has no undo).
+
+#+begin_example
+emacsctl tool vidstudio add-skeleton2d-clip --handle 1 --track 1 \
+    --path ~/rigs/fox.rskel2d --animation idle --blink-slot eyes
+emacsctl tool vidstudio add-audio --handle 1 --path ~/lines/hello.wav
+emacsctl tool vidstudio lip-sync --handle 1 --clip 3 --slot mouth --audio-id 4
+emacsctl tool vidstudio export --handle 1 --path /tmp/fox.webm --codec vp9 --threads 8
+#+end_example
 
 * Example (scripted)
 

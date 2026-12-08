@@ -177,6 +177,28 @@ extern void cmacs_imgedit_doc_bloom (CmacsImgeditDoc *d, int threshold,
                                      int blur_radius, double intensity);
 extern void cmacs_imgedit_doc_noise (CmacsImgeditDoc *d, double amplitude,
                                      double frequency, guint32 seed);
+/* libregnum 0.14 additions.  Gaussian blur through the CPU post stack
+   (SIGMA 0 = radius / 2); FALSE with *ERROR_MSG on failure. */
+extern gboolean cmacs_imgedit_doc_gaussian_blur (CmacsImgeditDoc *d,
+                                                 int radius, double sigma,
+                                                 char **error_msg);
+/* Whole-document resize through lrg_image_downsample: FILTER 0 box,
+   1 Mitchell, 2 Lanczos-3. */
+extern void cmacs_imgedit_doc_resize_filtered (CmacsImgeditDoc *d, int w,
+                                               int h, int filter);
+/* KIND 0 value noise (as cmacs_imgedit_doc_noise), 1 simplex, 2 fBm. */
+extern void cmacs_imgedit_doc_noise_ex (CmacsImgeditDoc *d, int kind,
+                                        double amplitude, double frequency,
+                                        guint32 seed, int octaves);
+/* Anti-aliased (SDF) rect / circle / ellipse; off by default. */
+extern void cmacs_imgedit_doc_set_antialias (CmacsImgeditDoc *d,
+                                             gboolean on);
+extern gboolean cmacs_imgedit_doc_antialias (CmacsImgeditDoc *d);
+/* Rounded rectangle X Y W H with corner RADIUS (always anti-aliased). */
+extern void cmacs_imgedit_doc_draw_rounded_rect (CmacsImgeditDoc *d, int x,
+                                                 int y, int w, int h,
+                                                 int radius, gboolean filled,
+                                                 int thickness);
 /* Pixel-buffer filters (active layer). */
 extern void cmacs_imgedit_doc_threshold (CmacsImgeditDoc *d, int level);
 extern void cmacs_imgedit_doc_posterize (CmacsImgeditDoc *d, int levels);
