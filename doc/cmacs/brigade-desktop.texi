@@ -459,8 +459,7 @@ program it worked in---the same process, with everything it has
 open---should reach you, and nothing an agent calls may put a window on
 your screen.  @file{cmacs-brigade-desktop-hop.el} does this with
 gowl-hop (@file{deps/gowl/docs/hop.org}), the proxy that moves a running
-program to another compositor, and staged windows (@pxref{Staged
-Windows}).
+program to another compositor, and staged windows (@pxref{gowl Stage}).
 
 @enumerate
 @item
