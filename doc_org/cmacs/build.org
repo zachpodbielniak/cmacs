@@ -319,6 +319,19 @@ libclawt (=deps/clawtilla/=) seals the messages between federated fleets with =n
 
 Clawtilla, libreclaw and ai-glib move together. libreclaw pins the ai-glib it was tested with, and libclawt calls ai-glib's media clients directly, so a newer clawtilla against an older ai-glib does not link.
 
+** Pinned dependency versions (2026-12)
+
+The four deps cmacs exposes most directly, and what each pin requires of the build. Bump them by checking out the tag in the submodule *after* =admin/cmacs-submodules.sh= (which resets pins), then update the nested submodules each parent pins by hand.
+
+| Dep | Pin | Build notes |
+|-----------+----------+-------------|
+| libregnum | v0.14.1 | graylib a36019ce (v0.14.0). Colour emoji in paint text =dlopen=s =libcairo.so.2=, =libharfbuzz.so.0= and =libfontconfig.so.1= at run time; nothing new is linked, and emoji simply stay monochrome when one is missing. |
+| ai-glib | v0.18.3 | =AiCliClientClass= grew a field; cmacs subclasses nothing, so a rebuild is enough. =jansson= is optional and only for one ai-glib test. |
+| clawtilla | v0.83.10 | Nests libreclaw 0.32.3, which needs ai-glib >= 0.18.3 and podomation v1.0.7 (=deps/podomation= is pinned there too). No new link libraries. |
+| gsurf | v0.7.4 | The typelib is now =Gsurf-0.7= (=(gi-require "Gsurf" "0.7")=). The new =frames= module builds a WebKit web-process extension against =webkit2gtk-web-extension-4.1=, which =webkit2gtk4.1-devel= (Fedora) / =libwebkit2gtk-4.1-dev= (Debian) already provide; without it =frames.so= still builds and the frame calls report "not supported". |
+
+No new Fedora package is required by these pins. Optional: =jansson-devel= (ai-glib's =test-cursor-jansson=).
+
 ** libcmacs-api.so
 
 The CMacs API shared library is always built from =cmacs/api/=.  It

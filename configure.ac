@@ -1844,7 +1844,7 @@ if test "$with_cmacs_gsurf" != "no"; then
   fi
   # gsurf is sourced from the top-level deps/gsurf submodule and built
   # STATIC=1 (libgsurf.a whole-archived into temacs), BUILD_GIR=1
-  # (Gsurf-0.5.typelib for cmacsgi/GI), GTK_BACKEND=gtk3 (matches pgtk +
+  # (Gsurf-0.7.typelib for cmacsgi/GI), GTK_BACKEND=gtk3 (matches pgtk +
   # xwidgets' webkit2gtk-4.1 stack).  System-package mode is not
   # supported -- one source of truth, one .a on the link line.
   PKG_CHECK_MODULES([CMACS_GSURF_DEPS],

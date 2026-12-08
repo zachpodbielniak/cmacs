@@ -1558,7 +1558,7 @@ $(CMACS_VIDSTUDIO_OBJ): $(CMACS_LIBREGNUM_STATIC_LIB)
 endif
 
 ## gsurf: built STATIC=1 (libgsurf.a whole-archived into temacs),
-## BUILD_GIR=1 (Gsurf-0.5.typelib for cmacsgi), GTK_BACKEND=gtk3
+## BUILD_GIR=1 (Gsurf-0.7.typelib for cmacsgi), GTK_BACKEND=gtk3
 ## (matches pgtk + xwidgets' webkit2gtk-4.1).  The default `all' target
 ## also builds the stock modules into deps/gsurf/build/$(CMACS_DEP_BUILDTYPE)/modules
 ## and generates gsurf-version.h (which gsurf.h needs), so make the

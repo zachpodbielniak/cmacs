@@ -2772,7 +2772,7 @@
       "source": "cmacs-mcp-tools-gsurf.c",
       "order": 21,
       "ifdef": ["HAVE_CMACS_GSURF"],
-      "description": "Click at x,y (CSS pixels from the page's top-left, as getBoundingClientRect reports) in a gsurf page with a trusted click.",
+      "description": "Click at x,y (CSS pixels from the page's top-left, as getBoundingClientRect reports) in a gsurf page with a trusted click.  With frame, x,y are inside that frame (an id from gsurf_frames, or a site); the click is then asynchronous.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2791,6 +2791,10 @@
           "buffer": {
             "type": "string",
             "description": "gsurf buffer name; defaults to the most recent"
+          },
+          "frame": {
+            "type": "string",
+            "description": "frame id or site (host); the main frame when omitted"
           }
         },
         "required": ["x", "y"]
@@ -2867,7 +2871,7 @@
       "source": "cmacs-mcp-tools-gsurf.c",
       "order": 12,
       "ifdef": ["HAVE_CMACS_GSURF"],
-      "description": "Run JavaScript in a gsurf buffer's page (fire-and-forget).",
+      "description": "Run JavaScript in a gsurf buffer's page (fire-and-forget).  With frame, in that frame (an id from gsurf_frames, or a site such as example.com).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2878,9 +2882,38 @@
           "buffer": {
             "type": "string",
             "description": "gsurf buffer name; defaults to the most recent"
+          },
+          "frame": {
+            "type": "string",
+            "description": "frame id or site (host); the main frame when omitted"
           }
         },
         "required": ["script"]
+      }
+    },
+    {
+      "name": "gsurf_export",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Save a gsurf page as MHTML (kind mhtml) or print it to PDF (kind pdf) at FILE, an absolute path that must not exist yet (async); returns the path.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "mhtml or pdf"
+          },
+          "file": {
+            "type": "string",
+            "description": "absolute output path; refused if it exists"
+          },
+          "buffer": {
+            "type": "string",
+            "description": "gsurf buffer name; defaults to the most recent"
+          }
+        },
+        "required": ["kind", "file"]
       }
     },
     {
@@ -2916,6 +2949,27 @@
             "description": "gsurf buffer name; defaults to the most recent"
           }
         }
+      }
+    },
+    {
+      "name": "gsurf_frames",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "List the frames of a gsurf page (cross-origin ones included, main frame first) as JSON: id, uri, main, parent, x, y, width, height, visible.  An id or the frame's site names it for gsurf_eval_js, gsurf_click and gsurf_type_text.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "buffer": {
+            "type": "string",
+            "description": "gsurf buffer name; defaults to the most recent"
+          }
+        },
+        "required": []
       }
     },
     {
@@ -3303,7 +3357,7 @@
       "source": "cmacs-mcp-tools-gsurf.c",
       "order": 22,
       "ifdef": ["HAVE_CMACS_GSURF"],
-      "description": "Type text into whatever has focus in a gsurf page, one trusted key press per character (newline = Enter).  Focus a field first with gsurf_click_element.",
+      "description": "Type text into whatever has focus in a gsurf page, one trusted key press per character (newline = Enter).  Focus a field first with gsurf_click_element.  With frame and selector, the field matching selector inside that frame is located, clicked and typed into (asynchronous).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3314,6 +3368,14 @@
           "buffer": {
             "type": "string",
             "description": "gsurf buffer name; defaults to the most recent"
+          },
+          "frame": {
+            "type": "string",
+            "description": "frame id or site (host); needs selector"
+          },
+          "selector": {
+            "type": "string",
+            "description": "CSS selector of the field in the frame"
           }
         },
         "required": ["text"]
@@ -3365,7 +3427,7 @@
       "source": "cmacs-mcp-tools-imgedit.c",
       "order": 6,
       "ifdef": ["HAVE_CMACS_IMGEDIT"],
-      "description": "Draw on the active layer (one undo step).  SHAPE: line|arrow (x1,y1 -> x2,y2), rect (corners x1,y1 / x2,y2), circle (centre x1,y1, radius x2), ellipse (centre x1,y1, radii x2,y2).  FILLED for rect/circle/ellipse.",
+      "description": "Draw on the active layer (one undo step).  SHAPE: line|arrow (x1,y1 -> x2,y2), rect (corners x1,y1 / x2,y2), circle (centre x1,y1, radius x2), ellipse (centre x1,y1, radii x2,y2), rounded-rect (corners, RADIUS corners; always anti-aliased).  FILLED for rect/circle/ellipse/rounded-rect.  ANTIALIAS draws a rect, circle or ellipse with smooth (SDF) edges.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3391,6 +3453,12 @@
             "type": "boolean"
           },
           "thickness": {
+            "type": "integer"
+          },
+          "antialias": {
+            "type": "boolean"
+          },
+          "radius": {
             "type": "integer"
           }
         },
@@ -3430,7 +3498,7 @@
       "source": "cmacs-mcp-tools-imgedit.c",
       "order": 8,
       "ifdef": ["HAVE_CMACS_IMGEDIT"],
-      "description": "Filter the active layer.  KIND: blur|pixelate (RADIUS) or sharpen|edge|emboss|bloom.",
+      "description": "Filter the active layer.  KIND: blur|pixelate (RADIUS), gaussian (RADIUS, optional SIGMA), noise (AMPLITUDE, FREQUENCY, NOISE value|simplex|fbm) or sharpen|edge|emboss|bloom.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3442,6 +3510,18 @@
           },
           "radius": {
             "type": "integer"
+          },
+          "sigma": {
+            "type": "number"
+          },
+          "noise": {
+            "type": "string"
+          },
+          "amplitude": {
+            "type": "number"
+          },
+          "frequency": {
+            "type": "number"
           }
         },
         "required": ["handle", "kind"]
@@ -3553,7 +3633,7 @@
       "source": "cmacs-mcp-tools-imgedit.c",
       "order": 9,
       "ifdef": ["HAVE_CMACS_IMGEDIT"],
-      "description": "Transform the whole document.  KIND: flip-h|flip-v|rotate-cw|rotate-ccw.",
+      "description": "Transform the whole document.  KIND: flip-h|flip-v|rotate-cw|rotate-ccw, or resize to WIDTH x HEIGHT with FILTER lanczos3 (default)|mitchell|box|bilinear|nearest.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3561,6 +3641,15 @@
             "type": "integer"
           },
           "kind": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "filter": {
             "type": "string"
           }
         },
@@ -5896,6 +5985,59 @@
       }
     },
     {
+      "name": "vidstudio_add_skeleton2d_clip",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Append a 2D skeleton character (.rskel2d PATH) to TRACK playing ANIMATION (omit for the setup pose) for DURATION_FRAMES (omit: one pass).  X, Y and SCALE place its root bone in frame pixels.  BLINK_SLOT makes it blink (eye blend shapes); BREATHE_SLOT makes it breathe.  Returns the clip id; vidstudio_lip_sync drives its mouth.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "integer",
+            "description": "Project handle"
+          },
+          "track": {
+            "type": "integer",
+            "description": "Track index"
+          },
+          "path": {
+            "type": "string",
+            "description": ".rskel2d skeleton file"
+          },
+          "animation": {
+            "type": "string",
+            "description": "One of the skeleton's animations"
+          },
+          "duration_frames": {
+            "type": "integer",
+            "description": "Length in frames (default: one pass)"
+          },
+          "x": {
+            "type": "number",
+            "description": "Root bone x in frame pixels (default: centre)"
+          },
+          "y": {
+            "type": "number",
+            "description": "Root bone y in frame pixels (default: 85% down)"
+          },
+          "scale": {
+            "type": "number",
+            "description": "Uniform scale (default 1)"
+          },
+          "blink_slot": {
+            "type": "string",
+            "description": "Slot with blink_l/blink_r shapes"
+          },
+          "breathe_slot": {
+            "type": "string",
+            "description": "Slot with a breathe shape"
+          }
+        },
+        "required": ["handle", "track", "path"]
+      }
+    },
+    {
       "name": "vidstudio_add_track",
       "source": "cmacs-mcp-tools-vidstudio.c",
       "order": 3,
@@ -5916,7 +6058,7 @@
       "source": "cmacs-mcp-tools-vidstudio.c",
       "order": 11,
       "ifdef": ["HAVE_CMACS_VIDSTUDIO"],
-      "description": "Export the timeline.  FORMAT mp4 (H.264) or gif.  Waits for any in-flight clip decodes, so output always has real frames.",
+      "description": "Export the timeline.  FORMAT mp4 (H.264) or gif.  Waits for any in-flight clip decodes, so output always has real frames.  A video export answers with the ffmpeg encoder that ran; CODEC picks h264 (default), h265, vp9, av1 or prores and THREADS the VP9 encoder's threads.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5928,6 +6070,12 @@
           },
           "format": {
             "type": "string"
+          },
+          "codec": {
+            "type": "string"
+          },
+          "threads": {
+            "type": "integer"
           }
         },
         "required": ["handle", "path"]
@@ -5950,6 +6098,43 @@
           }
         },
         "required": ["handle"]
+      }
+    },
+    {
+      "name": "vidstudio_lip_sync",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Drive skeleton2d CLIP's mouth SLOT from speech: AUDIO_ID (an audio clip from vidstudio_add_audio; times the line, and alone its loudness opens the mouth) and/or PHONEME_FILE (start,end,phoneme CSV or YAML alignment, full visemes; alone it starts at clip second START).  Neither switches lip sync off.  Returns the viseme key count.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "integer",
+            "description": "Project handle"
+          },
+          "clip": {
+            "type": "integer",
+            "description": "Skeleton2d clip id"
+          },
+          "slot": {
+            "type": "string",
+            "description": "The mouth slot's name"
+          },
+          "audio_id": {
+            "type": "integer",
+            "description": "Audio clip id"
+          },
+          "phoneme_file": {
+            "type": "string",
+            "description": "Phoneme alignment file"
+          },
+          "start": {
+            "type": "number",
+            "description": "Clip second a phoneme file starts at (default 0)"
+          }
+        },
+        "required": ["handle", "clip", "slot"]
       }
     },
     {

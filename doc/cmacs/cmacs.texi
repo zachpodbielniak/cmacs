@@ -12081,6 +12081,8 @@ have been on screen once (the widget realized), else
 @code{cmacs-gsurf-error} reports ``the view is not on screen yet''.
 Under @option{--lrg} gsurf falls back to untrusted DOM events.
 
+@include gsurf-0.7.texi
+
 @section Cookies and proxy
 
 @defun cmacs-gsurf-add-cookie buffer cookie &optional callback
@@ -12319,7 +12321,13 @@ wins, like @env{PATH}): @env{CMACS_GSURF_MODULE_DIR} (exported by
 @file{deps/gsurf/build/release/modules/} (the stock modules), and the
 installed @file{$libdir/cmacs/gsurf/modules/}.  Which modules are
 @emph{enabled} comes from the config (see above), not the search path.
-Inspect and toggle at runtime with @code{cmacs-gsurf-modules-list} and
+One exception: gsurf 0.7's @code{minibuffer} module (an Emacs-style
+minibuffer and which-key echo area for standalone gsurf windows) is
+always switched off before activation, because inside cmacs Emacs owns
+the minibuffer and the keys.  Keymap profiles and key sequences
+(@file{gsurf-keymap.h}) belong to @code{GsurfWindow}, which cmacs never
+creates, so they never apply to a cmacs buffer either.  Inspect and
+toggle at runtime with @code{cmacs-gsurf-modules-list} and
 @code{cmacs-gsurf-module-set-enabled}.
 
 @subsection gsurf 0.5 modules
@@ -12386,9 +12394,9 @@ certificates are pinned on first use under
 
 @section cmacsgi / introspection
 
-@code{init_cmacs_gsurf} prepends the bundled @file{Gsurf-0.5.typelib}
+@code{init_cmacs_gsurf} prepends the bundled @file{Gsurf-0.7.typelib}
 directory to the GObject-Introspection search path, so
-@code{(gi-require "Gsurf" "0.5")} and the Bacon @code{cmacsgi} builtin
+@code{(gi-require "Gsurf" "0.7")} and the Bacon @code{cmacsgi} builtin
 work with no @env{GI_TYPELIB_PATH} setup.
 
 @section MCP and cmacs-ai
@@ -12429,7 +12437,7 @@ dedup machinery (@code{_gsurf_strip}), never @option{-z muldefs}.  It
 reuses the same WebKitGTK/GTK3 stack as @option{--with-xwidgets}, so no
 new system packages are needed.
 
-One exception since gsurf 0.5: the bundled @file{Gsurf-0.5} GIR includes
+One exception since gsurf 0.5: the bundled @file{Gsurf-0.7} GIR includes
 @code{Json-1.0}, so @command{g-ir-scanner} needs json-glib's
 introspection data (@file{/usr/share/gir-1.0/Json-1.0.gir}), not just its
 headers.  On Fedora that is @code{json-glib-devel} (with
@@ -13773,6 +13781,8 @@ slice-grid} rebuilds the document into COLSxROWS frame layers in place),
 @end itemize
 
 @c ===================================================================
+@include imgedit-0.14.texi
+
 @node CMacs Vidstudio
 @chapter CMacs Vidstudio: Reel-based Video Editor
 
@@ -13931,6 +13941,8 @@ viewport; a low-resolution proxy keeps playback near real-time.
 @end itemize
 
 @c ===================================================================
+@include vidstudio-0.14.texi
+
 @include transcode/transcode.texi
 
 @c ===================================================================
@@ -14258,6 +14270,7 @@ the same feature set as clawtilla's GTK client.
 * clawtilla 0.80::              Boards, schedule, conditional routines, mail.
 * clawtilla Federation::        Fleets linked with this one.
 * clawtilla Office::            The office, drawn in a buffer.
+* clawtilla 0.83::              Sessions, forks, reactions, rehearsals, Why?.
 * Clawtilla Parity::            How this client is kept honest.
 * Clawtilla Nothing Blocks::    Why there is no synchronous request.
 @end menu
@@ -14565,6 +14578,7 @@ The panel reloads when another client changes the accounts.
 @include clawtilla-parity.texi
 
 @include clawtilla-080.texi
+@include clawtilla-083.texi
 
 @node Clawtilla Parity
 @section Parity
@@ -15767,6 +15781,41 @@ system-installed @code{bacon-1.0} via pkg-config instead.
   @tab Offline TTS via Piper subprocess (OHF-Voice piper1-GPL fork);
   requires @option{--with-cmacs-audio}
 @end multitable
+
+@subsection Pinned dependency versions (2026-12)
+
+The four deps cmacs exposes most directly, and what each pin requires of
+the build.  Bump them by checking out the tag in the submodule
+@emph{after} @file{admin/cmacs-submodules.sh} (which resets pins), then
+update the nested submodules each parent pins by hand.
+
+@multitable @columnfractions .15 .12 .73
+@headitem Dep @tab Pin @tab Build notes
+@item libregnum @tab v0.14.1
+  @tab graylib a36019ce (v0.14.0).  Colour emoji in paint text
+  @code{dlopen}s @file{libcairo.so.2}, @file{libharfbuzz.so.0} and
+  @file{libfontconfig.so.1} at run time; nothing new is linked, and
+  emoji stay monochrome when one is missing.
+@item ai-glib @tab v0.18.3
+  @tab @code{AiCliClientClass} grew a field; cmacs subclasses nothing,
+  so a rebuild is enough.  @code{jansson} is optional and only for one
+  ai-glib test.
+@item clawtilla @tab v0.83.10
+  @tab Nests libreclaw 0.32.3, which needs ai-glib >= 0.18.3 and
+  podomation v1.0.7 (@file{deps/podomation} is pinned there too).  No
+  new link libraries.
+@item gsurf @tab v0.7.4
+  @tab The typelib is now @file{Gsurf-0.7}
+  (@code{(gi-require "Gsurf" "0.7")}).  The new @code{frames} module
+  builds a WebKit web-process extension against
+  @code{webkit2gtk-web-extension-4.1}, which @code{webkit2gtk4.1-devel}
+  (Fedora) / @code{libwebkit2gtk-4.1-dev} (Debian) already provide;
+  without it @file{frames.so} still builds and the frame calls report
+  ``not supported''.
+@end multitable
+
+No new Fedora package is required by these pins.  Optional:
+@code{jansson-devel} (ai-glib's @code{test-cursor-jansson}).
 
 @section One Copy of Each Dependency
 

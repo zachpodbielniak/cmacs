@@ -2,7 +2,7 @@
 @c   admin/cmacs-capability-audit.sh --write-docs
 @c test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-337 tools.  Each is reachable by its wire name over MCP and
+341 tools.  Each is reachable by its wire name over MCP and
 @code{org.cmacs.Editor1.Tools.Call}, and by the CLI words shown, on the
 surfaces listed.
 
@@ -2591,7 +2591,7 @@ Navigate a gsurf buffer back.
 @end multitable
 
 @item gsurf_click
-Click at x,y (CSS pixels from the page's top-left, as getBoundingClientRect reports) in a gsurf page with a trusted click.
+Click at x,y (CSS pixels from the page's top-left, as getBoundingClientRect reports) in a gsurf page with a trusted click. With frame, x,y are inside that frame (an id from gsurf_frames, or a site); the click is then asynchronous.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool gsurf click}
@@ -2607,6 +2607,7 @@ Click at x,y (CSS pixels from the page's top-left, as getBoundingClientRect repo
 @item @code{y} @tab number @tab yes @tab CSS px from the top
 @item @code{button} @tab integer @tab no @tab 1 left (default), 2 middle, 3 right
 @item @code{buffer} @tab string @tab no @tab gsurf buffer name; defaults to the most recent
+@item @code{frame} @tab string @tab no @tab frame id or site (host); the main frame when omitted
 @end multitable
 
 @item gsurf_click_element
@@ -2667,7 +2668,7 @@ Return a JSON array of known gsurf downloads (id/uri/dest/received/total/state).
 Takes no arguments.
 
 @item gsurf_eval_js
-Run JavaScript in a gsurf buffer's page (fire-and-forget).
+Run JavaScript in a gsurf buffer's page (fire-and-forget). With frame, in that frame (an id from gsurf_frames, or a site such as example.com).
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool gsurf eval-js}
@@ -2679,6 +2680,25 @@ Run JavaScript in a gsurf buffer's page (fire-and-forget).
 @multitable @columnfractions .2 .12 .1 .58
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{script} @tab string @tab yes @tab JavaScript source
+@item @code{buffer} @tab string @tab no @tab gsurf buffer name; defaults to the most recent
+@item @code{frame} @tab string @tab no @tab frame id or site (host); the main frame when omitted
+@end multitable
+
+@item gsurf_export
+Save a gsurf page as MHTML (kind mhtml) or print it to PDF (kind pdf) at FILE, an absolute path that must not exist yet (async); returns the path.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool gsurf export}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: string
+@item Flags: destructive, confirm=ask, async (timeout 60s)
+@item Example: @code{emacsctl gsurf export pdf /tmp/page.pdf}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{kind} @tab string @tab yes @tab mhtml or pdf
+@item @code{file} @tab string @tab yes @tab absolute output path; refused if it exists
 @item @code{buffer} @tab string @tab no @tab gsurf buffer name; defaults to the most recent
 @end multitable
 
@@ -2706,6 +2726,22 @@ Navigate a gsurf buffer forward.
 @item Returns: string
 @item Flags: destructive
 @item Example: @code{emacsctl tool gsurf forward}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{buffer} @tab string @tab no @tab gsurf buffer name; defaults to the most recent
+@end multitable
+
+@item gsurf_frames
+List the frames of a gsurf page (cross-origin ones included, main frame first) as JSON: id, uri, main, parent, x, y, width, height, visible. An id or the frame's site names it for gsurf_eval_js, gsurf_click and gsurf_type_text.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool gsurf frames}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: json
+@item Flags: async (timeout 60s)
+@item Example: @code{emacsctl gsurf frames}
 @end itemize
 
 @multitable @columnfractions .2 .12 .1 .58
@@ -3013,7 +3049,7 @@ Enable or disable a loaded gsurf module by name (adblock, dark_mode, hardening, 
 @end multitable
 
 @item gsurf_type_text
-Type text into whatever has focus in a gsurf page, one trusted key press per character (newline = Enter). Focus a field first with gsurf_click_element.
+Type text into whatever has focus in a gsurf page, one trusted key press per character (newline = Enter). Focus a field first with gsurf_click_element. With frame and selector, the field matching selector inside that frame is located, clicked and typed into (asynchronous).
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool gsurf type-text}
@@ -3026,6 +3062,8 @@ Type text into whatever has focus in a gsurf page, one trusted key press per cha
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{text} @tab string @tab yes @tab UTF-8 text
 @item @code{buffer} @tab string @tab no @tab gsurf buffer name; defaults to the most recent
+@item @code{frame} @tab string @tab no @tab frame id or site (host); needs selector
+@item @code{selector} @tab string @tab no @tab CSS selector of the field in the frame
 @end multitable
 
 @end table
@@ -3080,7 +3118,7 @@ Describe the image the user currently has open.
 Takes no arguments.
 
 @item imgedit_draw_shape
-Draw on the active layer (one undo step). SHAPE: line|arrow (x1,y1 -> x2,y2), rect (corners x1,y1 / x2,y2), circle (centre x1,y1, radius x2), ellipse (centre x1,y1, radii x2,y2). FILLED for rect/circle/ellipse.
+Draw on the active layer (one undo step). SHAPE: line|arrow (x1,y1 -> x2,y2), rect (corners x1,y1 / x2,y2), circle (centre x1,y1, radius x2), ellipse (centre x1,y1, radii x2,y2), rounded-rect (corners, RADIUS corners; always anti-aliased). FILLED for rect/circle/ellipse/rounded-rect. ANTIALIAS draws a rect, circle or ellipse with smooth (SDF) edges.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool imgedit draw-shape}
@@ -3093,13 +3131,15 @@ Draw on the active layer (one undo step). SHAPE: line|arrow (x1,y1 -> x2,y2), re
 @multitable @columnfractions .2 .12 .1 .58
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{handle} @tab integer @tab yes @tab Document handle
-@item @code{shape} @tab string @tab yes @tab line, arrow, rect, circle or ellipse
+@item @code{shape} @tab string @tab yes @tab line, arrow, rect, circle, ellipse or rounded-rect
 @item @code{x1} @tab integer @tab yes @tab First x
 @item @code{y1} @tab integer @tab yes @tab First y
 @item @code{x2} @tab integer @tab no @tab Second x, or the radius (default 0)
 @item @code{y2} @tab integer @tab no @tab Second y, or the y radius (default 0)
-@item @code{filled} @tab boolean @tab no @tab Fill a rect, circle or ellipse
+@item @code{filled} @tab boolean @tab no @tab Fill a rect, circle, ellipse or rounded-rect
 @item @code{thickness} @tab integer @tab no @tab Stroke width in pixels (default 1)
+@item @code{antialias} @tab boolean @tab no @tab Smooth edges for this shape (default: the document's setting)
+@item @code{radius} @tab integer @tab no @tab Corner radius of a rounded-rect (default 4)
 @end multitable
 
 @item imgedit_draw_text
@@ -3123,7 +3163,7 @@ Draw TEXT at X,Y in the current colour (SIZE px; one undo step).
 @end multitable
 
 @item imgedit_filter
-Filter the active layer. KIND: blur|pixelate (RADIUS) or sharpen|edge|emboss|bloom.
+Filter the active layer. KIND: blur|pixelate (RADIUS), gaussian (RADIUS, optional SIGMA), noise (AMPLITUDE, FREQUENCY, NOISE value|simplex|fbm) or sharpen|edge|emboss|bloom.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool imgedit filter}
@@ -3137,7 +3177,11 @@ Filter the active layer. KIND: blur|pixelate (RADIUS) or sharpen|edge|emboss|blo
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{handle} @tab integer @tab yes @tab Document handle
 @item @code{kind} @tab string @tab yes @tab Which filter
-@item @code{radius} @tab integer @tab no @tab Radius for blur and pixelate (default 2)
+@item @code{radius} @tab integer @tab no @tab Radius for blur, gaussian and pixelate (default 2)
+@item @code{sigma} @tab number @tab no @tab Gaussian standard deviation (default radius / 2)
+@item @code{noise} @tab string @tab no @tab Noise field: value (default), simplex or fbm
+@item @code{amplitude} @tab number @tab no @tab Noise strength 0..1 (default 0.2)
+@item @code{frequency} @tab number @tab no @tab Noise scale; 1 = features about 16 px (default 1)
 @end multitable
 
 @item imgedit_info
@@ -3239,7 +3283,7 @@ Set the draw colour (RGBA 0..255) used by the shape/text tools.
 @end multitable
 
 @item imgedit_transform
-Transform the whole document. KIND: flip-h|flip-v|rotate-cw|rotate-ccw.
+Transform the whole document. KIND: flip-h|flip-v|rotate-cw|rotate-ccw, or resize to WIDTH x HEIGHT with FILTER lanczos3 (default)|mitchell|box|bilinear|nearest.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool imgedit transform}
@@ -3253,6 +3297,9 @@ Transform the whole document. KIND: flip-h|flip-v|rotate-cw|rotate-ccw.
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{handle} @tab integer @tab yes @tab Document handle
 @item @code{kind} @tab string @tab yes @tab Which transform
+@item @code{width} @tab integer @tab no @tab New width, for resize
+@item @code{height} @tab integer @tab no @tab New height, for resize
+@item @code{filter} @tab string @tab no @tab Resize filter (default lanczos3)
 @end multitable
 
 @item imgedit_undo
@@ -3761,7 +3808,7 @@ What a media job would cost, without asking for it. Some services do not say.
 
 @multitable @columnfractions .2 .12 .1 .58
 @headitem Argument @tab Type @tab Required @tab Description
-@item @code{service} @tab string @tab yes @tab higgsfield, meshy, pixellab or comfyui
+@item @code{service} @tab string @tab yes @tab higgsfield, meshy, pixellab, comfyui or acestep
 @item @code{model} @tab string @tab yes @tab The model or operation
 @item @code{prompt} @tab string @tab yes @tab The prompt
 @item @code{params} @tab string @tab no @tab The service's own parameters, a JSON object as text
@@ -3807,7 +3854,7 @@ How one of your media jobs is doing: pending (waiting for the user), submitting,
 @end multitable
 
 @item media_submit
-Ask for an image, a video, a 3D model or pixel art from a media service: comfyui (the user's own server), higgsfield (images, video), meshy (3D: text-to-3d, image-to-3d, ...) or pixellab (image, character-8, tileset-topdown, ...). Returns the job's id. A comfyui job starts at once. Any other costs money and WAITS FOR THE USER to approve it in the editor; tell them it is there, do not wait for it in a loop, and do not ask again. Look at it later with media_status and take the files with media_fetch.
+Ask for an image, a video, a 3D model, pixel art or music from a media service: comfyui (the user's own server), acestep (music on the user's own ACE-Step server: model song, lm or synth; the prompt is the caption), higgsfield (images, video), meshy (3D: text-to-3d, image-to-3d, ...) or pixellab (image, character-8, tileset-topdown, ...). Returns the job's id. A comfyui or acestep job starts at once. Any other costs money and WAITS FOR THE USER to approve it in the editor; tell them it is there, do not wait for it in a loop, and do not ask again. Look at it later with media_status and take the files with media_fetch.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool media submit}
@@ -3818,9 +3865,9 @@ Ask for an image, a video, a 3D model or pixel art from a media service: comfyui
 
 @multitable @columnfractions .2 .12 .1 .58
 @headitem Argument @tab Type @tab Required @tab Description
-@item @code{service} @tab string @tab yes @tab comfyui, higgsfield, meshy or pixellab
+@item @code{service} @tab string @tab yes @tab comfyui, acestep, higgsfield, meshy or pixellab
 @item @code{prompt} @tab string @tab yes @tab What to make
-@item @code{model} @tab string @tab no @tab The model or operation; not for comfyui
+@item @code{model} @tab string @tab no @tab The model or operation; not for comfyui; for acestep song, lm or synth
 @item @code{params} @tab string @tab no @tab The service's own parameters, a JSON object as text
 @item @code{image} @tab string @tab no @tab A picture to start from, a file name; comfyui only
 @end multitable
@@ -5072,6 +5119,31 @@ Add a keyframe on CLIP_ID: PARAM (0 opacity,1 x,2 y,3 scale,4 rotation) at FRAME
 @item @code{easing} @tab integer @tab no @tab Easing type (default 0, linear)
 @end multitable
 
+@item vidstudio_add_skeleton2d_clip
+Append a 2D skeleton character (.rskel2d PATH) to TRACK playing ANIMATION (omit for the setup pose) for DURATION_FRAMES (omit: one pass). X, Y and SCALE place its root bone in frame pixels. BLINK_SLOT makes it blink (eye blend shapes); BREATHE_SLOT makes it breathe. Returns the clip id; vidstudio_lip_sync drives its mouth.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool vidstudio add-skeleton2d-clip}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@item Example: @code{emacsctl tool vidstudio add-skeleton2d-clip --handle 1 --track 0 --path ~/rigs/fox.rskel2d --animation idle --blink-slot eyes}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{handle} @tab integer @tab yes @tab Project handle
+@item @code{track} @tab integer @tab yes @tab Track index
+@item @code{path} @tab string @tab yes @tab .rskel2d skeleton file
+@item @code{animation} @tab string @tab no @tab One of the skeleton's animations
+@item @code{duration_frames} @tab integer @tab no @tab Length in frames (default: one pass)
+@item @code{x} @tab number @tab no @tab Root bone x in frame pixels (default: centre)
+@item @code{y} @tab number @tab no @tab Root bone y in frame pixels (default: 85% down)
+@item @code{scale} @tab number @tab no @tab Uniform scale (default 1)
+@item @code{blink_slot} @tab string @tab no @tab Slot with blink_l/blink_r shapes
+@item @code{breathe_slot} @tab string @tab no @tab Slot with a breathe shape
+@end multitable
+
 @item vidstudio_add_track
 Append a track (composites above lower tracks); returns its index.
 
@@ -5089,7 +5161,7 @@ Append a track (composites above lower tracks); returns its index.
 @end multitable
 
 @item vidstudio_export
-Export the timeline. FORMAT mp4 (H.264) or gif. Waits for any in-flight clip decodes, so output always has real frames.
+Export the timeline. FORMAT mp4 (H.264) or gif. Waits for any in-flight clip decodes, so output always has real frames. A video export answers with the ffmpeg encoder that ran; CODEC picks h264 (default), h265, vp9, av1 or prores and THREADS the VP9 encoder's threads.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool vidstudio export}
@@ -5104,6 +5176,8 @@ Export the timeline. FORMAT mp4 (H.264) or gif. Waits for any in-flight clip dec
 @item @code{handle} @tab integer @tab yes @tab Project handle
 @item @code{path} @tab string @tab yes @tab Destination file
 @item @code{format} @tab string @tab no @tab mp4 (the default) or gif
+@item @code{codec} @tab string @tab no @tab h264 (default), h265, vp9, av1 or prores
+@item @code{threads} @tab integer @tab no @tab Encoder threads for vp9 (default 0: CPU count)
 @end multitable
 
 @item vidstudio_info
@@ -5119,6 +5193,27 @@ Describe the project: size, fps, total frames, per-track clip layout.
 @multitable @columnfractions .2 .12 .1 .58
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{handle} @tab integer @tab yes @tab Project handle
+@end multitable
+
+@item vidstudio_lip_sync
+Drive skeleton2d CLIP's mouth SLOT from speech: AUDIO_ID (an audio clip from vidstudio_add_audio; times the line, and alone its loudness opens the mouth) and/or PHONEME_FILE (start,end,phoneme CSV or YAML alignment, full visemes; alone it starts at clip second START). Neither switches lip sync off. Returns the viseme key count.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool vidstudio lip-sync}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@item Example: @code{emacsctl tool vidstudio lip-sync --handle 1 --clip 3 --slot mouth --audio-id 4}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{handle} @tab integer @tab yes @tab Project handle
+@item @code{clip} @tab integer @tab yes @tab Skeleton2d clip id
+@item @code{slot} @tab string @tab yes @tab The mouth slot's name
+@item @code{audio_id} @tab integer @tab no @tab Audio clip id
+@item @code{phoneme_file} @tab string @tab no @tab Phoneme alignment file
+@item @code{start} @tab number @tab no @tab Clip second a phoneme file starts at (default 0)
 @end multitable
 
 @item vidstudio_new

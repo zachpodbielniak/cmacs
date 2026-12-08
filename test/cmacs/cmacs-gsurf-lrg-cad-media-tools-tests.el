@@ -135,13 +135,17 @@ Returns the result string; a failure is a string starting \"Error: \"."
 
 (defconst cmacs-ftools-tests--families
   ;; FAMILY  C-FILE  COUNT-IN-C  NOT-MIGRATED  READ-ONLY-FLAG-INDEX
-  '(("gsurf" "cmacs-mcp-tools-gsurf.c" 29 nil 0)
+  ;;   [NEW-IN-REGISTRY: tools the family gained after the C file went,
+  ;;    frozen with source "registry"]
+  '(("gsurf" "cmacs-mcp-tools-gsurf.c" 29 nil 0
+     ("gsurf_export" "gsurf_frames"))
     ("gnuseye" "cmacs-mcp-tools-gnuseye.c" 11 nil 0)
     ("libregnum" "cmacs-mcp-tools-libregnum.c" 13 nil 0)
     ("lrgterm" "cmacs-mcp-tools-lrgterm.c" 11 ("lrgterm_dump_screen") 0)
     ("cad" "cmacs-mcp-tools-cad.c" 18 ("cad_snapshot") 0)
     ("imgedit" "cmacs-mcp-tools-imgedit.c" 12 nil 0)
-    ("vidstudio" "cmacs-mcp-tools-vidstudio.c" 11 nil 0))
+    ("vidstudio" "cmacs-mcp-tools-vidstudio.c" 11 nil 0
+     ("vidstudio_add_skeleton2d_clip" "vidstudio_lip_sync")))
   "The migrated families and what the guard expects of each.
 NOT-MIGRATED are the image-returning tools that keep their C handler.")
 
@@ -154,7 +158,7 @@ as second names of the `lrgeditor_*' tools, and here they are aliases."
 
 (defun cmacs-ftools-tests--check-family (family)
   "Assert that FAMILY's registry tools are the tools its C file published."
-  (pcase-let* ((`(,_ ,c-file ,count ,skipped ,_ro-index)
+  (pcase-let* ((`(,_ ,c-file ,count ,skipped ,_ro-index . ,rest)
                 (assoc family cmacs-ftools-tests--families)))
     ;; `skip-unless' only exists inside an `ert-deftest' body.
     (unless (cmacs-ftools-tests--root)
@@ -163,8 +167,14 @@ as second names of the `lrgeditor_*' tools, and here they are aliases."
       (unless (cmacs-ftools-tests--load family)
         (ert-skip "The tool file is not in this tree"))
       (let* ((c (cmacs-ftools-tests--frozen-names c-file))
-             (migrated (cl-remove-if (lambda (name) (member name skipped))
-                                     c)))
+             (added (car rest))
+             (migrated (append
+                        (cl-remove-if (lambda (name) (member name skipped))
+                                      c)
+                        added)))
+        ;; A tool new in the registry is frozen too, as a registry tool.
+        (dolist (name added)
+          (should (member name (cmacs-wire-schema-names "registry"))))
         ;; The whole table is frozen: a tool missing from the file would
         ;; otherwise pass by not being compared.
         (should (= (length c) count))
@@ -917,7 +927,7 @@ helper and primitive the tools reach."
         (should (equal (cmacs-ftools-tests--call
                         "imgedit_draw_shape" "handle" 3 "shape" "blob"
                         "x1" 0 "y1" 0)
-                       "Error: shape must be line|arrow|rect|circle|ellipse"))
+                       "Error: shape must be line|arrow|rect|circle|ellipse|rounded-rect"))
         (should-not calls)
         ;; Brightness takes whole steps, contrast a factor.
         (cmacs-ftools-tests--call "imgedit_adjust" "handle" 3

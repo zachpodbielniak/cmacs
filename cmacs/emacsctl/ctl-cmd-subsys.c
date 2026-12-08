@@ -123,6 +123,8 @@ static const CtlMethodSpec subsys_specs[] = {
   CTL_ALIAS_ROW ("gsurf action"),
   CTL_ALIAS_ROW ("gsurf actions"),
   CTL_ALIAS_ROW ("gsurf containers"),
+  CTL_ALIAS_ROW ("gsurf frames"),
+  CTL_ALIAS_ROW ("gsurf export"),
 
   /* gnuseye */
   CTL_ALIAS_ROW ("gnuseye open"),

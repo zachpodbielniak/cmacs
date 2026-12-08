@@ -29,7 +29,7 @@ cmacs is a personal fork of GNU Emacs that embeds GLib/GObject, a wlroots Waylan
 1. **A `--gowl` instance IS the user's desktop.** Every eval runs synchronously on the compositor's thread. Only tiny, O(1), read-only evals: never `mapatoms`, unbounded loops, anything over all buffers/symbols, or anything that can signal mid-compositor. A hang or crash kills the whole Wayland session and every app in it. Prefer a dedicated MCP tool over `eval`; prefer static source reading over live probing; when unsure, give the user a one-liner to run instead.
 2. **Never prompt from an RPC eval.** D-Bus/MCP/emacsctl evals bind `inhibit-interaction`; anything that calls `read-string`/`yes-or-no-p` errors (or wedges). Do not work around it.
 3. **Redaction fails closed.** `cmacs-redact-*` withholds excluded windows/buffers/URLs from models. Do not bypass it, and do not ask which rule matched — it never says.
-4. **The media spend gate is in C and only a human passes it.** ComfyUI/Higgsfield/Meshy/PixelLab jobs need `cmacs-ai-media-approve`; never resubmit a job whose answer was lost (`unknown` is final).
+4. **The media spend gate is in C and only a human passes it.** Higgsfield/Meshy/PixelLab jobs need `cmacs-ai-media-approve` (ComfyUI and ACE-Step are the user's own servers and run at once, through the same gate); never resubmit a job whose answer was lost (`unknown` is final).
 5. **Destructive brigade tools have `:undo`.** Your actions are logged; the user can undo them (Super+Ctrl+z). You can undo only your own.
 6. **Never pattern-kill** (`pkill -f`, `killall`) on this host — image builds share command-line words. Kill the PID you started.
 7. **Never test on the live session.** GUI/compositor tests run in the rig (`just test-rig`) or a private headless gowl. Never `bootc usr-overlay` or install host packages without asking; report Fedora package names instead.
@@ -79,7 +79,7 @@ Read the reference for the area before acting; each ends with the `doc_org` file
 | keys | cmacs-specific global key bindings | [keybindings.md](references/keybindings.md) |
 | `ai` | Providers, chat, region commands, FIM, `cmacs-ai-call`, AI menu | [ai.md](references/ai.md) |
 | `ai-brigade` | AI fabric: `cmacs-brigade-deftool`, agents, memory, undo, plans | [ai-brigade.md](references/ai-brigade.md) |
-| media jobs | ComfyUI/Higgsfield/Meshy/PixelLab behind the C spend gate | [ai-media.md](references/ai-media.md) |
+| media jobs | ComfyUI/ACE-Step (music)/Higgsfield/Meshy/PixelLab behind the C spend gate | [ai-media.md](references/ai-media.md) |
 | `libreclaw`, `clawtilla` | Chat gateway; agent-fleet client and office view | [libreclaw-clawtilla.md](references/libreclaw-clawtilla.md) |
 | `whisper`, `piper`, `sherpa`, `audio` | STT, dictation, TTS, speech engine, voice loop | [voice-speech.md](references/voice-speech.md) |
 | `gsurf`, `gsurf-lrg` | Embedded WebKit browser buffers | [gsurf.md](references/gsurf.md) |

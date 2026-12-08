@@ -5,7 +5,7 @@
 #   admin/cmacs-capability-audit.sh --write-docs
 # test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-337 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
+341 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
 
 * action
 
@@ -2250,7 +2250,7 @@ Navigate a gsurf buffer back.
 
 ** gsurf_click
 
-Click at x,y (CSS pixels from the page's top-left, as getBoundingClientRect reports) in a gsurf page with a trusted click.
+Click at x,y (CSS pixels from the page's top-left, as getBoundingClientRect reports) in a gsurf page with a trusted click. With frame, x,y are inside that frame (an id from gsurf_frames, or a site); the click is then asynchronous.
 
 - CLI :: =emacsctl tool gsurf click=
 - Surfaces :: mcp, dbus, cli, menu, agents
@@ -2264,6 +2264,7 @@ Click at x,y (CSS pixels from the page's top-left, as getBoundingClientRect repo
 | =y= | number | yes | CSS px from the top |
 | =button= | integer | no | 1 left (default), 2 middle, 3 right |
 | =buffer= | string | no | gsurf buffer name; defaults to the most recent |
+| =frame= | string | no | frame id or site (host); the main frame when omitted |
 
 ** gsurf_click_element
 
@@ -2318,7 +2319,7 @@ Takes no arguments.
 
 ** gsurf_eval_js
 
-Run JavaScript in a gsurf buffer's page (fire-and-forget).
+Run JavaScript in a gsurf buffer's page (fire-and-forget). With frame, in that frame (an id from gsurf_frames, or a site such as example.com).
 
 - CLI :: =emacsctl tool gsurf eval-js=
 - Surfaces :: mcp, menu, agents
@@ -2328,6 +2329,23 @@ Run JavaScript in a gsurf buffer's page (fire-and-forget).
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
 | =script= | string | yes | JavaScript source |
+| =buffer= | string | no | gsurf buffer name; defaults to the most recent |
+| =frame= | string | no | frame id or site (host); the main frame when omitted |
+
+** gsurf_export
+
+Save a gsurf page as MHTML (kind mhtml) or print it to PDF (kind pdf) at FILE, an absolute path that must not exist yet (async); returns the path.
+
+- CLI :: =emacsctl tool gsurf export=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: string
+- Flags :: destructive, confirm=ask, async (timeout 60s)
+- Example :: =emacsctl gsurf export pdf /tmp/page.pdf=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =kind= | string | yes | mhtml or pdf |
+| =file= | string | yes | absolute output path; refused if it exists |
 | =buffer= | string | no | gsurf buffer name; defaults to the most recent |
 
 ** gsurf_extract_text
@@ -2352,6 +2370,20 @@ Navigate a gsurf buffer forward.
 - Returns :: string
 - Flags :: destructive
 - Example :: =emacsctl tool gsurf forward=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =buffer= | string | no | gsurf buffer name; defaults to the most recent |
+
+** gsurf_frames
+
+List the frames of a gsurf page (cross-origin ones included, main frame first) as JSON: id, uri, main, parent, x, y, width, height, visible. An id or the frame's site names it for gsurf_eval_js, gsurf_click and gsurf_type_text.
+
+- CLI :: =emacsctl tool gsurf frames=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: json
+- Flags :: async (timeout 60s)
+- Example :: =emacsctl gsurf frames=
 
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
@@ -2624,7 +2656,7 @@ Enable or disable a loaded gsurf module by name (adblock, dark_mode, hardening, 
 
 ** gsurf_type_text
 
-Type text into whatever has focus in a gsurf page, one trusted key press per character (newline = Enter). Focus a field first with gsurf_click_element.
+Type text into whatever has focus in a gsurf page, one trusted key press per character (newline = Enter). Focus a field first with gsurf_click_element. With frame and selector, the field matching selector inside that frame is located, clicked and typed into (asynchronous).
 
 - CLI :: =emacsctl tool gsurf type-text=
 - Surfaces :: mcp, menu, agents
@@ -2635,6 +2667,8 @@ Type text into whatever has focus in a gsurf page, one trusted key press per cha
 |----------+------+----------+-------------|
 | =text= | string | yes | UTF-8 text |
 | =buffer= | string | no | gsurf buffer name; defaults to the most recent |
+| =frame= | string | no | frame id or site (host); needs selector |
+| =selector= | string | no | CSS selector of the field in the frame |
 
 * imgedit
 
@@ -2681,7 +2715,7 @@ Takes no arguments.
 
 ** imgedit_draw_shape
 
-Draw on the active layer (one undo step). SHAPE: line|arrow (x1,y1 -> x2,y2), rect (corners x1,y1 / x2,y2), circle (centre x1,y1, radius x2), ellipse (centre x1,y1, radii x2,y2). FILLED for rect/circle/ellipse.
+Draw on the active layer (one undo step). SHAPE: line|arrow (x1,y1 -> x2,y2), rect (corners x1,y1 / x2,y2), circle (centre x1,y1, radius x2), ellipse (centre x1,y1, radii x2,y2), rounded-rect (corners, RADIUS corners; always anti-aliased). FILLED for rect/circle/ellipse/rounded-rect. ANTIALIAS draws a rect, circle or ellipse with smooth (SDF) edges.
 
 - CLI :: =emacsctl tool imgedit draw-shape=
 - Surfaces :: mcp, menu, agents
@@ -2692,13 +2726,15 @@ Draw on the active layer (one undo step). SHAPE: line|arrow (x1,y1 -> x2,y2), re
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
 | =handle= | integer | yes | Document handle |
-| =shape= | string | yes | line, arrow, rect, circle or ellipse |
+| =shape= | string | yes | line, arrow, rect, circle, ellipse or rounded-rect |
 | =x1= | integer | yes | First x |
 | =y1= | integer | yes | First y |
 | =x2= | integer | no | Second x, or the radius (default 0) |
 | =y2= | integer | no | Second y, or the y radius (default 0) |
-| =filled= | boolean | no | Fill a rect, circle or ellipse |
+| =filled= | boolean | no | Fill a rect, circle, ellipse or rounded-rect |
 | =thickness= | integer | no | Stroke width in pixels (default 1) |
+| =antialias= | boolean | no | Smooth edges for this shape (default: the document's setting) |
+| =radius= | integer | no | Corner radius of a rounded-rect (default 4) |
 
 ** imgedit_draw_text
 
@@ -2720,7 +2756,7 @@ Draw TEXT at X,Y in the current colour (SIZE px; one undo step).
 
 ** imgedit_filter
 
-Filter the active layer. KIND: blur|pixelate (RADIUS) or sharpen|edge|emboss|bloom.
+Filter the active layer. KIND: blur|pixelate (RADIUS), gaussian (RADIUS, optional SIGMA), noise (AMPLITUDE, FREQUENCY, NOISE value|simplex|fbm) or sharpen|edge|emboss|bloom.
 
 - CLI :: =emacsctl tool imgedit filter=
 - Surfaces :: mcp, menu, agents
@@ -2732,7 +2768,11 @@ Filter the active layer. KIND: blur|pixelate (RADIUS) or sharpen|edge|emboss|blo
 |----------+------+----------+-------------|
 | =handle= | integer | yes | Document handle |
 | =kind= | string | yes | Which filter |
-| =radius= | integer | no | Radius for blur and pixelate (default 2) |
+| =radius= | integer | no | Radius for blur, gaussian and pixelate (default 2) |
+| =sigma= | number | no | Gaussian standard deviation (default radius / 2) |
+| =noise= | string | no | Noise field: value (default), simplex or fbm |
+| =amplitude= | number | no | Noise strength 0..1 (default 0.2) |
+| =frequency= | number | no | Noise scale; 1 = features about 16 px (default 1) |
 
 ** imgedit_info
 
@@ -2822,7 +2862,7 @@ Set the draw colour (RGBA 0..255) used by the shape/text tools.
 
 ** imgedit_transform
 
-Transform the whole document. KIND: flip-h|flip-v|rotate-cw|rotate-ccw.
+Transform the whole document. KIND: flip-h|flip-v|rotate-cw|rotate-ccw, or resize to WIDTH x HEIGHT with FILTER lanczos3 (default)|mitchell|box|bilinear|nearest.
 
 - CLI :: =emacsctl tool imgedit transform=
 - Surfaces :: mcp, menu, agents
@@ -2834,6 +2874,9 @@ Transform the whole document. KIND: flip-h|flip-v|rotate-cw|rotate-ccw.
 |----------+------+----------+-------------|
 | =handle= | integer | yes | Document handle |
 | =kind= | string | yes | Which transform |
+| =width= | integer | no | New width, for resize |
+| =height= | integer | no | New height, for resize |
+| =filter= | string | no | Resize filter (default lanczos3) |
 
 ** imgedit_undo
 
@@ -3276,7 +3319,7 @@ What a media job would cost, without asking for it. Some services do not say.
 
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
-| =service= | string | yes | higgsfield, meshy, pixellab or comfyui |
+| =service= | string | yes | higgsfield, meshy, pixellab, comfyui or acestep |
 | =model= | string | yes | The model or operation |
 | =prompt= | string | yes | The prompt |
 | =params= | string | no | The service's own parameters, a JSON object as text |
@@ -3317,7 +3360,7 @@ How one of your media jobs is doing: pending (waiting for the user), submitting,
 
 ** media_submit
 
-Ask for an image, a video, a 3D model or pixel art from a media service: comfyui (the user's own server), higgsfield (images, video), meshy (3D: text-to-3d, image-to-3d, ...) or pixellab (image, character-8, tileset-topdown, ...). Returns the job's id. A comfyui job starts at once. Any other costs money and WAITS FOR THE USER to approve it in the editor; tell them it is there, do not wait for it in a loop, and do not ask again. Look at it later with media_status and take the files with media_fetch.
+Ask for an image, a video, a 3D model, pixel art or music from a media service: comfyui (the user's own server), acestep (music on the user's own ACE-Step server: model song, lm or synth; the prompt is the caption), higgsfield (images, video), meshy (3D: text-to-3d, image-to-3d, ...) or pixellab (image, character-8, tileset-topdown, ...). Returns the job's id. A comfyui or acestep job starts at once. Any other costs money and WAITS FOR THE USER to approve it in the editor; tell them it is there, do not wait for it in a loop, and do not ask again. Look at it later with media_status and take the files with media_fetch.
 
 - CLI :: =emacsctl tool media submit=
 - Surfaces :: mcp, menu, agents
@@ -3326,9 +3369,9 @@ Ask for an image, a video, a 3D model or pixel art from a media service: comfyui
 
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
-| =service= | string | yes | comfyui, higgsfield, meshy or pixellab |
+| =service= | string | yes | comfyui, acestep, higgsfield, meshy or pixellab |
 | =prompt= | string | yes | What to make |
-| =model= | string | no | The model or operation; not for comfyui |
+| =model= | string | no | The model or operation; not for comfyui; for acestep song, lm or synth |
 | =params= | string | no | The service's own parameters, a JSON object as text |
 | =image= | string | no | A picture to start from, a file name; comfyui only |
 
@@ -4407,6 +4450,29 @@ Add a keyframe on CLIP_ID: PARAM (0 opacity,1 x,2 y,3 scale,4 rotation) at FRAME
 | =value= | number | yes | Value of the parameter at that frame |
 | =easing= | integer | no | Easing type (default 0, linear) |
 
+** vidstudio_add_skeleton2d_clip
+
+Append a 2D skeleton character (.rskel2d PATH) to TRACK playing ANIMATION (omit for the setup pose) for DURATION_FRAMES (omit: one pass). X, Y and SCALE place its root bone in frame pixels. BLINK_SLOT makes it blink (eye blend shapes); BREATHE_SLOT makes it breathe. Returns the clip id; vidstudio_lip_sync drives its mouth.
+
+- CLI :: =emacsctl tool vidstudio add-skeleton2d-clip=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+- Example :: =emacsctl tool vidstudio add-skeleton2d-clip --handle 1 --track 0 --path ~/rigs/fox.rskel2d --animation idle --blink-slot eyes=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =handle= | integer | yes | Project handle |
+| =track= | integer | yes | Track index |
+| =path= | string | yes | .rskel2d skeleton file |
+| =animation= | string | no | One of the skeleton's animations |
+| =duration_frames= | integer | no | Length in frames (default: one pass) |
+| =x= | number | no | Root bone x in frame pixels (default: centre) |
+| =y= | number | no | Root bone y in frame pixels (default: 85% down) |
+| =scale= | number | no | Uniform scale (default 1) |
+| =blink_slot= | string | no | Slot with blink_l/blink_r shapes |
+| =breathe_slot= | string | no | Slot with a breathe shape |
+
 ** vidstudio_add_track
 
 Append a track (composites above lower tracks); returns its index.
@@ -4423,7 +4489,7 @@ Append a track (composites above lower tracks); returns its index.
 
 ** vidstudio_export
 
-Export the timeline. FORMAT mp4 (H.264) or gif. Waits for any in-flight clip decodes, so output always has real frames.
+Export the timeline. FORMAT mp4 (H.264) or gif. Waits for any in-flight clip decodes, so output always has real frames. A video export answers with the ffmpeg encoder that ran; CODEC picks h264 (default), h265, vp9, av1 or prores and THREADS the VP9 encoder's threads.
 
 - CLI :: =emacsctl tool vidstudio export=
 - Surfaces :: mcp, menu, agents
@@ -4436,6 +4502,8 @@ Export the timeline. FORMAT mp4 (H.264) or gif. Waits for any in-flight clip dec
 | =handle= | integer | yes | Project handle |
 | =path= | string | yes | Destination file |
 | =format= | string | no | mp4 (the default) or gif |
+| =codec= | string | no | h264 (default), h265, vp9, av1 or prores |
+| =threads= | integer | no | Encoder threads for vp9 (default 0: CPU count) |
 
 ** vidstudio_info
 
@@ -4449,6 +4517,25 @@ Describe the project: size, fps, total frames, per-track clip layout.
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
 | =handle= | integer | yes | Project handle |
+
+** vidstudio_lip_sync
+
+Drive skeleton2d CLIP's mouth SLOT from speech: AUDIO_ID (an audio clip from vidstudio_add_audio; times the line, and alone its loudness opens the mouth) and/or PHONEME_FILE (start,end,phoneme CSV or YAML alignment, full visemes; alone it starts at clip second START). Neither switches lip sync off. Returns the viseme key count.
+
+- CLI :: =emacsctl tool vidstudio lip-sync=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+- Example :: =emacsctl tool vidstudio lip-sync --handle 1 --clip 3 --slot mouth --audio-id 4=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =handle= | integer | yes | Project handle |
+| =clip= | integer | yes | Skeleton2d clip id |
+| =slot= | string | yes | The mouth slot's name |
+| =audio_id= | integer | no | Audio clip id |
+| =phoneme_file= | string | no | Phoneme alignment file |
+| =start= | number | no | Clip second a phoneme file starts at (default 0) |
 
 ** vidstudio_new
 

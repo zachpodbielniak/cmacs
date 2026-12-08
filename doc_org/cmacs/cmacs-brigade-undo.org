@@ -269,6 +269,7 @@ src/emacs --batch -Q -L lisp/cmacs -l cmacs-brigade-tools \
 | =gsurf_click_element= | gsurf | irreversible | input delivered to a page cannot be taken back |
 | =gsurf_download_cancel= | gsurf | irreversible | a cancelled download cannot be resumed |
 | =gsurf_eval_js= | gsurf | irreversible | a script's effects in a page cannot be taken back |
+| =gsurf_export= | gsurf | irreversible | the file is written after the call returns; delete it to undo |
 | =gsurf_forward= | gsurf | irreversible | history moved; use gsurf_back |
 | =gsurf_lite_open= | gsurf | irreversible | close the buffer it opened |
 | =gsurf_navigate= | gsurf | inverse | Load the page the view showed before. |
@@ -355,14 +356,17 @@ src/emacs --batch -Q -L lisp/cmacs -l cmacs-brigade-tools \
 | =stage_scroll= | stage | irreversible | scrolling reaches the program and cannot be taken back |
 | =stage_spawn= | stage | inverse | Close the staged windows of the process `stage_spawn' started. |
 | =stage_type= | stage | irreversible | typed text reaches the program and cannot be taken back |
+| =sticker_import= | stickers | irreversible | the new collection's id is only known after the import; the user removes it in M-x cmacs-stickers (d moves it to the trash) |
 | =switch_to_buffer= | buffer | inverse | Put the window layout back, and kill the buffer if the call created it. |
 | =synthesize_speech= | audio | irreversible | spoken audio cannot be taken back |
 | =vidstudio_add_audio= | vidstudio | irreversible | the vidstudio project model has no undo |
 | =vidstudio_add_clip= | vidstudio | irreversible | the vidstudio project model has no undo |
 | =vidstudio_add_effect= | vidstudio | irreversible | the vidstudio project model has no undo |
 | =vidstudio_add_keyframe= | vidstudio | irreversible | the vidstudio project model has no undo |
+| =vidstudio_add_skeleton2d_clip= | vidstudio | irreversible | the vidstudio project model has no undo |
 | =vidstudio_add_track= | vidstudio | irreversible | the vidstudio project model has no undo |
 | =vidstudio_export= | vidstudio | irreversible | an export is written by ffmpeg after the call |
+| =vidstudio_lip_sync= | vidstudio | irreversible | the vidstudio project model has no undo |
 | =vidstudio_render_frame= | vidstudio | irreversible | a rendered frame is written to a file |
 | =vidstudio_set_transition= | vidstudio | irreversible | the vidstudio project model has no undo |
 | =vidstudio_split= | vidstudio | irreversible | the vidstudio project model has no undo |

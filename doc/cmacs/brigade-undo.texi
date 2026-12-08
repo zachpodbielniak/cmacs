@@ -339,6 +339,7 @@ tool has none, and when this table is stale; regenerate it with
 @item @code{gsurf_click_element} @tab gsurf @tab irreversible @tab input delivered to a page cannot be taken back
 @item @code{gsurf_download_cancel} @tab gsurf @tab irreversible @tab a cancelled download cannot be resumed
 @item @code{gsurf_eval_js} @tab gsurf @tab irreversible @tab a script's effects in a page cannot be taken back
+@item @code{gsurf_export} @tab gsurf @tab irreversible @tab the file is written after the call returns; delete it to undo
 @item @code{gsurf_forward} @tab gsurf @tab irreversible @tab history moved; use gsurf_back
 @item @code{gsurf_lite_open} @tab gsurf @tab irreversible @tab close the buffer it opened
 @item @code{gsurf_navigate} @tab gsurf @tab inverse @tab Load the page the view showed before.
@@ -425,14 +426,17 @@ tool has none, and when this table is stale; regenerate it with
 @item @code{stage_scroll} @tab stage @tab irreversible @tab scrolling reaches the program and cannot be taken back
 @item @code{stage_spawn} @tab stage @tab inverse @tab Close the staged windows of the process `stage_spawn' started.
 @item @code{stage_type} @tab stage @tab irreversible @tab typed text reaches the program and cannot be taken back
+@item @code{sticker_import} @tab stickers @tab irreversible @tab the new collection's id is only known after the import; the user removes it in M-x cmacs-stickers (d moves it to the trash)
 @item @code{switch_to_buffer} @tab buffer @tab inverse @tab Put the window layout back, and kill the buffer if the call created it.
 @item @code{synthesize_speech} @tab audio @tab irreversible @tab spoken audio cannot be taken back
 @item @code{vidstudio_add_audio} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
 @item @code{vidstudio_add_clip} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
 @item @code{vidstudio_add_effect} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
 @item @code{vidstudio_add_keyframe} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
+@item @code{vidstudio_add_skeleton2d_clip} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
 @item @code{vidstudio_add_track} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
 @item @code{vidstudio_export} @tab vidstudio @tab irreversible @tab an export is written by ffmpeg after the call
+@item @code{vidstudio_lip_sync} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
 @item @code{vidstudio_render_frame} @tab vidstudio @tab irreversible @tab a rendered frame is written to a file
 @item @code{vidstudio_set_transition} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
 @item @code{vidstudio_split} @tab vidstudio @tab irreversible @tab the vidstudio project model has no undo
