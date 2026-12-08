@@ -31,6 +31,20 @@ require_view (Lisp_Object buffer)
   return v;
 }
 
+/* The secret-hold gate (cmacs-gsurf.h): signal
+   `cmacs-gsurf-secret-hold' with the one fixed message when V's page
+   holds a secret.  Every primitive that reads a page -- its script
+   values, its pixels, a file made from it -- calls this before it
+   starts, so the MCP tools, D-Bus methods, emacsctl verbs and Lisp
+   callers built on them inherit the refusal.  */
+void
+cmacs_gsurf_require_no_secret (CmacsGsurfView *v)
+{
+  if (cmacs_gsurf_view_secret_held (v))
+    xsignal1 (Qcmacs_gsurf_secret_hold,
+              build_string (CMACS_GSURF_SECRET_HOLD_MESSAGE));
+}
+
 /* Convert a freshly g_malloc'd C string to a Lisp string (or nil),
    freeing the C string.  */
 static Lisp_Object
@@ -331,10 +345,13 @@ DEFUN ("cmacs-gsurf-get-zoom", Fcmacs_gsurf_get_zoom,
 DEFUN ("cmacs-gsurf-run-javascript", Fcmacs_gsurf_run_javascript,
        Scmacs_gsurf_run_javascript, 2, 2, 0,
        doc: /* Asynchronously run JavaScript SCRIPT in BUFFER's gsurf view.
-The result is discarded (fire-and-forget); use page side effects.  */)
+The result is discarded (fire-and-forget); use page side effects.
+Signals `cmacs-gsurf-secret-hold' while a secret has been typed into the
+page (see `cmacs-gsurf-secret-hold-p'): a script can read the page.  */)
   (Lisp_Object buffer, Lisp_Object script)
 {
   CmacsGsurfView *v = require_view (buffer);
+  cmacs_gsurf_require_no_secret (v);
   CHECK_STRING (script);
   cmacs_gsurf_view_run_js (v, utf8 (script));
   return Qt;
@@ -346,10 +363,13 @@ DEFUN ("cmacs-gsurf-run-javascript-async", Fcmacs_gsurf_run_javascript_async,
 CALLBACK is called with one argument: the script's result as a string
 (JSON for non-string values, the empty string on error).  The call is
 asynchronous; CALLBACK runs later on the main thread.  Works while the
-page is unfocused (JS evaluation does not need GTK keyboard focus).  */)
+page is unfocused (JS evaluation does not need GTK keyboard focus).
+Signals `cmacs-gsurf-secret-hold' while a secret has been typed into the
+page (see `cmacs-gsurf-secret-hold-p').  */)
   (Lisp_Object buffer, Lisp_Object script, Lisp_Object callback)
 {
   CmacsGsurfView *v = require_view (buffer);
+  cmacs_gsurf_require_no_secret (v);
   CHECK_STRING (script);
   cmacs_gsurf_view_run_js_cb (v, utf8 (script), callback);
   return Qt;
@@ -397,11 +417,13 @@ DEFUN ("cmacs-gsurf-snapshot", Fcmacs_gsurf_snapshot,
        doc: /* Save a PNG snapshot of BUFFER's gsurf view to FILE.
 With FULL-PAGE non-nil, capture the whole document; otherwise just the
 visible region.  Asynchronous: optional CALLBACK is called with FILE (the
-path) on success, or nil on failure.  */)
+path) on success, or nil on failure.  Signals `cmacs-gsurf-secret-hold'
+while a secret has been typed into the page.  */)
   (Lisp_Object buffer, Lisp_Object file, Lisp_Object callback,
    Lisp_Object full_page)
 {
   CmacsGsurfView *v = require_view (buffer);
+  cmacs_gsurf_require_no_secret (v);
   CHECK_STRING (file);
   Lisp_Object enc = ENCODE_FILE (file);
   cmacs_gsurf_snapshot (v, SSDATA (enc), callback, !NILP (full_page));
@@ -412,10 +434,12 @@ DEFUN ("cmacs-gsurf-print-to-pdf", Fcmacs_gsurf_print_to_pdf,
        Scmacs_gsurf_print_to_pdf, 2, 3, 0,
        doc: /* Print BUFFER's gsurf view to a PDF at FILE (no dialog).
 Asynchronous: optional CALLBACK is called with FILE (the path) on success,
-or nil on failure.  */)
+or nil on failure.  Signals `cmacs-gsurf-secret-hold' while a secret has
+been typed into the page.  */)
   (Lisp_Object buffer, Lisp_Object file, Lisp_Object callback)
 {
   CmacsGsurfView *v = require_view (buffer);
+  cmacs_gsurf_require_no_secret (v);
   CHECK_STRING (file);
   Lisp_Object enc = ENCODE_FILE (file);
   cmacs_gsurf_print_pdf (v, SSDATA (enc), callback);
@@ -573,6 +597,14 @@ syms_of_cmacs_gsurf_defuns (void)
         list2 (Qcmacs_gsurf_error, Qerror));
   Fput (Qcmacs_gsurf_error, Qerror_message,
         build_string ("CMacs gsurf error"));
+  /* A read refused by the secret-hold gate: a `cmacs-gsurf-error', so
+     existing handlers still catch it, and its own symbol so a caller can
+     tell it apart without parsing the message.  */
+  DEFSYM (Qcmacs_gsurf_secret_hold, "cmacs-gsurf-secret-hold");
+  Fput (Qcmacs_gsurf_secret_hold, Qerror_conditions,
+        list3 (Qcmacs_gsurf_secret_hold, Qcmacs_gsurf_error, Qerror));
+  Fput (Qcmacs_gsurf_secret_hold, Qerror_message,
+        build_string ("gsurf secret hold"));
 
   /* GC-root the buffer->id registry hash (lazy-instantiated). */
   *cmacs_gsurf__buffers_root () = Qnil;

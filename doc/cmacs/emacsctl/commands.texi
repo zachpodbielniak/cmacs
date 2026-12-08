@@ -86,7 +86,7 @@ one.
 @code{current}, @code{list}, @code{modules}, @code{zoom}, @code{lite},
 @code{text}, @code{downloads}, @code{download-cancel}, @code{click},
 @code{click-element}, @code{module}, @code{action}, @code{actions},
-@code{containers}
+@code{containers}, @code{frames}, @code{export}
 @item @code{gnuseye} @tab all nine
 @item @code{pod} @tab @code{pods}, @code{modules}, @code{stats}
 @item @code{video} @tab @code{list}
@@ -232,6 +232,24 @@ and @code{monitor} (gowl), and @code{sb} (the second brain: @code{ingest}, @code
 @code{migrate}, @code{watch}, @code{open}, @code{layout}, @code{search}, @code{expand}, @code{node},
 @code{stats}, @code{sources}, @code{refresh}; aliases
 @code{second-brain} and @code{secondbrain}).
+
+@subsection gsurf frames, export and the secret hold
+
+@example
+emacsctl gsurf frames                          # the page's frames (JSON)
+emacsctl tool gsurf eval-js --script 'document.title' --frame 3
+emacsctl tool gsurf click --x 10 --y 12 --frame pay.example.com
+emacsctl gsurf export pdf /tmp/page.pdf        # or mhtml; never replaces a file
+@end example
+
+A frame is an id from @samp{gsurf frames} or a site (@samp{host},
+@samp{host:port}, @samp{*.host}), never URI text.  @code{frame} is a
+parameter of the tools, reached with @samp{emacsctl tool gsurf ...};
+the short verbs keep their old arguments.  The verbs that read a page
+(@code{js}, @code{snapshot}, @code{pdf}, @code{text}, @code{frames},
+@code{export}) are refused on a page under gsurf's secret hold with one
+fixed message (@pxref{CMacs Gsurf}, section Secret hold).  Filling a secret has no
+verb: it is @kbd{M-x cmacs-gsurf-fill-secret}, for the user only.
 
 @subsection Agents: brigade spawn / brigade send / brigade log
 

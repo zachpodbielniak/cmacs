@@ -1,0 +1,194 @@
+@c gsurf-0.7.texi --- the gsurf 0.7 sections of the CMacs Gsurf chapter.
+@c Copyright (C) 2026 Zach Podbielniak
+@c SPDX-License-Identifier: AGPL-3.0-or-later
+@c
+@c Included by cmacs.texi inside the CMacs Gsurf chapter, after
+@c `Page input' and before `Cookies and proxy'.  Sections only, no
+@c nodes: the chapter's other sections have none.  The Org twin is
+@c doc_org/cmacs/cmacs-gsurf.org (Secret hold ... Per-site zoom).
+
+@section Secret hold
+
+gsurf 0.5.13 added one gate for every path that reads a page: once a
+secret (a password, a one-time code) has been typed into the current
+document, the view is under a @dfn{secret hold}, and screenshots,
+scripts and text reads are refused until a main-frame navigation
+commits a new document.  There is deliberately no way to lift a hold
+early; leaving the page is the only thing that ends it.
+
+In cmacs the gate lives in C, in the primitives, so Lisp callers, the
+agent tools, the D-Bus methods and the @command{emacsctl} verbs built on
+them all inherit it.  A refused read signals
+@code{cmacs-gsurf-secret-hold}, a @code{cmacs-gsurf-error}, with one
+fixed message:
+
+@example
+Refused: this gsurf page is under a secret hold until it navigates away
+@end example
+
+@noindent
+It never names the page, the field, the caller or what was typed.  An
+asynchronous read whose answer arrives after a hold went on drops its
+answer the same way.
+
+@defun cmacs-gsurf-secret-hold-p buffer
+Non-@code{nil} while @var{buffer}'s page is under a secret hold.
+@end defun
+
+@defun cmacs-gsurf-set-secret-hold buffer
+Put @var{buffer}'s current page under a hold, after typing a secret by
+any other means.  A hold cannot be lifted.
+@end defun
+
+The paths it covers:
+
+@multitable {cmacs-gsurf-run-javascript-in-frame} {Lisp, tools, D-Bus, emacsctl} {refused; late answer dropped}
+@headitem Primitive @tab Surfaces @tab On a held page
+@item @code{cmacs-gsurf-run-javascript}
+@tab Lisp, @code{gsurf_eval_js}, D-Bus @code{EvalJs}, @samp{gsurf js}
+@tab refused
+@item @code{cmacs-gsurf-run-javascript-async}
+@tab Lisp: caret mode, gsurf-lite, the inspector, AI, deixis, ingest
+@tab refused; a late value becomes @code{""}
+@item @code{cmacs-gsurf-snapshot}
+@tab Lisp, @code{gsurf_snapshot}, @code{Snapshot}, @samp{gsurf snapshot}
+@tab refused
+@item @code{cmacs-gsurf-print-to-pdf}
+@tab Lisp, @code{gsurf_print_pdf}, @code{PrintPdf}, @samp{gsurf pdf}
+@tab refused
+@item @code{cmacs-gsurf-export-page}
+@tab @code{cmacs-gsurf-export}, @code{gsurf_export}, @code{Export}, @samp{gsurf export}
+@tab refused
+@item @code{cmacs-gsurf-frames}
+@tab @code{cmacs-gsurf-list-frames}, @code{gsurf_frames}, @code{Frames}, @samp{gsurf frames}
+@tab refused; late answer dropped
+@item @code{cmacs-gsurf-run-javascript-in-frame}
+@tab @code{cmacs-gsurf-eval-in-frame}, @code{gsurf_eval_js} with @code{frame}
+@tab refused; late answer dropped
+@item gsurf-lite text
+@tab @code{gsurf_extract_text}, @code{ExtractText}, @samp{gsurf text}
+@tab refused while the lite page a password was typed into is shown;
+password fields always read as bullets
+@end multitable
+
+Navigation, reload, zoom, clicks, key presses, typing, cookies and
+actions are not reads and are not refused.  A capture of the whole
+screen or a window through gowl sees the page's pixels like any other
+window; that is governed by the redaction rules, not by the view's
+hold.  gsurf-lite puts no real hold on its view, because its own fixed
+scripts push the password and submit the form; its agent read path is
+gated instead.
+
+@section Filling a secret
+
+@deffn Command cmacs-gsurf-fill-secret &optional selector submit
+Type a password from auth-source into the current page.  The page's
+current host is required, and the secret is looked up for it with
+@code{auth-source-search}; when several entries match you pick one by
+user name.  It is typed into the focused field, or, with a prefix
+argument, into the field matching a CSS @var{selector} you are asked
+for, and @var{submit} presses Enter afterwards.
+
+The page is put under a secret hold before a key is sent.  The host is
+checked when you start, after the entry is picked, and again in C at
+the moment of typing: if the page moved, nothing is typed.  The Lisp
+copy of the secret is cleared with @code{clear-string}, the C copy is
+wiped once typed, and no message, log or callback carries it.
+@end deffn
+
+It is for you only.  It refuses with one fixed message
+(@code{cmacs-gsurf-fill-secret-refusal}) when @code{inhibit-interaction}
+is bound (every D-Bus, MCP, bacon and podomation dispatch), inside a
+brigade tool call, or under @code{cmacs-redact-as-model}; the C
+primitive @code{cmacs-gsurf--fill-secret} refuses under
+@code{inhibit-interaction} too.  There is no agent tool, D-Bus method or
+@command{emacsctl} verb for it, by design, and a test fails if one
+appears.
+
+@section Frames
+
+gsurf lists a page's frames, cross-origin ones included, and runs
+scripts, clicks and typing inside one.  It needs the @code{frames}
+module's web-process extension, which cmacs loads before the first
+view.  A frame is named by an @emph{id} from the list or by a
+@emph{site} (@samp{host}, @samp{host:port}, @samp{*.host}, matched
+against the host of each frame's URI), never by URI text; an argument
+holding @samp{/} or @samp{?} is refused.
+
+@defun cmacs-gsurf-frames buffer callback
+@var{callback} gets @code{(:frames @var{json})} --- id, uri, main,
+parent, x, y, width, height, visible --- or @code{(:error @var{msg})}.
+A read: refused on a held page.
+@end defun
+
+@defun cmacs-gsurf-run-javascript-in-frame buffer frame script callback &optional require
+@var{callback} gets @code{(:value @var{s} :x @var{x} :y @var{y}
+:frame-id @var{n})}, the frame's origin in the view included, or
+@code{(:error @var{msg})}.  @var{require} is a CSS selector a candidate
+frame must match.  A read.
+@end defun
+
+@defun cmacs-gsurf-click-in-frame buffer frame x y &optional button modifiers callback
+@defunx cmacs-gsurf-type-in-frame buffer frame selector text &optional callback
+Input inside a frame: @var{x} and @var{y} are the frame's own CSS
+pixels; typing locates @var{selector} in the frame, clicks it (a script
+cannot move focus into a cross-origin frame) and types.
+@end defun
+
+@deffn Command cmacs-gsurf-list-frames
+@deffnx Command cmacs-gsurf-eval-in-frame frame script
+The list in @file{*gsurf-frames*}; a script's value in the echo area.
+@end deffn
+
+Agents use @code{gsurf_frames} and the @code{frame} parameter of
+@code{gsurf_eval_js}, @code{gsurf_click} and @code{gsurf_type_text}
+(which then also takes @code{selector}); in a frame those start the work
+and return at once.  @code{gsurf_frames} redacts each frame's URI.
+
+A view in a container browses in its own @code{WebKitWebContext}.
+gsurf attaches the web-process extensions to every context its session
+factory creates, so frames work in container views too, provided the
+@code{frames} module was enabled before the view's web process started.
+
+@section Export
+
+@deffn Command cmacs-gsurf-export kind &optional file
+Save the page as MHTML (@code{mhtml}), print it to a PDF
+(@code{pdf}, no dialog), or open the print dialog (@code{print}).
+Asks before replacing a file.
+@end deffn
+
+@defun cmacs-gsurf-export-page buffer kind &optional file callback
+The primitive.  @var{file} is absolute and required for @code{mhtml}
+and @code{pdf}; @var{callback} gets @code{t} or @code{(:error
+@var{msg})}.  Refused on a held page.
+@end defun
+
+The agent tool @code{gsurf_export} (D-Bus @code{Gsurf.Export},
+@samp{emacsctl gsurf export @var{kind} @var{file}}) takes @code{mhtml}
+or @code{pdf} and an absolute path that must not exist: it never
+replaces a file, so its only effect is a new one.  It asks first and
+passes the same capture rule as @code{gsurf_snapshot}.
+
+@section Per-site zoom
+
+@defopt cmacs-gsurf-remember-zoom
+Non-@code{nil} remembers the zoom you choose with @kbd{+}, @kbd{-} and
+@kbd{0} for the page's site (its host, lowercased, without the port) and
+applies it whenever a page of that site commits; other sites get
+@code{cmacs-gsurf-default-zoom}.  Zoom set by an agent or a load is
+never remembered.  Default @code{nil}.
+@end defopt
+
+@defopt cmacs-gsurf-site-zoom-file
+The YAML store, libgsurf's @code{GsurfSiteZoom} format, written owner
+only; default @file{$XDG_STATE_HOME/cmacs/gsurf/site-zoom.yaml}.
+@end defopt
+
+@defun cmacs-gsurf-site-zoom-lookup file uri
+@defunx cmacs-gsurf-site-zoom-remember file uri level default
+@defunx cmacs-gsurf-site-for-uri uri
+The store, display-free.  Remembering @var{default} forgets the site.
+The zoom commands run @code{cmacs-gsurf-zoom-changed-functions} with
+@code{(@var{buffer} @var{level})}.
+@end defun

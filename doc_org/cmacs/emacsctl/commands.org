@@ -60,7 +60,7 @@ An alias costs one D-Bus round trip, as the verb always did: which tool to call,
 | =debug=      | all eleven                                                                                                                                                                       |
 | =ai=         | =providers=                                                                                                                                                                      |
 | =brigade=    | =status=, =result=, =list=, =providers=, =models=, =inbox=, =log=                                                                                                                |
-| =gsurf=      | =open=, =navigate=, =back=, =forward=, =reload=, =stop=, =url=, =title=, =current=, =list=, =modules=, =zoom=, =lite=, =text=, =downloads=, =download-cancel=, =click=, =click-element=, =module=, =action=, =actions=, =containers= |
+| =gsurf=      | =open=, =navigate=, =back=, =forward=, =reload=, =stop=, =url=, =title=, =current=, =list=, =modules=, =zoom=, =lite=, =text=, =downloads=, =download-cancel=, =click=, =click-element=, =module=, =action=, =actions=, =containers=, =frames=, =export= |
 | =gnuseye=    | all nine                                                                                                                                                                         |
 | =pod=        | =pods=, =modules=, =stats=                                                                                                                                                       |
 | =video=      | =list=                                                                                                                                                                           |
@@ -153,7 +153,7 @@ missing subsystem maps to exit code 3 with a clear message.
 | =eshell=    | =eval=                                                      |
 | =ai=        | =providers=, =models=, =prompt=, =chat=                     |
 | =brigade=   | =spawn=, =status=, =result=, =cancel=, =list=, =agents=, =providers=, =models=, =send=, =inbox=, =drop=, =log=, =close= |
-| =gsurf=     | =open=, =navigate=, =back=, =forward=, =reload=, =stop=, =url=, =title=, =current=, =list=, =modules=, =js=, =zoom=, =lite=, =text=, =downloads=, =download-cancel=, =snapshot=, =pdf=, =permission=, =click=, =type=, =key=, =click-element=, =cookie=, =module=, =action=, =actions=, =containers= |
+| =gsurf=     | =open=, =navigate=, =back=, =forward=, =reload=, =stop=, =url=, =title=, =current=, =list=, =modules=, =js=, =zoom=, =lite=, =text=, =downloads=, =download-cancel=, =snapshot=, =pdf=, =permission=, =click=, =type=, =key=, =click-element=, =cookie=, =module=, =action=, =actions=, =containers=, =frames=, =export= |
 | =gnuseye=   | =open=, =brief=, =layers=, =toggle=, =fly-to=, =refresh=, =query=, =geofence=, =cii= |
 | =pod=       | =status=, =pods=, =modules=, =stats=, =emit=, =eval=, =repl-eval=, =load=, =reload=, =set-context= |
 | =video=     | =list=, =snapshot=                                          |
@@ -185,7 +185,19 @@ emacsctl gsurf module dark_mode true
 emacsctl gsurf action dark-mode-toggle             # or reload, scroll-down, form-autofill ...
 emacsctl gsurf actions | yq -p json '.[] | select(.handler == "module") | .name'
 emacsctl gsurf containers
+emacsctl gsurf frames                              # the page's frames (JSON)
+emacsctl tool gsurf eval-js --script 'document.title' --frame 3   # in frame id 3
+emacsctl tool gsurf click --x 10 --y 12 --frame pay.example.com   # in a frame, by site
+emacsctl gsurf export pdf /tmp/page.pdf            # or mhtml; never replaces a file
 #+end_src
+
+A frame is an id from =gsurf frames= or a site (=host=, =host:port=,
+=*.host=), never URI text.  =frame= is a parameter of the tools, so it
+is reached with =emacsctl tool gsurf ...=; the short verbs keep their
+old arguments.  The verbs that read a page (=js=, =snapshot=, =pdf=,
+=text=, =frames=, =export=) are refused on a page under gsurf's secret
+hold, with one fixed message.  Filling a secret has no verb: it is
+=M-x cmacs-gsurf-fill-secret=, for the user only.
 
 | Verb | Arguments | Method |
 |------+-----------+--------|

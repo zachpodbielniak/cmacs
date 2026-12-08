@@ -1102,6 +1102,825 @@ call.  */)
   return out;
 }
 
+/* ── gsurf 0.7: secret hold, secret fill, frames, export, site zoom ── *
+ *
+ * Every asynchronous call below follows the click-element pattern: the
+ * GsurfView is ref-held across the gap, the one-shot Lisp callback sits
+ * in the staticpro'd cookie registry, the completion hops onto the cmacs
+ * main context before it builds a Lisp object, and the owning buffer is
+ * re-resolved through the reverse map.  The callbacks of these calls get
+ * t or a plist on success and (:error MESSAGE) on failure.  */
+
+/* (:error MESSAGE) for an async callback.  */
+static Lisp_Object
+error_result (const char *message)
+{
+  return list2 (intern (":error"), build_string (message ? message : "gsurf error"));
+}
+
+/* A JavaScript string literal for S that cannot end the literal or the
+   script: everything but ASCII letters, digits, space and a few
+   punctuation characters is written as a \uXXXX escape of its UTF-16
+   code units.  Returns NULL for S that is not UTF-8.  */
+static char *
+js_quote (const char *s)
+{
+  glong n = 0;
+  gunichar2 *u = g_utf8_to_utf16 (s, -1, NULL, &n, NULL);
+  GString *out;
+
+  if (u == NULL)
+    return NULL;
+  out = g_string_sized_new ((gsize) n * 6 + 2);
+  g_string_append_c (out, '"');
+  for (glong i = 0; i < n; i++)
+    {
+      gunichar2 c = u[i];
+      if (c < 0x80 && (g_ascii_isalnum ((gchar) c)
+                       || strchr (" .#-_[]=:>~*+,()@", (int) c) != NULL)
+          && c != 0)
+        g_string_append_c (out, (gchar) c);
+      else
+        g_string_append_printf (out, "\\u%04x", (unsigned int) c);
+    }
+  g_string_append_c (out, '"');
+  g_free (u);
+  return g_string_free (out, FALSE);
+}
+
+/* The host of GV's page, lowercased, or NULL (about:blank, file:, a
+   data: URI).  Freshly allocated.  */
+static char *
+view_host (GsurfView *gv)
+{
+  const gchar *uri = gsurf_view_get_uri (gv);
+  GUri *parsed = uri ? g_uri_parse (uri, G_URI_FLAGS_NONE, NULL) : NULL;
+  char *host = NULL;
+
+  if (parsed != NULL)
+    {
+      const gchar *h = g_uri_get_host (parsed);
+      if (h != NULL && *h != '\0')
+        host = g_ascii_strdown (h, -1);
+      g_uri_unref (parsed);
+    }
+  return host;
+}
+
+/* Check a FRAME argument: nil (the main frame), a fixnum id from
+   `cmacs-gsurf-frames', or a string that is an id or a site ("host",
+   "host:port", "*.host").  Never URI text: gsurf matches a site against
+   the host of each frame's URI, and a URI is refused here rather than
+   silently matching nothing.  Signals; allocates nothing, so a DEFUN
+   calls it before anything else.  */
+static void
+check_frame_arg (Lisp_Object frame)
+{
+  if (NILP (frame) || FIXNATP (frame))
+    return;
+  CHECK_STRING (frame);
+  if (memchr (SSDATA (frame), '/', SBYTES (frame)) != NULL
+      || memchr (SSDATA (frame), '?', SBYTES (frame)) != NULL)
+    xsignal2 (Qcmacs_gsurf_error,
+              build_string ("a frame is an id or a site (host), not a URI"),
+              frame);
+}
+
+/* A checked FRAME argument as gsurf takes it: a freshly allocated C
+   string, or NULL for the main frame.  */
+static char *
+frame_arg (Lisp_Object frame)
+{
+  if (NILP (frame))
+    return NULL;
+  if (FIXNATP (frame))
+    return g_strdup_printf ("%" pI "d", XFIXNAT (frame));
+  if (SCHARS (frame) == 0)
+    return NULL;
+  return g_strdup (utf8 (frame));
+}
+
+DEFUN ("cmacs-gsurf-secret-hold-p", Fcmacs_gsurf_secret_hold_p,
+       Scmacs_gsurf_secret_hold_p, 1, 1, 0,
+       doc: /* Return non-nil when BUFFER's page is under a secret hold.
+A hold is put on a page a secret (a password, a one-time code) was
+typed into -- by `cmacs-gsurf-fill-secret', or by
+`cmacs-gsurf-set-secret-hold'.  While it lasts every cmacs path that
+reads the page refuses with `cmacs-gsurf-secret-hold': scripts,
+snapshots, PDF and MHTML export, frame listings and frame scripts, and
+the agent tools, D-Bus methods and emacsctl verbs built on them.  Only
+a navigation that commits a new document ends it.  */)
+  (Lisp_Object buffer)
+{
+  return cmacs_gsurf_view_secret_held (require_view (buffer)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-gsurf-set-secret-hold", Fcmacs_gsurf_set_secret_hold,
+       Scmacs_gsurf_set_secret_hold, 1, 1, 0,
+       doc: /* Put BUFFER's current page under a secret hold.
+Use it after typing a secret into the page by any other means.  There is
+deliberately no way to lift a hold: leaving the page does.  Returns t.  */)
+  (Lisp_Object buffer)
+{
+  cmacs_gsurf_view_set_secret_hold (require_view (buffer));
+  return Qt;
+}
+
+/* ── Filling a secret (human only) ── */
+
+typedef struct
+{
+  GsurfView   *gv;          /* reffed for the async gap */
+  uint64_t     cb_cookie;   /* 0 = no callback */
+  char        *secret;      /* the secret, wiped before it is freed */
+  size_t       secret_len;
+  char        *host;        /* the page must still be on this host */
+  bool         submit;
+  char        *state;       /* the field script's value, owned */
+  bool         js_failed;
+} CmacsGsurfFill;
+
+static void
+fill_free (CmacsGsurfFill *c)
+{
+  if (c->secret != NULL)
+    explicit_bzero (c->secret, c->secret_len);
+  g_free (c->secret);
+  g_free (c->host);
+  g_free (c->state);
+  g_object_unref (c->gv);
+  g_free (c);
+}
+
+/* The field script: SELECTOR's first match, or the element that has the
+   focus when SELECTOR is NULL; scrolled into view, focused, its contents
+   selected so the secret replaces them.  Evaluates to "ok", "frame" (the
+   focus is inside a frame), "readonly", "unfocused" or null.  It never
+   reads or sets a value.  */
+static char *
+fill_field_script (const char *quoted_selector)
+{
+  return g_strdup_printf (
+    "(function(){var s=%s;"
+    "var e=s?document.querySelector(s):document.activeElement;"
+    "if(!e||e===document.body||e===document.documentElement)return null;"
+    "var t=e.tagName;if(t==='IFRAME'||t==='FRAME')return 'frame';"
+    "var ok=e.isContentEditable||t==='TEXTAREA'||(t==='INPUT'&&"
+    "!/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/i"
+    ".test(e.type||''));"
+    "if(!ok||e.disabled||e.readOnly)return 'readonly';"
+    "if(e.scrollIntoView)e.scrollIntoView({block:'center',inline:'center'});"
+    "e.focus({preventScroll:true});"
+    "try{if(e.select)e.select();else{var r=document.createRange();"
+    "r.selectNodeContents(e);var g=getSelection();g.removeAllRanges();"
+    "g.addRange(r);}}catch(x){}"
+    "if(document.activeElement!==e)return 'unfocused';return 'ok';})()",
+    quoted_selector ? quoted_selector : "null");
+}
+
+static gboolean
+fill_main (gpointer data)
+{
+  CmacsGsurfFill *c = data;
+  Lisp_Object result = Qt;
+  CmacsGsurfView *v = cmacs_gsurf_view_from_gsurf (c->gv);
+  char *host = NULL;
+
+  /* 1. The buffer, and the field.  No message below quotes the secret. */
+  if (v == NULL)
+    result = error_result ("gsurf buffer was killed; nothing was typed");
+  else if (c->js_failed || c->state == NULL)
+    result = error_result (c->js_failed
+                           ? "the field could not be located; nothing was typed"
+                           : "no such field on the page; nothing was typed");
+  else if (strcmp (c->state, "frame") == 0)
+    result = error_result ("the field is inside a frame; nothing was typed");
+  else if (strcmp (c->state, "readonly") == 0)
+    result = error_result ("not a field a secret can be typed into");
+  else if (strcmp (c->state, "ok") != 0)
+    result = error_result ("the field would not take the focus");
+  /* 2. Still on the host the secret is for, read at the moment of
+        typing: a redirect or a script may have moved the page.  */
+  else if ((host = view_host (c->gv)) == NULL
+           || strcmp (host, c->host) != 0)
+    result = error_result ("the page left the host the secret is for; "
+                           "nothing was typed");
+  /* 3. The secret over the selection, then Enter when asked.  */
+  else
+    {
+      char *err = NULL;
+      if (!cmacs_gsurf_view_send_input (v, CMACS_GSURF_INPUT_TEXT, 0, 0, 0,
+                                        0, c->secret, &err)
+          || (c->submit
+              && !cmacs_gsurf_view_send_input (
+                   v, CMACS_GSURF_INPUT_KEY, 0, 0,
+                   cmacs_gsurf_keyval_from_name ("Enter"), 0, NULL, &err)))
+        result = error_result ("typing the secret failed");
+      cmacs_gsurf_string_free (err);
+    }
+
+  g_free (host);
+  if (c->cb_cookie)
+    cmacs_dispatch_callback_invoke1 (c->cb_cookie, result);
+  fill_free (c);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+fill_located (GObject *source, GAsyncResult *res, gpointer user)
+{
+  CmacsGsurfFill *c = user;
+  GError *err = NULL;
+  (void) source;
+  c->state = gsurf_view_run_javascript_finish (c->gv, res, &err);
+  c->js_failed = (err != NULL);
+  g_clear_error (&err);
+  g_main_context_invoke (cmacs_glib_get_context (), fill_main, c);
+}
+
+DEFUN ("cmacs-gsurf--fill-secret", Fcmacs_gsurf__fill_secret,
+       Scmacs_gsurf__fill_secret, 4, 6, 0,
+       doc: /* Internal: type SECRET into a field of BUFFER's page on HOST.
+Use `cmacs-gsurf-fill-secret', which looks the secret up and asks.
+
+HOST is the host the secret belongs to (case-insensitive); the page must
+be on it when the call starts and again at the moment of typing.
+SELECTOR is a CSS selector for the field, or nil for the field that has
+the focus.  SUBMIT non-nil presses Enter afterwards.  The page is put
+under a secret hold before anything else happens.  SECRET is copied to
+memory that is wiped once typed; clear the caller's copy with
+`clear-string'.  Optional CALLBACK gets t, or (:error MESSAGE) -- never
+the secret.  Refused while `inhibit-interaction' is non-nil: an RPC or
+agent never fills a secret.  */)
+  (Lisp_Object buffer, Lisp_Object host, Lisp_Object selector,
+   Lisp_Object secret, Lisp_Object submit, Lisp_Object callback)
+{
+  GsurfView *gv;
+  CmacsGsurfFill *c;
+  char *quoted = NULL;
+  char *script;
+  char *page_host;
+
+  if (inhibit_interaction)
+    xsignal1 (Qcmacs_gsurf_error,
+              build_string ("filling a secret is for the user only"));
+  gv = require_gsurf (buffer);
+  CHECK_STRING (host);
+  CHECK_STRING (secret);
+  if (SCHARS (host) == 0)
+    xsignal1 (Qcmacs_gsurf_error, build_string ("a host is required"));
+  if (SBYTES (secret) == 0)
+    xsignal1 (Qcmacs_gsurf_error, build_string ("the secret is empty"));
+  /* The secret's own bytes, without an encoding copy: a multibyte or
+     ASCII string's internal form is UTF-8 for every character a secret
+     can hold.  Anything else is refused rather than converted.  */
+  if (!g_utf8_validate (SSDATA (secret), SBYTES (secret), NULL)
+      || memchr (SSDATA (secret), '\0', SBYTES (secret)) != NULL)
+    xsignal1 (Qcmacs_gsurf_error,
+              build_string ("the secret is not valid text"));
+  for (ptrdiff_t i = 0; i < SBYTES (secret); i++)
+    if (g_ascii_iscntrl (SREF (secret, i)))
+      xsignal1 (Qcmacs_gsurf_error,
+                build_string ("the secret holds a control character"));
+  if (!NILP (selector))
+    {
+      CHECK_STRING (selector);
+      quoted = js_quote (utf8 (selector));
+      if (quoted == NULL)
+        xsignal1 (Qcmacs_gsurf_error, build_string ("bad selector"));
+    }
+
+  /* 1. The page must be on HOST now.  */
+  char *want = g_ascii_strdown (utf8 (host), -1);
+  page_host = view_host (gv);
+  if (page_host == NULL || strcmp (page_host, want) != 0)
+    {
+      g_free (page_host);
+      g_free (want);
+      g_free (quoted);
+      xsignal1 (Qcmacs_gsurf_error,
+                build_string ("the page is not on the secret's host"));
+    }
+  g_free (page_host);
+
+  /* 2. The hold goes on before a single key is sent: a fill that fails
+        half-way may have left part of the secret in the page.  */
+  gsurf_view_set_secret_hold (gv);
+
+  /* 3. Focus and select the field; type in fill_main.  */
+  c = g_new0 (CmacsGsurfFill, 1);
+  c->gv         = g_object_ref (gv);
+  c->host       = want;
+  c->submit     = !NILP (submit);
+  c->secret_len = (size_t) SBYTES (secret);
+  c->secret     = g_malloc (c->secret_len + 1);
+  memcpy (c->secret, SSDATA (secret), c->secret_len);
+  c->secret[c->secret_len] = '\0';
+  c->cb_cookie  = NILP (callback) ? 0
+    : cmacs_dispatch_callback_register (callback);
+  script = fill_field_script (quoted);
+  gsurf_view_run_javascript_async (gv, script, NULL, fill_located, c);
+  g_free (script);
+  g_free (quoted);
+  return Qt;
+}
+
+/* ── Frames (gsurf 0.6) ── */
+
+/* One frame call in flight.  KIND picks the completion.  */
+enum
+{
+  FRAME_LIST,
+  FRAME_SCRIPT,
+  FRAME_CLICK,
+  FRAME_TYPE
+};
+
+typedef struct
+{
+  GsurfView   *gv;          /* reffed for the async gap */
+  uint64_t     cb_cookie;   /* 0 = no callback */
+  int          kind;
+  bool         gated;       /* a read: re-check the secret hold */
+  char        *frame;       /* the frame as given, or NULL */
+  char        *selector;    /* FRAME_TYPE: the field */
+  char        *text;        /* FRAME_TYPE: the text */
+  double       x, y;        /* FRAME_CLICK: point in the frame */
+  unsigned int button, mods;
+  char        *value;       /* result string, owned */
+  double       fx, fy;      /* the frame's origin in the view */
+  guint64      frame_id;
+  char        *error;       /* owned, or NULL */
+  bool         borrowed;    /* FRAME_TYPE: input focus was borrowed */
+} CmacsGsurfFrameCall;
+
+static void
+frame_call_free (CmacsGsurfFrameCall *c)
+{
+  g_free (c->frame);
+  g_free (c->selector);
+  g_free (c->text);
+  g_free (c->value);
+  g_free (c->error);
+  g_object_unref (c->gv);
+  g_free (c);
+}
+
+static CmacsGsurfFrameCall *
+frame_call_new (GsurfView *gv, int kind, Lisp_Object frame,
+                Lisp_Object callback)
+{
+  CmacsGsurfFrameCall *c = g_new0 (CmacsGsurfFrameCall, 1);
+  c->gv        = g_object_ref (gv);
+  c->kind      = kind;
+  c->frame     = frame_arg (frame);
+  c->cb_cookie = NILP (callback) ? 0
+    : cmacs_dispatch_callback_register (callback);
+  return c;
+}
+
+static gboolean
+frame_main (gpointer data)
+{
+  CmacsGsurfFrameCall *c = data;
+  CmacsGsurfView *v = cmacs_gsurf_view_from_gsurf (c->gv);
+  Lisp_Object result;
+
+  if (c->kind == FRAME_TYPE)
+    cmacs_gsurf_view_input_end (v, c->borrowed);
+
+  if (v == NULL)
+    result = error_result ("gsurf buffer was killed");
+  else if (c->gated && cmacs_gsurf_view_secret_held (v))
+    /* A secret was typed while the read ran: its answer is dropped.  */
+    result = error_result (CMACS_GSURF_SECRET_HOLD_MESSAGE);
+  else if (c->error != NULL)
+    result = error_result (c->error);
+  else
+    switch (c->kind)
+      {
+      case FRAME_LIST:
+        result = list2 (intern (":frames"),
+                        build_string (c->value ? c->value : "[]"));
+        break;
+      case FRAME_SCRIPT:
+        result = list (intern (":value"),
+                       build_string (c->value ? c->value : ""),
+                       intern (":x"), make_float (c->fx),
+                       intern (":y"), make_float (c->fy),
+                       intern (":frame-id"),
+                       make_uint (c->frame_id));
+        break;
+      default:
+        result = Qt;
+        break;
+      }
+
+  if (c->cb_cookie)
+    cmacs_dispatch_callback_invoke1 (c->cb_cookie, result);
+  frame_call_free (c);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+frame_finish (CmacsGsurfFrameCall *c, GError *err)
+{
+  if (err != NULL && c->error == NULL)
+    c->error = g_strdup (err->message);
+  g_main_context_invoke (cmacs_glib_get_context (), frame_main, c);
+}
+
+static void
+frames_listed (GObject *source, GAsyncResult *res, gpointer user)
+{
+  CmacsGsurfFrameCall *c = user;
+  GError *err = NULL;
+  (void) source;
+  c->value = gsurf_view_list_frames_finish (c->gv, res, &err);
+  frame_finish (c, err);
+  g_clear_error (&err);
+}
+
+static void
+frame_script_done (GObject *source, GAsyncResult *res, gpointer user)
+{
+  CmacsGsurfFrameCall *c = user;
+  GError *err = NULL;
+  (void) source;
+  c->value = gsurf_view_run_javascript_in_frame_finish (
+    c->gv, res, &c->fx, &c->fy, &c->frame_id, &err);
+  frame_finish (c, err);
+  g_clear_error (&err);
+}
+
+/* FRAME_CLICK step 2: the frame's origin is known; click inside it.  */
+static void
+frame_click_located (GObject *source, GAsyncResult *res, gpointer user)
+{
+  CmacsGsurfFrameCall *c = user;
+  GError *err = NULL;
+  char *v = NULL;
+  (void) source;
+  v = gsurf_view_run_javascript_in_frame_finish (c->gv, res, &c->fx, &c->fy,
+                                                 &c->frame_id, &err);
+  g_free (v);
+  if (err == NULL)
+    {
+      /* The resolved id, so the click lands in the frame just measured
+         even where several frames are on the site.  */
+      char *id = g_strdup_printf ("%" G_GUINT64_FORMAT, c->frame_id);
+      CmacsGsurfView *cv = cmacs_gsurf_view_from_gsurf (c->gv);
+      bool borrowed = cmacs_gsurf_view_input_begin (cv);
+      gsurf_view_send_click_in_frame (c->gv, c->frame_id ? id : NULL,
+                                      c->x + c->fx, c->y + c->fy,
+                                      c->fx, c->fy, c->button, c->mods,
+                                      &err);
+      cmacs_gsurf_view_input_end (cv, borrowed);
+      g_free (id);
+    }
+  frame_finish (c, err);
+  g_clear_error (&err);
+}
+
+static void
+frame_typed (GObject *source, GAsyncResult *res, gpointer user)
+{
+  CmacsGsurfFrameCall *c = user;
+  GError *err = NULL;
+  (void) source;
+  gsurf_view_type_in_frame_finish (c->gv, res, &err);
+  frame_finish (c, err);
+  g_clear_error (&err);
+}
+
+/* FRAME_TYPE step 2: the field is located (and focused, as far as a
+   script can) in its frame; type into it.  */
+static void
+frame_type_located (GObject *source, GAsyncResult *res, gpointer user)
+{
+  CmacsGsurfFrameCall *c = user;
+  GError *err = NULL;
+  double px = 0, py = 0;
+  char *json;
+  (void) source;
+  json = gsurf_view_run_javascript_in_frame_finish (c->gv, res, &c->fx,
+                                                    &c->fy, &c->frame_id,
+                                                    &err);
+  if (err != NULL)
+    {
+      g_free (json);
+      frame_finish (c, err);
+      g_clear_error (&err);
+      return;
+    }
+  if (!parse_point (json, &px, &py))
+    {
+      g_free (json);
+      c->error = g_strdup ("no element in the frame matches the selector");
+      frame_finish (c, NULL);
+      return;
+    }
+  g_free (json);
+
+  char *id = g_strdup_printf ("%" G_GUINT64_FORMAT, c->frame_id);
+  CmacsGsurfView *cv = cmacs_gsurf_view_from_gsurf (c->gv);
+  c->borrowed = cmacs_gsurf_view_input_begin (cv);
+  gsurf_view_type_in_frame_async (c->gv, c->frame_id ? id : NULL, c->selector,
+                                  px + c->fx, py + c->fy, c->fx, c->fy,
+                                  c->text, NULL, frame_typed, c);
+  g_free (id);
+}
+
+DEFUN ("cmacs-gsurf-frames", Fcmacs_gsurf_frames, Scmacs_gsurf_frames,
+       2, 2, 0,
+       doc: /* List the frames of BUFFER's page; deliver them to CALLBACK.
+Cross-origin frames are included, in document order, main frame first.
+CALLBACK gets (:frames JSON), JSON an array of objects {id, uri, main,
+parent, x, y, width, height, visible} (the box in the view's CSS
+pixels), or (:error MESSAGE).  Needs gsurf's frames module (loaded by
+default); without it the error says the call is not supported.  A frame
+list is a read: signals `cmacs-gsurf-secret-hold' while the page holds a
+secret.  */)
+  (Lisp_Object buffer, Lisp_Object callback)
+{
+  CmacsGsurfView *v = require_view (buffer);
+  GsurfView *gv = require_gsurf (buffer);
+  cmacs_gsurf_require_no_secret (v);
+  CmacsGsurfFrameCall *c = frame_call_new (gv, FRAME_LIST, Qnil, callback);
+  c->gated = true;
+  gsurf_view_list_frames_async (gv, NULL, frames_listed, c);
+  return Qt;
+}
+
+DEFUN ("cmacs-gsurf-run-javascript-in-frame",
+       Fcmacs_gsurf_run_javascript_in_frame,
+       Scmacs_gsurf_run_javascript_in_frame, 4, 5, 0,
+       doc: /* Run SCRIPT in one FRAME of BUFFER's page; deliver its value.
+FRAME is nil (the main frame), an id from `cmacs-gsurf-frames' (a
+fixnum or its decimal string), or a site: "host", "host:port" or
+"*.host", matched against the host of each frame's URI -- never text in
+the URI.  Several frames on the site: the one visible among them, else
+an error naming their ids.  Optional REQUIRE is a CSS selector: only
+frames with a matching element are considered.
+
+CALLBACK gets (:value STRING :x X :y Y :frame-id ID) -- the value as a
+string (JSON for non-strings) and the frame's origin in the view, which
+added to a point measured in the frame gives a point for
+`cmacs-gsurf-click' -- or (:error MESSAGE).  A script can read the page:
+signals `cmacs-gsurf-secret-hold' while the page holds a secret, and a
+value that comes back after a hold went on is dropped.  */)
+  (Lisp_Object buffer, Lisp_Object frame, Lisp_Object script,
+   Lisp_Object callback, Lisp_Object require)
+{
+  check_frame_arg (frame);
+  CmacsGsurfView *v = require_view (buffer);
+  GsurfView *gv = require_gsurf (buffer);
+  CHECK_STRING (script);
+  if (!NILP (require))
+    CHECK_STRING (require);
+  cmacs_gsurf_require_no_secret (v);
+  CmacsGsurfFrameCall *c = frame_call_new (gv, FRAME_SCRIPT, frame,
+                                           callback);
+  c->gated = true;
+  /* Copies: a second encoding may move the first string's data.  */
+  char *req = NILP (require) ? NULL : g_strdup (utf8 (require));
+  char *js  = g_strdup (utf8 (script));
+  gsurf_view_run_javascript_in_frame_async (gv, c->frame, req, js, NULL,
+                                            frame_script_done, c);
+  g_free (req);
+  g_free (js);
+  return Qt;
+}
+
+DEFUN ("cmacs-gsurf-click-in-frame", Fcmacs_gsurf_click_in_frame,
+       Scmacs_gsurf_click_in_frame, 4, 7, 0,
+       doc: /* Click at X, Y inside FRAME of BUFFER's page.
+X and Y are CSS pixels from the frame's own top-left, as
+`getBoundingClientRect' reports inside the frame.  FRAME is as for
+`cmacs-gsurf-run-javascript-in-frame'.  The frame's origin is measured
+first, then the click is delivered: a trusted click where the backend
+has native input, DOM events in the frame otherwise.  BUTTON and
+MODIFIERS are as for `cmacs-gsurf-click'.  Asynchronous: optional
+CALLBACK gets t or (:error MESSAGE).  A click is not a read, so a secret
+hold does not refuse it.  */)
+  (Lisp_Object buffer, Lisp_Object frame, Lisp_Object x, Lisp_Object y,
+   Lisp_Object button, Lisp_Object modifiers, Lisp_Object callback)
+{
+  check_frame_arg (frame);
+  GsurfView *gv = require_gsurf (buffer);
+  CHECK_NUMBER (x);
+  CHECK_NUMBER (y);
+  unsigned int btn = 1;
+  if (!NILP (button))
+    {
+      CHECK_FIXNAT (button);
+      if (XFIXNAT (button) < 1 || XFIXNAT (button) > 3)
+        args_out_of_range_3 (button, make_fixnum (1), make_fixnum (3));
+      btn = (unsigned int) XFIXNAT (button);
+    }
+  unsigned int mask = modifier_mask (modifiers);
+  CmacsGsurfFrameCall *c = frame_call_new (gv, FRAME_CLICK, frame, callback);
+  c->x      = XFLOATINT (x);
+  c->y      = XFLOATINT (y);
+  c->button = btn;
+  c->mods   = mask;
+  /* A script that reads nothing: it only asks where the frame is.  */
+  gsurf_view_run_javascript_in_frame_async (gv, c->frame, NULL, "null", NULL,
+                                            frame_click_located, c);
+  return Qt;
+}
+
+DEFUN ("cmacs-gsurf-type-in-frame", Fcmacs_gsurf_type_in_frame,
+       Scmacs_gsurf_type_in_frame, 4, 5, 0,
+       doc: /* Type TEXT into the field matching SELECTOR inside FRAME.
+FRAME is as for `cmacs-gsurf-run-javascript-in-frame'.  The field is
+located in its frame (scrolled into view and focused, as
+`cmacs-gsurf-locate-script' does), clicked where the backend has native
+input -- a script cannot move the focus into a cross-origin frame -- and
+the keys follow; a newline is Enter.  Asynchronous: optional CALLBACK
+gets t once the keys are handed over, or (:error MESSAGE).  Typing is
+not a read, so a secret hold does not refuse it.  */)
+  (Lisp_Object buffer, Lisp_Object frame, Lisp_Object selector,
+   Lisp_Object text, Lisp_Object callback)
+{
+  check_frame_arg (frame);
+  GsurfView *gv = require_gsurf (buffer);
+  CHECK_STRING (selector);
+  CHECK_STRING (text);
+  CmacsGsurfFrameCall *c = frame_call_new (gv, FRAME_TYPE, frame, callback);
+  c->selector = g_strdup (utf8 (selector));
+  c->text     = g_strdup (utf8 (text));
+  gchar *js = gsurf_view_locate_script (c->selector);
+  gsurf_view_run_javascript_in_frame_async (gv, c->frame, NULL, js, NULL,
+                                            frame_type_located, c);
+  g_free (js);
+  return Qt;
+}
+
+/* ── Export (gsurf 0.7) ── */
+
+typedef struct
+{
+  GsurfView *gv;          /* reffed for the async gap */
+  uint64_t   cb_cookie;   /* 0 = no callback */
+  char      *error;       /* owned, or NULL */
+} CmacsGsurfExport;
+
+static gboolean
+export_main (gpointer data)
+{
+  CmacsGsurfExport *c = data;
+  Lisp_Object result = c->error ? error_result (c->error) : Qt;
+  if (c->cb_cookie)
+    cmacs_dispatch_callback_invoke1 (c->cb_cookie, result);
+  g_free (c->error);
+  g_object_unref (c->gv);
+  g_free (c);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+export_done (GObject *source, GAsyncResult *res, gpointer user)
+{
+  CmacsGsurfExport *c = user;
+  GError *err = NULL;
+  (void) source;
+  if (!gsurf_view_export_finish (c->gv, res, &err))
+    c->error = g_strdup (err ? err->message : "export failed");
+  g_clear_error (&err);
+  g_main_context_invoke (cmacs_glib_get_context (), export_main, c);
+}
+
+DEFUN ("cmacs-gsurf-export-page", Fcmacs_gsurf_export_page,
+       Scmacs_gsurf_export_page, 2, 4, 0,
+       doc: /* Save or print BUFFER's page.
+KIND is `mhtml' (the page and its resources as one MHTML file), `pdf'
+(printed to a PDF file, no dialog) or `print' (the print dialog).  FILE
+is an absolute file name, required for `mhtml' and `pdf' and ignored for
+`print'; an existing file is replaced.  Asynchronous: optional CALLBACK
+gets t when the page is saved or printed, or (:error MESSAGE); a dialog
+the user cancels is an error.  The file is made from the page: signals
+`cmacs-gsurf-secret-hold' while the page holds a secret.  */)
+  (Lisp_Object buffer, Lisp_Object kind, Lisp_Object file,
+   Lisp_Object callback)
+{
+  CmacsGsurfView *v = require_view (buffer);
+  GsurfView *gv = require_gsurf (buffer);
+  GsurfViewExport k;
+  Lisp_Object path = Qnil;
+
+  CHECK_SYMBOL (kind);
+  if (EQ (kind, intern ("mhtml")))
+    k = GSURF_VIEW_EXPORT_MHTML;
+  else if (EQ (kind, intern ("pdf")))
+    k = GSURF_VIEW_EXPORT_PDF;
+  else if (EQ (kind, intern ("print")))
+    k = GSURF_VIEW_EXPORT_PRINT;
+  else
+    xsignal2 (Qcmacs_gsurf_error,
+              build_string ("export kind is mhtml, pdf or print"), kind);
+  if (k != GSURF_VIEW_EXPORT_PRINT)
+    {
+      CHECK_STRING (file);
+      if (NILP (Ffile_name_absolute_p (file))
+          || SREF (file, 0) != '/')
+        xsignal2 (Qcmacs_gsurf_error,
+                  build_string ("export needs an absolute file name"), file);
+      path = ENCODE_FILE (file);
+    }
+  cmacs_gsurf_require_no_secret (v);
+
+  CmacsGsurfExport *c = g_new0 (CmacsGsurfExport, 1);
+  c->gv        = g_object_ref (gv);
+  c->cb_cookie = NILP (callback) ? 0
+    : cmacs_dispatch_callback_register (callback);
+  gsurf_view_export_async (gv, k, NILP (path) ? NULL : SSDATA (path), NULL,
+                           export_done, c);
+  return Qt;
+}
+
+/* ── Per-site zoom (gsurf 0.7) ── */
+
+/* One store, for the file Lisp names; replaced when the name changes.  */
+static GsurfSiteZoom *site_zoom = NULL;
+
+static GsurfSiteZoom *
+site_zoom_for (Lisp_Object file)
+{
+  CHECK_STRING (file);
+  Lisp_Object enc = ENCODE_FILE (Fexpand_file_name (file, Qnil));
+  const char *path = SSDATA (enc);
+
+  if (site_zoom == NULL
+      || g_strcmp0 (gsurf_site_zoom_get_path (site_zoom), path) != 0)
+    {
+      GError *err = NULL;
+      g_clear_object (&site_zoom);
+      site_zoom = gsurf_site_zoom_new (path);
+      if (!gsurf_site_zoom_load (site_zoom, &err))
+        {
+          /* A file that cannot be read leaves an empty store; the next
+             write replaces it.  Said once, here.  */
+          g_warning ("gsurf site zoom: %s", err ? err->message : "load failed");
+          g_clear_error (&err);
+        }
+    }
+  return site_zoom;
+}
+
+DEFUN ("cmacs-gsurf-site-zoom-lookup", Fcmacs_gsurf_site_zoom_lookup,
+       Scmacs_gsurf_site_zoom_lookup, 2, 2, 0,
+       doc: /* Return the zoom level remembered in FILE for URI's site, or nil.
+A site is the URI's host, lowercased, without the port.  FILE is the
+YAML store (`cmacs-gsurf-site-zoom-file').  Display-free.  */)
+  (Lisp_Object file, Lisp_Object uri)
+{
+  double level = 1.0;
+  CHECK_STRING (uri);
+  GsurfSiteZoom *z = site_zoom_for (file);
+  bool found = gsurf_site_zoom_lookup (z, utf8 (uri), &level);
+  return found ? make_float (level) : Qnil;
+}
+
+DEFUN ("cmacs-gsurf-site-zoom-remember", Fcmacs_gsurf_site_zoom_remember,
+       Scmacs_gsurf_site_zoom_remember, 4, 4, 0,
+       doc: /* Remember LEVEL for URI's site in FILE.
+A LEVEL equal to DEFAULT-LEVEL forgets the site.  The file is written
+owner-only, atomically, only when something changed; a URI without a
+host is ignored.  Returns t, or signals when the file cannot be
+written (the level is remembered in memory either way).  */)
+  (Lisp_Object file, Lisp_Object uri, Lisp_Object level,
+   Lisp_Object default_level)
+{
+  GError *err = NULL;
+  CHECK_STRING (uri);
+  CHECK_NUMBER (level);
+  CHECK_NUMBER (default_level);
+  GsurfSiteZoom *z = site_zoom_for (file);
+  if (!gsurf_site_zoom_remember (z, utf8 (uri), XFLOATINT (level),
+                                 XFLOATINT (default_level), &err))
+    {
+      Lisp_Object msg = build_string (err ? err->message : "write failed");
+      g_clear_error (&err);
+      xsignal1 (Qcmacs_gsurf_error, msg);
+    }
+  return Qt;
+}
+
+DEFUN ("cmacs-gsurf-site-for-uri", Fcmacs_gsurf_site_for_uri,
+       Scmacs_gsurf_site_for_uri, 1, 1, 0,
+       doc: /* Return the site URI's zoom is remembered under, or nil.
+Its host, lowercased, without the port; nil for about:, file: and data:
+URIs.  Display-free.  */)
+  (Lisp_Object uri)
+{
+  CHECK_STRING (uri);
+  gchar *site = gsurf_site_zoom_site_for_uri (utf8 (uri));
+  Lisp_Object r = string_or_nil (site);
+  g_free (site);
+  return r;
+}
+
 /* ── Registration ───────────────────────────────────────────────────── */
 
 void
@@ -1144,6 +1963,18 @@ syms_of_cmacs_gsurf_control (void)
   defsubr (&Scmacs_gsurf_blur_editable);
   /* Keybinding help */
   defsubr (&Scmacs_gsurf_keybinds);
+  /* gsurf 0.7: secret hold + fill, frames, export, site zoom */
+  defsubr (&Scmacs_gsurf_secret_hold_p);
+  defsubr (&Scmacs_gsurf_set_secret_hold);
+  defsubr (&Scmacs_gsurf__fill_secret);
+  defsubr (&Scmacs_gsurf_frames);
+  defsubr (&Scmacs_gsurf_run_javascript_in_frame);
+  defsubr (&Scmacs_gsurf_click_in_frame);
+  defsubr (&Scmacs_gsurf_type_in_frame);
+  defsubr (&Scmacs_gsurf_export_page);
+  defsubr (&Scmacs_gsurf_site_zoom_lookup);
+  defsubr (&Scmacs_gsurf_site_zoom_remember);
+  defsubr (&Scmacs_gsurf_site_for_uri);
 }
 
 #endif /* HAVE_CMACS_GSURF */

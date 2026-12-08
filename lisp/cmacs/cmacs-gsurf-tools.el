@@ -5,7 +5,9 @@
 
 ;;; Commentary:
 
-;; The twenty-nine `gsurf_*' tools, written once.
+;; The thirty-one `gsurf_*' tools, written once: the twenty-nine that
+;; were C handlers, plus `gsurf_frames' and `gsurf_export' (gsurf 0.7),
+;; which were registry tools from the start.
 ;;
 ;; They used to be handlers in cmacs/mcp/cmacs-mcp-tools-gsurf.c that
 ;; evaluated a printf-built call to a `cmacs-gsurf-mcp-*' helper.  Here
@@ -50,6 +52,25 @@
 ;;
 ;;   - URLs are reported as `cmacs-redact-url' rewrote them; titles and
 ;;     page text pass through `cmacs-redact-text'.
+;;
+;; The secret hold
+;; ---------------
+;;
+;; A page a secret was typed into (`cmacs-gsurf-fill-secret') is under
+;; gsurf's secret hold until it navigates away.  The C primitives every
+;; reading tool here ends in -- scripts, snapshots, PDF and MHTML
+;; export, frame lists, frame scripts -- refuse it with one fixed
+;; message (`cmacs-gsurf-secret-hold'), and `gsurf_extract_text' refuses
+;; a gsurf-lite page a password was typed into.  The tools let that
+;; error through unchanged.  There is no tool that fills a secret.
+;;
+;; Frames
+;; ------
+;;
+;; `gsurf_eval_js', `gsurf_click' and `gsurf_type_text' take an optional
+;; `frame': an id from `gsurf_frames' or a site (a host), never URI
+;; text.  In a frame they start the work and return at once (the
+;; outcome goes to the echo area), like `gsurf_click_element'.
 ;;
 ;; This file only calls those functions.  Whether the current caller is
 ;; model-facing at all, and failing closed when the rules did not load,
@@ -130,6 +151,16 @@
 (declare-function cmacs-gsurf-print-to-pdf "cmacs-gsurf-defuns.c"
                   (buffer file &optional callback))
 (declare-function cmacs-gsurf-download-cancel "cmacs-gsurf-defuns.c" (id))
+(declare-function cmacs-gsurf-frames "cmacs-gsurf-control.c"
+                  (buffer callback))
+(declare-function cmacs-gsurf-export-page "cmacs-gsurf-control.c"
+                  (buffer kind &optional file callback))
+(declare-function cmacs-gsurf-mcp-eval-js-in-frame "cmacs-gsurf-page"
+                  (script frame buffer))
+(declare-function cmacs-gsurf-mcp-click-in-frame "cmacs-gsurf-page"
+                  (x y button frame buffer))
+(declare-function cmacs-gsurf-mcp-type-in-frame "cmacs-gsurf-page"
+                  (text selector frame buffer))
 
 (defvar cmacs-gsurf--downloads)
 (defvar cmacs-gsurf-lite--buffers)
@@ -413,18 +444,28 @@ the buffer name."
 
 ;;;; Acting on a view
 
+(defun cmacs-gsurf-tools--frame (frame)
+  "Return FRAME (a tool's `frame' argument) when one was given, else nil."
+  (and (cmacs-gsurf-tools--named-p frame) frame))
+
 (cmacs-brigade-deftool gsurf-eval-js
-    "Run JavaScript in a gsurf buffer's page (fire-and-forget)."
+    "Run JavaScript in a gsurf buffer's page (fire-and-forget).  With \
+frame, in that frame (an id from gsurf_frames, or a site such as \
+example.com)."
     ((script string "JavaScript source")
      (buffer string "gsurf buffer name; defaults to the most recent"
-             :optional t))
+             :optional t)
+     (frame string "frame id or site (host); the main frame when omitted"
+            :optional t))
   :group 'gsurf
   :destructive t
   :undo '(irreversible "a script's effects in a page cannot be taken back")
   :confirm 'ask
-  (let ((name (cmacs-gsurf-tools--target-name buffer)))
-    (cmacs-gsurf-mcp-eval-js (cmacs-gsurf-tools--string script "script")
-                             name)))
+  (let ((name (cmacs-gsurf-tools--target-name buffer))
+        (script (cmacs-gsurf-tools--string script "script")))
+    (if (cmacs-gsurf-tools--frame frame)
+        (cmacs-gsurf-mcp-eval-js-in-frame script frame name)
+      (cmacs-gsurf-mcp-eval-js script name))))
 
 (cmacs-brigade-deftool gsurf-set-zoom
     "Set the zoom level (1.0 = 100%) of a gsurf buffer."
@@ -568,6 +609,90 @@ path.  Set full_page for the whole document."
        (funcall done (if out path "Error: the PDF could not be written"))))))
 
 
+;;;; gsurf 0.7: frames and export
+
+(defun cmacs-gsurf-tools--shown-frames (json)
+  "Return the frame list JSON with each frame's URI redacted.
+A frame whose URI the rules exclude keeps its place and geometry, with
+the URI withheld (the empty string)."
+  (let ((frames (json-parse-string json :object-type 'alist
+                                   :false-object :false
+                                   :null-object :null)))
+    (json-encode
+     (vconcat
+      (mapcar (lambda (f)
+                (let ((uri (alist-get 'uri f)))
+                  (setf (alist-get 'uri f)
+                        (or (cmacs-gsurf-tools--shown-url
+                             (and (stringp uri) uri))
+                            ""))
+                  f))
+              frames)))))
+
+(cmacs-brigade-deftool gsurf-frames
+    "List the frames of a gsurf page (cross-origin ones included, main \
+frame first) as JSON: id, uri, main, parent, x, y, width, height, \
+visible.  An id or the frame's site names it for gsurf_eval_js, \
+gsurf_click and gsurf_type_text."
+    ((buffer string "gsurf buffer name; defaults to the most recent"
+             :optional t))
+  :group 'gsurf
+  :returns 'json
+  :async t
+  :timeout 60
+  :example "emacsctl gsurf frames"
+  (let ((buf (cmacs-gsurf-tools--target buffer)))
+    ;; Refused up front (and its answer dropped later) while the page
+    ;; holds a secret: the C primitive's own gate.
+    (cmacs-gsurf-frames
+     buf
+     (lambda (result)
+       (funcall done
+                (if (plist-get result :frames)
+                    (cmacs-gsurf-tools--shown-frames
+                     (plist-get result :frames))
+                  (format "Error: %s" (plist-get result :error))))))))
+
+(cmacs-brigade-deftool gsurf-export
+    "Save a gsurf page as MHTML (kind mhtml) or print it to PDF (kind \
+pdf) at FILE, an absolute path that must not exist yet (async); \
+returns the path."
+    ((kind string "mhtml or pdf")
+     (file string "absolute output path; refused if it exists")
+     (buffer string "gsurf buffer name; defaults to the most recent"
+             :optional t))
+  :group 'gsurf
+  :destructive t
+  ;; Never replaces a file (refused below), so the only effect is a new
+  ;; file, written after the call returns.
+  :undo '(irreversible "the file is written after the call returns; \
+delete it to undo")
+  :confirm 'ask
+  :async t
+  :timeout 60
+  ;; On `dbus' and `cli' (org.cmacs.Editor1.Gsurf.Export, `emacsctl
+  ;; gsurf export'), as PrintPdf always was; it never replaces a file.
+  :surfaces '(agents mcp dbus cli menu)
+  :example "emacsctl gsurf export pdf /tmp/page.pdf"
+  (let* ((kind (pcase kind
+                 ("mhtml" 'mhtml)
+                 ("pdf" 'pdf)
+                 (_ (error "kind must be mhtml or pdf"))))
+         (file (cmacs-gsurf-tools--string file "file"))
+         (buf (cmacs-gsurf-tools--capture-target buffer)))
+    (unless (file-name-absolute-p file)
+      (error "file must be an absolute path"))
+    (setq file (expand-file-name file))
+    (when (file-exists-p file)
+      (error "%s exists; an export never replaces a file" file))
+    (cmacs-gsurf-export-page
+     buf kind file
+     (lambda (result)
+       (funcall done (if (eq result t)
+                         file
+                       (format "Error: %s" (plist-get result :error))))))))
+
+
 ;;;; Permissions and input
 
 (cmacs-brigade-deftool gsurf-permission-policy
@@ -596,12 +721,16 @@ path.  Set full_page for the whole document."
 
 (cmacs-brigade-deftool gsurf-click
     "Click at x,y (CSS pixels from the page's top-left, as \
-getBoundingClientRect reports) in a gsurf page with a trusted click."
+getBoundingClientRect reports) in a gsurf page with a trusted click.  \
+With frame, x,y are inside that frame (an id from gsurf_frames, or a \
+site); the click is then asynchronous."
     ((x number "CSS px from the left")
      (y number "CSS px from the top")
      (button integer "1 left (default), 2 middle, 3 right" :optional t)
      (buffer string "gsurf buffer name; defaults to the most recent"
-             :optional t))
+             :optional t)
+     (frame string "frame id or site (host); the main frame when omitted"
+            :optional t))
   :group 'gsurf
   :destructive t
   :undo '(irreversible "input delivered to a page cannot be taken back")
@@ -612,26 +741,36 @@ getBoundingClientRect reports) in a gsurf page with a trusted click."
   :example "emacsctl tool gsurf click --x 120 --y 48"
   (unless (and (numberp x) (numberp y))
     (error "x and y must be numbers"))
-  (cmacs-gsurf-mcp-click
-   x y
-   ;; Anything that is not a button is the left one, as in C.
-   (if (and (integerp button) (<= 1 button 3)) button 1)
-   (cmacs-gsurf-tools--target-name buffer)))
+  ;; Anything that is not a button is the left one, as in C.
+  (let ((button (if (and (integerp button) (<= 1 button 3)) button 1))
+        (name (cmacs-gsurf-tools--target-name buffer)))
+    (if (cmacs-gsurf-tools--frame frame)
+        (cmacs-gsurf-mcp-click-in-frame x y button frame name)
+      (cmacs-gsurf-mcp-click x y button name))))
 
 (cmacs-brigade-deftool gsurf-type-text
     "Type text into whatever has focus in a gsurf page, one trusted key \
 press per character (newline = Enter).  Focus a field first with \
-gsurf_click_element."
+gsurf_click_element.  With frame and selector, the field matching \
+selector inside that frame is located, clicked and typed into \
+(asynchronous)."
     ((text string "UTF-8 text")
      (buffer string "gsurf buffer name; defaults to the most recent"
-             :optional t))
+             :optional t)
+     (frame string "frame id or site (host); needs selector" :optional t)
+     (selector string "CSS selector of the field in the frame"
+               :optional t))
   :group 'gsurf
   :destructive t
   :undo '(irreversible "input delivered to a page cannot be taken back")
   :confirm 'ask
   (unless (stringp text)
     (error "Missing required argument: text"))
-  (cmacs-gsurf-mcp-type-text text (cmacs-gsurf-tools--target-name buffer)))
+  (let ((name (cmacs-gsurf-tools--target-name buffer)))
+    (if (cmacs-gsurf-tools--frame frame)
+        (cmacs-gsurf-mcp-type-in-frame
+         text (cmacs-gsurf-tools--string selector "selector") frame name)
+      (cmacs-gsurf-mcp-type-text text name))))
 
 (cmacs-brigade-deftool gsurf-press-key
     "Press and release one key in a gsurf page (trusted).  key is a DOM \

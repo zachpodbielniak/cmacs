@@ -156,7 +156,7 @@ on the matching =HAVE_CMACS_*= build flag:
 | =org.cmacs.Editor1.Debug=      | =cmacs-dbus-iface-debug.c=      | =backtrace=, =memory_info=, profiler, describe_* |
 | =org.cmacs.Editor1.Ai=         | =cmacs-dbus-iface-ai.c=         | =ai_*= (=Research=, =WebFetch=, =Lql= mirror =ai_research=, =ai_web_fetch=, =ai_lql=) |
 | =org.cmacs.Editor1.Brigade=    | =cmacs-dbus-iface-brigade.c=    | =agent_*= (spawn/status/result/cancel/list/agents/providers/models) and the mailbox =agent_send/inbox/drop/log/close= |
-| =org.cmacs.Editor1.Gsurf=      | =cmacs-dbus-iface-gsurf.c=      | =gsurf_*= (29 tools; see below) |
+| =org.cmacs.Editor1.Gsurf=      | =cmacs-dbus-iface-gsurf.c=      | =gsurf_*= (31 tools; see below) |
 | =org.cmacs.Editor1.GnusEye=    | =cmacs-dbus-iface-gnuseye.c=    | =gnuseye_*=                 |
 | =org.cmacs.Editor1.Podomation= | =cmacs-dbus-iface-podomation.c= | =podomation_*=              |
 | =org.cmacs.Editor1.Video=      | =cmacs-dbus-iface-media.c=      | =video_*=                   |
@@ -204,9 +204,17 @@ call with =cmacs_dispatch_lisp_escape=.
 | =RunAction= | =s action=, =s buffer= | =s= =performed= / =not handled= | =gsurf_run_action= |
 | =ListActions= | — | =s= JSON | =gsurf_list_actions= |
 | =ListContainers= | — | =s= JSON | =gsurf_list_containers= |
+| =Frames= | =s buffer= | =s= JSON (frame URIs redacted) | =gsurf_frames= |
+| =Export= | =s kind= (=mhtml=/=pdf=), =s file= (absolute, must not exist), =s buffer= | =s= path | =gsurf_export= |
 
 The input methods deliver trusted native events and borrow the page's
 keyboard focus only for the call (see the gsurf manual, *Page input*).
+
+The methods that read a page -- =EvalJs=, =Snapshot=, =PrintPdf=,
+=ExtractText=, =Frames=, =Export= -- refuse a page under gsurf's
+/secret hold/ (a secret was typed into it) with one fixed message, the
+refusal of the C primitive they end in (gsurf manual, *Secret hold*).
+There is deliberately no method that fills a secret.
 
 Sync discipline: adding a tool in =cmacs/mcp/cmacs-mcp-tools-*.c=
 requires a matching method in the paired

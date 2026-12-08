@@ -68,6 +68,20 @@ cmacs_gsurf_modules_init (void)
 #endif
 
   gsurf_module_manager_load_modules (mgr);
+
+  /* gsurf >= 0.7 ships an Emacs-style minibuffer / which-key module for
+     standalone windows.  Inside cmacs Emacs owns the minibuffer and the
+     keys, so it stays off even when a stock module dir provides it.  */
+  {
+    static const char *const embedded_off[] = { "minibuffer", NULL };
+    for (const char *const *n = embedded_off; *n != NULL; n++)
+      {
+	GsurfModule *m = gsurf_module_manager_get_module (mgr, *n);
+	if (m != NULL)
+	  gsurf_module_set_enabled (m, FALSE);
+      }
+  }
+
   gsurf_module_manager_activate_all (mgr);
 }
 

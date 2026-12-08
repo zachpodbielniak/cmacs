@@ -1137,8 +1137,13 @@ static gboolean
 js_result_main (gpointer data)
 {
   CmacsGsurfJsCall *c = data;
+  /* A secret typed while the script ran: its value is dropped, as a
+     script refused up front would have been (the secret-hold gate). */
+  bool held = cmacs_gsurf_view_secret_held (
+    cmacs_gsurf_view_from_gsurf (c->view));
   cmacs_dispatch_callback_invoke1 (c->cb_cookie,
-                                   build_string (c->result ? c->result : ""));
+                                   build_string ((c->result && !held)
+                                                 ? c->result : ""));
   g_free (c->result);
   g_object_unref (c->view);
   g_free (c);
@@ -1213,6 +1218,49 @@ cmacs_gsurf_view_add_user_script (CmacsGsurfView *v, const char *src,
  * libregnum backend has no native input; gsurf falls back to untrusted
  * DOM events from JavaScript there, and no focus juggling is needed. */
 
+/* Step 1 of every injected input: borrow keyboard focus for a GTK widget
+   that does not hold it and stand the key-press filter down.  A widget
+   that is not realized is left alone: gsurf refuses it with a precise
+   error.  Returns whether focus was borrowed, for
+   cmacs_gsurf_view_input_end.  */
+bool
+cmacs_gsurf_view_input_begin (CmacsGsurfView *v)
+{
+  bool borrowed = false;
+
+  if (v == NULL)
+    return false;
+#ifdef HAVE_PGTK
+  if (!v->is_lrg && v->widget != NULL && !v->focused
+      && gtk_widget_get_realized (v->widget))
+    {
+      block_input ();
+      set_webview_focusable (v, TRUE);
+      gsurf_view_focus (v->view);
+      unblock_input ();
+      borrowed = true;
+    }
+#endif
+  v->injecting = TRUE;
+  return borrowed;
+}
+
+/* The last step: let the key-press filter run again and give the
+   keyboard back to Emacs if it was only BORROWED.  */
+void
+cmacs_gsurf_view_input_end (CmacsGsurfView *v, bool borrowed)
+{
+  if (v == NULL)
+    return;
+  v->injecting = FALSE;
+  if (borrowed && !v->focused)
+    {
+      block_input ();
+      release_to_emacs (v);
+      unblock_input ();
+    }
+}
+
 bool
 cmacs_gsurf_view_send_input (CmacsGsurfView *v, int kind, double x, double y,
                              unsigned int code, unsigned int mods,
@@ -1220,7 +1268,7 @@ cmacs_gsurf_view_send_input (CmacsGsurfView *v, int kind, double x, double y,
 {
   GError *err = NULL;
   gboolean ok = FALSE;
-  gboolean borrowed = FALSE;
+  bool borrowed;
 
   if (err_out) *err_out = NULL;
   if (v == NULL || v->view == NULL)
@@ -1229,23 +1277,9 @@ cmacs_gsurf_view_send_input (CmacsGsurfView *v, int kind, double x, double y,
       return false;
     }
 
-#ifdef HAVE_PGTK
-  /* 1. Borrow keyboard focus for a GTK widget that does not hold it.  A
-   *    widget that is not realized is left alone: gsurf refuses it below
-   *    with a precise error. */
-  if (!v->is_lrg && v->widget != NULL && !v->focused
-      && gtk_widget_get_realized (v->widget))
-    {
-      block_input ();
-      set_webview_focusable (v, TRUE);
-      gsurf_view_focus (v->view);
-      unblock_input ();
-      borrowed = TRUE;
-    }
-#endif
-
-  /* 2. Deliver, with the key-press filter stood down. */
-  v->injecting = TRUE;
+  /* 1. Borrow keyboard focus; 2. deliver, with the key-press filter
+     stood down; 3. give the keyboard back to Emacs.  */
+  borrowed = cmacs_gsurf_view_input_begin (v);
   switch (kind)
     {
     case CMACS_GSURF_INPUT_KEY:
@@ -1262,20 +1296,32 @@ cmacs_gsurf_view_send_input (CmacsGsurfView *v, int kind, double x, double y,
                            "unknown input kind");
       break;
     }
-  v->injecting = FALSE;
-
-  /* 3. Give the keyboard back to Emacs if it was only borrowed. */
-  if (borrowed && !v->focused)
-    {
-      block_input ();
-      release_to_emacs (v);
-      unblock_input ();
-    }
+  cmacs_gsurf_view_input_end (v, borrowed);
 
   if (!ok && err_out)
     *err_out = g_strdup (err ? err->message : "input not delivered");
   g_clear_error (&err);
   return ok;
+}
+
+/* ---- secret hold (gsurf 0.5.13) ----------------------------------- *
+ *
+ * gsurf's one gate for reading a page: while a secret (a password, a
+ * one-time code) has been typed into the current document, screenshots,
+ * scripts and text reads are refused until a main-frame navigation
+ * commits a new document.  Fails closed: no view counts as held.  */
+
+bool
+cmacs_gsurf_view_secret_held (CmacsGsurfView *v)
+{
+  return !gsurf_view_check_secret_hold (v ? v->view : NULL, NULL, NULL);
+}
+
+void
+cmacs_gsurf_view_set_secret_hold (CmacsGsurfView *v)
+{
+  if (v && v->view)
+    gsurf_view_set_secret_hold (v->view);
 }
 
 /* gsurf_view_keyval_from_name, for the GTK-free defun layer. */

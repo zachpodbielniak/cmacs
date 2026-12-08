@@ -13,7 +13,10 @@
  * so inherits what the tool has -- the redaction of URLs, titles and
  * page text, argument validation, the confirmation policy, and an
  * answer that is sent later for the asynchronous ones (Snapshot,
- * PrintPdf).  This file keeps the interface: names and signatures.
+ * PrintPdf, Frames, Export) -- and the secret-hold refusal of every
+ * method that reads the page (EvalJs, Snapshot, PrintPdf, ExtractText,
+ * Frames, Export).  There is no method that fills a secret, by design.
+ * This file keeps the interface: names and signatures.
  *
  * Convention: an empty BUFFER argument means "the most recent gsurf
  * buffer"; the table's argument map leaves it out of the call. */
@@ -165,6 +168,16 @@ static const gchar *iface_xml =
   "    </method>"
   "    <method name='ListContainers'>"
   "      <arg type='s' name='containers' direction='out'/>"
+  "    </method>"
+  "    <method name='Frames'>"
+  "      <arg type='s' name='buffer' direction='in'/>"
+  "      <arg type='s' name='frames' direction='out'/>"
+  "    </method>"
+  "    <method name='Export'>"
+  "      <arg type='s' name='kind' direction='in'/>"
+  "      <arg type='s' name='file' direction='in'/>"
+  "      <arg type='s' name='buffer' direction='in'/>"
+  "      <arg type='s' name='result' direction='out'/>"
   "    </method>"
   "  </interface>"
   "</node>";

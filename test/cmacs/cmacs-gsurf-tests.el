@@ -14,7 +14,21 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'cmacs-gsurf nil t)
+
+(defvar cmacs-gsurf-lite--buffers)
+(defvar cmacs-gsurf-lite--base-url)
+(defvar cmacs-gsurf-remember-zoom)
+(defvar cmacs-gsurf-site-zoom-file)
+(defvar cmacs-gsurf-fill-secret-refusal)
+(defvar cmacs-brigade-current-call)
+(defvar cmacs-redact--as-model)
+(defvar cmacs-redact--in-tool-call)
+(defvar cmacs-journal--in-tool-call)
+(declare-function cmacs-gsurf-lite--note-secret "cmacs-gsurf-lite" ())
+(declare-function cmacs-gsurf-lite-mcp-extract-text "cmacs-gsurf-lite"
+                  (&optional name))
 
 (ert-deftest cmacs-gsurf-built-in ()
   "cmacs-gsurf is compiled into this cmacs."
@@ -59,10 +73,10 @@
                            (cmacs-gsurf--normalize-url "hello world"))))
 
 (ert-deftest cmacs-gsurf-gi-typelib ()
-  "The bundled Gsurf-0.5 typelib resolves via GObject Introspection."
+  "The bundled Gsurf-0.7 typelib resolves via GObject Introspection."
   (skip-unless (and (fboundp 'cmacs-gsurf-supported-p)
                     (fboundp 'gi-require)))
-  (should (gi-require "Gsurf" "0.5")))
+  (should (gi-require "Gsurf" "0.7")))
 
 (ert-deftest cmacs-gsurf-config-synthesis ()
   "`cmacs-gsurf-modules' is synthesised into a gsurf modules: YAML doc."
@@ -660,6 +674,275 @@ attaching simply fails gracefully without a display/backend."
   (when (fboundp 'cmacs-gsurf-type)
     (let ((cmacs-gsurf--buffers nil))
       (should-error (cmacs-gsurf-mcp-type-text "x") :type 'user-error))))
+
+;;;; gsurf 0.7: secret hold, fill, frames, export, site zoom
+
+(defconst cmacs-gsurf-tests--hold-message
+  "Refused: this gsurf page is under a secret hold until it navigates away"
+  "CMACS_GSURF_SECRET_HOLD_MESSAGE, the one words of a refused read.")
+
+(defun cmacs-gsurf-tests--source (relative)
+  "Return the text of RELATIVE under the source tree, or nil."
+  (let ((root (locate-dominating-file
+               (or load-file-name buffer-file-name default-directory)
+               "cmacs/gsurf/cmacs-gsurf-control.c")))
+    (and root
+         (with-temp-buffer
+           (insert-file-contents (expand-file-name relative root))
+           (buffer-string)))))
+
+(defun cmacs-gsurf-tests--defun-body (text name)
+  "Return the C body of the DEFUN called NAME in TEXT, or nil."
+  (let ((start (string-search (format "DEFUN (\"%s\"," name) text)))
+    (when start
+      (let* ((open (string-search "\n{\n" text start))
+             (close (string-search "\n}\n" text open)))
+        (substring text open close)))))
+
+(ert-deftest cmacs-gsurf-07-defuns-present ()
+  "The gsurf 0.7 primitives are defined."
+  (skip-unless (fboundp 'cmacs-gsurf-supported-p))
+  (dolist (fn '(cmacs-gsurf-secret-hold-p cmacs-gsurf-set-secret-hold
+                cmacs-gsurf--fill-secret cmacs-gsurf-frames
+                cmacs-gsurf-run-javascript-in-frame
+                cmacs-gsurf-click-in-frame cmacs-gsurf-type-in-frame
+                cmacs-gsurf-export-page cmacs-gsurf-site-zoom-lookup
+                cmacs-gsurf-site-zoom-remember cmacs-gsurf-site-for-uri))
+    (should (fboundp fn))))
+
+(ert-deftest cmacs-gsurf-07-commands-present ()
+  "The gsurf 0.7 commands and options are defined."
+  (skip-unless (featurep 'cmacs-gsurf-page))
+  (dolist (cmd '(cmacs-gsurf-fill-secret cmacs-gsurf-list-frames
+                 cmacs-gsurf-eval-in-frame cmacs-gsurf-export))
+    (should (commandp cmd)))
+  (should (boundp 'cmacs-gsurf-remember-zoom))
+  (should-not (default-value 'cmacs-gsurf-remember-zoom))
+  (should (stringp cmacs-gsurf-site-zoom-file)))
+
+(ert-deftest cmacs-gsurf-secret-hold-error-is-a-gsurf-error ()
+  "A refused read is `cmacs-gsurf-secret-hold', a `cmacs-gsurf-error'."
+  (skip-unless (fboundp 'cmacs-gsurf-secret-hold-p))
+  (should (equal (get 'cmacs-gsurf-secret-hold 'error-conditions)
+                 '(cmacs-gsurf-secret-hold cmacs-gsurf-error error))))
+
+(ert-deftest cmacs-gsurf-secret-hold-gate-on-every-read ()
+  "Every primitive that reads a page asks the secret-hold gate first.
+A source guard: the gate itself needs a live view, which batch has not,
+so this is what keeps a new or edited read primitive from skipping it."
+  (let ((defuns (cmacs-gsurf-tests--source "cmacs/gsurf/cmacs-gsurf-defuns.c"))
+        (control (cmacs-gsurf-tests--source
+                  "cmacs/gsurf/cmacs-gsurf-control.c")))
+    (skip-unless (and defuns control))
+    (pcase-dolist (`(,text . ,names)
+                   `((,defuns "cmacs-gsurf-run-javascript"
+                              "cmacs-gsurf-run-javascript-async"
+                              "cmacs-gsurf-snapshot"
+                              "cmacs-gsurf-print-to-pdf")
+                     (,control "cmacs-gsurf-frames"
+                               "cmacs-gsurf-run-javascript-in-frame"
+                               "cmacs-gsurf-export-page")))
+      (dolist (name names)
+        (ert-info (name :prefix "DEFUN: ")
+          (let ((body (cmacs-gsurf-tests--defun-body text name)))
+            (should body)
+            (should (string-search "cmacs_gsurf_require_no_secret" body))))))
+    ;; A value that comes back after a hold went on is dropped too.
+    (should (string-search "c->gated && cmacs_gsurf_view_secret_held" control))
+    (let ((view (cmacs-gsurf-tests--source "cmacs/gsurf/cmacs-gsurf-view.c")))
+      (should (string-search "cmacs_gsurf_view_secret_held (\n    cmacs_gsurf_view_from_gsurf (c->view))"
+                             view)))
+    ;; The words are fixed and say nothing about the page.
+    (should (string-search
+             (format "\"%s\"" cmacs-gsurf-tests--hold-message)
+             (cmacs-gsurf-tests--source "cmacs/gsurf/cmacs-gsurf.h")))))
+
+(ert-deftest cmacs-gsurf-secret-hold-gate-live ()
+  "On a live view, a held page refuses scripts, snapshots and exports.
+Needs a display and a WebKit process; skipped in batch."
+  (skip-unless (and (fboundp 'cmacs-gsurf-set-secret-hold)
+                    (not noninteractive) (display-graphic-p)))
+  (let ((buf (generate-new-buffer " *gsurf-hold-test*")))
+    (unwind-protect
+        (progn
+          (skip-unless (ignore-errors (cmacs-gsurf-attach buf t)))
+          (should-not (cmacs-gsurf-secret-hold-p buf))
+          (cmacs-gsurf-set-secret-hold buf)
+          (should (cmacs-gsurf-secret-hold-p buf))
+          (dolist (form `((cmacs-gsurf-run-javascript ,buf "1")
+                          (cmacs-gsurf-run-javascript-async ,buf "1" ignore)
+                          (cmacs-gsurf-snapshot ,buf "/tmp/x.png")
+                          (cmacs-gsurf-print-to-pdf ,buf "/tmp/x.pdf")
+                          (cmacs-gsurf-frames ,buf ignore)
+                          (cmacs-gsurf-run-javascript-in-frame
+                           ,buf nil "1" ignore)
+                          (cmacs-gsurf-export-page ,buf mhtml "/tmp/x.mht")))
+            (ert-info ((symbol-name (car form)) :prefix "refused: ")
+              (let ((err (should-error (eval form t)
+                                       :type 'cmacs-gsurf-secret-hold)))
+                (should (equal (cdr err)
+                               (list cmacs-gsurf-tests--hold-message)))))))
+      (ignore-errors (cmacs-gsurf-detach buf))
+      (kill-buffer buf))))
+
+(ert-deftest cmacs-gsurf-fill-secret-primitive-refuses-rpc ()
+  "The C fill refuses under `inhibit-interaction' before anything else.
+No view, no auth-source and no page is reached: the RPC dispatch binds
+`inhibit-interaction', and an RPC never fills a secret."
+  (skip-unless (fboundp 'cmacs-gsurf--fill-secret))
+  (with-temp-buffer
+    (let* ((inhibit-interaction t)
+           (err (should-error
+                 (cmacs-gsurf--fill-secret (current-buffer) "example.com"
+                                           nil "hunter2")
+                 :type 'cmacs-gsurf-error)))
+      (should (equal (cdr err)
+                     '("filling a secret is for the user only"))))))
+
+(ert-deftest cmacs-gsurf-fill-secret-refuses-agent-contexts ()
+  "`cmacs-gsurf-fill-secret' refuses every agent and RPC context.
+The refusal comes first: no buffer is looked at and auth-source is
+never asked."
+  (skip-unless (featurep 'cmacs-gsurf-page))
+  (require 'auth-source)
+  (cl-letf (((symbol-function 'auth-source-search)
+             (lambda (&rest _) (error "auth-source must not be asked")))
+            ((symbol-function 'cmacs-gsurf--target-buffer)
+             (lambda () (error "no buffer must be looked at"))))
+    (dolist (binding '((inhibit-interaction . t)
+                       (cmacs-brigade-current-call . (:tool "x"))
+                       (cmacs-redact--as-model . t)
+                       (cmacs-redact--in-tool-call . t)
+                       (cmacs-journal--in-tool-call . t)))
+      (ert-info ((symbol-name (car binding)) :prefix "bound: ")
+        (let ((err (should-error
+                    (cl-progv (list (car binding)) (list (cdr binding))
+                      (cmacs-gsurf-fill-secret))
+                    :type 'user-error)))
+          (should (equal (cdr err)
+                         (list cmacs-gsurf-fill-secret-refusal))))))))
+
+(ert-deftest cmacs-gsurf-fill-secret-has-no-agent-surface ()
+  "Filling a secret is human-only: no tool, D-Bus method or verb.
+The user's decision; a source guard so no surface grows one."
+  (let ((tools (cmacs-gsurf-tests--source "lisp/cmacs/cmacs-gsurf-tools.el"))
+        (dbus (cmacs-gsurf-tests--source "cmacs/dbus/cmacs-dbus-iface-gsurf.c"))
+        (alias (cmacs-gsurf-tests--source "cmacs/emacsctl/ctl-cmd-alias.c"))
+        (fwd (cmacs-gsurf-tests--source
+              "cmacs/dbus/cmacs-dbus-forward-table.h")))
+    (skip-unless (and tools dbus alias fwd))
+    (should-not (string-match-p
+                 "deftool[ \t]+gsurf-[a-z-]*\\(?:fill\\|secret\\)" tools))
+    (should-not (string-match-p "(cmacs-gsurf--fill-secret\\|(cmacs-gsurf-fill-secret"
+                                tools))
+    (let ((case-fold-search nil))
+      (should-not (string-match-p
+                   "<method name='[A-Za-z]*\\(?:Fill\\|Secret\\)" dbus)))
+    (dolist (text (list alias fwd))
+      (should-not (string-match-p "\"gsurf_[a-z_]*\\(?:fill\\|secret\\)"
+                                  text))))
+  (when (fboundp 'cmacs-capability-describe)
+    (dolist (entry (cmacs-capability-describe))
+      (should-not (string-match-p "fill\\|secret"
+                                  (plist-get entry :name))))))
+
+(ert-deftest cmacs-gsurf-frame-argument-is-never-a-uri ()
+  "A frame is an id or a site; URI text is refused before any view."
+  (skip-unless (fboundp 'cmacs-gsurf-run-javascript-in-frame))
+  (with-temp-buffer
+    (dolist (frame '("https://ads.example/frame" "example.com/path"
+                     "example.com?x=1"))
+      (ert-info (frame :prefix "frame: ")
+        (let ((err (should-error
+                    (cmacs-gsurf-run-javascript-in-frame
+                     (current-buffer) frame "1" #'ignore)
+                    :type 'cmacs-gsurf-error)))
+          (should (string-match-p "not a URI" (cadr err))))
+        (should-error (cmacs-gsurf-click-in-frame (current-buffer) frame 1 2)
+                      :type 'cmacs-gsurf-error)
+        (should-error (cmacs-gsurf-type-in-frame (current-buffer) frame
+                                                 "input" "x")
+                      :type 'cmacs-gsurf-error)))
+    ;; An id or a site gets as far as the missing view.
+    (dolist (frame '(3 "3" "example.com" "*.example.com" "example.com:8443"))
+      (let ((err (should-error
+                  (cmacs-gsurf-run-javascript-in-frame
+                   (current-buffer) frame "1" #'ignore)
+                  :type 'cmacs-gsurf-error)))
+        (should (equal (cadr err) "no gsurf view attached to buffer"))))))
+
+(ert-deftest cmacs-gsurf-site-zoom-roundtrip ()
+  "Per-site zoom is kept per host, in an owner-only YAML file."
+  (skip-unless (fboundp 'cmacs-gsurf-site-zoom-remember))
+  (let* ((dir (make-temp-file "cmacs-gsurf-zoom" t))
+         (file (expand-file-name "site-zoom.yaml" dir)))
+    (unwind-protect
+        (progn
+          (should (equal (cmacs-gsurf-site-for-uri "https://WWW.Ex.org:8/a")
+                         "www.ex.org"))
+          (should-not (cmacs-gsurf-site-for-uri "about:blank"))
+          (should-not (cmacs-gsurf-site-zoom-lookup file "https://a.example/"))
+          (cmacs-gsurf-site-zoom-remember file "https://a.example/x" 1.5 1.0)
+          (should (= (cmacs-gsurf-site-zoom-lookup file "https://a.example/y")
+                     1.5))
+          (should-not (cmacs-gsurf-site-zoom-lookup file "https://b.example/"))
+          (should (= (logand (file-modes file) #o077) 0))
+          ;; The default level forgets the site.
+          (cmacs-gsurf-site-zoom-remember file "https://a.example/" 1.0 1.0)
+          (should-not (cmacs-gsurf-site-zoom-lookup file "https://a.example/")))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-gsurf-site-zoom-hooks-respect-the-option ()
+  "Nothing is remembered or applied while `cmacs-gsurf-remember-zoom' is nil."
+  (skip-unless (featurep 'cmacs-gsurf-page))
+  (let ((cmacs-gsurf-remember-zoom nil)
+        (called nil))
+    (cl-letf (((symbol-function 'cmacs-gsurf-site-zoom-remember)
+               (lambda (&rest _) (setq called t)))
+              ((symbol-function 'cmacs-gsurf-site-zoom-lookup)
+               (lambda (&rest _) (setq called t))))
+      (with-temp-buffer
+        (cmacs-gsurf-page--remember-site-zoom (current-buffer) 1.5)
+        (cmacs-gsurf-page--apply-site-zoom (current-buffer) 'committed)))
+    (should-not called)))
+
+(ert-deftest cmacs-gsurf-lite-extract-text-masks-and-holds ()
+  "gsurf_extract_text never returns a password typed into gsurf-lite.
+Password fields read as bullets, and while the page a password was typed
+into is still shown the read is refused with the secret-hold words."
+  (require 'cmacs-gsurf-lite nil t)
+  (skip-unless (featurep 'cmacs-gsurf-lite))
+  (let ((buf (generate-new-buffer " *gsurf-lite-test*"))
+        (cmacs-gsurf-lite--buffers nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (setq cmacs-gsurf-lite--base-url "https://login.example/")
+            (insert "User: ")
+            (insert (propertize "zach" 'cmacs-gsurf-lite-field
+                                '(:type "text")))
+            (insert " Password: ")
+            (insert (propertize "hunter 2" 'cmacs-gsurf-lite-field
+                                '(:type "password")))
+            (insert " end"))
+          (push buf cmacs-gsurf-lite--buffers)
+          (let ((text (cmacs-gsurf-lite-mcp-extract-text (buffer-name buf))))
+            (should (string-search "zach" text))
+            (should-not (string-search "hunter" text))
+            (should (string-search "••••••••" text)))
+          ;; Typed into this page: refused while it is still shown.
+          (with-current-buffer buf (cmacs-gsurf-lite--note-secret))
+          (let ((err (should-error
+                      (cmacs-gsurf-lite-mcp-extract-text (buffer-name buf))
+                      :type 'cmacs-gsurf-secret-hold)))
+            (should (equal (cdr err)
+                           (list cmacs-gsurf-tests--hold-message))))
+          ;; The page navigated: readable again.
+          (with-current-buffer buf
+            (setq cmacs-gsurf-lite--base-url "https://login.example/home"))
+          (should (stringp (cmacs-gsurf-lite-mcp-extract-text
+                            (buffer-name buf)))))
+      (kill-buffer buf))))
 
 (provide 'cmacs-gsurf-tests)
 ;;; cmacs-gsurf-tests.el ends here

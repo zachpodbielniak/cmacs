@@ -15,7 +15,7 @@
 ;; gsurf's own modules (search engines, ad-block, vim modal navigation,
 ;; history, dark mode, ...) run in-process and apply to these views;
 ;; control is also available from Elisp, cmacsgi (GObject
-;; Introspection: (gi-require "Gsurf" "0.5")), MCP, and cmacs-ai.
+;; Introspection: (gi-require "Gsurf" "0.7")), MCP, and cmacs-ai.
 
 ;;; Code:
 
@@ -87,6 +87,14 @@ the pointer leaves a link.")
   "Abnormal hook run as a gsurf view's load progresses.
 Each function is called with (BUFFER FRACTION), FRACTION a float in
 0.0-1.0.")
+
+(defvar cmacs-gsurf-zoom-changed-functions nil
+  "Abnormal hook run when the user changes a gsurf view's zoom.
+Each function is called with (BUFFER LEVEL).  Run by
+`cmacs-gsurf-zoom-in', `cmacs-gsurf-zoom-out' and
+`cmacs-gsurf-zoom-reset' only -- never for zoom an agent or a load set
+-- which is what per-site zoom memory (`cmacs-gsurf-remember-zoom')
+records.")
 
 (defvar cmacs-gsurf-crashed-functions nil
   "Abnormal hook run when a gsurf view's web process is terminated.
@@ -1328,22 +1336,28 @@ With a prefix argument, pipe the page HTML instead of the rendered text."
   (interactive)
   (cmacs-gsurf-forward (current-buffer)))
 
+(defun cmacs-gsurf--user-zoom (level)
+  "Set the current gsurf buffer's zoom to LEVEL as the user's choice.
+Runs `cmacs-gsurf-zoom-changed-functions' (per-site zoom memory)."
+  (cmacs-gsurf-set-zoom (current-buffer) level)
+  (run-hook-with-args 'cmacs-gsurf-zoom-changed-functions
+                      (current-buffer) (cmacs-gsurf-get-zoom (current-buffer))))
+
 (defun cmacs-gsurf-zoom-in ()
   "Increase zoom in the current gsurf buffer."
   (interactive)
-  (cmacs-gsurf-set-zoom (current-buffer)
-                        (+ (cmacs-gsurf-get-zoom (current-buffer)) 0.1)))
+  (cmacs-gsurf--user-zoom (+ (cmacs-gsurf-get-zoom (current-buffer)) 0.1)))
 
 (defun cmacs-gsurf-zoom-out ()
   "Decrease zoom in the current gsurf buffer."
   (interactive)
-  (cmacs-gsurf-set-zoom (current-buffer)
-                        (max 0.2 (- (cmacs-gsurf-get-zoom (current-buffer)) 0.1))))
+  (cmacs-gsurf--user-zoom
+   (max 0.2 (- (cmacs-gsurf-get-zoom (current-buffer)) 0.1))))
 
 (defun cmacs-gsurf-zoom-reset ()
   "Reset zoom to 100% in the current gsurf buffer."
   (interactive)
-  (cmacs-gsurf-set-zoom (current-buffer) 1.0))
+  (cmacs-gsurf--user-zoom 1.0))
 
 (defun cmacs-gsurf-find-in-page (text)
   "Find TEXT in the current gsurf buffer's page."
@@ -1931,6 +1945,10 @@ remains on `=' / `+' / `-')."
 ;; eagerly: the mode line and the C new-view / mode-changed bridges call
 ;; into it.
 (require 'cmacs-gsurf-control)
+
+;; gsurf 0.7: the secret hold and `cmacs-gsurf-fill-secret', frames,
+;; export and per-site zoom memory (its load hook is added here).
+(require 'cmacs-gsurf-page)
 
 (provide 'cmacs-gsurf)
 ;;; cmacs-gsurf.el ends here

@@ -128,6 +128,33 @@ extern bool cmacs_gsurf_view_send_input (CmacsGsurfView *v, int kind,
                                          double x, double y,
                                          unsigned int code, unsigned int mods,
                                          const char *text, char **err_out);
+/* The two halves of cmacs_gsurf_view_send_input, for an input gsurf
+   delivers itself (a click or text run inside a frame): borrow keyboard
+   focus and stand the key-press filter down, then hand both back.
+   BEGIN returns whether focus was borrowed; pass that to END, after the
+   asynchronous ones complete.  */
+extern bool cmacs_gsurf_view_input_begin (CmacsGsurfView *v);
+extern void cmacs_gsurf_view_input_end   (CmacsGsurfView *v, bool borrowed);
+
+/* ── Secret hold (cmacs-gsurf-view.c, gsurf 0.5.13) ─────────────────── */
+
+/* The one words every refused read says.  Fixed: it never names the
+   page, the field, the caller or what was typed.  */
+#define CMACS_GSURF_SECRET_HOLD_MESSAGE \
+  "Refused: this gsurf page is under a secret hold until it navigates away"
+
+/* True when V's current document holds a secret (or V has no view: the
+   gate fails closed), i.e. when a read of its content or pixels must be
+   refused.  gsurf_view_check_secret_hold, for the GTK-free units.  */
+extern bool cmacs_gsurf_view_secret_held (CmacsGsurfView *v);
+/* Put V's current document under a secret hold.  There is no way to
+   lift it: only a navigation that commits a new document does.  */
+extern void cmacs_gsurf_view_set_secret_hold (CmacsGsurfView *v);
+/* Signal `cmacs-gsurf-secret-hold' with the fixed message when V is
+   held.  Every DEFUN that reads a page calls this first.  Defined in
+   cmacs-gsurf-defuns.c.  */
+extern void cmacs_gsurf_require_no_secret (CmacsGsurfView *v);
+
 /* The keysym for a key NAME ("Enter", "Tab", "ArrowLeft", "a", ...), or 0
    when NAME is not a key (gsurf_view_keyval_from_name). */
 extern unsigned int cmacs_gsurf_keyval_from_name (const char *name);

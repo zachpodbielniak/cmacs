@@ -79,10 +79,28 @@ inline; raise the tail for very slow sign-in flows."
 (defvar-local cmacs-gsurf-lite--base-url nil
   "Current absolute URL of the page rendered in this lite buffer.")
 
+(defvar-local cmacs-gsurf-lite--secret-url nil
+  "The page URL a password was typed into in this lite buffer, or nil.
+While the buffer still shows that URL, `gsurf_extract_text' refuses it
+with the secret-hold message, as the live view's secret hold would.
+gsurf-lite does not put its view under a real hold: its own fixed
+scripts push the password and submit the form, and the hold would
+refuse them.")
+
+(defconst cmacs-gsurf-lite--secret-hold-message
+  "Refused: this gsurf page is under a secret hold until it navigates away"
+  "The fixed refusal, the words of CMACS_GSURF_SECRET_HOLD_MESSAGE.")
+
+(defun cmacs-gsurf-lite--note-secret ()
+  "Record that a password was typed into the current lite page."
+  (setq cmacs-gsurf-lite--secret-url (or cmacs-gsurf-lite--base-url "")))
+
 (declare-function cmacs-gsurf-run-javascript-async "cmacs-gsurf-defuns.c"
                   (buffer script callback))
 (declare-function cmacs-gsurf-attach "cmacs-gsurf-defuns.c"
                   (buffer &optional offscreen))
+(declare-function cmacs-gsurf-attached-p "cmacs-gsurf-defuns.c" (buffer))
+(declare-function cmacs-gsurf-secret-hold-p "cmacs-gsurf-control.c" (buffer))
 
 ;;;; Extraction JavaScript
 ;;
@@ -388,6 +406,7 @@ Trailing pad spaces are stripped.  Passwords return the real characters
             (insert (char-to-string ch))
             (set-text-properties p (point) props)
             (when password
+              (cmacs-gsurf-lite--note-secret)
               (put-text-property p (point) 'display "•")))
           ;; Keep the box width stable: consume one trailing pad space.
           (let ((end (cdr (cmacs-gsurf-lite--field-bounds (point)))))
@@ -615,6 +634,7 @@ return 'ok';})();"
        (cmacs-gsurf-lite--click-id (current-buffer) id))
       ("select" (cmacs-gsurf-lite--edit-select field))
       ("password"
+       (cmacs-gsurf-lite--note-secret)
        (cmacs-gsurf-lite--set-field
         id (read-passwd (format "%s: " (plist-get field :name)))))
       (_
@@ -911,10 +931,46 @@ Interactively, prompt for a URL or search query."
   "MCP: open URL in a gsurf-lite buffer; return the buffer name."
   (buffer-name (cmacs-gsurf-lite url)))
 
+(defun cmacs-gsurf-lite--secret-held-p (buffer)
+  "Non-nil when lite BUFFER's page may hold a secret.
+A password typed into the page it still shows, or a secret hold on its
+view (`cmacs-gsurf-secret-hold-p')."
+  (with-current-buffer buffer
+    (or (and cmacs-gsurf-lite--secret-url
+             (equal cmacs-gsurf-lite--secret-url
+                    (or cmacs-gsurf-lite--base-url "")))
+        (and (fboundp 'cmacs-gsurf-secret-hold-p)
+             (ignore-errors (cmacs-gsurf-attached-p buffer))
+             (cmacs-gsurf-secret-hold-p buffer)))))
+
+(defun cmacs-gsurf-lite--masked-text ()
+  "The current buffer's text with every password field's text as bullets.
+The characters typed inline into a password field are in the buffer
+(only their display is a bullet); they never leave it this way.  Pad
+spaces are masked too: a space's position is part of a password."
+  (let ((pos (point-min))
+        (parts nil))
+    (while (< pos (point-max))
+      (let* ((field (get-text-property pos 'cmacs-gsurf-lite-field))
+             (next (next-single-property-change pos 'cmacs-gsurf-lite-field
+                                                nil (point-max))))
+        (push (if (equal (plist-get field :type) "password")
+                  (make-string (- next pos) ?•)
+                (buffer-substring-no-properties pos next))
+              parts)
+        (setq pos next)))
+    (apply #'concat (nreverse parts))))
+
 (defun cmacs-gsurf-lite-mcp-extract-text (&optional name)
-  "MCP: return the rendered plain text of lite buffer NAME (or newest)."
-  (with-current-buffer (cmacs-gsurf-lite--mcp-target name)
-    (buffer-substring-no-properties (point-min) (point-max))))
+  "MCP: return the rendered plain text of lite buffer NAME (or newest).
+Refused with the secret-hold message while a password typed into the
+page it shows is still there; password fields read as bullets."
+  (let ((buffer (cmacs-gsurf-lite--mcp-target name)))
+    (when (cmacs-gsurf-lite--secret-held-p buffer)
+      (signal 'cmacs-gsurf-secret-hold
+              (list cmacs-gsurf-lite--secret-hold-message)))
+    (with-current-buffer buffer
+      (cmacs-gsurf-lite--masked-text))))
 
 (with-eval-after-load 'evil
   (when (fboundp 'evil-set-initial-state)
