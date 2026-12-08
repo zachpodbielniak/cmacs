@@ -116,6 +116,47 @@ cmacs_libreclaw_cmacs_response_cb (LcCmacsChannel          *channel,
   cmacs_libreclaw_dispatch_expr (expr);
 }
 
+/*
+ * Called on the main thread when libreclaw reacts to a message in a
+ * cmacs buffer (lc_channel_react -> the channel's send_reaction).  With
+ * this registered the channel declares LC_CHANNEL_CAPABILITY_REACTIONS,
+ * so an agent's reaction arrives as one rather than as a text message
+ * holding the emoji.  Dispatched to
+ * (cmacs-libreclaw--on-cmacs-reaction ROOM MESSAGE KEY ADD) when the
+ * Elisp side is loaded; the expression checks, because a reaction can
+ * arrive before cmacs-libreclaw-cmacs-channel.el is.
+ */
+static void
+cmacs_libreclaw_cmacs_reaction_cb (LcCmacsChannel *channel,
+                                   const gchar    *room_id,
+                                   const gchar    *message_id,
+                                   const gchar    *key,
+                                   gboolean        add,
+                                   gpointer        user_data)
+{
+  g_autofree gchar *room_q = NULL;
+  g_autofree gchar *message_q = NULL;
+  g_autofree gchar *key_q = NULL;
+  g_autofree gchar *expr = NULL;
+
+  (void) channel;
+  (void) user_data;
+
+  if (key == NULL)
+    return;
+
+  room_q    = cmacs_qstr (room_id);
+  message_q = cmacs_qstr (message_id);
+  key_q     = cmacs_qstr (key);
+
+  expr = g_strdup_printf (
+      "(when (fboundp 'cmacs-libreclaw--on-cmacs-reaction)"
+      " (cmacs-libreclaw--on-cmacs-reaction %s %s %s %s))",
+      room_q, message_q, key_q, add ? "t" : "nil");
+
+  cmacs_libreclaw_dispatch_expr (expr);
+}
+
 /* ── Bind / unbind ─────────────────────────────────────────────── */
 
 /*
@@ -159,6 +200,8 @@ cmacs_libreclaw_cmacs_channel_bind (LcApp *app)
     {
       lc_cmacs_channel_set_response_callback (
           found, cmacs_libreclaw_cmacs_response_cb, NULL, NULL);
+      lc_cmacs_channel_set_reaction_callback (
+          found, cmacs_libreclaw_cmacs_reaction_cb, NULL, NULL);
       g_info ("cmacs-libreclaw: cmacs channel bound "
               "(response callback registered)");
     }
@@ -180,6 +223,8 @@ cmacs_libreclaw_cmacs_channel_unbind (void)
   if (cmacs_libreclaw_cmacs_channel != NULL)
     {
       lc_cmacs_channel_set_response_callback (
+          cmacs_libreclaw_cmacs_channel, NULL, NULL, NULL);
+      lc_cmacs_channel_set_reaction_callback (
           cmacs_libreclaw_cmacs_channel, NULL, NULL, NULL);
       cmacs_libreclaw_cmacs_channel = NULL;
     }

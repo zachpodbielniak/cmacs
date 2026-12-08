@@ -68,6 +68,9 @@
 (declare-function cmacs-clawtilla--fleet-view "cmacs-clawtilla-defuns.c")
 (declare-function cmacs-clawtilla--format-cost "cmacs-clawtilla-defuns.c")
 
+(declare-function cmacs-clawtilla-rehearse "cmacs-clawtilla-pages")
+(declare-function cmacs-clawtilla-rehearsals "cmacs-clawtilla-pages")
+
 (defvar-local cmacs-clawtilla-section--nick nil)
 (defvar-local cmacs-clawtilla-section--page nil)
 (defvar-local cmacs-clawtilla-section--rows nil)
@@ -1285,6 +1288,49 @@ slept through.  Sent as JSON true and false: a string that is not a
 boolean is read as the default, which is the worst failure a flag can
 have -- the request succeeds and does the other thing.")
 
+(defconst cmacs-clawtilla-section-routine-notify-field "notify_result"
+  "The routine field saying what a finished run's notification carries.
+
+Its values are libclawt's `ClawtRoutineNotify' (the \"routine-notify\"
+family): the whole result, just the gist, or nothing at all -- what the
+notify integrations are sent when a run finishes (VENTURE #246).")
+
+(defun cmacs-clawtilla-section--read-notify (current)
+  "Read what a finished run's notification carries, CURRENT first.
+
+The choices are libclawt's, never a list written here."
+  (let* ((choices (mapcar (lambda (entry)
+                            (cons (or (alist-get 'label entry)
+                                      (alist-get 'nick entry))
+                                  (alist-get 'nick entry)))
+                          (cmacs-clawtilla-enum "routine-notify")))
+         (default (car (rassoc current choices)))
+         (pick (completing-read
+                (format "Notify with%s: "
+                        (if default (format " (now %s)" default) ""))
+                choices nil t nil nil default)))
+    (cdr (assoc pick choices))))
+
+(defun cmacs-clawtilla-section-rehearse ()
+  "Rehearse the routine or trigger at point against throwaway copies.
+
+A routine sends the same prompt a real run would; a trigger is fired
+with an empty sample body.  Everything that would leave the fleet is
+recorded and stubbed, and the report opens on the Rehearsals page."
+  (interactive)
+  (pcase cmacs-clawtilla-section--page
+    ("routines" (cmacs-clawtilla-rehearse
+                 (list (cons 'routine_id (cmacs-clawtilla-section--row-id)))))
+    ("triggers" (cmacs-clawtilla-rehearse
+                 (list (cons 'trigger_id (cmacs-clawtilla-section--row-id))
+                       (cons 'payload ""))))
+    ("tasks" (cmacs-clawtilla-rehearse
+              (list (cons 'task_id
+                          (alist-get 'id
+                                     (or (cmacs-clawtilla-value-at-point 'task)
+                                         (user-error "No task at point")))))))
+    (_ (user-error "Only a routine, a trigger or a task can be rehearsed here"))))
+
 (defun cmacs-clawtilla-section--flag (value)
   "Return VALUE as a JSON boolean for a payload: t or :false.
 
@@ -1365,6 +1411,8 @@ how many failed starts turn it off are asked for too."
                          (cons "proactive" (y-or-n-p "Proactive? "))
                          (cons "locked"
                                (y-or-n-p "Locked against the agent? "))
+                         (cons cmacs-clawtilla-section-routine-notify-field
+                               (cmacs-clawtilla-section--read-notify nil))
                          (cons "max_start_failures"
                                ;; What the number means, in the library's
                                ;; words rather than a guess at them.
@@ -1407,9 +1455,14 @@ how many failed starts turn it off are asked for too."
                  "Change: "
                  (append cmacs-clawtilla-section-routine-text-fields
                          cmacs-clawtilla-section-routine-int-fields
-                         cmacs-clawtilla-section-routine-flags)
+                         cmacs-clawtilla-section-routine-flags
+                         (list cmacs-clawtilla-section-routine-notify-field))
                  nil t))
          (fields (cond
+                  ((equal field cmacs-clawtilla-section-routine-notify-field)
+                   (list (cons field
+                               (cmacs-clawtilla-section--read-notify
+                                (alist-get (intern field) row)))))
                   ;; A schedule is several fields that only make sense
                   ;; together, so they are read and sent together.
                   ((member field '("schedule" "at" "weekday" "cron"))
@@ -1739,7 +1792,10 @@ Reads the conditions to test; nothing is delivered."
     ("B" "build one that runs on a condition"
      cmacs-clawtilla-section-new-conditional)
     ("U" "change it" cmacs-clawtilla-section-routine-update)
-    ("Z" "turn it back on" cmacs-clawtilla-section-routine-turn-on)]]
+    ("Z" "turn it back on" cmacs-clawtilla-section-routine-turn-on)]
+   [("h" "rehearse the routine, trigger or task"
+     cmacs-clawtilla-section-rehearse)
+    ("g h" "rehearsals" cmacs-clawtilla-rehearsals)]]
   ["Triggers"
    [("T" "add a trigger" cmacs-clawtilla-section-trigger-add)
     ("E" "change it" cmacs-clawtilla-section-trigger-update)

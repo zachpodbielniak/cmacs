@@ -1134,6 +1134,8 @@ take a URL rather than a path is the library's answer too."
 (declare-function cmacs-clawtilla-waits "cmacs-clawtilla-pages")
 (declare-function cmacs-clawtilla-vault "cmacs-clawtilla-pages")
 (declare-function cmacs-clawtilla-files "cmacs-clawtilla-files")
+(declare-function cmacs-clawtilla-rehearse-form "cmacs-clawtilla-pages")
+(declare-function cmacs-clawtilla-rehearsals "cmacs-clawtilla-pages")
 (declare-function cmacs-clawtilla-agent-muted-p "cmacs-clawtilla-alerts")
 (declare-function cmacs-clawtilla-set-agent-muted "cmacs-clawtilla-alerts")
 
@@ -1218,7 +1220,10 @@ take a URL rather than a path is the library's answer too."
     ("K" "commit the design" cmacs-clawtilla-agent-design-commit)
     ("X" "discard it" cmacs-clawtilla-agent-design-discard)]
    [("o" "discover unmanaged" cmacs-clawtilla-agent-discover)
-    ("F" "forget this one" cmacs-clawtilla-agent-forget)]])
+    ("F" "forget this one" cmacs-clawtilla-agent-forget)]
+   [("H" "rehearse: a throwaway copy does a brief"
+     cmacs-clawtilla-rehearse-form)
+    ("g h" "rehearsals" cmacs-clawtilla-rehearsals)]])
 
 (defvar cmacs-clawtilla-agent-mode-map
   (let ((map (make-sparse-keymap)))

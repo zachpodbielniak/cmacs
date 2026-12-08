@@ -1154,6 +1154,48 @@ local one already.  */)
   return offer ? Qt : Qnil;
 }
 
+DEFUN ("cmacs-clawtilla--vnc-viewer-launch",
+       Fcmacs_clawtilla__vnc_viewer_launch,
+       Scmacs_clawtilla__vnc_viewer_launch, 1, 2, 0,
+       doc: /* Open URI, a `vnc://HOST:PORT' viewer address, in remote-viewer.
+
+PASSWORD is the server's password, or nil for a server with none.  It
+never goes on a command line, where any process of the user's could
+read it: libclawt writes it into a private `.vv' file that is removed
+once the viewer has read it (clawt_vnc_viewer_launch).  URI and
+PASSWORD are what `computer.viewer' answered.  Returns t, or signals
+with the library's reason -- a missing remote-viewer is said plainly.  */)
+  (Lisp_Object uri, Lisp_Object password)
+{
+  char *c_uri;
+  char *c_password;
+  char *error = NULL;
+  bool ok;
+
+  CHECK_STRING (uri);
+  c_uri = cmacs_clawt_dup (uri);
+  c_password = NILP (password) ? NULL : cmacs_clawt_dup (password);
+  ok = cmacs_clawt_vnc_viewer_launch (c_uri, c_password, &error);
+  xfree (c_uri);
+
+  if (c_password != NULL)
+    {
+      /* Not left lying in the heap.  */
+      memset (c_password, 0, strlen (c_password));
+      xfree (c_password);
+    }
+
+  if (!ok)
+    {
+      Lisp_Object message = cmacs_clawt_string (error);
+
+      cmacs_clawt_free (error);
+      xsignal1 (Qerror, message);
+    }
+
+  return Qt;
+}
+
 DEFUN ("cmacs-clawtilla--pair", Fcmacs_clawtilla__pair,
        Scmacs_clawtilla__pair, 4, 8, 0,
        doc: /* Pair this machine with the daemon at HOST and PORT using CODE.
@@ -1273,6 +1315,7 @@ gap and anything cached from before it must be refetched.  */);
   defsubr (&Scmacs_clawtilla__fleet_view);
   defsubr (&Scmacs_clawtilla__browser_line);
   defsubr (&Scmacs_clawtilla__ask);
+  defsubr (&Scmacs_clawtilla__vnc_viewer_launch);
   defsubr (&Scmacs_clawtilla__ask_names);
   defsubr (&Scmacs_clawtilla__connection_choice);
   defsubr (&Scmacs_clawtilla__last_connection);

@@ -264,6 +264,30 @@ declare -A AFFORDANCES=(
     ["trigger mode"]="clawt_trigger_mode_nth_nick|trigger-mode"
     ["trigger provider"]="clawt_trigger_provider_nth_nick|trigger-provider"
     ["recording source"]="clawt_teach_source_nth_nick|teach-source"
+
+    # -- clawtilla 0.82 and 0.83: named sessions and forks, reactions and
+    #    `:shortcode:' entry, best-of, Why?, rehearsals, the VNC viewer.
+    #    Mirrors upstream tools/clawt-client-parity.sh's rows for each.
+    ["named sessions"]="clawt_gtk_fill_session_menu|chat-session-switch"
+    ["session events"]="clawt_gtk_on_session_event|chat--on-session-event"
+    ["session last activity"]="session_activity_label|session-activity"
+    ["fork from here"]="clawt_gtk_fork_popup|chat-fork"
+    ["session lineage"]="clawt_session_lineage_label|\"session-lineage\""
+    ["reaction chips"]="reactions_bar_new|chat--insert-reactions"
+    ["reaction picker"]="gtk_emoji_chooser_new|chat-react"
+    ["shortcode completion"]="fill_emoji_list|chat-complete-emoji"
+    ["shortcodes on send"]="clawt_emoji_expand|\"emoji-expand\""
+    ["best-of rank"]="\"task.rank\"|\"task.rank\""
+    ["best-of pick"]="Accept the pick|Accept the pick"
+    ["why on a diff line"]="on_diff_clicked|diff-why"
+    ["why hop links"]="on_why_link|why-hop-links"
+    ["rehearse a routine"]="on_routine_rehearse|(cons 'routine_id"
+    ["rehearse a trigger"]="on_trigger_rehearse|(cons 'trigger_id"
+    ["rehearse a task"]="on_task_rehearse|(cons 'task_id"
+    ["rehearse an agent"]="clawt_gtk_open_rehearse_form|rehearse-form"
+    ["rehearsal held calls"]="highlight_held|rehearsal-held"
+    ["vnc viewer"]="clawt_vnc_viewer_launch|vnc-viewer-launch"
+    ["routine notify result"]="notify_row|routine-notify"
 )
 
 #

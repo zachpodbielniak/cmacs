@@ -131,6 +131,17 @@ something that has since been read.")
 
 DATA is one parsed `decision.list' entry and TEXT the same entry as the
 daemon sent it, which is what libclawt is asked about.")
+(defvar-local cmacs-clawtilla-chat--session nil
+  "The named session this transcript is, as a `session.list' row, or nil.
+
+nil for the operator's main conversation with the agent, and for a
+room.  A session is its own room (`session:AGENT:SID'), so everything
+sent from this buffer goes there rather than to the agent's main
+conversation.")
+
+(defvar-local cmacs-clawtilla-chat--session-json nil
+  "The same row as the JSON text the daemon sent, for asking libclawt.")
+
 (defvar-local cmacs-clawtilla-chat--rescue nil
   "What the daemon offers for a turn that has gone quiet: rescue offers.")
 
@@ -375,6 +386,7 @@ has no such agent and never folds."
                              ""
                            (format ": %s" (alist-get 'delivery_detail message)))))
                 "\n")))
+    (cmacs-clawtilla-chat--insert-reactions message)
     (cmacs-clawtilla-chat--insert-notes message)
     (put-text-property start (point) 'cmacs-clawtilla-section
                        (list :type 'message :value message
@@ -384,6 +396,113 @@ has no such agent and never folds."
     (cmacs-clawtilla-chat--seal start (point))
     (setq cmacs-clawtilla-chat--last-sender sender)
     (setq cmacs-clawtilla-chat--last-day day)))
+
+;;;; Reactions (clawtilla 0.83).
+
+(defface cmacs-clawtilla-chat-reaction
+  '((t :inherit cmacs-clawtilla-dim :box (:line-width -1)))
+  "Face for a reaction chip under a message."
+  :group 'cmacs-clawtilla)
+
+(defface cmacs-clawtilla-chat-reaction-mine
+  '((t :inherit (bold cmacs-clawtilla-chat-reaction)))
+  "Face for a reaction chip that includes the operator's own."
+  :group 'cmacs-clawtilla)
+
+(defun cmacs-clawtilla-chat--insert-reactions (message)
+  "Insert the reaction chips under MESSAGE, if it has any.
+
+One chip per emoji, in the order each was first put on, with its count;
+grouping, counting and the names are libclawt's
+\(`clawt_reactions_from_json', `clawt_emoji_describe').  A chip is a
+button: on your own reaction it takes it back, on anybody else's it
+adds yours."
+  (when-let* ((reactions (alist-get 'reactions message))
+              (view (cmacs-clawtilla-ask-parsed
+                     "reactions" :reactions (vconcat reactions)))
+              (chips (alist-get 'chips view)))
+    (let ((room cmacs-clawtilla-chat--room)
+          (id (alist-get 'id message)))
+      (insert "    ")
+      (dolist (chip chips)
+        (let ((emoji (alist-get 'emoji chip))
+              (mine (eq t (alist-get 'mine chip))))
+          (insert-text-button
+           (format " %s %s " emoji (or (alist-get 'count chip) 1))
+           'face (if mine 'cmacs-clawtilla-chat-reaction-mine
+                   'cmacs-clawtilla-chat-reaction)
+           'help-echo (format "%s%s\n%s" (or (alist-get 'who chip) "")
+                              (if (alist-get 'names chip)
+                                  (concat " -- " (alist-get 'names chip)) "")
+                              (if mine "Click to take yours back."
+                                "Click to add yours."))
+           'follow-link t
+           'action (lambda (_button)
+                     (cmacs-clawtilla-chat--send-reaction
+                      (if mine "message.unreact" "message.react")
+                      room id emoji)))
+          (insert " ")))
+      (insert "\n"))))
+
+(defun cmacs-clawtilla-chat--send-reaction (kind room message emoji)
+  "Send KIND -- message.react or message.unreact -- for EMOJI on MESSAGE.
+
+Fire and forget: `message.reaction' comes back to every client, this
+one too, and the transcript is redrawn from it."
+  (unless (and room message emoji)
+    (user-error "No message there to react to"))
+  (cmacs-clawtilla-request
+   (cmacs-clawtilla-current) kind
+   (list (cons 'room room) (cons 'message message) (cons 'emoji emoji))
+   (lambda (_data err) (when err (message "clawtilla: %s" err)))))
+
+(defun cmacs-clawtilla-chat--message-at-point ()
+  "Return the message at point, or signal."
+  (let ((section (cmacs-clawtilla-section-at-point)))
+    (or (and section (eq (plist-get section :type) 'message)
+             (plist-get section :value))
+        (user-error "Put point on a message first"))))
+
+(defun cmacs-clawtilla-chat--read-emoji (prompt)
+  "Read one emoji with PROMPT: a glyph, or a shortcode with or without colons.
+
+What it stands for is libclawt's answer (`clawt_emoji_reaction_key'),
+so \":+1:\", \"+1\" and the glyph are one reaction, and anything that
+is not exactly one emoji is named here rather than refused by the
+daemon."
+  (let* ((text (string-trim (read-string prompt)))
+         (key (cmacs-clawtilla-ask "emoji-key" :text text)))
+    (or key (user-error "%s is not one emoji" text))))
+
+(defun cmacs-clawtilla-chat-react (emoji)
+  "Put your reaction EMOJI on the message at point."
+  (interactive
+   (progn (cmacs-clawtilla-chat--message-at-point)
+          (list (cmacs-clawtilla-chat--read-emoji
+                 "React with (an emoji or :shortcode:): "))))
+  (cmacs-clawtilla-chat--send-reaction
+   "message.react" cmacs-clawtilla-chat--room
+   (alist-get 'id (cmacs-clawtilla-chat--message-at-point)) emoji))
+
+(defun cmacs-clawtilla-chat-unreact (emoji)
+  "Take your reaction EMOJI off the message at point."
+  (interactive
+   (let* ((msg (cmacs-clawtilla-chat--message-at-point))
+          (view (and (alist-get 'reactions msg)
+                     (cmacs-clawtilla-ask-parsed
+                      "reactions"
+                      :reactions (vconcat (alist-get 'reactions msg)))))
+          (mine (delq nil (mapcar (lambda (chip)
+                                    (and (eq t (alist-get 'mine chip))
+                                         (alist-get 'emoji chip)))
+                                  (alist-get 'chips view)))))
+     (unless mine (user-error "You have not reacted to that message"))
+     (list (if (cdr mine)
+               (completing-read "Take back: " mine nil t)
+             (car mine)))))
+  (cmacs-clawtilla-chat--send-reaction
+   "message.unreact" cmacs-clawtilla-chat--room
+   (alist-get 'id (cmacs-clawtilla-chat--message-at-point)) emoji))
 
 (defun cmacs-clawtilla-chat--split-steps ()
   "Return the split of the steps this room has seen.
@@ -858,11 +977,26 @@ background has shown nobody anything."
                                         conn)
                                        "[]"))))))
     (setq header-line-format
-          (and view
-               (concat " " (propertize (or (alist-get 'title view) "")
-                                       'face 'cmacs-clawtilla-team)
-                       "  " (cmacs-clawtilla-dim
-                             (or (alist-get 'banner view) "")))))))
+          (cond
+           (view
+            (concat " " (propertize (or (alist-get 'title view) "")
+                                    'face 'cmacs-clawtilla-team)
+                    "  " (cmacs-clawtilla-dim
+                          (or (alist-get 'banner view) ""))))
+           ;; A named session says which, and where it was forked from.
+           (cmacs-clawtilla-chat--session
+            (let ((lineage (cmacs-clawtilla-chat--session-lineage
+                            cmacs-clawtilla-chat--session-json)))
+              (concat " " (propertize
+                           (format "Session: %s"
+                                   (or (alist-get 'name
+                                                  cmacs-clawtilla-chat--session)
+                                       (alist-get 'sid
+                                                  cmacs-clawtilla-chat--session)))
+                           'face 'cmacs-clawtilla-team)
+                      (if lineage
+                          (concat "  " (cmacs-clawtilla-dim lineage))
+                        ""))))))))
 
 (defun cmacs-clawtilla-chat--load (&optional buffer)
   "Fetch history and steps for BUFFER."
@@ -928,10 +1062,25 @@ background has shown nobody anything."
 
 ;;;; Sending.
 
+(defun cmacs-clawtilla-chat--target ()
+  "Return what `msg.send' names to reach this conversation.
+
+The session's own room for a named session -- naming the agent would
+reach its main conversation instead -- else the agent, else the room."
+  (if cmacs-clawtilla-chat--session
+      (or (alist-get 'room cmacs-clawtilla-chat--session)
+          cmacs-clawtilla-chat--room)
+    (or cmacs-clawtilla-chat--agent cmacs-clawtilla-chat--room)))
+
 (defun cmacs-clawtilla-chat--send (body)
-  "Send BODY to this conversation."
+  "Send BODY to this conversation.
+
+Each complete, known `:shortcode:' in BODY is sent as its emoji, as
+every client does on send (`clawt_emoji_expand'); code spans and fences
+are left as typed."
   (let ((conn (cmacs-clawtilla-current))
-        (target (or cmacs-clawtilla-chat--agent cmacs-clawtilla-chat--room))
+        (target (cmacs-clawtilla-chat--target))
+        (body (or (cmacs-clawtilla-ask "emoji-expand" :text body) body))
         (buffer (current-buffer)))
     (cmacs-clawtilla-request
      conn "msg.send"
@@ -974,6 +1123,8 @@ come back to."
                "\\[cmacs-clawtilla-chat-compose-send] to send, \\[cmacs-clawtilla-chat-compose-cancel] to abandon"))
   (add-hook 'completion-at-point-functions
             #'cmacs-clawtilla-chat-complete-mention nil t)
+  (add-hook 'completion-at-point-functions
+            #'cmacs-clawtilla-chat-complete-emoji nil t)
   (add-hook 'kill-buffer-hook #'cmacs-clawtilla-chat--save-draft nil t)
   (visual-line-mode 1))
 
@@ -1001,6 +1152,50 @@ none."
     (list (- (point) (length prefix)) (point)
           (alist-get 'candidates answer)
           :exclusive 'no)))
+
+(defun cmacs-clawtilla-chat-complete-emoji ()
+  "Complete the `:shortcode' before point.  For `completion-at-point-functions'.
+
+Whether one is being typed is libclawt's rule (`clawt_emoji_prefix_at'):
+the colon has to start a word and have two shortcode characters after
+it, so \"12:30\" and \"http://\" never open the list.  The choices are
+`clawt_emoji_complete''s -- exact shortcode, then shortcodes starting
+with it, then names -- and choosing one puts the emoji itself in."
+  (when-let* ((answer (cmacs-clawtilla-ask-parsed
+                       "emoji-complete"
+                       :text (buffer-substring-no-properties
+                              (line-beginning-position) (point))))
+              (prefix (alist-get 'prefix answer))
+              (candidates (alist-get 'candidates answer)))
+    (let* ((start (- (point) (length prefix) 1))
+           (table (mapcar (lambda (c)
+                            (cons (if (alist-get 'shortcode c)
+                                      (format ":%s:" (alist-get 'shortcode c))
+                                    (alist-get 'glyph c))
+                                  c))
+                          candidates)))
+      (list start (point)
+            (lambda (string pred action)
+              (if (eq action 'metadata)
+                  '(metadata (category . cmacs-clawtilla-emoji)
+                             (display-sort-function . identity)
+                             (cycle-sort-function . identity))
+                (complete-with-action action table string pred)))
+            :annotation-function
+            (lambda (candidate)
+              (let ((c (cdr (assoc candidate table))))
+                (format "  %s  %s" (or (alist-get 'glyph c) "")
+                        (or (alist-get 'name c) ""))))
+            :exit-function
+            (lambda (candidate status)
+              ;; Chosen, not merely typed up to: put the glyph in.
+              (when (memq status '(finished sole exact))
+                (when-let* ((c (cdr (assoc candidate table)))
+                            (glyph (alist-get 'glyph c))
+                            ((looking-back (regexp-quote candidate)
+                                           (line-beginning-position))))
+                  (replace-match glyph t t))))
+            :exclusive 'no))))
 
 (defvar-local cmacs-clawtilla-chat--sent nil
   "Non-nil once this message was sent, so it is not kept as a draft.")
@@ -1093,6 +1288,334 @@ rather than sent, so `/help' does not have to be typed somewhere else."
     (kill-buffer buffer)))
 
 
+;;;; Named sessions and forks (clawtilla 0.82).
+
+(defconst cmacs-clawtilla-chat-session-shared
+  "Persona, memories, skills and tasks are shared. This session has its own history and CLI context."
+  "What every New Session surface says about what a session shares.")
+
+(defun cmacs-clawtilla-chat--session-activity (row)
+  "Return how ROW, a `session.list' row, reads in a switcher.
+
+Its name, its unread count when it has one, and how long ago it was
+last touched, in libclawt's words (`clawt_time_ago_label') -- the
+session_activity_label every client draws."
+  (let* ((name (or (alist-get 'name row) (alist-get 'sid row) "session"))
+         (unread (or (alist-get 'unread row) 0))
+         (last (or (alist-get 'last_ts row) 0))
+         (base (if (and (numberp unread) (> unread 0))
+                   (format "%s (%d)" name unread)
+                 name))
+         (ago (and (numberp last) (> last 0) (cmacs-clawtilla-time-ago last))))
+    (if (and ago (not (string-empty-p ago)))
+        (format "%s · %s" base ago)
+      base)))
+
+(defun cmacs-clawtilla-chat--session-lineage (json)
+  "Return where the session whose row is the JSON text JSON was forked from.
+libclawt's sentence (`clawt_session_lineage_label'), or nil for a
+session nobody forked."
+  (and json (cmacs-clawtilla-ask "session-lineage" :session (cons :json json))))
+
+(defun cmacs-clawtilla-chat--sessions (conn agent callback)
+  "Fetch AGENT's named sessions on CONN and call CALLBACK with them.
+
+CALLBACK receives a list of (ROW . JSON): each row parsed, and the same
+row as the text the daemon sent, which is what libclawt is asked about
+-- a null `forked_from' re-encoded from the parsed row would be an
+object."
+  (cmacs-clawtilla-request-both
+   conn "session.list" (list (cons 'agent agent))
+   (lambda (data text err)
+     (if err
+         (message "clawtilla: %s" err)
+       (let ((faithful (cmacs-clawtilla-faithful text))
+             (index 0)
+             (rows nil))
+         (dolist (row (cmacs-clawtilla-get data 'sessions))
+           (push (cons row (cmacs-clawtilla-faithful-text
+                            (cmacs-clawtilla-faithful-get
+                             faithful 'sessions index)))
+                 rows)
+           (setq index (1+ index)))
+         (funcall callback (nreverse rows)))))))
+
+(defun cmacs-clawtilla-chat--session-agent ()
+  "Return the agent whose sessions this transcript is about, or signal."
+  (or cmacs-clawtilla-chat--agent
+      (user-error "A room has no named sessions; open an agent's conversation")))
+
+;;;###autoload
+(defun cmacs-clawtilla-chat-session-open (conn agent row &optional json)
+  "Open AGENT's named session ROW on CONN in a transcript of its own.
+
+ROW is a `session.list' element or a `session.new' / `session.fork'
+reply: all carry `sid', `room' and `name'.  JSON is the row as the
+daemon sent it, for the lineage line."
+  (let* ((name (or (alist-get 'name row) (alist-get 'sid row)))
+         (room (alist-get 'room row))
+         (buffer (get-buffer-create (format "*clawtilla: %s · %s*" agent name))))
+    (unless room (user-error "That session names no room"))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'cmacs-clawtilla-chat-mode)
+        (cmacs-clawtilla-chat-mode))
+      (setq-local cmacs-clawtilla-connection conn)
+      (setq-local cmacs-clawtilla-chat--agent agent)
+      (setq-local cmacs-clawtilla-chat--room room)
+      (setq-local cmacs-clawtilla-chat--session row)
+      (setq-local cmacs-clawtilla-chat--session-json json)
+      (cmacs-clawtilla-chat--load buffer))
+    (setq cmacs-clawtilla--viewing-room room)
+    (remhash room cmacs-clawtilla-unread)
+    (cmacs-clawtilla-display buffer)))
+
+(defun cmacs-clawtilla-chat-session-switch ()
+  "Switch to one of this agent's named sessions, or to its main conversation.
+
+The session_switcher: each session with its unread count, how long ago
+it was touched and, for a fork, where it came from."
+  (interactive)
+  (let ((conn (cmacs-clawtilla-current))
+        (agent (cmacs-clawtilla-chat--session-agent))
+        (here cmacs-clawtilla-chat--session))
+    (cmacs-clawtilla-chat--sessions
+     conn agent
+     (lambda (rows)
+       (let* ((main (format "The main conversation with %s" agent))
+              (choices
+               (cons (cons main nil)
+                     (mapcar (lambda (entry)
+                               (let ((lineage (cmacs-clawtilla-chat--session-lineage
+                                               (cdr entry))))
+                                 (cons (concat
+                                        (if (equal (alist-get 'sid (car entry))
+                                                   (alist-get 'sid here))
+                                            "* " "")
+                                        (cmacs-clawtilla-chat--session-activity
+                                         (car entry))
+                                        (if lineage (format "  (%s)" lineage) ""))
+                                       entry)))
+                             rows)))
+              (pick (completing-read "Session: " choices nil t))
+              (entry (cdr (assoc pick choices))))
+         (if entry
+             (cmacs-clawtilla-chat-session-open conn agent (car entry) (cdr entry))
+           (cmacs-clawtilla-chat conn agent)))))))
+
+(defun cmacs-clawtilla-chat-session-new (name)
+  "Open a new named session called NAME with this agent.
+
+Persona, memories, skills and tasks are shared; the session has its
+own history and CLI context."
+  (interactive
+   (progn (cmacs-clawtilla-chat--session-agent)
+          (message "%s" cmacs-clawtilla-chat-session-shared)
+          (list (read-string "New session's name (empty: the daemon's): "))))
+  (let ((conn (cmacs-clawtilla-current))
+        (agent (cmacs-clawtilla-chat--session-agent)))
+    (cmacs-clawtilla-request
+     conn "session.new"
+     (append (list (cons 'agent agent))
+             (and (not (string-empty-p (string-trim name)))
+                  (list (cons 'name (string-trim name)))))
+     (lambda (data err)
+       (if err
+           (message "clawtilla: %s" err)
+         (message "clawtilla: %s" cmacs-clawtilla-chat-session-shared)
+         (cmacs-clawtilla-chat-session-open conn agent data))))))
+
+(defun cmacs-clawtilla-chat--this-session ()
+  "Return the named session this transcript is, or signal."
+  (or cmacs-clawtilla-chat--session
+      (user-error "Open a named session first")))
+
+(defun cmacs-clawtilla-chat--session-frame (kind extra said &optional then)
+  "Send KIND about this session with EXTRA, say SAID, then call THEN."
+  (let ((session (cmacs-clawtilla-chat--this-session))
+        (buffer (current-buffer)))
+    (cmacs-clawtilla-request
+     (cmacs-clawtilla-current) kind
+     (append (list (cons 'agent (cmacs-clawtilla-chat--session-agent))
+                   (cons 'sid (alist-get 'sid session)))
+             extra)
+     (lambda (data err)
+       (if err
+           (message "clawtilla: %s" err)
+         (when said (message "clawtilla: %s" said))
+         (when (and then (buffer-live-p buffer))
+           (with-current-buffer buffer (funcall then data))))))))
+
+(defun cmacs-clawtilla-chat-session-rename (name)
+  "Rename this named session to NAME."
+  (interactive
+   (list (read-string "Rename the session to: "
+                      (alist-get 'name (cmacs-clawtilla-chat--this-session)))))
+  (when (string-empty-p (string-trim name)) (user-error "A name is needed"))
+  (cmacs-clawtilla-chat--session-frame
+   "session.rename" (list (cons 'name (string-trim name)))
+   (format "renamed to %s" (string-trim name))
+   (lambda (_data)
+     (setf (alist-get 'name cmacs-clawtilla-chat--session) (string-trim name))
+     (rename-buffer (format "*clawtilla: %s · %s*" cmacs-clawtilla-chat--agent
+                            (string-trim name))
+                    t)
+     (cmacs-clawtilla-chat--banner (cmacs-clawtilla-current)))))
+
+(defun cmacs-clawtilla-chat-session-archive ()
+  "Archive this named session: hidden from the list, transcript kept."
+  (interactive)
+  (let ((agent (cmacs-clawtilla-chat--session-agent))
+        (conn (cmacs-clawtilla-current)))
+    (when (y-or-n-p "Archive this session?  Its transcript is kept. ")
+      (cmacs-clawtilla-chat--session-frame
+       "session.archive" nil "session archived"
+       (lambda (_data) (cmacs-clawtilla-chat conn agent))))))
+
+(defun cmacs-clawtilla-chat-session-delete ()
+  "Delete this named session: its room and transcript go at once.
+
+The daemon is asked first without confirming, and its own sentence
+about what would be lost is what is asked here."
+  (interactive)
+  (let ((session (cmacs-clawtilla-chat--this-session))
+        (agent (cmacs-clawtilla-chat--session-agent))
+        (conn (cmacs-clawtilla-current)))
+    ;; Unconfirmed, the daemon refuses with the question itself.
+    (cmacs-clawtilla-request
+     conn "session.delete"
+     (list (cons 'agent agent) (cons 'sid (alist-get 'sid session)))
+     (lambda (_data question)
+       (when (yes-or-no-p
+              (format "%s "
+                      (string-trim
+                       (replace-regexp-in-string
+                        "Send again with confirm\\.?" ""
+                        (or question "Delete this session for good?")))))
+           (cmacs-clawtilla-request
+            conn "session.delete"
+            (list (cons 'agent agent) (cons 'sid (alist-get 'sid session))
+                  (cons 'confirm t))
+            (lambda (_data err)
+              (if err
+                  (message "clawtilla: %s" err)
+                (message "clawtilla: session deleted")
+                (cmacs-clawtilla-chat conn agent)))))))))
+
+(defun cmacs-clawtilla-chat-session-reset ()
+  "Drop this named session's CLI context; the main conversation is untouched."
+  (interactive)
+  (cmacs-clawtilla-chat--session-frame
+   "session.reset" nil
+   (format "Session \"%s\" reset. The main conversation was not cleared."
+           (or (alist-get 'name cmacs-clawtilla-chat--session)
+               (alist-get 'sid cmacs-clawtilla-chat--session)))))
+
+(defun cmacs-clawtilla-chat-sessions-list ()
+  "List this agent's named sessions, the one on screen marked."
+  (interactive)
+  (let ((agent (cmacs-clawtilla-chat--session-agent))
+        (here (alist-get 'sid cmacs-clawtilla-chat--session)))
+    (cmacs-clawtilla-chat--sessions
+     (cmacs-clawtilla-current) agent
+     (lambda (rows)
+       (cmacs-clawtilla-chat--show-list
+        (format "*clawtilla sessions: %s*" agent)
+        rows
+        (lambda (entry)
+          (let ((lineage (cmacs-clawtilla-chat--session-lineage (cdr entry))))
+            (format "%s%-10s %s%s"
+                    (if (equal (alist-get 'sid (car entry)) here) "* " "  ")
+                    (or (alist-get 'sid (car entry)) "?")
+                    (cmacs-clawtilla-chat--session-activity (car entry))
+                    (if lineage (format "  -- %s" lineage) "")))))))))
+
+(defun cmacs-clawtilla-chat-session (input)
+  "Run `/session INPUT': list, new, rename, archive, delete or reset.
+
+Bare lists the agent's named sessions; `new [NAME]' opens one; the
+rest act on the session on screen."
+  (pcase-let* ((`(,verb . ,arg)
+                (let ((space (string-search " " input)))
+                  (if space
+                      (cons (substring input 0 space)
+                            (string-trim (substring input space)))
+                    (cons input nil)))))
+    (when (and arg (string-empty-p arg)) (setq arg nil))
+    (pcase verb
+      ("" (cmacs-clawtilla-chat-sessions-list))
+      ("new" (if arg (cmacs-clawtilla-chat-session-new arg)
+               (call-interactively #'cmacs-clawtilla-chat-session-new)))
+      ("switch" (cmacs-clawtilla-chat-session-switch))
+      ("rename" (if arg (cmacs-clawtilla-chat-session-rename arg)
+                  (call-interactively #'cmacs-clawtilla-chat-session-rename)))
+      ("archive" (cmacs-clawtilla-chat-session-archive))
+      ("delete" (cmacs-clawtilla-chat-session-delete))
+      ("reset" (cmacs-clawtilla-chat-session-reset))
+      (_ (message "clawtilla: usage: /session [new [name]|switch|rename <name>|archive|delete|reset]")))))
+
+(defun cmacs-clawtilla-chat-fork ()
+  "Fork from here: a new session with this conversation up to the message at point.
+
+The original is not changed.  Only an agent's main conversation or one
+of its named sessions can be forked -- a group room, or a conversation
+between two agents, is not a session's to fork.  The daemon answers
+whether the fork is native (the CLI's own) or replayed to the agent
+with the first message sent there."
+  (interactive)
+  (let* ((msg (cmacs-clawtilla-chat--message-at-point))
+         (id (or (alist-get 'id msg) (user-error "That message has no id")))
+         (agent (cmacs-clawtilla-chat--session-agent))
+         (conn (cmacs-clawtilla-current)))
+    (when (y-or-n-p "Fork from here?  A new session with the conversation up to and including this message; the original is not changed. ")
+      (cmacs-clawtilla-request-both
+       conn "session.fork"
+       (list (cons 'room cmacs-clawtilla-chat--room) (cons 'message_id id))
+       (lambda (data text err)
+         (if err
+             (message "clawtilla: %s" err)
+           (message "clawtilla: %s"
+                    (if (equal (alist-get 'mode data) "native")
+                        "Forked: native fork."
+                      (format "Forked: replayed %s messages to the agent with your first message."
+                              (or (alist-get 'replayed data) 0))))
+           (cmacs-clawtilla-chat-session-open
+            conn (or (alist-get 'agent data) agent) data text)))))))
+
+(defun cmacs-clawtilla-chat--on-session-event (conn kind data)
+  "React to the session event KIND carrying DATA on CONN.
+
+`session.deleted' for the session on screen goes back to the agent's
+main conversation -- typing on into a room the daemon has forgotten
+would be lost -- and `session.changed' redraws its heading."
+  (let ((room (cmacs-clawtilla-event-subject data)))
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (and (derived-mode-p 'cmacs-clawtilla-chat-mode)
+                   (eq cmacs-clawtilla-connection conn)
+                   cmacs-clawtilla-chat--session
+                   (equal room cmacs-clawtilla-chat--room))
+          (pcase kind
+            ("session.deleted"
+             (message "clawtilla: the session %s was deleted"
+                      (alist-get 'name cmacs-clawtilla-chat--session))
+             (let ((agent cmacs-clawtilla-chat--agent))
+               (kill-buffer buffer)
+               (cmacs-clawtilla-chat conn agent)))
+            ("session.changed"
+             (let ((sid (alist-get 'sid cmacs-clawtilla-chat--session)))
+               (cmacs-clawtilla-chat--sessions
+                conn cmacs-clawtilla-chat--agent
+                (lambda (rows)
+                  (when (buffer-live-p buffer)
+                    (with-current-buffer buffer
+                      (when-let* ((entry (seq-find
+                                          (lambda (e)
+                                            (equal (alist-get 'sid (car e)) sid))
+                                          rows)))
+                        (setq cmacs-clawtilla-chat--session (car entry))
+                        (setq cmacs-clawtilla-chat--session-json (cdr entry))
+                        (cmacs-clawtilla-chat--banner conn))))))))))))))
+
 ;;;; Slash commands.
 
 (defconst cmacs-clawtilla-chat-slash-commands
@@ -1113,12 +1636,13 @@ rather than sent, so `/help' does not have to be typed somewhere else."
     ("/reset"     . "reset this agent's session")
     ("/restart"   . "restart this agent")
     ("/retry"     . "send the last message again")
+    ("/session"   . "open, rename or archive a named session")
     ("/start"     . "start this agent")
     ("/stop"      . "stop this agent")
     ("/tasks"     . "what has been delegated"))
   "Every slash command, with what it does.
 
-The same twenty the GTK client answers.  clawtilla's `make parity'
+The same twenty-one the GTK client answers.  clawtilla's `make parity'
 compares the literal set each client contains, so one added there and
 not here fails the build rather than going unnoticed until somebody
 reaches for the half that was not built.")
@@ -1142,7 +1666,12 @@ reaches for the half that was not built.")
       ("/start" (cmacs-clawtilla-chat--agent-frame "agent.start"))
       ("/stop" (cmacs-clawtilla-chat--agent-frame "agent.stop"))
       ("/restart" (cmacs-clawtilla-chat--agent-frame "agent.restart"))
-      ("/reset" (cmacs-clawtilla-chat--agent-frame "agent.reset"))
+      ("/reset" (if cmacs-clawtilla-chat--session
+                    ;; A named session drops its own CLI context and
+                    ;; leaves every other conversation alone.
+                    (cmacs-clawtilla-chat-session-reset)
+                  (cmacs-clawtilla-chat--agent-frame "agent.reset")))
+      ("/session" (cmacs-clawtilla-chat-session rest))
       ("/new" (cmacs-clawtilla-chat-new))
       ("/retry" (cmacs-clawtilla-chat-retry))
       ("/attach" (call-interactively #'cmacs-clawtilla-chat-attach))
@@ -1626,6 +2155,15 @@ doing."
     ("m" "memory" cmacs-clawtilla-chat-memory)]
    [("t" "tasks" cmacs-clawtilla-chat-tasks)
     ("F" "flow" cmacs-clawtilla-chat-flow)]]
+  ["Sessions, forks and reactions"
+   [("w" "switch session" cmacs-clawtilla-chat-session-switch)
+    ("W" "new named session" cmacs-clawtilla-chat-session-new)
+    ("R" "rename this session" cmacs-clawtilla-chat-session-rename)]
+   [("A" "archive this session" cmacs-clawtilla-chat-session-archive)
+    ("X" "delete this session" cmacs-clawtilla-chat-session-delete)
+    ("Y" "fork from the message at point" cmacs-clawtilla-chat-fork)]
+   [("+" "react to the message at point" cmacs-clawtilla-chat-react)
+    ("-" "take your reaction back" cmacs-clawtilla-chat-unreact)]]
   ["Attachments and rooms"
    [("g" "open the attachment" cmacs-clawtilla-chat-attachment-get)
     ("D" "remove it" cmacs-clawtilla-chat-attachment-remove)]
@@ -1649,6 +2187,9 @@ doing."
     (define-key map (kbd "z") #'cmacs-clawtilla-chat-toggle-mute)
     (define-key map (kbd "P") #'cmacs-clawtilla-chat-gallery)
     (define-key map (kbd "o") #'cmacs-clawtilla-chat-open-app)
+    (define-key map (kbd "+") #'cmacs-clawtilla-chat-react)
+    (define-key map (kbd "-") #'cmacs-clawtilla-chat-unreact)
+    (define-key map (kbd "Y") #'cmacs-clawtilla-chat-fork)
     (define-key map (kbd "?") #'cmacs-clawtilla-chat-menu)
     map)
   "Keymap for `cmacs-clawtilla-chat-mode'.")
@@ -1679,6 +2220,8 @@ doing."
       (setq-local cmacs-clawtilla-connection conn)
       (setq-local cmacs-clawtilla-chat--agent agent-id)
       (setq-local cmacs-clawtilla-chat--room room-id)
+      (setq-local cmacs-clawtilla-chat--session nil)
+      (setq-local cmacs-clawtilla-chat--session-json nil)
       (cmacs-clawtilla-chat--load buffer))
     ;; Opening it is reading it, and saying so is what stops the count
     ;; being raised again while it is in front of you.  Only the local
@@ -1788,7 +2331,21 @@ arrived, which is worse than saying nothing."
                           cmacs-clawtilla-chat--room))
           (cmacs-clawtilla-chat--forget-drawn)
           (cmacs-clawtilla-chat--load buffer)))))
-  (when (string-match-p (rx bos (or "message" "turn." "agent.typing")) kind)
+  (when (string-prefix-p "session." kind)
+    (cmacs-clawtilla-chat--on-session-event conn kind data))
+  ;; A reaction belongs to a message already drawn, so the transcript
+  ;; is drawn again rather than appended to -- as a delivery tick is.
+  (when (equal kind "message.reaction")
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (and (derived-mode-p 'cmacs-clawtilla-chat-mode)
+                   (eq cmacs-clawtilla-connection conn)
+                   (equal (cmacs-clawtilla-event-subject data)
+                          cmacs-clawtilla-chat--room))
+          (cmacs-clawtilla-chat--forget-drawn)
+          (cmacs-clawtilla-chat--load buffer)))))
+  (when (and (string-match-p (rx bos (or "message" "turn." "agent.typing")) kind)
+             (not (equal kind "message.reaction")))
     (let ((subject (if (equal kind "turn.steered")
                        ;; A steer names its conversation in `detail'.
                        (or (cmacs-clawtilla-event-detail data 'room)

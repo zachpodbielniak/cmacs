@@ -950,6 +950,38 @@ ask_ledger_view (JsonObject *args)
 
   json_builder_end_array (builder);
 
+  /* Grouped by tag (0.83), the reply carries the per-tag rows beside
+     the regions.  A turn counts under every tag it has, so these
+     overlap; they are worded the same way as the groups.  */
+  if (ask_arr (reply, "tags") != NULL)
+    {
+      JsonArray *tags = ask_arr (reply, "tags");
+
+      json_builder_set_member_name (builder, "tags");
+      json_builder_begin_array (builder);
+
+      for (i = 0; i < json_array_get_length (tags); i++)
+        {
+          JsonNode *node = json_array_get_element (tags, i);
+          JsonObject *row = JSON_NODE_HOLDS_OBJECT (node)
+                            ? json_node_get_object (node) : NULL;
+          g_autofree gchar *subtitle
+            = row != NULL ? clawt_usage_ledger_row_subtitle (row) : NULL;
+          g_autofree gchar *cost
+            = row != NULL ? clawt_usage_ledger_cost_label (row) : NULL;
+
+          json_builder_begin_object (builder);
+          ask_put (builder, "key",
+                   row != NULL && json_object_has_member (row, "key")
+                   ? json_object_get_string_member (row, "key") : NULL);
+          ask_put (builder, "subtitle", subtitle);
+          ask_put (builder, "cost", cost);
+          json_builder_end_object (builder);
+        }
+
+      json_builder_end_array (builder);
+    }
+
   {
     g_autofree gchar *cost
       = total != NULL ? clawt_usage_ledger_cost_label (total) : NULL;

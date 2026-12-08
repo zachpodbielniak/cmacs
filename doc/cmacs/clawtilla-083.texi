@@ -1,0 +1,195 @@
+@c clawtilla-083.texi --- what the clawtilla client gained from 0.80 to 0.83
+@c Copyright (C) 2026 Zach Podbielniak
+@c SPDX-License-Identifier: AGPL-3.0-or-later
+@c The Org chapter of the same name is the primary copy.
+
+@node clawtilla 0.83
+@section clawtilla 0.83 in cmacs
+
+@cindex clawtilla, sessions
+@cindex clawtilla, fork
+@cindex clawtilla, reactions
+@cindex clawtilla, emoji
+@cindex clawtilla, rehearsals
+@cindex clawtilla, provenance
+@cindex clawtilla, best-of
+@cindex clawtilla, VNC viewer
+
+Between clawtilla 0.80 and 0.83 the GTK client gained seventeen frame kinds this one did not send, and one slash command: named sessions and forks, emoji reactions, rehearsals, Why? on a line of a task's changes, best-of picks and the VNC viewer. This chapter says where each one is in cmacs and which libclawt function answers for it.
+
+@code{bash admin/cmacs-clawtilla-parity.sh} is the check. It reports no difference and declares twenty new affordances, one per feature below, each naming the GTK symbol and the cmacs one.
+
+@subsubheading Where things are
+
+@multitable @columnfractions .3 .7
+@headitem What @tab How
+@item Named sessions @tab @code{/session} in a conversation; @code{w} (switch), @code{W} (new), @code{R} (rename), @code{A} (archive), @code{X} (delete) in its menu (@code{?})
+@item Fork from here @tab @code{Y} on a message
+@item Where a fork came from @tab the conversation's header line, and the session switcher
+@item Reactions @tab chips under each message; @code{+} reacts, @code{-} takes yours back, a chip is a button
+@item @code{:shortcode:} @tab @code{completion-at-point} in the compose buffer; expanded on send
+@item Rehearsals @tab @kbd{M-x cmacs-clawtilla-rehearsals}, or @code{r} in @code{cmacs-clawtilla-more-menu}
+@item Rehearse a brief @tab @code{H} in an agent's menu, @code{i} on the Rehearsals page, @kbd{M-x cmacs-clawtilla-rehearse-form}
+@item Rehearse a routine, trigger or task @tab @code{h} in the section menu on Routines, Triggers or Tasks; @code{z} on one task's page
+@item Why? @tab @code{y} on a line of a task's changes (@code{d} on the task), or @code{y} on the task's page
+@item Best-of @tab one task's page: @code{A} accepts the pick, @code{C} chooses one, @code{x} rejects them all, @code{S} compares two
+@item VNC viewer @tab @code{w} in a computer's menu
+@item Routine notifications @tab @code{U} on a routine, field @code{notify_result}; @kbd{C-u A} asks for it when adding
+@item Spending by kind of work @tab the Spending page, @code{o} group by @code{tag}
+@end multitable
+
+@subsubheading Named sessions
+
+One agent can hold several conversations (since clawtilla 0.82). Persona, memories, skills and tasks are shared; each session has its own history and CLI context, and is its own room, @code{session:AGENT:SID}.
+
+A session opens in a transcript buffer of its own, @file{*clawtilla: AGENT · NAME*}. Everything sent from it goes to the session's room, never the agent's main conversation; the buffer's header line says which session it is.
+
+@multitable @columnfractions .35 .65
+@headitem Typed @tab Does
+@item @code{/session} @tab lists the agent's sessions: sid, name, unread, and for a fork where it came from
+@item @code{/session new [NAME]} @tab opens a new one (@code{session.new}); without a name the daemon picks
+@item @code{/session switch} @tab the switcher, as @code{w}
+@item @code{/session rename NAME} @tab @code{session.rename} on the session on screen
+@item @code{/session archive} @tab @code{session.archive}: hidden from the list, transcript kept
+@item @code{/session delete} @tab asks the daemon first: unconfirmed, it refuses with its own sentence about what would be lost, and that is the question asked here; yes sends @code{confirm}
+@item @code{/session reset} @tab @code{session.reset}: drops that session's CLI context only
+@end multitable
+
+@code{/reset} in a session is @code{/session reset}: the main conversation is not cleared, as in the GTK client.
+
+The switcher (@code{cmacs-clawtilla-chat-session-switch}) offers the main conversation first, then each session as @samp{NAME (UNREAD) · 3 hours ago}, with the time in libclawt's words. @code{session.created}, @code{session.changed} and @code{session.deleted} are handled: a deleted session that is on screen closes and the agent's main conversation opens in its place.
+
+@subsubheading Fork from here
+
+@code{Y} on a message asks @code{session.fork} with the room and the message's id: a new session whose history is this conversation up to and including that message. The original is not changed. Only the operator's main conversation with an agent, or one of its sessions, can be forked; the daemon refuses a group room and says why.
+
+The answer says whether the fork is @emph{native} (the CLI's own) or @emph{replayed} to the agent with the first message sent there, and the new session opens. Its header line reads @samp{forked from NAME at 14:02} --- @code{clawt_session_lineage_label}, one wording for every client.
+
+@subsubheading Reactions
+
+A message's reactions are drawn under it as chips, one per emoji in the order each was first put on, with its count. Grouping, counting and the emoji's names are libclawt's (@code{clawt_reactions_from_json}, @code{clawt_emoji_describe}); the summary line is @code{clawt_reaction_summary}. Your own is drawn bold.
+
+A chip is a button: on yours it sends @code{message.unreact}, on anybody else's @code{message.react}. @code{+} reacts to the message at point; what is typed may be the emoji or a shortcode with or without colons, and is checked by @code{clawt_emoji_reaction_key} before anything is sent. @code{-} takes one of yours back.
+
+@code{message.reaction} comes back to every client; the transcript is drawn again from the history then, as it is for a federation delivery tick, because the chips belong to a line already drawn.
+
+In a libreclaw room the @code{cmacs} channel (in libreclaw) implements the @code{send_reaction} virtual itself, and declares reactions only while the host has said how to show one. cmacs now does, so an agent's reaction in a @kbd{M-x cmacs-libreclaw-open} buffer arrives as a line @samp{AGENT reacted 👍} rather than as a message holding the emoji. @code{cmacs-libreclaw--on-cmacs-reaction} draws it and runs @code{cmacs-libreclaw-message-hook} with @code{:reaction}.
+
+@subsubheading @code{:shortcode:} entry
+
+In the compose buffer, @code{completion-at-point} completes a @code{:shortcode} once two characters follow the colon. Whether one is being typed is @code{clawt_emoji_prefix_at}'s rule: the colon has to start a word, so @samp{12:30}, @samp{http://} and @samp{key:value} never open the list. The choices are @code{clawt_emoji_complete}'s, annotated with the glyph and its name; choosing one puts the emoji itself in.
+
+On send, every complete, known @code{:shortcode:} becomes its emoji (@code{clawt_emoji_expand}). A code span or a fence is left as typed.
+
+@subsubheading Rehearsals
+
+A rehearsal runs a piece of work against throwaway copies of the agents it involves: every call that would leave the fleet is recorded and stubbed, and a report says what each copy concluded and changed.
+
+The Rehearsals page lists every rehearsal kept, newest first, each as @code{clawt_rehearsal_summary_line} with its source under it; a running one is highlighted. @code{RET} reads the report, @code{i} rehearses a brief, @code{x} cancels the running one (@code{rehearsal.cancel}) and @code{D} removes a stopped one with its report and transcripts (@code{rehearsal.delete}).
+
+The report is @code{clawt_rehearsal_render_text}. The calls that were stubbed or contained --- what would have left the fleet --- are drawn in the @code{cmacs-clawtilla-rehearsal-held} face: @code{clawt_rehearsal_disposition_is_held} decides, in C, which lines those are, with the quoted body under a held call held too, as the GTK client marks them.
+
+Every Rehearse action goes through @code{cmacs-clawtilla-rehearse}, which sends @code{rehearsal.start} with exactly one source and opens the page:
+
+@multitable @columnfractions .4 .6
+@headitem From @tab Source
+@item an agent (@code{H} in its menu), or the page's @code{i} @tab @code{agent_id} and @code{brief}, with an optional @code{budget_usd} checked to be a number
+@item a routine (@code{h} on Routines) @tab @code{routine_id}: the prompt a real run would send
+@item a trigger (@code{h} on Triggers) @tab @code{trigger_id} with an empty sample body
+@item a task (@code{h} on Tasks, @code{z} on its page) @tab @code{task_id}: its prompt, against copies of its assignee
+@end multitable
+
+A refusal is the daemon's own sentence: bubblewrap missing, a computer it cannot hook, two sources at once.
+
+@subsubheading Why?
+
+@code{d} on a task shows its changes in a @code{diff-mode} buffer. @code{y} on a line there asks why that line is there: which file and line it is is @code{clawt_provenance_diff_locate}'s answer (a removed line or a header is in no current file), and the question is @code{provenance.why}.
+
+The answer opens in @file{*clawtilla why: PATH:LINE*}: a heading per commit, then each hop of the delegation chain from the line back to the request that caused it --- its label and text --- with a button for each task, room and agent the hop names. @code{y} on the task's page asks the same with a file and line typed in.
+
+@subsubheading Best-of
+
+A task run as several attempts shows them on its page under ``Best-of candidates'': each attempt's assignee, model, state and spend, its diffstat, and the attempt the group recommends. The verbs send @code{task.rank} for the group: @code{A} is @code{accept} (Accept the pick), @code{C} the attempt at point or one chosen, @code{x} is @code{reject}; @code{S} picks nothing and shows two attempts' changes side by side.
+
+@subsubheading The VNC viewer
+
+@code{w} in a computer's menu opens the agent's screen in remote-viewer, beside the preview rather than instead of it. The address and, for a virtual display's Xvnc, the password come from @code{computer.viewer} at the moment of asking. @code{cmacs-clawtilla--vnc-viewer-launch} is @code{clawt_vnc_viewer_launch}: the password goes into a private @file{.vv} file that is removed once read, never onto a command line. An address that is not @code{vnc://HOST:PORT} is refused before anything is started, and a missing remote-viewer is said plainly (Fedora: @code{virt-viewer}).
+
+@subsubheading Smaller things
+
+@itemize @bullet
+@item
+@strong{What a routine's notification carries.} @code{notify_result} is a field of @code{U} on a routine and is asked for by @kbd{C-u A}. The choices are libclawt's @code{ClawtRoutineNotify} (the @samp{routine-notify} family of @code{cmacs-clawtilla-enum}): the whole result, just the gist, or nothing.
+@item
+@strong{Spend by the kind of work.} The Spending page grouped by @code{tag} shows the regions --- one row per exact set of tags, which add up to the total --- and then each tag on its own, said to overlap. A task's page says its tags.
+@end itemize
+
+@subsubheading The questions
+
+Nine questions became rows of @file{cmacs-clawtilla-view.c}'s table, asked with @code{cmacs-clawtilla-ask}:
+
+@multitable @columnfractions .3 .7
+@headitem Question @tab libclawt
+@item @samp{session-lineage} @tab @code{clawt_session_lineage_label}
+@item @samp{reactions} @tab @code{clawt_reactions_from_json}, @code{clawt_reaction_summary}, @code{clawt_emoji_describe}
+@item @samp{emoji-complete} @tab @code{clawt_emoji_prefix_at}, @code{clawt_emoji_complete}, @code{clawt_emoji_choice_label}
+@item @samp{emoji-expand} @tab @code{clawt_emoji_expand}
+@item @samp{emoji-key} @tab @code{clawt_emoji_reaction_key}
+@item @samp{rehearsal-summary} @tab @code{clawt_rehearsal_summary_line}, @code{clawt_rehearsal_state_is_running}
+@item @samp{rehearsal-report} @tab @code{clawt_rehearsal_render_text}, @code{clawt_rehearsal_disposition_is_held}
+@item @samp{diff-locate} @tab @code{clawt_provenance_diff_locate}
+@item @samp{why-text} @tab @code{clawt_provenance_render_text}
+@end multitable
+
+One new DEFUN, @code{cmacs-clawtilla--vnc-viewer-launch}, because opening a viewer is an act rather than a question. The @samp{routine-notify} enumeration family walks @code{CLAWT_TYPE_ROUTINE_NOTIFY}, and the @samp{ledger-view} question also words the per-tag rows. Best-of needed no model from @file{clients/lrg}: the GTK client draws it from @code{task.show}'s @code{group} directly, and so does this one.
+
+@subsubheading Commands
+
+Every command this section adds, with its key where it has one.
+
+@multitable @columnfractions .42 .13 .15 .30
+@headitem Command @tab Key @tab Where @tab Does
+@item @code{cmacs-clawtilla-chat-session-switch} @tab @kbd{w} @tab chat @tab switch to a named session or the main conversation
+@item @code{cmacs-clawtilla-chat-session-new} @tab @kbd{W} @tab chat @tab open a new named session
+@item @code{cmacs-clawtilla-chat-session-rename} @tab @kbd{R} @tab chat @tab rename the session on screen
+@item @code{cmacs-clawtilla-chat-session-archive} @tab @kbd{A} @tab chat @tab archive it: hidden from the list, transcript kept
+@item @code{cmacs-clawtilla-chat-session-delete} @tab @kbd{X} @tab chat @tab delete it, after the daemon's own warning
+@item @code{cmacs-clawtilla-chat-session-reset} @tab @kbd{/session reset} @tab chat @tab drop the session's CLI context
+@item @code{cmacs-clawtilla-chat-sessions-list} @tab @kbd{/session} @tab chat @tab list the agent's sessions
+@item @code{cmacs-clawtilla-chat-session-open} @tab  @tab chat @tab open a named session in its own transcript (from Lisp)
+@item @code{cmacs-clawtilla-chat-fork} @tab @kbd{Y} @tab chat @tab fork from the message at point into a new session
+@item @code{cmacs-clawtilla-chat-react} @tab @kbd{+} @tab chat @tab put a reaction on the message at point
+@item @code{cmacs-clawtilla-chat-unreact} @tab @kbd{-} @tab chat @tab take your reaction back
+@item @code{cmacs-clawtilla-chat-complete-emoji} @tab @tab compose @tab complete a :shortcode: (completion-at-point)
+@item @code{cmacs-clawtilla-rehearsals} @tab @kbd{g h} @tab section, agent @tab the Rehearsals page
+@item @code{cmacs-clawtilla-rehearsals-show} @tab @kbd{RET} @tab Rehearsals @tab read a rehearsal's report
+@item @code{cmacs-clawtilla-rehearsals-cancel} @tab @kbd{x} @tab Rehearsals @tab end a running rehearsal
+@item @code{cmacs-clawtilla-rehearsals-delete} @tab @kbd{D} @tab Rehearsals @tab remove a stopped rehearsal
+@item @code{cmacs-clawtilla-rehearse-form} @tab @kbd{i} @tab Rehearsals @tab rehearse a brief as an agent's throwaway copy
+@item @code{cmacs-clawtilla-section-rehearse} @tab @kbd{h} @tab section @tab rehearse the routine or trigger at point
+@item @code{cmacs-clawtilla-tasks-rehearse} @tab @kbd{z} @tab task @tab rehearse this task's prompt
+@item @code{cmacs-clawtilla-rehearse} @tab  @tab  @tab start a rehearsal from a payload (from Lisp)
+@item @code{cmacs-clawtilla-tasks-why} @tab @kbd{y} @tab task @tab Why? for a changed line
+@item @code{cmacs-clawtilla-tasks-diff-why} @tab @kbd{y} @tab task changes @tab Why? for the line at point
+@item @code{cmacs-clawtilla-tasks-accept-pick} @tab @kbd{A} @tab task @tab accept the best-of pick
+@item @code{cmacs-clawtilla-tasks-choose-candidate} @tab @kbd{C} @tab task @tab choose another attempt
+@item @code{cmacs-clawtilla-tasks-reject-all} @tab @kbd{x} @tab task @tab reject every attempt
+@item @code{cmacs-clawtilla-tasks-compare} @tab @kbd{S} @tab task @tab two attempts' changes side by side
+@item @code{cmacs-clawtilla-computer-vnc-viewer} @tab @kbd{w (menu)} @tab computer @tab open the agent's screen in remote-viewer
+@end multitable
+
+@subsubheading Files
+
+@multitable @columnfractions .45 .55
+@headitem Path @tab What
+@item @code{lisp/cmacs/cmacs-clawtilla-chat.el} @tab sessions, forks, reactions, @code{:shortcode:}
+@item @code{lisp/cmacs/cmacs-clawtilla-pages.el} @tab the Rehearsals page and @code{cmacs-clawtilla-rehearse}; spending by tag
+@item @code{lisp/cmacs/cmacs-clawtilla-tasks.el} @tab Why?, best-of, rehearse a task, a task's tags
+@item @code{lisp/cmacs/cmacs-clawtilla-section.el} @tab rehearse a routine, trigger or task; @code{notify_result}
+@item @code{lisp/cmacs/cmacs-clawtilla-agent.el} @tab rehearse an agent
+@item @code{lisp/cmacs/cmacs-clawtilla-computer.el} @tab the VNC viewer
+@item @code{lisp/cmacs/cmacs-libreclaw-cmacs-channel.el} @tab a libreclaw reaction, drawn
+@item @code{cmacs/clawtilla/cmacs-clawtilla-view.c} @tab the questions, and the viewer's launch
+@item @code{cmacs/libreclaw/cmacs-libreclaw-cmacs-channel.c} @tab the reaction callback
+@item @code{admin/cmacs-clawtilla-parity.sh} @tab twenty new affordances
+@end multitable

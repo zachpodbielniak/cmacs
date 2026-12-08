@@ -752,6 +752,331 @@ ask_network (JsonObject *args)
   ASK_ANSWER (builder);
 }
 
+/* -- clawtilla 0.82 and 0.83: sessions, reactions, emoji, rehearsals,
+      provenance and the VNC viewer.  -- */
+
+/* What a session's row says about where it was forked from
+   (clawt-session-store.h), or nothing for a session nobody forked.
+   SESSION is one `session.list' element as the daemon sent it.  */
+static char *
+ask_session_lineage (JsonObject *args)
+{
+  JsonObject *session = ask_obj (args, "session");
+
+  return session != NULL ? clawt_session_lineage_label (session) : NULL;
+}
+
+/* A message's reactions as chips: one per emoji in the order each was
+   first put on, its count, who put it on, the emoji's names, and
+   whether the operator's own is among them (clicking that one takes it
+   back, as in the GTK client) -- and libclawt's one-line summary.
+   REACTIONS is the `reactions' member of a `room.history' entry.  */
+static char *
+ask_reactions (JsonObject *args)
+{
+  JsonNode *node = args != NULL ? json_object_get_member (args, "reactions")
+                                : NULL;
+  g_autoptr (GPtrArray) reactions = clawt_reactions_from_json (node);
+  g_autoptr (GPtrArray) order = g_ptr_array_new ();
+  g_autofree gchar *summary = NULL;
+  guint i;
+  ASK_OBJECT (builder);
+
+  if (reactions == NULL || reactions->len == 0)
+    return NULL;
+
+  for (i = 0; i < reactions->len; i++)
+    {
+      const gchar *emoji
+        = clawt_reaction_get_emoji (g_ptr_array_index (reactions, i));
+
+      if (!g_ptr_array_find_with_equal_func (order, emoji, g_str_equal, NULL))
+        g_ptr_array_add (order, (gpointer) emoji);
+    }
+
+  summary = clawt_reaction_summary (reactions);
+  ask_put (builder, "summary", summary);
+  json_builder_set_member_name (builder, "chips");
+  json_builder_begin_array (builder);
+
+  for (i = 0; i < order->len; i++)
+    {
+      const gchar *emoji = g_ptr_array_index (order, i);
+      g_autoptr (GString) who = g_string_new (NULL);
+      g_autofree gchar *names = clawt_emoji_describe (emoji);
+      gint64 count = 0;
+      gboolean mine = FALSE;
+      guint j;
+
+      for (j = 0; j < reactions->len; j++)
+        {
+          ClawtReaction *one = g_ptr_array_index (reactions, j);
+
+          if (g_strcmp0 (clawt_reaction_get_emoji (one), emoji) != 0)
+            continue;
+
+          if (who->len > 0)
+            g_string_append (who, ", ");
+
+          g_string_append (who, clawt_reaction_get_sender_name (one));
+          mine = mine || g_strcmp0 (clawt_reaction_get_sender_id (one),
+                                    "user") == 0;
+          count++;
+        }
+
+      json_builder_begin_object (builder);
+      ask_put (builder, "emoji", emoji);
+      ask_put_int (builder, "count", count);
+      ask_put (builder, "who", who->str);
+      ask_put (builder, "names", names);
+      ask_put_bool (builder, "mine", mine);
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  ASK_ANSWER (builder);
+}
+
+/* The `:shortcode' being typed at the end of TEXT, and what completes
+   it.  NULL when no completion should open: the colon has to start a
+   word and be followed by CLAWT_EMOJI_COMPLETE_MIN shortcode characters
+   (clawt_emoji_prefix_at), so "12:30" and "http://" stay quiet.  START
+   is where the colon is, in bytes; each candidate carries its glyph,
+   its first shortcode when it has one, its name and the row label every
+   client shows.  */
+static char *
+ask_emoji_complete (JsonObject *args)
+{
+  const gchar *text = ask_str (args, "text");
+  gsize length = text != NULL ? strlen (text) : 0;
+  gsize start = 0;
+  g_autofree gchar *prefix = NULL;
+  g_autoptr (GPtrArray) found = NULL;
+  guint i;
+  ASK_OBJECT (builder);
+
+  prefix = clawt_emoji_prefix_at (text != NULL ? text : "", length, &start);
+
+  if (prefix == NULL)
+    return NULL;
+
+  found = clawt_emoji_complete (prefix, 0);
+  ask_put (builder, "prefix", prefix);
+  ask_put_int (builder, "start", (gint64) start);
+  json_builder_set_member_name (builder, "candidates");
+  json_builder_begin_array (builder);
+
+  for (i = 0; found != NULL && i < found->len; i++)
+    {
+      const LcEmojiInfo *info = g_ptr_array_index (found, i);
+      g_autofree gchar *shortcode = lc_emoji_info_dup_shortcode (info);
+      g_autofree gchar *label = clawt_emoji_choice_label (info);
+
+      json_builder_begin_object (builder);
+      ask_put (builder, "glyph", lc_emoji_info_get_glyph (info));
+      ask_put (builder, "shortcode", shortcode);
+      ask_put (builder, "name", lc_emoji_info_get_name (info));
+      ask_put (builder, "label", label);
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  ASK_ANSWER (builder);
+}
+
+/* TEXT with each complete, known `:shortcode:' turned into its emoji;
+   what every client does on send.  Code spans and fences are left as
+   typed.  */
+static char *
+ask_emoji_expand (JsonObject *args)
+{
+  return clawt_emoji_expand (ask_str (args, "text"));
+}
+
+/* The one emoji TEXT stands for as a reaction -- an emoji, or a
+   shortcode with or without colons -- or nothing when it is not exactly
+   one.  Asked before `message.react' so a typo is named here.  */
+static char *
+ask_emoji_key (JsonObject *args)
+{
+  return clawt_emoji_reaction_key (ask_str (args, "text"));
+}
+
+/* One rehearsal's line (clawt-rehearsal.h): SUMMARY is a
+   `rehearsal.list' entry or a report.  `running' is whether it may be
+   cancelled -- and so may not be removed.  */
+static char *
+ask_rehearsal_summary (JsonObject *args)
+{
+  JsonObject *summary = ask_obj (args, "summary");
+  g_autofree gchar *line = NULL;
+  ASK_OBJECT (builder);
+
+  if (summary == NULL)
+    return NULL;
+
+  line = clawt_rehearsal_summary_line (summary);
+  ask_put (builder, "line", line);
+  ask_put_bool (builder, "running",
+                clawt_rehearsal_state_is_running (
+                  json_object_has_member (summary, "state")
+                  && JSON_NODE_HOLDS_VALUE (
+                       json_object_get_member (summary, "state"))
+                  ? json_object_get_string_member (summary, "state")
+                  : NULL));
+  ASK_ANSWER (builder);
+}
+
+/* Return true if LINE of a rehearsal report is a held call: its first
+   word, past the indent, is a disposition libclawt calls held.  */
+static gboolean
+rehearsal_line_is_held (const gchar *line)
+{
+  const gchar *p = line;
+  g_autofree gchar *word = NULL;
+
+  while (*p == ' ')
+    p++;
+
+  word = g_strndup (p, strcspn (p, " "));
+  return clawt_rehearsal_disposition_is_held (word);
+}
+
+/* A whole rehearsal report as text (clawt_rehearsal_render_text), its
+   summary line, whether it is running, and which lines are held calls,
+   0-based -- the lines the GTK client tags.  A held call's line and the
+   quoted body under it (indented deeper than any call line) are held,
+   inside the "what would have left the fleet" section, which runs from
+   its title to the next blank line.  The title is matched by the words
+   libclawt's own renderer writes, here and nowhere in the Elisp.  */
+static char *
+ask_rehearsal_report (JsonObject *args)
+{
+  JsonObject *report = ask_obj (args, "report");
+  g_autofree gchar *text = NULL;
+  g_autofree gchar *line = NULL;
+  g_auto (GStrv) lines = NULL;
+  gboolean in_section = FALSE;
+  gboolean after_held = FALSE;
+  guint i;
+  ASK_OBJECT (builder);
+
+  if (report == NULL)
+    return NULL;
+
+  text = clawt_rehearsal_render_text (report);
+  line = clawt_rehearsal_summary_line (report);
+  lines = g_strsplit (text != NULL ? text : "", "\n", -1);
+  ask_put (builder, "line", line);
+  ask_put (builder, "text", text);
+  ask_put_bool (builder, "running",
+                clawt_rehearsal_state_is_running (
+                  json_object_has_member (report, "state")
+                  && JSON_NODE_HOLDS_VALUE (
+                       json_object_get_member (report, "state"))
+                  ? json_object_get_string_member (report, "state")
+                  : NULL));
+  json_builder_set_member_name (builder, "held");
+  json_builder_begin_array (builder);
+
+  for (i = 0; lines[i] != NULL; i++)
+    {
+      gboolean held;
+
+      if (g_str_has_prefix (lines[i], "What would have left the fleet"))
+        {
+          in_section = TRUE;
+          after_held = FALSE;
+          continue;
+        }
+
+      if (lines[i][0] == '\0')
+        {
+          in_section = FALSE;
+          after_held = FALSE;
+          continue;
+        }
+
+      held = rehearsal_line_is_held (lines[i]);
+
+      if (!held && in_section && after_held
+          && g_str_has_prefix (lines[i], "            "))
+        held = TRUE;
+      else
+        after_held = held;
+
+      if (held)
+        json_builder_add_int_value (builder, (gint64) i);
+    }
+
+  json_builder_end_array (builder);
+  ASK_ANSWER (builder);
+}
+
+/* Which file and line the line INDEX (from 0) of the unified diff DIFF
+   is, for asking why it is there (clawt_provenance_diff_locate).
+   Nothing for a removed line, a header or a line outside a hunk.  */
+static char *
+ask_diff_locate (JsonObject *args)
+{
+  const gchar *diff = ask_str (args, "diff");
+  gint64 index = ask_int (args, "index");
+  g_autofree gchar *path = NULL;
+  guint line = 0;
+  ASK_OBJECT (builder);
+
+  if (diff == NULL || index < 0
+      || !clawt_provenance_diff_locate (diff, (guint) index, &path, &line))
+    return NULL;
+
+  ask_put (builder, "path", path);
+  ask_put_int (builder, "line", (gint64) line);
+  ASK_ANSWER (builder);
+}
+
+/* A `provenance.why' answer as `clawtilla why' prints it, every hop of
+   the chain with TREE.  */
+static char *
+ask_why_text (JsonObject *args)
+{
+  JsonObject *answer = ask_obj (args, "answer");
+
+  return answer != NULL
+         ? clawt_provenance_render_text (answer, ask_bool (args, "tree"))
+         : NULL;
+}
+
+bool
+cmacs_clawt_vnc_viewer_launch (const char *uri, const char *password,
+                               char **error)
+{
+  g_autoptr (GError) local = NULL;
+
+  if (error != NULL)
+    *error = NULL;
+
+  /* Only ever a vnc://host:port address, password or not: without one
+     the library hands the address to remote-viewer as it is, and an
+     address the daemon did not mean is not something to open.  */
+  if (uri == NULL || !clawt_vnc_parse_uri (uri, NULL, NULL))
+    {
+      if (error != NULL)
+        *error = g_strdup_printf ("'%s' is not a vnc://host:port address",
+                                  uri != NULL ? uri : "");
+      return false;
+    }
+
+  /* The password reaches remote-viewer through a private .vv file the
+     library writes and removes, never through its command line.  */
+  if (clawt_vnc_viewer_launch (uri, password, &local))
+    return true;
+
+  if (error != NULL)
+    *error = g_strdup (local != NULL ? local->message
+                                     : "the viewer did not start");
+  return false;
+}
+
 const CmacsClawtQuestion cmacs_clawt_view_questions[] = {
   { "mention",             ask_mention },
   { "draft",               ask_draft },
@@ -785,6 +1110,15 @@ const CmacsClawtQuestion cmacs_clawt_view_questions[] = {
   { "fed-delivery",        ask_fed_delivery },
   { "fed-tiers",           ask_fed_tiers },
   { "fed-grant-fields",    ask_fed_grant_fields },
+  { "session-lineage",     ask_session_lineage },
+  { "reactions",           ask_reactions },
+  { "emoji-complete",      ask_emoji_complete },
+  { "emoji-expand",        ask_emoji_expand },
+  { "emoji-key",           ask_emoji_key },
+  { "rehearsal-summary",   ask_rehearsal_summary },
+  { "rehearsal-report",    ask_rehearsal_report },
+  { "diff-locate",         ask_diff_locate },
+  { "why-text",            ask_why_text },
   { NULL, NULL },
 };
 

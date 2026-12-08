@@ -711,7 +711,7 @@ come back to."
 ;;;; Source guards.
 
 (ert-deftest cmacs-clawtilla-answers-every-gtk-slash-command ()
-  "The twenty slash commands the GTK client answers are answered here.
+  "The twenty-one slash commands the GTK client answers are answered here.
 
 Checked as a list rather than by behaviour because the failure being
 prevented is a missing entry, not a broken one: a command nobody
@@ -721,9 +721,9 @@ implemented is invisible until somebody types it."
   (dolist (command '("/agents" "/attach" "/clear" "/compose" "/copy" "/edit"
                      "/export" "/files" "/flow" "/help" "/interrupt"
                      "/memory" "/new" "/recall" "/reset" "/restart" "/retry"
-                     "/start" "/stop" "/tasks"))
+                     "/session" "/start" "/stop" "/tasks"))
     (should (assoc command cmacs-clawtilla-chat-slash-commands)))
-  (should (= 20 (length cmacs-clawtilla-chat-slash-commands))))
+  (should (= 21 (length cmacs-clawtilla-chat-slash-commands))))
 
 (ert-deftest cmacs-clawtilla-holds-no-copy-of-an-enumeration ()
   "No value the library enumerates is spelled out in the elisp.
@@ -1147,6 +1147,330 @@ refused and none ever reached the agent that asked."
     (should (equal "scout/dm:scout" (alist-get 'id (car turns))))
     (should (eq t (alist-get 'steerable (car turns))))
     (should (assq 'summary (car turns)))))
+
+
+;;;; clawtilla 0.82 and 0.83: sessions, forks, reactions, emoji,
+;;;; rehearsals, Why?, best-of and the VNC viewer.
+
+(defmacro cmacs-clawtilla-tests--capturing (var &rest body)
+  "Run BODY with every `cmacs-clawtilla-request' pushed onto VAR, unsent.
+
+Each entry is (KIND . PAYLOAD), the frame as it would have gone to the
+daemon; the callback is never called."
+  (declare (indent 1))
+  `(cl-letf (((symbol-function 'cmacs-clawtilla-request)
+              (lambda (_conn kind &optional payload _callback)
+                (push (cons kind payload) ,var)
+                nil))
+             ((symbol-function 'cmacs-clawtilla-current)
+              (lambda () 'test-connection)))
+     ,@body))
+
+(ert-deftest cmacs-clawtilla-session-slash-command-sends-the-frames ()
+  "`/session' opens, renames, archives and resets as the daemon names them.
+
+A session is named by its agent and its sid; a new one by its agent
+and an optional name."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (skip-unless (fboundp 'cmacs-clawtilla-chat-session))
+  (let ((sent nil))
+    (cmacs-clawtilla-tests--capturing sent
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+        (with-temp-buffer
+          (cmacs-clawtilla-chat-mode)
+          (setq-local cmacs-clawtilla-chat--agent "scout")
+          (setq-local cmacs-clawtilla-chat--room "dm:user:scout")
+          (cmacs-clawtilla-chat--slash "/session new Research")
+          (should (equal "Research"
+                         (alist-get 'name (alist-get "session.new" sent
+                                                     nil nil #'equal))))
+          (should (equal "scout" (alist-get 'agent (alist-get "session.new" sent
+                                                              nil nil #'equal))))
+          ;; Acting on a session needs one on screen.
+          (should-error (cmacs-clawtilla-chat--slash "/session rename x")
+                        :type 'user-error)
+          (setq-local cmacs-clawtilla-chat--session
+                      '((sid . "s1") (name . "Research")
+                        (room . "session:scout:s1")))
+          (setq-local cmacs-clawtilla-chat--room "session:scout:s1")
+          (cmacs-clawtilla-chat--slash "/session rename Deep dive")
+          (cmacs-clawtilla-chat--slash "/session archive")
+          (cmacs-clawtilla-chat--slash "/reset")
+          (dolist (kind '("session.rename" "session.archive" "session.reset"))
+            (let ((payload (alist-get kind sent nil nil #'equal)))
+              (should payload)
+              (should (equal "scout" (alist-get 'agent payload)))
+              (should (equal "s1" (alist-get 'sid payload)))))
+          (should (equal "Deep dive"
+                         (alist-get 'name (alist-get "session.rename" sent
+                                                     nil nil #'equal))))
+          ;; `/reset' in a session drops that session, never the agent.
+          (should-not (assoc "agent.reset" sent))
+          ;; And what is typed there goes to the session's own room.
+          (should (equal "session:scout:s1" (cmacs-clawtilla-chat--target))))))))
+
+(ert-deftest cmacs-clawtilla-session-activity-reads-like-a-switcher ()
+  "A session row says its name, its unread count and how long ago."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (skip-unless (fboundp 'cmacs-clawtilla-chat--session-activity))
+  (should (equal "Research" (cmacs-clawtilla-chat--session-activity
+                             '((name . "Research") (unread . 0)))))
+  (should (string-prefix-p "Research (3)"
+                           (cmacs-clawtilla-chat--session-activity
+                            '((name . "Research") (unread . 3)
+                              (last_ts . 1700000000))))))
+
+(ert-deftest cmacs-clawtilla-session-lineage-is-the-librarys ()
+  "Where a fork came from is libclawt's sentence; nobody's fork has none."
+  (skip-unless (and (cmacs-clawtilla-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (should-not (cmacs-clawtilla-ask
+               "session-lineage"
+               :session (cons :json "{\"sid\":\"s1\",\"forked_from\":null}")))
+  (let ((label (cmacs-clawtilla-ask
+                "session-lineage"
+                :session (cons :json (concat
+                                      "{\"sid\":\"s2\",\"forked_from\":"
+                                      "{\"room\":\"dm:user:scout\","
+                                      "\"message\":\"m1\",\"ts\":1700000000,"
+                                      "\"name\":\"Main\",\"mode\":\"replay\"}}")))))
+    (should (stringp label))
+    (should (string-match-p "Main" label))))
+
+(ert-deftest cmacs-clawtilla-fork-names-the-room-and-the-message ()
+  "Fork from here sends `session.fork' with the room and the message id."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (skip-unless (fboundp 'cmacs-clawtilla-chat-fork))
+  (let ((sent nil))
+    (cl-letf (((symbol-function 'cmacs-clawtilla-request-both)
+               (lambda (_conn kind &optional payload _callback)
+                 (push (cons kind payload) sent)))
+              ((symbol-function 'cmacs-clawtilla-current)
+               (lambda () 'test-connection))
+              ((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+      (with-temp-buffer
+        (cmacs-clawtilla-chat-mode)
+        (setq-local cmacs-clawtilla-chat--agent "scout")
+        (setq-local cmacs-clawtilla-chat--room "dm:user:scout")
+        (let ((inhibit-read-only t))
+          (insert (propertize "hello\n" 'cmacs-clawtilla-section
+                              '(:type message :value ((id . "m7")
+                                                      (body . "hello"))))))
+        (goto-char (point-min))
+        (cmacs-clawtilla-chat-fork)))
+    (should (equal '(("session.fork" (room . "dm:user:scout")
+                      (message_id . "m7")))
+                   sent))))
+
+(ert-deftest cmacs-clawtilla-reactions-draw-and-send ()
+  "A message's reactions are chips from the library; a chip sends a frame.
+
+Grouped by emoji in the order each was first put on, counted, and the
+operator's own marked -- clicking that one takes it back."
+  (skip-unless (and (cmacs-clawtilla-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)
+                    (fboundp 'cmacs-clawtilla-chat--insert-reactions)))
+  (let* ((reactions (list '((from . "user") (emoji . "👍") (ts . 1700000000))
+                          '((from . "scout") (emoji . "👍") (ts . 1700000001))
+                          '((from . "scout") (emoji . "🎉") (ts . 1700000002))))
+         (view (cmacs-clawtilla-ask-parsed "reactions"
+                                           :reactions (vconcat reactions)))
+         (chips (alist-get 'chips view))
+         (sent nil))
+    (should (= 2 (length chips)))
+    (should (equal 2 (alist-get 'count (car chips))))
+    (should (eq t (alist-get 'mine (car chips))))
+    (should-not (alist-get 'mine (cadr chips)))
+    (should (stringp (alist-get 'summary view)))
+    (should-not (cmacs-clawtilla-ask "reactions" :reactions []))
+    (cmacs-clawtilla-tests--capturing sent
+      (with-temp-buffer
+        (setq-local cmacs-clawtilla-chat--room "dm:user:scout")
+        (cmacs-clawtilla-chat--insert-reactions
+         `((id . "m7") (reactions . ,reactions)))
+        (should (string-match-p "👍 2" (buffer-string)))
+        (goto-char (point-min))
+        (search-forward "👍")
+        ;; Mine: the chip takes it back.
+        (push-button (1- (point)))))
+    (should (equal '(("message.unreact" (room . "dm:user:scout")
+                      (message . "m7") (emoji . "👍")))
+                   sent))))
+
+(ert-deftest cmacs-clawtilla-emoji-shortcodes-are-the-librarys ()
+  "`:shortcode' completion opens on libclawt's rule and expands on send."
+  (skip-unless (and (cmacs-clawtilla-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (let ((answer (cmacs-clawtilla-ask-parsed "emoji-complete" :text "nice :thu")))
+    (should (equal "thu" (alist-get 'prefix answer)))
+    (should (equal 5 (alist-get 'start answer)))
+    (should (seq-find (lambda (c) (equal "👍" (alist-get 'glyph c)))
+                      (alist-get 'candidates answer))))
+  ;; A time and an address never open it.
+  (should-not (cmacs-clawtilla-ask "emoji-complete" :text "at 12:30"))
+  (should-not (cmacs-clawtilla-ask "emoji-complete" :text "http://x"))
+  (should (equal "ship it 👍"
+                 (cmacs-clawtilla-ask "emoji-expand" :text "ship it :+1:")))
+  ;; A code span is left as typed.
+  (should (equal "`:+1:`" (cmacs-clawtilla-ask "emoji-expand" :text "`:+1:`")))
+  (should (equal "👍" (cmacs-clawtilla-ask "emoji-key" :text "+1")))
+  (should-not (cmacs-clawtilla-ask "emoji-key" :text "two words")))
+
+(ert-deftest cmacs-clawtilla-rehearse-names-one-source ()
+  "Every Rehearse action starts `rehearsal.start' with exactly one source."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-section nil t)
+  (require 'cmacs-clawtilla-pages nil t)
+  (skip-unless (fboundp 'cmacs-clawtilla-section-rehearse))
+  (let ((sent nil))
+    (cmacs-clawtilla-tests--capturing sent
+      (cl-letf (((symbol-function 'cmacs-clawtilla-section--row-id)
+                 (lambda () "nightly")))
+        (with-temp-buffer
+          (setq-local cmacs-clawtilla-section--page "routines")
+          (cmacs-clawtilla-section-rehearse)
+          (setq-local cmacs-clawtilla-section--page "triggers")
+          (cmacs-clawtilla-section-rehearse)))
+      (cmacs-clawtilla-rehearse-form "scout" "check the build" "0.50"))
+    (setq sent (nreverse sent))
+    (should (equal '("rehearsal.start" (routine_id . "nightly")) (nth 0 sent)))
+    ;; A trigger is fired with an empty sample body.
+    (should (equal '("rehearsal.start" (trigger_id . "nightly") (payload . ""))
+                   (nth 1 sent)))
+    (should (equal '("rehearsal.start" (agent_id . "scout")
+                     (brief . "check the build") (budget_usd . "0.50"))
+                   (nth 2 sent)))
+    (should-error (cmacs-clawtilla-rehearse-form "scout" "x" "lots")
+                  :type 'user-error)))
+
+(ert-deftest cmacs-clawtilla-rehearsal-report-marks-held-calls ()
+  "A report is libclawt's text, with the stubbed calls marked held."
+  (skip-unless (and (cmacs-clawtilla-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (let* ((report (concat
+                  "{\"id\":\"r1\",\"state\":\"finished\",\"source\":"
+                  "{\"kind\":\"brief\",\"id\":\"\",\"agent\":\"scout\"},"
+                  "\"budget_usd\":1.0,\"spent_usd\":0.1,\"calls\":["
+                  "{\"at\":1700000000,\"agent\":\"scout\",\"copy\":\"c1\","
+                  "\"tool\":\"send_mail\",\"disposition\":\"stub\","
+                  "\"label\":\"send mail\",\"would_have\":\"to bob\"},"
+                  "{\"at\":1700000001,\"agent\":\"scout\",\"copy\":\"c1\","
+                  "\"tool\":\"Read\",\"disposition\":\"run\","
+                  "\"label\":\"read\"}],\"stubbed\":1,\"contained\":0}"))
+         (view (cmacs-clawtilla-ask-parsed "rehearsal-report"
+                                           :report (cons :json report)))
+         (lines (split-string (alist-get 'text view) "\n")))
+    (should (stringp (alist-get 'line view)))
+    (should-not (alist-get 'running view))
+    (should (alist-get 'held view))
+    ;; Every line marked held is about the stubbed call.
+    (dolist (n (alist-get 'held view))
+      (should (< n (length lines))))
+    (should (eq t (alist-get 'running
+                             (cmacs-clawtilla-ask-parsed
+                              "rehearsal-summary"
+                              :summary (cons :json
+                                             "{\"id\":\"r2\",\"state\":\"running\"}")))))))
+
+(ert-deftest cmacs-clawtilla-best-of-ranks-the-group ()
+  "Accept the pick, choose and reject all send `task.rank' for the group."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-tasks nil t)
+  (skip-unless (fboundp 'cmacs-clawtilla-tasks-accept-pick))
+  (let ((sent nil))
+    (cl-letf (((symbol-function 'cmacs-clawtilla-tasks--send)
+               (lambda (kind payload &optional _said)
+                 (push (cons kind payload) sent)))
+              ((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+              ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+      (with-temp-buffer
+        (cmacs-clawtilla-page-mode)
+        (setq cmacs-clawtilla-page--data
+              (list (list 'task
+                          '((task (id . "t2") (group_id . "g1"))
+                            (group (pick . "t3") (state . "done")
+                                   (candidates ((id . "t2")) ((id . "t3")))))
+                          "{}" nil)))
+        (cmacs-clawtilla-tasks-accept-pick)
+        (cmacs-clawtilla-tasks-choose-candidate "t2")
+        (cmacs-clawtilla-tasks-reject-all)))
+    (should (equal '(("task.rank" (task . "g1") (pick . "reject"))
+                     ("task.rank" (task . "g1") (pick . "t2"))
+                     ("task.rank" (task . "g1") (pick . "accept")))
+                   sent))))
+
+(ert-deftest cmacs-clawtilla-why-draws-hops-with-links ()
+  "A `provenance.why' answer is drawn hop by hop, each with its links."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-tasks nil t)
+  (skip-unless (fboundp 'cmacs-clawtilla-tasks--insert-why))
+  (with-temp-buffer
+    (cmacs-clawtilla-tasks--insert-why
+     '(((commit (short . "abc123") (summary . "fix the parser"))
+        (hops ((label . "request") (text . "please fix it")
+               (task . "t1") (room . "dm:user:chief") (agent . "chief"))
+              ((label . "delegated") (text . "fix parser.c") (agent . "scout")))
+        (checks "the commit is on the task's branch"))))
+    (should (string-match-p "abc123" (buffer-string)))
+    (should (string-match-p "please fix it" (buffer-string)))
+    (goto-char (point-min))
+    (let ((buttons 0))
+      (while (next-button (point))
+        (goto-char (next-button (point)))
+        (setq buttons (1+ buttons)))
+      ;; task, room and agent on the first hop; the agent on the second.
+      (should (= 4 buttons)))))
+
+(ert-deftest cmacs-clawtilla-diff-line-locates-its-file ()
+  "Which file and line a line of a diff is, is the library's answer."
+  (skip-unless (and (cmacs-clawtilla-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--ask)))
+  (let ((diff (concat "diff --git a/x.c b/x.c\n--- a/x.c\n+++ b/x.c\n"
+                      "@@ -1,2 +1,3 @@\n int a;\n+int b;\n int c;\n")))
+    (should (equal '((path . "x.c") (line . 2))
+                   (cmacs-clawtilla-ask-parsed "diff-locate" :diff diff
+                                               :index 5)))
+    ;; A header is in no current file.
+    (should-not (cmacs-clawtilla-ask "diff-locate" :diff diff :index 0))))
+
+(ert-deftest cmacs-clawtilla-vnc-viewer-asks-then-launches ()
+  "The viewer address comes from `computer.viewer' at the moment of asking."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-computer nil t)
+  (skip-unless (fboundp 'cmacs-clawtilla-computer-vnc-viewer))
+  (let ((sent nil) (launched nil))
+    (cl-letf (((symbol-function 'cmacs-clawtilla-request)
+               (lambda (_conn kind &optional payload callback)
+                 (push (cons kind payload) sent)
+                 (funcall callback '((uri . "vnc://127.0.0.1:5901")
+                                     (password . "secret"))
+                          nil)))
+              ((symbol-function 'cmacs-clawtilla-current)
+               (lambda () 'test-connection))
+              ((symbol-function 'cmacs-clawtilla--vnc-viewer-launch)
+               (lambda (&rest args) (setq launched args) t)))
+      (with-temp-buffer
+        (setq-local cmacs-clawtilla-computer--agent "scout")
+        (cmacs-clawtilla-computer-vnc-viewer)))
+    (should (equal '(("computer.viewer" (agent . "scout"))) sent))
+    (should (equal '("vnc://127.0.0.1:5901" "secret") launched))))
+
+(ert-deftest cmacs-clawtilla-vnc-viewer-refuses-a-bad-address ()
+  "A viewer address that is not vnc://HOST:PORT is refused, with a reason."
+  (skip-unless (and (cmacs-clawtilla-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--vnc-viewer-launch)))
+  ;; Refused before anything is spawned, so no viewer opens on the
+  ;; desktop running the tests whatever is installed.
+  (should-error (cmacs-clawtilla--vnc-viewer-launch "http://nope" nil))
+  (should-error (cmacs-clawtilla--vnc-viewer-launch "vnc://host" "pw")))
+
+(ert-deftest cmacs-clawtilla-routine-notify-choices-are-the-librarys ()
+  "What a finished run's notification carries is libclawt's list."
+  (skip-unless (and (cmacs-clawtilla-tests--available-p)
+                    (fboundp 'cmacs-clawtilla--enum)))
+  (let ((nicks (cmacs-clawtilla-enum-nicks "routine-notify")))
+    (should (= 3 (length nicks)))
+    (should (member "full" nicks))))
 
 
 (provide 'cmacs-clawtilla-tests)

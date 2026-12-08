@@ -428,6 +428,32 @@ a restart."
                         channel room-id
                         (list :sender-name sender :body body))))
 
+(defun cmacs-libreclaw--on-cmacs-reaction (room-id message-id key add)
+  "C-dispatched handler for a reaction libreclaw put on a message.
+ROOM-ID is the project root the message is in, MESSAGE-ID the message
+as libreclaw named it, KEY the reaction (normally one emoji) and ADD
+non-nil when it was put on rather than taken back.
+
+Registering the C callback is what makes the cmacs channel declare
+reactions, so an agent's thumbs-up arrives as a reaction instead of a
+message holding the emoji.  It is shown as a line of its own: this
+buffer is an Org transcript, and a mark on an earlier heading would be
+an edit to history."
+  (let ((buf (cdr (assoc room-id cmacs-libreclaw-cmacs-channel-rooms)))
+        (sender (cmacs-libreclaw-cmacs-channel--bot-sender)))
+    (when (buffer-live-p buf)
+      (cmacs-libreclaw--insert-heading
+       buf sender
+       (format (if add "reacted %s%s" "took back %s%s") key
+               (if (and (stringp message-id) (not (string-empty-p message-id)))
+                   (format " (to %s)" message-id)
+                 ""))
+       (format-time-string cmacs-libreclaw-timestamp-format)))
+    (run-hook-with-args 'cmacs-libreclaw-message-hook
+                        "cmacs" room-id
+                        (list :sender-name sender :reaction key
+                              :added add :message message-id))))
+
 ;;;; Entry point ---------------------------------------------------
 
 ;;;###autoload

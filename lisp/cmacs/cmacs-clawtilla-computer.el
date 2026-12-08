@@ -81,6 +81,7 @@ Read from the PNG itself, because the image is drawn scaled to fit the
 window and a click must be mapped back to the page's pixels.")
 
 (declare-function cmacs-clawtilla--browser-line "cmacs-clawtilla-defuns.c")
+(declare-function cmacs-clawtilla--vnc-viewer-launch "cmacs-clawtilla-defuns.c")
 
 (defun cmacs-clawtilla-computer--views ()
   "Return the computer's views, in the library's order."
@@ -711,6 +712,36 @@ since a person at the Computer page outranks an agent."
 
 ;;;; The mode.
 
+(defun cmacs-clawtilla-computer-vnc-viewer ()
+  "Open this agent's screen in a VNC viewer (remote-viewer).
+
+Beside the preview rather than instead of it: a frame a second is right
+for watching and hopeless for using.  The address and, for a virtual
+display's Xvnc, the password come from `computer.viewer' at the moment
+of asking, and the password reaches the viewer through a private file
+libclawt writes and removes -- never its command line
+\(`clawt_vnc_viewer_launch').  A missing remote-viewer is said plainly."
+  (interactive)
+  (let ((agent cmacs-clawtilla-computer--agent))
+    (cmacs-clawtilla-request
+     (cmacs-clawtilla-current) "computer.viewer" (list (cons 'agent agent))
+     (lambda (data err)
+       (let ((uri (cmacs-clawtilla-get data 'uri))
+             (password (cmacs-clawtilla-get data 'password)))
+         (cond
+          (err (message "clawtilla: %s" err))
+          ((not (stringp uri))
+           (message "clawtilla: %s's computer has no viewer address" agent))
+          ((not (fboundp 'cmacs-clawtilla--vnc-viewer-launch))
+           (message "clawtilla: this build cannot open a VNC viewer"))
+          (t
+           (condition-case failure
+               (progn
+                 (cmacs-clawtilla--vnc-viewer-launch uri password)
+                 (message "clawtilla: opening %s in remote-viewer" uri))
+             (error (message "clawtilla: %s"
+                             (error-message-string failure)))))))))))
+
 (transient-define-prefix cmacs-clawtilla-computer-menu ()
   "What this computer can do."
   ["View"
@@ -725,7 +756,8 @@ since a person at the Computer page outranks an agent."
     ("i" "type into it" cmacs-clawtilla-computer-input)]
    [("o" "watch it" cmacs-clawtilla-computer-observe)
     ("O" "stop watching" cmacs-clawtilla-computer-observe-stop)
-    ("D" "toggle desktop control" cmacs-clawtilla-computer-control)]]
+    ("D" "toggle desktop control" cmacs-clawtilla-computer-control)
+    ("w" "open in a VNC viewer" cmacs-clawtilla-computer-vnc-viewer)]]
   ["Browser"
    [("a" "open an address" cmacs-clawtilla-computer-browser-open)
     ("r" "read the page again" cmacs-clawtilla-computer-browser-frame)]

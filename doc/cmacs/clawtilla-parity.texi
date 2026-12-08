@@ -496,12 +496,19 @@ The choice lists are asked for in the same spirit, through
 @samp{schedule}, @samp{resolution}, @samp{usage-group},
 @samp{ack-check-model}, @samp{review-by}, @samp{incident-recipient},
 @samp{steer-policy} and @samp{task-state} joined the families that were
-already walked.
+already walked.  At 0.83 @samp{routine-notify} joined them, and nine
+questions --- @samp{session-lineage}, @samp{reactions},
+@samp{emoji-complete}, @samp{emoji-expand}, @samp{emoji-key},
+@samp{rehearsal-summary}, @samp{rehearsal-report}, @samp{diff-locate}
+and @samp{why-text} --- joined @file{-view.c}'s table; @ref{clawtilla
+0.83} says what each is for.
 
 @node clawtilla Not Built
 @subsection What was not here
 
 Until 0.80 this node listed what the GTK client had and this one did
 not.  Those things are built, and described in @ref{clawtilla 0.80}.
+What 0.83 added was built with it and needs no @code{MAY_LACK} entry;
+see @ref{clawtilla 0.83}.
 The GTK client's fonts and window chrome have no Emacs equivalent to
 build.

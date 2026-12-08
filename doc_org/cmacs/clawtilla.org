@@ -229,13 +229,39 @@ timestamps are the library's decisions too.
 *A message to a stopped agent says so.*  The mailbox accepting it is the
 point of having one, but nothing will read it until the agent starts.
 
+*One agent, several conversations.*  A named session (clawtilla 0.82)
+shares the agent's persona, memories, skills and tasks and has its own
+history and CLI context.  It opens in a transcript of its own,
+=*clawtilla: AGENT · NAME*=, whose header line names it; what you type
+there goes to the session and never the main conversation.  The
+conversation menu (=?=) has =w= to switch session (the main
+conversation, then each session with its unread count and how long ago
+it was touched), =W= for a new one, =R= rename, =A= archive and =X=
+delete; =/session= does the same from the compose buffer.  =Y= on a
+message *forks from here*: a new session holding the conversation up to
+and including that message, the original untouched, and its header says
+~forked from NAME at 14:02~ in libclawt's words.
+
+*Reactions* (clawtilla 0.83) are chips under a message, one per emoji
+with its count; yours is bold.  A chip is a button --- on yours it takes
+the reaction back, on anybody else's it adds yours.  =+= reacts to the
+message at point with an emoji or a =:shortcode:=, =-= takes yours
+back.  In the compose buffer =completion-at-point= completes a
+=:shortcode= once two characters follow the colon (never in =12:30= or
+=http://=), and every complete =:shortcode:= is sent as its emoji.
+What each of these means is libclawt's; see [[file:clawtilla-083.org][clawtilla 0.83 in cmacs]].
+
 **** Slash commands
 
-The twenty the GTK client answers, and =/help= lists them:
+The twenty-one the GTK client answers, and =/help= lists them:
 
 =/agents= =/attach= =/clear= =/compose= =/copy= =/edit= =/export=
 =/files= =/flow= =/help= =/interrupt= =/memory= =/new= =/recall=
-=/reset= =/restart= =/retry= =/start= =/stop= =/tasks=
+=/reset= =/restart= =/retry= =/session= =/start= =/stop= =/tasks=
+
+=/session= lists the agent's named sessions; =/session new [NAME]=,
+=switch=, =rename NAME=, =archive=, =delete= and =reset= act as the menu
+does.  In a named session =/reset= drops only that session's context.
 
 =/edit= opens the file in a buffer rather than in =$EDITOR=, which is
 the better answer when the client *is* the editor.
@@ -258,6 +284,12 @@ command line, so =i= refuses unless you have taken it over.
 An agent with =computer: none= is told it has no machine rather than
 offered a shell into nothing --- which type has a machine is also the
 library's answer.
+
+=w= in the menu opens the screen in remote-viewer, beside the preview: a
+frame a second is right for watching and hopeless for using.  The
+address and password come from =computer.viewer= when asked, and the
+password reaches the viewer through a private file libclawt writes and
+removes, never a command line.
 
 **** The browser
 
@@ -376,6 +408,10 @@ and does the other thing.
 
 A string where the daemon's schema says integer reads as 0, which is how a venture trigger would silently lose its organization.
 
+*Notifications of a finished run* (=notify_result=, clawtilla 0.83) carry the whole result, just the gist, or nothing: a field for =U=, asked by =C-u A=, with libclawt's choices.
+
+*Rehearse it.*  =h= in the menu runs the routine, trigger (with an empty sample body) or task at point against throwaway copies: every call that would leave the fleet is recorded and stubbed, and the report opens on the Rehearsals page (=g h=, =M-x cmacs-clawtilla-rehearsals=).  =H= in an agent's menu rehearses a brief you write.  A task's page adds Why? on a changed line and best-of picks; [[file:clawtilla-083.org][clawtilla 0.83 in cmacs]] has the keys.
+
 *** Settings
 
 Appearance, Integrations, Connectors, Accounts, Teams, Spending, Folders
@@ -449,7 +485,7 @@ Two kinds are declared as allowed absences with reasons:
 =agent.file_read= and =agent.file_write=, because =/edit= opens the file
 in a buffer.
 
-The affordance layer declares a hundred-odd pairs.  Since clawtilla 0.9 they include the Activity page, its elapsed label and stop question; the Fleet page, its summary, payload, periods and stop-the-idle action; the Browser view and its session line; the account and shared-computer pickers and the action-rule editor; and a routine's model and its read-only, proactive and locked flags.  Since 0.52 they also include the bell's count, mutes and the daemon's unread counts; the task caption, state tone and waiting caption; the ledger's rows and CSV; the attachment block and a conversation's files; the device code, countdown and QR; resuming and remembering a daemon; the transcript's marks, folding, rounds and inline decisions; and libclawt's choice lists.  Each names the GTK symbol and the cmacs one, so removing either half fails the check.  Since 0.80 they include every affordance clawtilla declares for its own clients, the pages it declares none for, and what this client's docs used to list as missing.
+The affordance layer declares a hundred-odd pairs.  Since clawtilla 0.9 they include the Activity page, its elapsed label and stop question; the Fleet page, its summary, payload, periods and stop-the-idle action; the Browser view and its session line; the account and shared-computer pickers and the action-rule editor; and a routine's model and its read-only, proactive and locked flags.  Since 0.52 they also include the bell's count, mutes and the daemon's unread counts; the task caption, state tone and waiting caption; the ledger's rows and CSV; the attachment block and a conversation's files; the device code, countdown and QR; resuming and remembering a daemon; the transcript's marks, folding, rounds and inline decisions; and libclawt's choice lists.  Each names the GTK symbol and the cmacs one, so removing either half fails the check.  Since 0.80 they include every affordance clawtilla declares for its own clients, the pages it declares none for, and what this client's docs used to list as missing.  Since 0.83 they include named sessions, their switcher, events, last activity and lineage; fork from here; reaction chips and the reaction picker; =:shortcode:= completion and expansion on send; best-of's =task.rank= and "Accept the pick"; Why? on a diff line and its hop links; the four Rehearse actions and the held calls; the VNC viewer; and a routine's =notify_result= --- see [[file:clawtilla-083.org][clawtilla 0.83 in cmacs]].
 
 Two markers were dropped at 0.52 because the GTK client no longer has them: =clawt_alert_tier_for_event= and its show-everything filter.  The alert list is the daemon's now, so no client decides a tier.
 
@@ -512,6 +548,7 @@ needed adding to clawtilla for this: =clawt_client_connect_async()= and
 | =lisp/cmacs/cmacs-clawtilla*.el= | the buffers |
 | =lisp/cmacs/cmacs-clawtilla-page.el= | one buffer kind for a list and its verbs |
 | =lisp/cmacs/cmacs-clawtilla-{tasks,files,devices,pages,events}.el= | what 0.52 added |
+| [[file:clawtilla-083.org][clawtilla-083.org]] | what 0.83 added: sessions, forks, reactions, rehearsals, Why?, best-of, the VNC viewer |
 | =test/cmacs/cmacs-clawtilla-tests.el= | the suite |
 | =test/cmacs/cmacs-clawtilla-parity-tests.el= | the suite for what 0.52 added |
 | =admin/cmacs-clawtilla-parity.sh= | the parity check |

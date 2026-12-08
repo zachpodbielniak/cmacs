@@ -1,0 +1,199 @@
+#+title: clawtilla 0.83 in cmacs
+#+description: What the client gained when clawtilla went from 0.80 to 0.83
+#+authors: Zach Podbielniak
+#+categories: cmacs
+#+created: 2026-12-07T20:00:00-05:00
+#+updated: 2026-12-07T20:00:00-05:00
+#+version: 1
+#+options: toc:2
+
+* clawtilla 0.83 in cmacs
+
+Between clawtilla 0.80 and 0.83 the GTK client gained seventeen frame kinds this one did not send, and one slash command: named sessions and forks, emoji reactions, rehearsals, Why? on a line of a task's changes, best-of picks and the VNC viewer. This chapter says where each one is in cmacs and which libclawt function answers for it.
+
+=bash admin/cmacs-clawtilla-parity.sh= is the check. It reports no difference and declares twenty new affordances, one per feature below, each naming the GTK symbol and the cmacs one. See [[file:clawtilla-080.org::*What parity means here][What parity means here]] for what that does and does not prove.
+
+** Where things are
+
+| What | How |
+|------+-----|
+| Named sessions | =/session= in a conversation; =w= (switch), =W= (new), =R= (rename), =A= (archive), =X= (delete) in its menu (=?=) |
+| Fork from here | =Y= on a message, or =Y= in the conversation menu |
+| Where a fork came from | the conversation's header line, and the session switcher |
+| Reactions | chips under each message; =+= reacts, =-= takes yours back, a chip is a button |
+| =:shortcode:= | =M-TAB= / =completion-at-point= in the compose buffer; expanded on send |
+| Rehearsals | =M-x cmacs-clawtilla-rehearsals=, or =r= in =cmacs-clawtilla-more-menu= |
+| Rehearse a brief | =H= in an agent's menu, =i= on the Rehearsals page, =M-x cmacs-clawtilla-rehearse-form= |
+| Rehearse a routine, trigger or task | =h= in the section menu on Routines, Triggers or Tasks; =z= on one task's page |
+| Why? | =y= on a line of a task's changes (=d= on the task), or =y= on the task's page |
+| Best-of | one task's page: =A= accepts the pick, =C= chooses one, =x= rejects them all, =S= compares two |
+| VNC viewer | =w= in a computer's menu |
+| Routine notifications | =U= on a routine, field =notify_result=; =C-u A= asks for it when adding |
+| Spending by kind of work | the Spending page, =o= group by =tag= |
+
+** Named sessions
+
+One agent can hold several conversations (since clawtilla 0.82). Persona, memories, skills and tasks are shared; each session has its own history and CLI context, and is its own room, =session:AGENT:SID=.
+
+A session opens in a transcript buffer of its own, =*clawtilla: AGENT · NAME*=. Everything sent from it goes to the session's room, never the agent's main conversation; the buffer's header line says which session it is.
+
+=/session= takes the same verbs the GTK client does:
+
+| Typed | Does |
+|-------+------|
+| =/session= | lists the agent's sessions: sid, name, unread, and for a fork where it came from |
+| =/session new [NAME]= | opens a new one (=session.new=); without a name the daemon picks |
+| =/session switch= | the switcher, as =w= |
+| =/session rename NAME= | =session.rename= on the session on screen |
+| =/session archive= | =session.archive=: hidden from the list, transcript kept |
+| =/session delete= | asks the daemon first: unconfirmed, it refuses with its own sentence about what would be lost, and that is the question asked here; yes sends =confirm= |
+| =/session reset= | =session.reset=: drops that session's CLI context only |
+
+=/reset= in a session is =/session reset=: the main conversation is not cleared, as in the GTK client.
+
+The switcher (=cmacs-clawtilla-chat-session-switch=) offers the main conversation first, then each session as =NAME (UNREAD) · 3 hours ago= (the GTK client's =session_activity_label=, with the time in libclawt's words). =session.created=, =session.changed= and =session.deleted= are handled: a deleted session that is on screen closes and the agent's main conversation opens in its place.
+
+** Fork from here
+
+=Y= on a message asks =session.fork= with the room and the message's id: a new session whose history is this conversation up to and including that message. The original is not changed. Only the operator's main conversation with an agent, or one of its sessions, can be forked; the daemon refuses a group room and says why.
+
+The answer says whether the fork is /native/ (the CLI's own) or /replayed/ to the agent with the first message sent there, and the new session opens. Its header line reads ~forked from NAME at 14:02~ --- =clawt_session_lineage_label=, one wording for every client.
+
+** Reactions
+
+A message's reactions are drawn under it as chips, one per emoji in the order each was first put on, with its count. Grouping, counting and the emoji's names are libclawt's (=clawt_reactions_from_json=, =clawt_emoji_describe=); the summary line is =clawt_reaction_summary=. Your own is drawn bold.
+
+A chip is a button: on yours it sends =message.unreact=, on anybody else's =message.react=. =+= reacts to the message at point; what is typed may be the emoji or a shortcode with or without colons, and is checked by =clawt_emoji_reaction_key= before anything is sent. =-= takes one of yours back.
+
+=message.reaction= comes back to every client; the transcript is drawn again from the history then, as it is for a federation delivery tick, because the chips belong to a line already drawn.
+
+*** In a libreclaw room
+
+The cmacs libreclaw channel (=lc-cmacs-channel.c=, in libreclaw) implements the =send_reaction= virtual itself, and declares reactions only while the host has said how to show one. cmacs now does (=cmacs-libreclaw-cmacs-channel.c=), so an agent's reaction in a =M-x cmacs-libreclaw-open= buffer arrives as a line =AGENT reacted 👍= rather than as a message holding the emoji. ~cmacs-libreclaw--on-cmacs-reaction~ draws it and runs ~cmacs-libreclaw-message-hook~ with =:reaction=.
+
+** =:shortcode:= entry
+
+In the compose buffer, =completion-at-point= completes a =:shortcode= once two characters follow the colon. Whether one is being typed is =clawt_emoji_prefix_at='s rule: the colon has to start a word, so =12:30=, =http://= and =key:value= never open the list. The choices are =clawt_emoji_complete='s, annotated with the glyph and its name; choosing one puts the emoji itself in.
+
+On send, every complete, known =:shortcode:= becomes its emoji (=clawt_emoji_expand=). A code span or a fence is left as typed.
+
+** Rehearsals
+
+A rehearsal runs a piece of work against throwaway copies of the agents it involves: every call that would leave the fleet is recorded and stubbed, and a report says what each copy concluded and changed (VENTURE #148).
+
+The Rehearsals page (=M-x cmacs-clawtilla-rehearsals=) lists every rehearsal kept, newest first, each as =clawt_rehearsal_summary_line= with its source under it; a running one is highlighted. Its verbs:
+
+| Key | Does |
+|-----+------|
+| =RET= | the report, in a buffer of its own |
+| =i= | rehearse a brief |
+| =x= | cancel the running one (=rehearsal.cancel=) |
+| =D= | remove a stopped one, its report and transcripts (=rehearsal.delete=) |
+
+The report is =clawt_rehearsal_render_text=. The calls that were stubbed or contained --- what would have left the fleet --- are drawn in the =cmacs-clawtilla-rehearsal-held= face: =clawt_rehearsal_disposition_is_held= decides, in C, which lines those are, with the quoted body under a held call held too, as the GTK client marks them.
+
+Every Rehearse action goes through ~cmacs-clawtilla-rehearse~, which sends =rehearsal.start= with exactly one source and opens the page:
+
+| From | Source |
+|------+--------|
+| an agent (=H= in its menu), or the page's =i= | =agent_id= and =brief=, with an optional =budget_usd= checked to be a number |
+| a routine (=h= on Routines) | =routine_id=: the prompt a real run would send |
+| a trigger (=h= on Triggers) | =trigger_id= with an empty sample body |
+| a task (=h= on Tasks, =z= on its page) | =task_id=: its prompt, against copies of its assignee |
+
+A refusal is the daemon's own sentence: bubblewrap missing, a computer it cannot hook, two sources at once.
+
+** Why?
+
+=d= on a task shows its changes in a =diff-mode= buffer. =y= on a line there asks why that line is there: which file and line it is is =clawt_provenance_diff_locate='s answer (a removed line or a header is in no current file), and the question is =provenance.why=.
+
+The answer opens in =*clawtilla why: PATH:LINE*=: a heading per commit, then each hop of the delegation chain from the line back to the request that caused it --- its label and text --- with a button for each task, room and agent the hop names. =y= on the task's page asks the same with a file and line typed in.
+
+** Best-of
+
+A task run as several attempts shows them on its page under "Best-of candidates": each attempt's assignee, model, state and spend, its diffstat, and the attempt the group recommends. The verbs send =task.rank= for the group:
+
+| Key | Pick |
+|-----+------|
+| =A= | =accept=: Accept the pick |
+| =C= | the attempt at point, or one chosen |
+| =x= | =reject=: every attempt |
+| =S= | no pick: two attempts' changes side by side |
+
+** The VNC viewer
+
+=w= in a computer's menu opens the agent's screen in remote-viewer, beside the preview rather than instead of it. The address and, for a virtual display's Xvnc, the password come from =computer.viewer= at the moment of asking. ~cmacs-clawtilla--vnc-viewer-launch~ is =clawt_vnc_viewer_launch=: the password goes into a private =.vv= file that is removed once read, never onto a command line. An address that is not =vnc://HOST:PORT= is refused before anything is started, and a missing remote-viewer is said plainly (Fedora: =virt-viewer=).
+
+** Smaller things
+
+- *What a routine's notification carries* (VENTURE #246). =notify_result= is a field of =U= on a routine and is asked for by =C-u A=. The choices are libclawt's =ClawtRoutineNotify= (the =routine-notify= family of ~cmacs-clawtilla-enum~): the whole result, just the gist, or nothing.
+- *Spend by the kind of work.* The Spending page grouped by =tag= shows the regions --- one row per exact set of tags, which add up to the total --- and then each tag on its own, said to overlap. A task's page says its tags.
+
+** The questions
+
+Nine questions became rows of =cmacs-clawtilla-view.c='s table, asked with ~cmacs-clawtilla-ask~:
+
+| Question | libclawt |
+|----------+----------|
+| =session-lineage= | =clawt_session_lineage_label= |
+| =reactions= | =clawt_reactions_from_json=, =clawt_reaction_summary=, =clawt_emoji_describe= |
+| =emoji-complete= | =clawt_emoji_prefix_at=, =clawt_emoji_complete=, =clawt_emoji_choice_label= |
+| =emoji-expand= | =clawt_emoji_expand= |
+| =emoji-key= | =clawt_emoji_reaction_key= |
+| =rehearsal-summary= | =clawt_rehearsal_summary_line=, =clawt_rehearsal_state_is_running= |
+| =rehearsal-report= | =clawt_rehearsal_render_text=, =clawt_rehearsal_disposition_is_held= |
+| =diff-locate= | =clawt_provenance_diff_locate= |
+| =why-text= | =clawt_provenance_render_text= |
+
+One new DEFUN, ~cmacs-clawtilla--vnc-viewer-launch~, because opening a viewer is an act rather than a question. The =routine-notify= enumeration family walks =CLAWT_TYPE_ROUTINE_NOTIFY=, and the =ledger-view= question also words the per-tag rows.
+
+Best-of needed no model from =clients/lrg=: the GTK client draws it from =task.show='s =group= directly, and so does this one.
+
+** Commands
+
+Every command this chapter adds, with its key where it has one.
+
+| Command | Key | Where | Does |
+|---------+-----+-------+------|
+| ~cmacs-clawtilla-chat-session-switch~ | =w= | chat | switch to a named session or the main conversation |
+| ~cmacs-clawtilla-chat-session-new~ | =W= | chat | open a new named session |
+| ~cmacs-clawtilla-chat-session-rename~ | =R= | chat | rename the session on screen |
+| ~cmacs-clawtilla-chat-session-archive~ | =A= | chat | archive it: hidden from the list, transcript kept |
+| ~cmacs-clawtilla-chat-session-delete~ | =X= | chat | delete it, after the daemon's own warning |
+| ~cmacs-clawtilla-chat-session-reset~ | =/session reset= | chat | drop the session's CLI context |
+| ~cmacs-clawtilla-chat-sessions-list~ | =/session= | chat | list the agent's sessions |
+| ~cmacs-clawtilla-chat-session-open~ |  | chat | open a named session in its own transcript (from Lisp) |
+| ~cmacs-clawtilla-chat-fork~ | =Y= | chat | fork from the message at point into a new session |
+| ~cmacs-clawtilla-chat-react~ | =+= | chat | put a reaction on the message at point |
+| ~cmacs-clawtilla-chat-unreact~ | =-= | chat | take your reaction back |
+| ~cmacs-clawtilla-chat-complete-emoji~ | | compose | complete a :shortcode: (completion-at-point) |
+| ~cmacs-clawtilla-rehearsals~ | =g h= | section, agent | the Rehearsals page |
+| ~cmacs-clawtilla-rehearsals-show~ | =RET= | Rehearsals | read a rehearsal's report |
+| ~cmacs-clawtilla-rehearsals-cancel~ | =x= | Rehearsals | end a running rehearsal |
+| ~cmacs-clawtilla-rehearsals-delete~ | =D= | Rehearsals | remove a stopped rehearsal |
+| ~cmacs-clawtilla-rehearse-form~ | =i= | Rehearsals | rehearse a brief as an agent's throwaway copy |
+| ~cmacs-clawtilla-section-rehearse~ | =h= | section | rehearse the routine or trigger at point |
+| ~cmacs-clawtilla-tasks-rehearse~ | =z= | task | rehearse this task's prompt |
+| ~cmacs-clawtilla-rehearse~ |  |  | start a rehearsal from a payload (from Lisp) |
+| ~cmacs-clawtilla-tasks-why~ | =y= | task | Why? for a changed line |
+| ~cmacs-clawtilla-tasks-diff-why~ | =y= | task changes | Why? for the line at point |
+| ~cmacs-clawtilla-tasks-accept-pick~ | =A= | task | accept the best-of pick |
+| ~cmacs-clawtilla-tasks-choose-candidate~ | =C= | task | choose another attempt |
+| ~cmacs-clawtilla-tasks-reject-all~ | =x= | task | reject every attempt |
+| ~cmacs-clawtilla-tasks-compare~ | =S= | task | two attempts' changes side by side |
+| ~cmacs-clawtilla-computer-vnc-viewer~ | =w (menu)= | computer | open the agent's screen in remote-viewer |
+
+** Files
+
+| Path | What |
+|------+------|
+| =lisp/cmacs/cmacs-clawtilla-chat.el= | sessions, forks, reactions, =:shortcode:= |
+| =lisp/cmacs/cmacs-clawtilla-pages.el= | the Rehearsals page and ~cmacs-clawtilla-rehearse~; spending by tag |
+| =lisp/cmacs/cmacs-clawtilla-tasks.el= | Why?, best-of, rehearse a task, a task's tags |
+| =lisp/cmacs/cmacs-clawtilla-section.el= | rehearse a routine, trigger or task; =notify_result= |
+| =lisp/cmacs/cmacs-clawtilla-agent.el= | rehearse an agent |
+| =lisp/cmacs/cmacs-clawtilla-computer.el= | the VNC viewer |
+| =lisp/cmacs/cmacs-libreclaw-cmacs-channel.el= | a libreclaw reaction, drawn |
+| =cmacs/clawtilla/cmacs-clawtilla-view.c= | the questions, and the viewer's launch |
+| =cmacs/libreclaw/cmacs-libreclaw-cmacs-channel.c= | the reaction callback |
+| =admin/cmacs-clawtilla-parity.sh= | twenty new affordances |

@@ -111,6 +111,21 @@ Spending page asks it."
            (format "%-28s %s" (or (alist-get 'key group) "?")
                    (propertize (or (alist-get 'cost row) "") 'face 'bold))
            (alist-get 'subtitle row)))))
+    ;; Grouped by the kind of work (0.83): each tag on its own as well,
+    ;; and said to overlap -- a turn tagged fix and verification is in
+    ;; both rows, so these do not add up to the total.
+    (when-let* ((tags (alist-get 'tags view)))
+      (insert "\n  " (propertize "Each kind of work on its own"
+                                 'face 'cmacs-clawtilla-team)
+              "  " (cmacs-clawtilla-dim
+                    "a turn counts under every tag it has, so these overlap")
+              "\n")
+      (dolist (tag tags)
+        (cmacs-clawtilla-page-insert-row
+         'ledger-tag tag
+         (format "%-28s %s" (or (alist-get 'key tag) "?")
+                 (propertize (or (alist-get 'cost tag) "") 'face 'bold))
+         (alist-get 'subtitle tag))))
     (insert "\n  "
             (propertize (format "%-28s %s" "Total"
                                 (or (alist-get 'total_cost view) ""))
@@ -1525,6 +1540,195 @@ Interactively, reads conditions as PATH=VALUE until an empty one."
                     (or (alist-get 'value field) "")))
           (cmacs-clawtilla-get data 'paths) ""))))))))
 
+;;;; Rehearsals: work run against throwaway copies (clawtilla 0.82).
+
+(defface cmacs-clawtilla-rehearsal-held
+  '((t :inherit warning))
+  "Face for a call a rehearsal answered without making.
+
+A stubbed or contained call -- what would have left the fleet -- as
+libclawt's `clawt_rehearsal_disposition_is_held' judges it."
+  :group 'cmacs-clawtilla)
+
+(defun cmacs-clawtilla-rehearsals--draw ()
+  "Draw the Rehearsals page: every rehearsal kept, newest first."
+  (let ((rows (cmacs-clawtilla-page-data 'list 'rehearsals))
+        (faithful (cmacs-clawtilla-faithful
+                   (cmacs-clawtilla-page-text 'list)))
+        (index 0))
+    (if (null rows)
+        (cmacs-clawtilla-page-insert-note
+         "No rehearsals yet"
+         "H on an agent, or Rehearse on a routine, trigger or task, runs the work against throwaway copies and reports what would have left the fleet.")
+      (dolist (row rows)
+        ;; The line is libclawt's, from the entry exactly as sent: a
+        ;; budget of null re-encoded from the parsed copy would be an
+        ;; object.
+        (let* ((sent (cmacs-clawtilla-faithful-get faithful 'rehearsals index))
+               (view (cmacs-clawtilla-ask-parsed
+                      "rehearsal-summary"
+                      :summary (cons :json (cmacs-clawtilla-faithful-text sent))))
+               (source (alist-get 'source row)))
+          (cmacs-clawtilla-page-insert-row
+           'rehearsal row
+           (propertize (or (alist-get 'line view) (alist-get 'id row) "?")
+                       'face (if (eq t (alist-get 'running view))
+                                 'cmacs-clawtilla-busy
+                               'default))
+           (format "%s %s%s"
+                   (or (alist-get 'kind source) "?")
+                   (or (alist-get 'id source) "")
+                   (if (alist-get 'reason row)
+                       (concat " -- " (alist-get 'reason row))
+                     ""))))
+        (setq index (1+ index))))))
+
+(defvar-local cmacs-clawtilla-rehearsals--report-id nil
+  "The rehearsal a report buffer shows.")
+
+(defun cmacs-clawtilla-rehearsals--id ()
+  "Return the id of the rehearsal at point or that this buffer shows."
+  (or (bound-and-true-p cmacs-clawtilla-rehearsals--report-id)
+      (alist-get 'id (cmacs-clawtilla-page-row 'rehearsal))))
+
+(defun cmacs-clawtilla-rehearsals--insert-report (view)
+  "Insert the report VIEW, libclawt's text with its held calls marked."
+  (let ((held (alist-get 'held view))
+        (n 0))
+    (insert (propertize (or (alist-get 'line view) "")
+                        'face 'cmacs-clawtilla-heading)
+            "\n\n")
+    (dolist (line (split-string (or (alist-get 'text view) "") "\n"))
+      (insert (if (memq n held)
+                  (propertize line 'face 'cmacs-clawtilla-rehearsal-held)
+                line)
+              "\n")
+      (setq n (1+ n)))))
+
+(defun cmacs-clawtilla-rehearsals-show (&optional id)
+  "Read the report of the rehearsal ID, or the one at point.
+
+The text is libclawt's (`clawt_rehearsal_render_text'), in the order a
+person reads it; the calls that were stubbed or contained -- what would
+have left the fleet -- are marked rehearsal-held."
+  (interactive)
+  (let ((id (or id (cmacs-clawtilla-rehearsals--id)))
+        (conn (cmacs-clawtilla-current)))
+    (cmacs-clawtilla-request-raw
+     conn "rehearsal.get" (list (cons 'id id))
+     (lambda (json err)
+       (let* ((envelope (cmacs-clawtilla--parse json))
+              (refused (and (assq 'ok envelope) (not (alist-get 'ok envelope))
+                            (or (alist-get 'error envelope) "refused")))
+              (view (and json (not err) (not refused)
+                         (cmacs-clawtilla-ask-parsed
+                          "rehearsal-report"
+                          :report (cons :json
+                                        (cmacs-clawtilla-payload-text json))))))
+         (if (or err refused (null view))
+             (message "clawtilla: %s" (or err refused "no report"))
+           (let ((buffer (get-buffer-create
+                          (format "*clawtilla rehearsal: %s*" id))))
+             (with-current-buffer buffer
+               (let ((inhibit-read-only t))
+                 (erase-buffer)
+                 (cmacs-clawtilla-rehearsals--insert-report view)
+                 (goto-char (point-min)))
+               (special-mode)
+               (setq-local cmacs-clawtilla-connection conn)
+               (setq-local cmacs-clawtilla-rehearsals--report-id id))
+             (cmacs-clawtilla-display buffer))))))))
+
+(defun cmacs-clawtilla-rehearsals-cancel ()
+  "End the running rehearsal at point now; its report says cancelled."
+  (interactive)
+  (let ((id (cmacs-clawtilla-rehearsals--id)))
+    (cmacs-clawtilla-page-send "rehearsal.cancel" (list (cons 'id id))
+                               (format "cancelled rehearsal %s" id))))
+
+(defun cmacs-clawtilla-rehearsals-delete ()
+  "Remove the stopped rehearsal at point: its report and transcripts."
+  (interactive)
+  (let ((id (cmacs-clawtilla-rehearsals--id)))
+    (when (yes-or-no-p (format "Remove rehearsal %s, its report and transcripts? "
+                               id))
+      (cmacs-clawtilla-page-send "rehearsal.delete" (list (cons 'id id))
+                                 (format "removed rehearsal %s" id)))))
+
+;;;###autoload
+(defun cmacs-clawtilla-rehearse (payload &optional conn)
+  "Start a rehearsal from PAYLOAD on CONN and open the Rehearsals page.
+
+PAYLOAD names exactly one source -- `brief' with `agent_id',
+`routine_id', `trigger_id' with `payload', or `task_id' -- as
+`rehearsal.start' takes it.  Every Rehearse action comes through here,
+so a start reads the same whichever page asked; a refusal is the
+daemon's own sentence (bubblewrap missing, a computer it cannot hook)."
+  (let ((conn (or conn (cmacs-clawtilla-current))))
+    (cmacs-clawtilla-request
+     conn "rehearsal.start" payload
+     (lambda (data err)
+       (if err
+           (message "clawtilla: %s" err)
+         (message "clawtilla: rehearsing as %s; nothing it does leaves the fleet"
+                  (or (cmacs-clawtilla-get data 'id) "a new rehearsal"))
+         (cmacs-clawtilla-rehearsals conn))))))
+
+;;;###autoload
+(defun cmacs-clawtilla-rehearse-form (agent brief &optional budget conn)
+  "Rehearse BRIEF as AGENT's throwaway copy, within BUDGET dollars.
+
+The form every client has: whose copy does it, what it is asked, and
+an optional cap in US dollars (the daemon caps it again at
+`rehearsal.budget_usd').  Interactively AGENT is asked for, defaulting
+to the agent this buffer is about."
+  (interactive
+   (let* ((agent (cmacs-clawtilla-read-agent
+                  (format "Rehearse as (agent)%s: "
+                          (let ((here (cmacs-clawtilla-rehearse--agent-here)))
+                            (if here (format " [%s]" here) "")))
+                  nil t))
+          (agent (or agent (cmacs-clawtilla-rehearse--agent-here)
+                     (user-error "Choose the agent whose copy does it")))
+          (brief (read-string "Brief (what the copy is asked): "))
+          (budget (read-string "Budget in US dollars (empty: the default): ")))
+     (list agent brief budget)))
+  (when (string-empty-p (string-trim brief))
+    (user-error "Write the brief the copy is given"))
+  (when (and budget (not (string-empty-p (string-trim budget)))
+             (not (string-match-p "\\`[0-9]+\\(?:\\.[0-9]+\\)?\\'"
+                                  (string-trim budget))))
+    (user-error "Budget is a number of US dollars, such as 0.50"))
+  (cmacs-clawtilla-rehearse
+   (append (list (cons 'agent_id agent) (cons 'brief (string-trim brief)))
+           (and budget (not (string-empty-p (string-trim budget)))
+                (list (cons 'budget_usd (string-trim budget)))))
+   conn))
+
+(defun cmacs-clawtilla-rehearse--agent-here ()
+  "Return the agent the current buffer is about, if it is about one."
+  (or (bound-and-true-p cmacs-clawtilla-agent--id)
+      (bound-and-true-p cmacs-clawtilla-page--agent)
+      (bound-and-true-p cmacs-clawtilla-chat--agent)))
+
+(cmacs-clawtilla-define-page "rehearsals"
+  :title "Rehearsals"
+  :intro "Work run against throwaway copies of the agents it involves: every call that would have left the fleet is recorded and stubbed, and the report says what each copy concluded and changed."
+  :fetch (list (list 'list "rehearsal.list"))
+  :draw #'cmacs-clawtilla-rehearsals--draw
+  :events "\\`rehearsal\\."
+  :verbs '(("RET" "read its report" cmacs-clawtilla-rehearsals-show)
+           ("i" "rehearse a brief" cmacs-clawtilla-rehearse-form)
+           ("x" "cancel the running one" cmacs-clawtilla-rehearsals-cancel)
+           ("D" "remove it" cmacs-clawtilla-rehearsals-delete)))
+
+;;;###autoload
+(defun cmacs-clawtilla-rehearsals (&optional conn)
+  "Show the rehearsals the fleet on CONN keeps."
+  (interactive)
+  (cmacs-clawtilla-page-open "rehearsals" conn))
+
+
 ;;;; Reaching them.
 
 ;;;###autoload (autoload 'cmacs-clawtilla-more-menu "cmacs-clawtilla-pages" nil t)
@@ -1539,7 +1743,9 @@ Interactively, reads conditions as PATH=VALUE until an empty one."
     ("x" "export & import" cmacs-clawtilla-pack)
     ("d" "paired devices" cmacs-clawtilla-devices)]]
   ["How it runs"
-   [("o" "orchestration" cmacs-clawtilla-orchestration)
+   [("r" "rehearsals: work run against throwaway copies"
+     cmacs-clawtilla-rehearsals)
+    ("o" "orchestration" cmacs-clawtilla-orchestration)
     ("b" "integration broker" cmacs-clawtilla-broker)
     ("e" "private addresses agents may reach" cmacs-clawtilla-egress)
     ("u" "skills agents proposed" cmacs-clawtilla-skill-proposals)]])

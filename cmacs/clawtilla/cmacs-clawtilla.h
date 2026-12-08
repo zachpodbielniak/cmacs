@@ -173,6 +173,15 @@ extern char *cmacs_clawt_browser_session_line (const char *session_json);
 extern char *cmacs_clawt_ask (const char *what, const char *args_json);
 extern char *cmacs_clawt_ask_names (void);
 
+/* Opens the viewer address URI (`vnc://host:port', from
+   `computer.viewer') in remote-viewer, the password -- NULL for none --
+   in a private file and never on a command line
+   (clawt_vnc_viewer_launch).  False with *ERROR set when it did not
+   start; *ERROR is freed with `cmacs_clawt_free'.  */
+extern bool cmacs_clawt_vnc_viewer_launch (const char *uri,
+                                           const char *password,
+                                           char **error);
+
 /* Which daemon a client starts on, and remembering it (clawt-connection.h).
 
    `cmacs_clawt_connection_choice_json' is clawt_connection_choose with

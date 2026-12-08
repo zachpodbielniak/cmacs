@@ -1065,6 +1065,8 @@ cmacs_clawt_enum_json (const char *family)
     cmacs_clawt_enum_gtype (builder, CLAWT_TYPE_CONFINE_MODE);
   else if (g_str_equal (family, "task-state"))
     cmacs_clawt_enum_gtype (builder, CLAWT_TYPE_TASK_STATE);
+  else if (g_str_equal (family, "routine-notify"))
+    cmacs_clawt_enum_gtype (builder, CLAWT_TYPE_ROUTINE_NOTIFY);
   else
     return NULL;
 
