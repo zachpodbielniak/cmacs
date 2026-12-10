@@ -270,6 +270,58 @@ decoder, the diariser, the recogniser and the synthesiser answer with."
                      '(error "Diarization: no diarization model")))
       (should-not (assq 'transcribe log)))))
 
+(ert-deftest cmacs-audio-tools-test-diarize-honours-options ()
+  "`transcribe' with diarize still hands backend, model and language on.
+They choose the transcription engine; the speaker turns are sherpa's
+whatever they say.  Before this they were dropped without a word."
+  (skip-unless (and (cmacs-audio-tools-tests--root)
+                    (require 'cmacs-speech nil t)))
+  (cmacs-audio-tools-tests--with-family
+    (cmacs-audio-tools-tests--with-speech
+      (should (equal (car (cmacs-audio-tools-tests--call
+                           "transcribe"
+                           "{\"audio_path\":\"/tmp/m.m4a\",\"diarize\":true,\"backend\":\"sherpa\",\"model\":\"zipformer\",\"language\":\"de\"}"))
+                     '(ok "2 speakers\n\nSpeaker 1: hello there")))
+      (let ((keys (cddr (assq 'transcribe log))))
+        (should (eq (plist-get keys :component) 'stt))
+        (should (eq (plist-get keys :backend) 'sherpa))
+        (should (equal (plist-get keys :model) "zipformer"))
+        (should (equal (plist-get keys :language) "de")))
+      ;; The diariser is not told which transcription engine was chosen.
+      (should (equal (assq 'diarize log) '(diarize "PCM" :rate 16000))))
+    ;; An unknown backend is refused before any decoding or diarizing.
+    (cmacs-audio-tools-tests--with-speech
+      (let ((reply (cmacs-audio-tools-tests--call
+                    "transcribe"
+                    "{\"audio_path\":\"/tmp/m.m4a\",\"diarize\":true,\"backend\":\"no-such-engine-xyzzy\"}")))
+        (should (eq (car (car reply)) 'error))
+        (should-not log)))))
+
+(ert-deftest cmacs-audio-tools-test-transcribe-threads ()
+  "`threads' reaches transcription, with and without diarize; bad ones never start."
+  (skip-unless (and (cmacs-audio-tools-tests--root)
+                    (require 'cmacs-speech nil t)))
+  (cmacs-audio-tools-tests--with-family
+    (cmacs-audio-tools-tests--with-speech
+      (cmacs-audio-tools-tests--call
+       "transcribe" "{\"audio_path\":\"/tmp/a.wav\",\"threads\":2}")
+      (should (equal (assq 'transcribe-file log)
+                     '(transcribe-file "/tmp/a.wav" :feature rpc :threads 2))))
+    (cmacs-audio-tools-tests--with-speech
+      (cmacs-audio-tools-tests--call
+       "transcribe"
+       "{\"audio_path\":\"/tmp/a.wav\",\"diarize\":true,\"threads\":6}")
+      (should (equal (plist-get (cddr (assq 'transcribe log)) :threads) 6))
+      (should (equal (assq 'diarize log) '(diarize "PCM" :rate 16000))))
+    (dolist (bad '("0" "-3"))
+      (cmacs-audio-tools-tests--with-speech
+        (let ((reply (cmacs-audio-tools-tests--call
+                      "transcribe"
+                      (format "{\"audio_path\":\"/tmp/a.wav\",\"threads\":%s}" bad))))
+          (should (eq (car (car reply)) 'error))
+          (should (string-match-p "threads must be" (cadr (car reply))))
+          (should-not log))))))
+
 (ert-deftest cmacs-audio-tools-test-tag-audio ()
   "`speech_tag_audio' prints one event and its probability per line."
   (skip-unless (and (cmacs-audio-tools-tests--root)

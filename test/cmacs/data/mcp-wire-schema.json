@@ -5828,6 +5828,10 @@
           "diarize": {
             "type": "boolean",
             "description": "Label who spoke when"
+          },
+          "threads": {
+            "type": "integer",
+            "description": "CPU threads for the transcription (default: cmacs-speech-threads, 4)"
           }
         },
         "required": ["audio_path"]

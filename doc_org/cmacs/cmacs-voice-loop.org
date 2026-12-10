@@ -204,7 +204,7 @@ The config uses ~monitor.mode = true~, so the canceller takes the default sink's
 | ~cmacs-voice-loop-model~                     | nil (default model)      | Model for the final transcript                       |
 | ~cmacs-voice-vad-model~ (was ~-loop-vad-model~) | nil (~cmacs-whisper-default-vad-model~) | Silero model; absent = energy detector |
 | ~cmacs-voice-device~ (was ~-loop-device~)   | nil                      | Capture device / PipeWire node                        |
-| ~cmacs-voice-threads~ (was ~-loop-threads~) | nil (all)                | Whisper threads per transcription                    |
+| ~cmacs-voice-threads~ (was ~-loop-threads~) | nil (~cmacs-speech-threads~, 4) | Whisper threads per transcription                    |
 | ~cmacs-voice-loop-vad-threshold~             | 0.5                      | Speech probability that starts speech                |
 | ~cmacs-voice-loop-tts-gating~                | ~threshold~              | Self-echo handling (see above)                       |
 | ~cmacs-voice-loop-tts-vad-threshold~         | 0.85                     | Threshold while speaking                             |

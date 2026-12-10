@@ -201,6 +201,60 @@
       (cmacs-speech-transcribe "pcm" (lambda (r) (setq res r)) :backend 'beta :model "forced")
       (should (equal (alist-get :text res) "beta:forced")))))
 
+(ert-deftest cmacs-speech-test-transcribe-threads-option ()
+  "`:threads' reaches the engine as a resolved option; absent, it is absent."
+  (cmacs-speech-test--isolated
+    (let (seen)
+      (cmacs-speech-define-backend
+       'alpha :components '(stt stt-live)
+       :default-model (lambda (_c) "m")
+       :transcribe (lambda (r _pcm _rate cb)
+                     (setq seen (plist-get r :options))
+                     (funcall cb '((:text . "ok")))))
+      (cmacs-speech-transcribe "pcm" #'ignore :threads 2)
+      (should (equal (plist-get seen :threads) 2))
+      (cmacs-speech-transcribe "pcm" #'ignore)
+      (should-not (plist-member seen :threads)))))
+
+(ert-deftest cmacs-speech-test-threads-default ()
+  "One transcription default, 4, shared by C and Lisp, and customizable."
+  (should (boundp 'cmacs-speech-threads))
+  (should (custom-variable-p 'cmacs-speech-threads))
+  (should (equal (eval (car (get 'cmacs-speech-threads 'standard-value)) t) 4))
+  ;; When whisper is built, its C variable is the same one, default 4.
+  (when (fboundp 'cmacs-whisper-supported-p)
+    (should (string-match-p "cmacs-speech-threads"
+                            (documentation 'cmacs-whisper-transcribe-file)))))
+
+(ert-deftest cmacs-speech-test-sherpa-threads ()
+  "sherpa's offline recognizer follows the default; a per-call count wins."
+  (let ((cmacs-speech-sherpa-threads nil)
+        (cmacs-speech-sherpa-provider "cpu")
+        (cmacs-speech-threads 4))
+    (should (equal (plist-get (cmacs-speech-sherpa--common-config 'asr '(:tokens "t"))
+                              :num-threads)
+                   4))
+    ;; Other kinds keep the engine's own choice.
+    (should-not (plist-member (cmacs-speech-sherpa--common-config 'tts '(:tokens "t"))
+                              :num-threads))
+    ;; The sherpa-specific option beats the shared one.
+    (let ((cmacs-speech-sherpa-threads 2))
+      (should (equal (plist-get (cmacs-speech-sherpa--common-config 'asr nil)
+                                :num-threads)
+                     2)))
+    ;; nil means the engine's default, which never names a count.
+    (let ((cmacs-speech-threads nil))
+      (should-not (plist-member (cmacs-speech-sherpa--common-config 'asr nil)
+                                :num-threads)))
+    ;; A per-call :threads lands in the handle's config.
+    (cl-letf (((symbol-function 'cmacs-speech-sherpa--spec-for)
+               (lambda (_r _k) '(asr :tokens "t"))))
+      (should (equal (cmacs-speech-sherpa--threaded-spec
+                      '(:options (:threads 3)) 'asr)
+                     '(asr :tokens "t" :num-threads 3)))
+      (should (equal (cmacs-speech-sherpa--threaded-spec '(:options nil) 'asr)
+                     '(asr :tokens "t"))))))
+
 (ert-deftest cmacs-speech-test-transcribe-never-signals ()
   (cmacs-speech-test--isolated
     (let (res)

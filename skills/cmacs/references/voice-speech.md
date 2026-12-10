@@ -42,7 +42,7 @@ Precedence, highest first: `cmacs-speech-with-config` around a call > session ov
   (cmacs-speech-speak "Cheerio"))   ; one call, one voice
 ```
 
-Options by backend: `:language` (whisper, sherpa), `:threads` (whisper), `:hotwords` (sherpa), `:phrases` / `:keyword-score` / `:keyword-threshold` (wake), `:speaker` / `:speed` (sherpa tts), `:embedding` / `:num-speakers` / `:threshold` (diarize). `cmacs-speech-unset` forgets an init.el choice.
+Options by backend: `:language` (whisper, sherpa), `:threads` (whisper, sherpa; default `cmacs-speech-threads`, 4, which every whisper transcription and sherpa's offline recognizer use when no count is given), `:hotwords` (sherpa), `:phrases` / `:keyword-score` / `:keyword-threshold` (wake), `:speaker` / `:speed` (sherpa tts), `:embedding` / `:num-speakers` / `:threshold` (diarize). `cmacs-speech-unset` forgets an init.el choice.
 
 ## Settings buffer: `M-x cmacs-speech` (`C-c v ,`)
 
@@ -161,7 +161,7 @@ Direct actions, no model: workspaces, focus/close windows, layouts, gowl macros,
 
 | MCP tool | Args | Notes |
 |---|---|---|
-| `transcribe` | `audio_path`, `language?`, `backend?`, `model?`, `diarize?` | async, 1200 s timeout |
+| `transcribe` | `audio_path`, `language?`, `backend?`, `model?`, `diarize?`, `threads?` | async, 1200 s timeout; with `diarize` the turns are always sherpa's and `backend`/`model`/`language` pick the transcription engine |
 | `synthesize_speech` | `text`, `output_path?`, `voice?`, `backend?` | destructive (plays sound); `output_path` writes WAV |
 | `speech_components` | - | engine/model/source per component |
 | `speech_set` | `component`, `backend`, `model?`, `feature?` | session only, never rewrites saved choices |

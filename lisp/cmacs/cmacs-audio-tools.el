@@ -94,6 +94,14 @@
   (or (cmacs-audio-tools--text value)
       (error "Missing required argument: %s" what)))
 
+(defun cmacs-audio-tools--threads (value)
+  "Return VALUE as a thread count, nil when absent, or signal.
+Refused before any engine starts, like an unknown backend: a bad count
+would otherwise surface as an engine error minutes later."
+  (cond ((null value) nil)
+        ((and (integerp value) (> value 0)) value)
+        (t (error "threads must be a positive integer, not %S" value))))
+
 (defun cmacs-audio-tools--failure (message)
   "Return MESSAGE in the form the registry reads as a failed call."
   (concat "Error: " (if (stringp message) message (format "%s" message))))
@@ -146,10 +154,13 @@ A file that cannot be read or decoded settles DONE with the reason."
          (error (funcall done (cmacs-audio-tools--failure
                                (error-message-string err)))))))))
 
-(defun cmacs-audio-tools--who-spoke (done path)
+(defun cmacs-audio-tools--who-spoke (done path &rest options)
   "Settle DONE with a speaker-labelled transcript of the file PATH.
 The asynchronous form of `cmacs-speech-who-spoke-now': decode, find the
-speaker turns, transcribe, then label the transcript's segments."
+speaker turns, transcribe, then label the transcript's segments.
+OPTIONS are `cmacs-speech-transcribe' keys (:language, :backend, :model)
+for the transcription step only; the speaker turns always come from the
+`diarize' component, which only sherpa provides."
   (cmacs-audio-tools--with-pcm
    done path
    (lambda (pcm rate)
@@ -160,7 +171,8 @@ speaker turns, transcribe, then label the transcript's segments."
             (funcall done (cmacs-audio-tools--failure
                            (format "Diarization: %s"
                                    (alist-get :error turns))))
-          (cmacs-speech-transcribe
+          (apply
+           #'cmacs-speech-transcribe
            pcm
            (lambda (transcript)
              (if (assq :error transcript)
@@ -178,7 +190,8 @@ speaker turns, transcribe, then label the transcript's segments."
            ;; `stt' explicitly: with a feature and no component the
            ;; asynchronous function picks `stt-live', the push-to-talk
            ;; model, which is the wrong one for a recording.
-           :component 'stt :feature 'rpc :rate rate)))
+           :component 'stt :feature 'rpc :rate rate
+           options)))
       :rate rate))))
 
 
@@ -219,14 +232,24 @@ diarize, a speaker-labelled one."
      (language string "ISO 2-letter code hint" :optional t)
      (backend string "whisper or sherpa (default: as configured)" :optional t)
      (model string "Installed model id (see speech_models)" :optional t)
-     (diarize boolean "Label who spoke when" :optional t))
+     (diarize boolean "Label who spoke when" :optional t)
+     (threads integer "CPU threads for the transcription (default: cmacs-speech-threads, 4)" :optional t))
   :group 'audio :async t :timeout 1200
   :example "emacsctl tool audio transcribe --audio-path ~/meeting.m4a"
   (require 'cmacs-speech)
-  (let ((path (cmacs-audio-tools--required audio_path "audio_path"))
-        (backend (cmacs-audio-tools--backend backend)))
+  (let* ((path (cmacs-audio-tools--required audio_path "audio_path"))
+         (backend (cmacs-audio-tools--backend backend))
+         (threads (cmacs-audio-tools--threads threads))
+         ;; The transcription options, honoured with or without DIARIZE:
+         ;; diarizing only adds the speaker turns (always sherpa).
+         (options (append (and (cmacs-audio-tools--text language)
+                               (list :language language))
+                          (and backend (list :backend backend))
+                          (and (cmacs-audio-tools--text model)
+                               (list :model model))
+                          (and threads (list :threads threads)))))
     (if diarize
-        (cmacs-audio-tools--who-spoke done path)
+        (apply #'cmacs-audio-tools--who-spoke done path options)
       (apply #'cmacs-speech-transcribe-file
              path
              (lambda (result)
@@ -235,11 +258,7 @@ diarize, a speaker-labelled one."
                 (lambda (r) (or (alist-get :text r)
                                 (error "The engine returned no text")))))
              :feature 'rpc
-             (append (and (cmacs-audio-tools--text language)
-                          (list :language language))
-                     (and backend (list :backend backend))
-                     (and (cmacs-audio-tools--text model)
-                          (list :model model)))))))
+             options))))
 
 (cmacs-brigade-deftool synthesize-speech
   "Speak TEXT with the configured voice, or write it to OUTPUT_PATH as \

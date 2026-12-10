@@ -507,6 +507,7 @@ Transcribe an audio or video file with the engine M-x cmacs-speech chose (whispe
 @item @code{backend} @tab string @tab no @tab whisper or sherpa (default: as configured)
 @item @code{model} @tab string @tab no @tab Installed model id (see speech_models)
 @item @code{diarize} @tab boolean @tab no @tab Label who spoke when
+@item @code{threads} @tab integer @tab no @tab CPU threads for the transcription (default: cmacs-speech-threads, 4)
 @end multitable
 
 @end table

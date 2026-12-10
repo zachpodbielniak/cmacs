@@ -85,7 +85,7 @@ A feature-specific entry beats a component-wide one wherever it was set, so choo
 | Option                                | Backend           | Meaning                                       |
 |---------------------------------------+-------------------+-----------------------------------------------|
 | =:language=                           | whisper, sherpa   | language hint                                 |
-| =:threads=                            | whisper           | inference threads                             |
+| =:threads=                            | whisper, sherpa   | inference threads (default =cmacs-speech-threads=) |
 | =:hotwords=                           | sherpa            | words to bias recognition towards             |
 | =:phrases=                            | sherpa (=wake=)   | wake phrases                                  |
 | =:keyword-score= / =:keyword-threshold= | sherpa (=wake=) | spotter boost and trigger threshold           |
@@ -260,6 +260,10 @@ It then appears in the settings buffer, in =auto= (add it to ~cmacs-speech-auto-
 | MCP                             | =transcribe= (=backend=, =model=, =language=, =diarize=), =synthesize_speech= (=voice=, =backend=; =output_path= writes a WAV), =speech_components=, =speech_set=, =speech_models=, =speech_diarize=, =speech_tag_audio=, =speech_identify_speaker=, =list_whisper_models=, =list_voices= |
 | D-Bus =org.cmacs.Editor1.Speech= | =Transcribe=, =Synthesize=, =Components=, =SetComponent=, =Models=, =WhoSpoke=, =ListWhisperModels=, =ListVoices= |
 | emacsctl                        | =speech transcribe|who|say|components|set|models|whisper-models|voices=                                      |
+
+=transcribe= takes =threads= (default ~cmacs-speech-threads~, 4): =emacsctl tool audio transcribe --audio-path FILE --threads 8=.  For sherpa a new count opens another copy of the model with that many threads.
+
+With =diarize=, =transcribe= finds the speaker turns with the =diarize= component (sherpa only) and transcribes with the =stt= component; =backend=, =model= and =language= apply to that transcription, so =--backend whisper --diarize= is whisper's text labelled by sherpa's turns.
 | brigade tools                   | =speech-transcribe=, =speech-who-spoke= (both also on a dired audio file's right-click), =speech-say=        |
 | podomation                      | the =speak= action; =on_transcription_ready=, =on_voice_command=, =on_keyword=, =on_speaker= events         |
 
@@ -281,7 +285,8 @@ Choices are made with ~cmacs-speech-set~ and the settings buffer; these are the 
 | ~cmacs-speech-sherpa-models-directories~  | nil                                        | more directories of sherpa models, one model per entry     |
 | ~cmacs-speech-sherpa-default-models~      | nil                                        | preferred sherpa model per component, =((COMPONENT . ID))= |
 | ~cmacs-speech-sherpa-prefer-int8~         | t                                          | int8 model files where both exist                          |
-| ~cmacs-speech-sherpa-threads~             | nil (half the cores, at most 4)            | inference threads per model                                |
+| ~cmacs-speech-threads~                    | 4                                          | CPU threads per transcription when the caller names none (whisper, sherpa's offline recognizer); nil or 0 = all cores |
+| ~cmacs-speech-sherpa-threads~             | nil (half the cores, at most 4; the offline recognizer uses ~cmacs-speech-threads~) | inference threads per model                                |
 | ~cmacs-speech-sherpa-provider~            | ="cpu"=                                    | onnxruntime execution provider                             |
 | ~cmacs-speech-sherpa-cache-limit~         | 6                                          | sherpa models kept loaded; the least recently used idle one goes |
 | ~cmacs-speech-sherpa-speakers-file~       | =~/.local/share/cmacs/speech/speakers.eld= | enrolled voiceprints                                       |

@@ -115,8 +115,9 @@ the config from `cmacs-voice-loop-echo-cancel-config' is installed."
   :type 'number)
 
 (defcustom cmacs-voice-threads nil
-  "CPU threads whisper may use per transcription, or nil for all."
-  :type '(choice (const :tag "All" nil) integer))
+  "CPU threads whisper may use per transcription.
+nil means `cmacs-speech-threads' (4 by default)."
+  :type '(choice (const :tag "As cmacs-speech-threads" nil) integer))
 
 (defcustom cmacs-voice-vad-model nil
   "Silero VAD model (ggml) basename, resolved like whisper models.

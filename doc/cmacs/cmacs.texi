@@ -9653,7 +9653,8 @@ the settings buffer say which layer answered.
 @end lisp
 
 @code{:model} is an installed model id.  Other keys are backend options:
-@code{:language}, @code{:threads} (whisper), @code{:hotwords},
+@code{:language}, @code{:threads} (whisper and sherpa; default
+@code{cmacs-speech-threads}), @code{:hotwords},
 @code{:phrases}, @code{:keyword-score}, @code{:keyword-threshold},
 @code{:speaker}, @code{:speed}, @code{:embedding},
 @code{:num-speakers} and @code{:threshold} (sherpa).
@@ -9843,7 +9844,11 @@ MCP: @code{transcribe} (@code{backend}, @code{model}, @code{language},
 @code{backend}, @code{output_path} writes a WAV),
 @code{speech_components}, @code{speech_set}, @code{speech_models},
 @code{speech_diarize}, @code{speech_tag_audio},
-@code{speech_identify_speaker}.  D-Bus
+@code{speech_identify_speaker}.  @code{transcribe} also takes
+@code{threads} (default @code{cmacs-speech-threads}).  With @code{diarize},
+@code{transcribe} takes the speaker turns from the @code{diarize}
+component (sherpa only); @code{backend}, @code{model} and
+@code{language} choose the engine for the transcription.  D-Bus
 @code{org.cmacs.Editor1.Speech}: @code{Transcribe}, @code{Synthesize},
 @code{Components}, @code{SetComponent}, @code{Models},
 @code{WhoSpoke}.  emacsctl: @code{speech transcribe}, @code{who},
@@ -9872,6 +9877,11 @@ The catalog, the downloader, and a gowl toast when a download finishes.
 @itemx cmacs-speech-sherpa-prefer-int8
 More sherpa model directories, a preferred model per component, and
 int8 files where both exist.
+@item cmacs-speech-threads
+CPU threads one transcription uses when its caller names none (4):
+every whisper.cpp transcription and sherpa's offline recognizer.  nil
+or 0 means all cores.  @code{emacsctl tool audio transcribe --threads}
+sets it for one call.
 @item cmacs-speech-sherpa-threads
 @itemx cmacs-speech-sherpa-provider
 @itemx cmacs-speech-sherpa-cache-limit

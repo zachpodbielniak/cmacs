@@ -165,8 +165,9 @@ M-x cmacs-whisper-download-model RET ggml-base.en.bin RET
 
 ;; Optional trailing LANGUAGE and THREADS args (all four transcribe
 ;; DEFUNs accept them).  THREADS caps the CPU cores whisper.cpp uses
-;; for the inference; nil or a non-positive value means "all cores"
-;; (the historical default).  cmacs-transcribe passes 4 here by default.
+;; for the inference; nil means `cmacs-speech-threads' (4 by default,
+;; customizable) and a non-positive value means "all cores".
+;; cmacs-transcribe passes `cmacs-transcribe-threads' (also 4) here.
 (cmacs-whisper-transcribe-async
   (cmacs-whisper-model-path) "/tmp/note.wav"
   (lambda (r) (message "got: %s" (cdr (assq :text r))))

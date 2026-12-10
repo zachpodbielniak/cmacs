@@ -212,6 +212,19 @@ replaces it."
 
 ;;;; Configuration layers
 
+;; Also defined in C by the whisper subsystem (with the same default), so
+;; whisper callers that never load this file share it; there `defcustom'
+;; keeps the C value and only makes it customizable.
+(defcustom cmacs-speech-threads 4
+  "CPU threads one transcription uses when its caller names none.
+Covers whisper.cpp (every `cmacs-whisper-*' transcription and the speech
+layer) and sherpa-onnx's offline recognizer.  A per-call `:threads' (for
+example `emacsctl tool audio transcribe --threads N') beats it, and so
+do `cmacs-voice-threads' for whisper and `cmacs-speech-sherpa-threads'
+for sherpa when set.  nil or 0 means all cores."
+  :type '(choice (const :tag "All cores" nil) natnum)
+  :group 'cmacs-speech)
+
 (defcustom cmacs-speech-config nil
   "Speech choices made in init.el; they beat the settings buffer.
 Each entry is (COMPONENT BACKEND . PLIST).  PLIST may hold :model, a
@@ -642,14 +655,15 @@ transient 16 kHz mono WAV.  On failure CALLBACK gets (:error . MESSAGE)."
 
 ;;;###autoload
 (cl-defun cmacs-speech-transcribe (pcm callback &key feature component model backend
-                                      language (rate 16000))
+                                      language threads (rate 16000))
   "Transcribe S16LE mono PCM at RATE; CALLBACK gets the result alist.
 The result is ((:text . S) (:segments SEGMENT ...) (:backend . B)
 \(:model . M) ...), each SEGMENT ((:start . MS) (:end . MS) (:text . S)),
 or ((:error . MESSAGE)).
 COMPONENT defaults to `stt-live' when FEATURE is given, else `stt'.
-MODEL and BACKEND force a choice; LANGUAGE is a hint.  Never signals:
-a failure to start reaches CALLBACK."
+MODEL and BACKEND force a choice; LANGUAGE is a hint.  THREADS is the
+CPU threads for this transcription (default `cmacs-speech-threads').
+Never signals: a failure to start reaches CALLBACK."
   (let* ((component (or component (if feature 'stt-live 'stt)))
          (r (cmacs-speech-resolve component feature)))
     (when backend (setq r (plist-put r :backend backend)))
@@ -657,6 +671,9 @@ a failure to start reaches CALLBACK."
     (when language
       (setq r (plist-put r :options (plist-put (copy-sequence (plist-get r :options))
                                                :language language))))
+    (when threads
+      (setq r (plist-put r :options (plist-put (copy-sequence (plist-get r :options))
+                                               :threads threads))))
     (condition-case err
         (funcall (cmacs-speech--op r :transcribe) r pcm rate
                  (lambda (result)

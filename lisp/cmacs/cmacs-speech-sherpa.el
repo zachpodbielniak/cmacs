@@ -71,7 +71,8 @@ Smaller and faster on CPU, at a small accuracy cost."
 
 (defcustom cmacs-speech-sherpa-threads nil
   "Inference threads per model.
-nil lets the engine pick: half the cores, at most 4."
+nil lets the engine pick: half the cores, at most 4; except the offline
+recognizer, which then uses `cmacs-speech-threads'."
   :type '(choice (const :tag "Automatic" nil) integer)
   :group 'cmacs-speech-sherpa)
 
@@ -345,6 +346,13 @@ Without an entry the first installed model serving the component is used."
                (memq kind '(asr stream-asr kws tts lid tag denoise separate punct punct-online))
                (not (plist-member c :num-threads)))
       (setq c (plist-put c :num-threads cmacs-speech-sherpa-threads)))
+    ;; The offline recognizer is what transcribes files: it follows the
+    ;; one transcription default, as whisper does.
+    (when (and (eq kind 'asr)
+               (not (plist-member c :num-threads))
+               (bound-and-true-p cmacs-speech-threads)
+               (> cmacs-speech-threads 0))
+      (setq c (plist-put c :num-threads cmacs-speech-threads)))
     (when (and cmacs-speech-sherpa-provider
                (not (equal cmacs-speech-sherpa-provider "cpu"))
                (memq kind '(asr stream-asr kws tts))
@@ -453,9 +461,20 @@ FN gets the handle, or (:error . MESSAGE).  PARENT is a parent handle
       (user-error "%s is a %s model, not %s" id (car spec) want-kind))
     spec))
 
+(defun cmacs-speech-sherpa--threaded-spec (resolved kind)
+  "`cmacs-speech-sherpa--spec-for' RESOLVED and KIND, with its :threads.
+A per-call thread count becomes the config's :num-threads, so it picks
+(or opens) a handle built with that many threads."
+  (let ((spec (cmacs-speech-sherpa--spec-for resolved kind))
+        (threads (cmacs-speech-option resolved :threads)))
+    (if (and (natnump threads) (> threads 0))
+        (cons (car spec) (plist-put (copy-sequence (cdr spec))
+                                    :num-threads threads))
+      spec)))
+
 (defun cmacs-speech-sherpa--with-spec (resolved kind fn)
   "Call FN with the handle for RESOLVED's model (of KIND), or (:error . M)."
-  (let ((spec (cmacs-speech-sherpa--spec-for resolved kind)))
+  (let ((spec (cmacs-speech-sherpa--threaded-spec resolved kind)))
     (cmacs-speech-sherpa-with-handle (car spec) (cdr spec) fn)))
 
 (defun cmacs-speech-sherpa--error-p (h)
@@ -776,7 +795,7 @@ The vector has one value per 512-sample frame of PCM."
 
 (defun cmacs-speech-sherpa--transcribe-now (resolved pcm rate)
   "Offline transcription of PCM, synchronously."
-  (let ((spec (cmacs-speech-sherpa--spec-for resolved 'asr)))
+  (let ((spec (cmacs-speech-sherpa--threaded-spec resolved 'asr)))
     (cmacs-sherpa-run (cmacs-speech-sherpa--handle-now (car spec) (cdr spec))
                       'run pcm nil
                       (when-let* ((hot (cmacs-speech-option resolved :hotwords)))

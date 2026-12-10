@@ -445,6 +445,7 @@ Transcribe an audio or video file with the engine M-x cmacs-speech chose (whispe
 | =backend= | string | no | whisper or sherpa (default: as configured) |
 | =model= | string | no | Installed model id (see speech_models) |
 | =diarize= | boolean | no | Label who spoke when |
+| =threads= | integer | no | CPU threads for the transcription (default: cmacs-speech-threads, 4) |
 
 * buffer
 

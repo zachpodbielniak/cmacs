@@ -39,17 +39,31 @@ extern void cmacs_whisper_transcribe_file_async (const char *model_path,
                                                  int n_threads,
                                                  Lisp_Object callback);
 
-/* Decode an optional THREADS arg to a whisper n_threads value.  nil (or a
-   non-positive integer) yields 0, which the job layer maps to all cores --
-   preserving the historical default for callers that don't pass THREADS.  */
+/* Decode an explicit THREADS arg: a positive fixnum is itself, nil or a
+   non-positive value is 0 (the job layer's "engine default").  */
 static int
-cmacs_whisper__threads (Lisp_Object threads)
+cmacs_whisper__threads_explicit (Lisp_Object threads)
 {
   if (NILP (threads))
     return 0;
   CHECK_FIXNUM (threads);
   EMACS_INT n = XFIXNUM (threads);
   return n > 0 ? (int) n : 0;
+}
+
+/* Decode a transcription's optional THREADS arg.  nil means
+   `cmacs-speech-threads' (4 unless the user changed it), so a caller that
+   passes nothing no longer takes every core.  A non-positive value, given
+   or from that variable, yields 0, which the job layer maps to all cores;
+   so does a default that is not a number (a customization mistake, not
+   the caller's).  */
+static int
+cmacs_whisper__threads (Lisp_Object threads)
+{
+  if (NILP (threads))
+    return FIXNUMP (Vcmacs_speech_threads)
+	   ? cmacs_whisper__threads_explicit (Vcmacs_speech_threads) : 0;
+  return cmacs_whisper__threads_explicit (threads);
 }
 
 DEFUN ("cmacs-whisper-supported-p", Fcmacs_whisper_supported_p,
@@ -76,8 +90,8 @@ DEFUN ("cmacs-whisper-transcribe-file", Fcmacs_whisper_transcribe_file,
        Scmacs_whisper_transcribe_file, 2, 4, 0,
        doc: /* Synchronously transcribe WAV-PATH using MODEL-PATH.
 Optional LANGUAGE is a 2-letter ISO code (default "en").  Optional THREADS
-is the number of CPU cores whisper.cpp uses (nil or non-positive = all
-cores).  Returns an alist:
+is the number of CPU cores whisper.cpp uses (nil = `cmacs-speech-threads',
+non-positive = all cores).  Returns an alist:
   ((:text   . "...full text...")
    (:segments . (((:start . MS) (:end . MS) (:text . "...")) ...)))
 or
@@ -110,7 +124,8 @@ or
 DEFUN ("cmacs-whisper-transcribe-pcm", Fcmacs_whisper_transcribe_pcm,
        Scmacs_whisper_transcribe_pcm, 2, 4, 0,
        doc: /* Synchronously transcribe PCM (unibyte S16LE mono 16 kHz) using
-MODEL-PATH.  Optional THREADS is the CPU-core count (nil = all cores).
+MODEL-PATH.  Optional THREADS is the CPU-core count (nil =
+`cmacs-speech-threads', non-positive = all cores).
 Returns the same alist as `cmacs-whisper-transcribe-file'.  */)
   (Lisp_Object model_path, Lisp_Object pcm, Lisp_Object language,
    Lisp_Object threads)
@@ -131,7 +146,8 @@ DEFUN ("cmacs-whisper-transcribe-async", Fcmacs_whisper_transcribe_async,
        Scmacs_whisper_transcribe_async, 3, 5, 0,
        doc: /* Asynchronously transcribe WAV-PATH using MODEL-PATH and
 call CALLBACK with the result alist.  Optional LANGUAGE = "en" etc.
-Optional THREADS is the CPU-core count for inference (nil = all cores).  */)
+Optional THREADS is the CPU-core count for inference (nil =
+`cmacs-speech-threads', non-positive = all cores).  */)
   (Lisp_Object model_path, Lisp_Object wav_path,
    Lisp_Object callback, Lisp_Object language, Lisp_Object threads)
 {
@@ -152,8 +168,8 @@ DEFUN ("cmacs-whisper-transcribe-pcm-async",
        Scmacs_whisper_transcribe_pcm_async, 3, 5, 0,
        doc: /* Asynchronously transcribe PCM (S16LE mono 16 kHz) using
 MODEL-PATH; call CALLBACK with the result alist.  Optional LANGUAGE = "en"
-etc.  Optional THREADS is the CPU-core count for inference (nil = all
-cores).  */)
+etc.  Optional THREADS is the CPU-core count for inference (nil =
+`cmacs-speech-threads', non-positive = all cores).  */)
   (Lisp_Object model_path, Lisp_Object pcm,
    Lisp_Object callback, Lisp_Object language, Lisp_Object threads)
 {
@@ -200,8 +216,9 @@ MODEL-PATH does not exist.  */)
   Lisp_Object mp = ENCODE_FILE (Fexpand_file_name (model_path, Qnil));
   if (!g_file_test (SSDATA (mp), G_FILE_TEST_IS_REGULAR))
     error ("cmacs-whisper: no VAD model at %s", SSDATA (mp));
+  /* Not `cmacs-speech-threads': a VAD's nil means 1 thread.  */
   uint64_t h = cmacs_whisper_vad_open (SSDATA (mp),
-                                       cmacs_whisper__threads (threads));
+                                       cmacs_whisper__threads_explicit (threads));
   if (h == 0)
     error ("cmacs-whisper: could not start the VAD worker");
   return make_int ((EMACS_INT) h);
@@ -366,6 +383,15 @@ syms_of_cmacs_whisper_defuns (void)
   defsubr (&Scmacs_whisper_vad_list);
   defsubr (&Scmacs_whisper_pcm_levels);
   defsubr (&Scmacs_whisper_pcm_resample);
+
+  DEFVAR_LISP ("cmacs-speech-threads", Vcmacs_speech_threads,
+	       doc: /* CPU threads one transcription uses when its caller names none.
+Read by every whisper.cpp transcription (the `cmacs-whisper-*' functions
+and the speech layer) and by sherpa-onnx's offline recognizer.  nil or a
+non-positive number means all cores.  `cmacs-speech.el' makes this a
+user option; it is defined here too so whisper callers that never load
+the speech layer still get the same default.  */);
+  Vcmacs_speech_threads = make_fixnum (4);
 }
 
 #endif /* HAVE_CMACS_WHISPER */
