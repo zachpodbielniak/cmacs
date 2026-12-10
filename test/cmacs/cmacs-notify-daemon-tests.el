@@ -44,6 +44,7 @@ nothing leaks into the next test."
          (cmacs-notify-daemon-pop-to-buffer-urgencies nil)
          (cmacs-notify-daemon-log-file nil)
          (cmacs-notify-daemon-functions nil)
+         (cmacs-notify-daemon-displayed-elsewhere-functions nil)
          (cmacs-notify-daemon-buffer " *notify-daemon-test*")
          (cmacs-notify-daemon-tests--signals nil))
      (cl-letf (((symbol-function 'cmacs-notify-daemon--emit-closed)
@@ -323,6 +324,88 @@ worse than not claiming it."
     (should-not (member "body-markup" caps))
     (should-not (member "body-images" caps))
     (should-not (member "sound" caps))))
+
+;;; The history-buffer pop
+
+(defmacro cmacs-notify-daemon-tests--with-pop-recorder (&rest body)
+  "Run BODY with critical pops enabled and `display-buffer' recorded.
+The variable `pops' counts the calls; nothing reaches a real window."
+  (declare (indent 0))
+  `(let ((pops 0)
+         (cmacs-notify-daemon-pop-to-buffer-urgencies '(critical)))
+     (cl-letf (((symbol-function 'display-buffer)
+                (lambda (&rest _) (setq pops (1+ pops)) nil)))
+       ,@body)))
+
+(ert-deftest cmacs-notify-daemon-test-critical-pops-buffer ()
+  "With no other surface, a critical notification displays the buffer."
+  (cmacs-notify-daemon-tests--with-daemon
+    (cmacs-notify-daemon-tests--with-pop-recorder
+      (cmacs-notify-daemon-tests--notify
+       :hints '(("urgency" (2))))
+      (should (= pops 1)))))
+
+(ert-deftest cmacs-notify-daemon-test-displayed-elsewhere-skips-pop ()
+  "A surface that showed the notification stops the buffer pop.
+Everything else still happens: it is recorded and the hook runs."
+  (cmacs-notify-daemon-tests--with-daemon
+    (cmacs-notify-daemon-tests--with-pop-recorder
+      (let ((seen nil))
+        (add-hook 'cmacs-notify-daemon-displayed-elsewhere-functions
+                  (lambda (_n) t))
+        (add-hook 'cmacs-notify-daemon-functions
+                  (lambda (n) (push n seen)))
+        (cmacs-notify-daemon-tests--notify
+         :hints '(("urgency" (2))))
+        (should (= pops 0))
+        (should (= (length seen) 1))
+        (should (= (length cmacs-notify-daemon-history) 1))))))
+
+(ert-deftest cmacs-notify-daemon-test-displayed-elsewhere-nil-still-pops ()
+  "A surface that answers nil (did not show it) leaves the pop alone."
+  (cmacs-notify-daemon-tests--with-daemon
+    (cmacs-notify-daemon-tests--with-pop-recorder
+      (add-hook 'cmacs-notify-daemon-displayed-elsewhere-functions
+                #'ignore)
+      (cmacs-notify-daemon-tests--notify
+       :hints '(("urgency" (2))))
+      (should (= pops 1)))))
+
+(ert-deftest cmacs-notify-daemon-test-displayed-elsewhere-error-pops ()
+  "A surface that signals counts as not shown: buffer, not silence."
+  (cmacs-notify-daemon-tests--with-daemon
+    (cmacs-notify-daemon-tests--with-pop-recorder
+      (add-hook 'cmacs-notify-daemon-displayed-elsewhere-functions
+                (lambda (_n) (error "Broken surface")))
+      (cmacs-notify-daemon-tests--notify
+       :hints '(("urgency" (2))))
+      (should (= pops 1)))))
+
+(ert-deftest cmacs-notify-daemon-test-gowl-toast-replaces-pop ()
+  "With `cmacs-gowl-bar-toast-mode' on and gowl running, no split.
+When gowl is not running the toast cannot show, so the buffer pops."
+  (skip-unless (require 'cmacs-gowl nil t))
+  (cmacs-notify-daemon-tests--with-daemon
+    (cmacs-notify-daemon-tests--with-pop-recorder
+      (let ((running t)
+            (toasts 0)
+            (was-on cmacs-gowl-bar-toast-mode))
+        (cl-letf (((symbol-function 'gowl-running-p)
+                   (lambda () running))
+                  ((symbol-function 'gowl-bar-notify)
+                   (lambda (&rest _) (setq toasts (1+ toasts)))))
+          (unwind-protect
+              (progn
+                (cmacs-gowl-bar-toast-mode 1)
+                (cmacs-notify-daemon-tests--notify
+                 :hints '(("urgency" (2))))
+                (should (= toasts 1))
+                (should (= pops 0))
+                (setq running nil)
+                (cmacs-notify-daemon-tests--notify
+                 :hints '(("urgency" (2))))
+                (should (= pops 1)))
+            (cmacs-gowl-bar-toast-mode (if was-on 1 -1))))))))
 
 (provide 'cmacs-notify-daemon-tests)
 

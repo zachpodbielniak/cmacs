@@ -19,7 +19,7 @@ Prefer slots over plugins: they cannot crash the compositor and survive restarts
 - `(gowl-bar-notify SUMMARY &optional BODY PANEL)` -- PANEL is a widget id (`"network"`, `"audio"`); clicking the toast opens that widget's dropdown. Critical toasts never expire.
 - `(cmacs-gowl-bar-toast SUMMARY &optional BODY PANEL)` -- interactive wrapper; signals if no gowl/bar.
 - `gowl-bar-dismiss` clears all toasts. `gowl-bar-panel WIDGET` opens a dropdown (nil closes).
-- `cmacs-gowl-bar-toast-mode` mirrors `cmacs-notify` notifications onto the bar; filters `cmacs-gowl-bar-toast-urgencies` (default `(normal critical)`), routing `cmacs-gowl-bar-toast-panel-rules` (app regexp -> widget).
+- `cmacs-gowl-bar-toast-mode` mirrors `cmacs-notify` notifications onto the bar; filters `cmacs-gowl-bar-toast-urgencies` (default `(normal critical)`), routing `cmacs-gowl-bar-toast-panel-rules` (app regexp -> widget). While on, it registers `cmacs-gowl-bar--toast-shows-p` on `cmacs-notify-daemon-displayed-elsewhere-functions`, so a toasted notification no longer also pops `*notifications*` into the selected window (`cmacs-notify-daemon-pop-to-buffer-urgencies`); with gowl down the pop returns.
 - IPC form: `gowl bar-notify 'Summary|Body|network'` (see skill **gowl-msg**).
 
 ## Bar slots (`lisp/cmacs/cmacs-gowl-bar-slots.el`)

@@ -5069,6 +5069,20 @@ Added to `cmacs-notify-daemon-functions' by
          (plist-get n :body)
          (cmacs-gowl-bar--toast-panel-for (plist-get n :app)))))))
 
+(defun cmacs-gowl-bar--toast-shows-p (n)
+  "Return non-nil when the bar toast puts notification N on screen.
+On `cmacs-notify-daemon-displayed-elsewhere-functions' while
+`cmacs-gowl-bar-toast-mode' is on, so the daemon does not also split
+the selected window to display its history buffer: the toast is above
+fullscreen windows and the bar counts it as unread, which is what the
+buffer pop was for.  Uses the same tests as
+`cmacs-gowl-bar--toast-notification', so a notification the bar would
+not toast still gets the buffer."
+  (and (memq (plist-get n :urgency) cmacs-gowl-bar-toast-urgencies)
+       (fboundp 'gowl-bar-notify)
+       (fboundp 'gowl-running-p)
+       (gowl-running-p)))
+
 ;;;###autoload
 (define-minor-mode cmacs-gowl-bar-toast-mode
   "Mirror incoming notifications onto the gowl bar as on-screen toasts.
@@ -5077,14 +5091,23 @@ cmacs's notification daemon keeps history in an Org buffer, which is
 the right place for a record and the wrong place for something you
 need to see now.  With this on, a notification also appears as a card
 on the bar -- above fullscreen windows, and clickable when
-`cmacs-gowl-bar-toast-panel-rules' knows which dropdown resolves it."
+`cmacs-gowl-bar-toast-panel-rules' knows which dropdown resolves it.
+
+A notification the bar toasts no longer also pops the history buffer
+into the selected window (`cmacs-notify-daemon-pop-to-buffer-urgencies'):
+the toast is the interruption, the buffer stays the record."
   :global t
   :group 'cmacs-gowl
   (if cmacs-gowl-bar-toast-mode
-      (add-hook 'cmacs-notify-daemon-functions
-                #'cmacs-gowl-bar--toast-notification)
+      (progn
+        (add-hook 'cmacs-notify-daemon-functions
+                  #'cmacs-gowl-bar--toast-notification)
+        (add-hook 'cmacs-notify-daemon-displayed-elsewhere-functions
+                  #'cmacs-gowl-bar--toast-shows-p))
     (remove-hook 'cmacs-notify-daemon-functions
-                 #'cmacs-gowl-bar--toast-notification)))
+                 #'cmacs-gowl-bar--toast-notification)
+    (remove-hook 'cmacs-notify-daemon-displayed-elsewhere-functions
+                 #'cmacs-gowl-bar--toast-shows-p)))
 
 (provide 'cmacs-gowl)
 ;;; cmacs-gowl.el ends here

@@ -3577,6 +3577,7 @@ message from any application is a keypress in Emacs.  In the buffer:
 | =cmacs-notify-daemon-echo=                     | =t=                | show arrivals in the echo area            |
 | =cmacs-notify-daemon-echo-urgencies=           | =(normal critical)= | which urgencies reach the echo area       |
 | =cmacs-notify-daemon-pop-to-buffer-urgencies=  | =(critical)=       | which additionally display the buffer     |
+| =cmacs-notify-daemon-displayed-elsewhere-functions= | nil           | asked first; non-nil = another surface showed it, skip the pop |
 | =cmacs-notify-daemon-history-limit=            | 200                | entries kept in memory                    |
 | =cmacs-notify-daemon-default-timeout=          | 5000               | ms when the sender says "your choice"     |
 | =cmacs-notify-daemon-log-file=                 | nil                | Org file appended to, for a log that outlives the session |
@@ -4955,6 +4956,16 @@ toasts become clickable.  =cmacs-gowl-bar-toast-urgencies= decides
 which urgencies get a card at all; low-urgency traffic stays in the
 buffer, where it can be read later without having interrupted
 anything.
+
+A notification the bar toasts does *not* also pop the history buffer
+into the selected window, even when its urgency is in
+=cmacs-notify-daemon-pop-to-buffer-urgencies=: the mode registers on
+=cmacs-notify-daemon-displayed-elsewhere-functions=, and the toast is
+the interruption while the buffer stays the record.  Before this, a
+critical notification (low battery, a crash report) left a
+=*notifications*= split in whatever cmacs window had focus, still there
+on returning to that tag.  When gowl is not running, or the urgency is
+not one the bar toasts, the buffer pops as before.
 
 *** Writing a plugin
 

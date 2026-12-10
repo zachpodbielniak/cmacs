@@ -94,9 +94,29 @@ finished download -- and still land in history."
 (defcustom cmacs-notify-daemon-pop-to-buffer-urgencies '(critical)
   "Urgencies that additionally display the history buffer on arrival.
 Critical notifications are the ones a specification says must not be
-missed, and an echo-area line can be missed."
+missed, and an echo-area line can be missed.
+
+The buffer is not displayed when a function on
+`cmacs-notify-daemon-displayed-elsewhere-functions' says another
+surface already showed the notification: under gowl the bar's toast is
+that surface, and a split in the selected window on top of it only
+rearranges the editor behind the user's back."
   :type '(repeat symbol)
   :group 'cmacs-notify-daemon)
+
+(defvar cmacs-notify-daemon-displayed-elsewhere-functions nil
+  "Abnormal hook asked whether a notification was shown on another surface.
+Each function is called with the notification plist and returns
+non-nil when it put the notification in front of the user somewhere
+that cannot be missed -- an on-screen toast, say.  The first non-nil
+answer stops the history buffer being displayed for
+`cmacs-notify-daemon-pop-to-buffer-urgencies'; the echo, the history,
+the log and `cmacs-notify-daemon-functions' are unaffected.
+
+A function here must be cheap and must not signal: it runs on every
+notification that would otherwise pop the buffer.  An error is treated
+as \"not shown\", so a broken surface falls back to the buffer rather
+than to silence.")
 
 (defcustom cmacs-notify-daemon-log-file nil
   "Org file each notification is appended to, or nil for no file log.
@@ -479,9 +499,28 @@ them: not recorded, not logged, not passed to the hook."
     (when (and cmacs-notify-daemon-echo (not quiet)
                (memq urg cmacs-notify-daemon-echo-urgencies))
       (cmacs-notify-daemon--echo n))
+    ;; The pop is the last resort for a notification that must not be
+    ;; missed.  When another surface already showed it (the gowl bar's
+    ;; toast), splitting the selected window as well only rearranges
+    ;; the user's editor -- the split is still there when they come
+    ;; back to that frame, with no idea why.
     (when (and (not quiet)
-               (memq urg cmacs-notify-daemon-pop-to-buffer-urgencies))
+               (memq urg cmacs-notify-daemon-pop-to-buffer-urgencies)
+               (not (cmacs-notify-daemon--displayed-elsewhere-p n)))
       (display-buffer (cmacs-notify-daemon-refresh)))))
+
+(defun cmacs-notify-daemon--displayed-elsewhere-p (n)
+  "Return non-nil when another surface already showed notification N.
+Asks `cmacs-notify-daemon-displayed-elsewhere-functions'.  An error in
+one of them counts as \"not shown\": falling back to the buffer is
+safe, falling back to silence for a critical notification is not."
+  (condition-case err
+      (run-hook-with-args-until-success
+       'cmacs-notify-daemon-displayed-elsewhere-functions n)
+    (error
+     (message "cmacs-notify-daemon: displayed-elsewhere check failed: %s"
+              (error-message-string err))
+     nil)))
 
 ;;; The specification's methods
 

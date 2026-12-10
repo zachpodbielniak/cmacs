@@ -4825,6 +4825,7 @@ dismisses, @kbd{k} clears and @kbd{g} refreshes.
 @vindex cmacs-notify-daemon-echo
 @vindex cmacs-notify-daemon-echo-urgencies
 @vindex cmacs-notify-daemon-pop-to-buffer-urgencies
+@vindex cmacs-notify-daemon-displayed-elsewhere-functions
 @vindex cmacs-notify-daemon-history-limit
 @vindex cmacs-notify-daemon-default-timeout
 @vindex cmacs-notify-daemon-log-file
@@ -4832,7 +4833,9 @@ dismisses, @kbd{k} clears and @kbd{g} refreshes.
 Delivery is tuned by @code{cmacs-notify-daemon-echo} and
 @code{-echo-urgencies} (echo-area display, normal and critical by
 default), @code{-pop-to-buffer-urgencies} (critical also displays the
-buffer), @code{-history-limit} (200), @code{-default-timeout} (5000 ms,
+buffer, unless a function on
+@code{cmacs-notify-daemon-displayed-elsewhere-functions} reports that
+another surface, such as the gowl bar toast, already showed it), @code{-history-limit} (200), @code{-default-timeout} (5000 ms,
 used when the sender asks for the daemon's choice) and
 @code{-log-file} (an Org file appended to, for a log that outlives the
 session).  @code{cmacs-notify-daemon-functions} is a hook run with the
@@ -5839,6 +5842,13 @@ dropdown that resolves its notifications --- NetworkManager to
 @code{cmacs-gowl-bar-toast-urgencies} decides which urgencies get a
 card at all; low-urgency traffic stays in the buffer, where it can be
 read later without having interrupted anything.
+
+A notification the bar toasts does not also pop the history buffer
+into the selected window: the mode registers on
+@code{cmacs-notify-daemon-displayed-elsewhere-functions}, so the toast
+is the interruption and the buffer stays the record.  When gowl is not
+running, or the urgency is not one the bar toasts, the buffer pops as
+before.
 
 A toast raised at critical urgency never expires on its own and cannot
 be pushed off the stack by later chatter.  That is what a plugin-crash
