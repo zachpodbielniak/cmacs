@@ -897,6 +897,34 @@ version installed* over one that inspects the one that would be chosen.
 =make WLROOTS=0.19= builds gowl against the older one explicitly, which
 is far cheaper than a container round trip.
 
+** Every CPU the image lands on
+
+An image is built on one machine and installed on many, across every
+generation of x86_64 (and aarch64).  Anything compiled for the
+builder's CPU --- =-march=native=, a project whose CMake defaults to it,
+=-mavx2= on a whole file --- runs there and SIGILLs elsewhere, and
+nothing at build time notices: the build is green and the tests pass
+on the machine that ran them.  That is how ggml, built =GGML_NATIVE=ON=
+on an AVX-512 builder, crashed =--gowl= sessions on CPUs without it
+(venture #274; =doc_org/cmacs/cmacs-whisper.org=, /CPU portability/).
+
+The rule: shipped code targets the distro baseline, and anything faster
+is chosen at run time --- ggml's per-level backends
+(=libggml-cpu-<level>.so=), or a function that asks the CPU first
+(=__builtin_cpu_supports=) and keeps a fallback, like brigade's
+=dot_row_f16c=.
+
+=admin/cmacs-isa-check.sh= enforces it.  It disassembles every ELF
+file it is given and refuses =%ymm=/=%zmm= (AVX, AVX2, AVX-512; SVE
+z-registers on aarch64) outside the =libggml-cpu-*.so= variants and a
+short allow list of functions whose callers check the CPU.  The
+Containerfile runs it over =/build/stage/usr= after =make install=;
+=just isa-check= runs it over the tree and, with qemu-user installed,
+also starts =src/emacs= on emulated Nehalem (SSE4.2) and Haswell (AVX2,
+no AVX-512) and loads ggml's CPU backend --- which catches what a
+register grep cannot (BMI2 or FMA on =%xmm=).  A new dependency with a
+CMake =*_NATIVE= option gets it turned off in the same commit.
+
 ** Installing onto a host
 
 #+begin_example

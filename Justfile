@@ -631,6 +631,19 @@ check-defuns:
 # gowl portal, dep archives and the src/emacs link against their real
 # dependency lists, and prints the rebuild command for each stale one.
 # ARGS: --fix, --all, --only 'gowl-*', --quiet (see --help).
+# Refuse code that needs a newer CPU than the baseline: the image is
+# installed on every generation of x86_64 (and aarch64), and code built
+# for the builder's CPU SIGILLs elsewhere (venture #274).  Disassembles
+# the shipped ELF files; then, when qemu-user is installed, starts
+# src/emacs on emulated Nehalem (SSE4.2) and Haswell (AVX2, no AVX-512)
+# and loads ggml's CPU backend.  The Containerfile runs the static half
+# over the staged image.
+# Fail if shipped code needs a newer CPU than the baseline.
+[group('test')]
+isa-check:
+    admin/cmacs-isa-check.sh --qemu src/emacs src/emacs src/emacsctl \
+        cmacs/api/libcmacs-api.so deps/whisper.cpp/build/bin
+
 # Fail if any build artifact is older than its sources (run before trusting a test).
 [group('test')]
 verify-fresh *ARGS:

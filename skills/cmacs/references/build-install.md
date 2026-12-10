@@ -131,6 +131,8 @@ Gotchas: mtime ordering (step 3+5), absolute paths in Makefiles (step 4), and ab
 
 `/usr/share/cmacs/container-release` records distro/release/libdir/arch/version. Use podman + `Containerfile`, never docker.
 
+One image runs on every CPU generation, so shipped code never targets the builder's CPU (no `-march=native`, no CMake `*_NATIVE=ON`): ggml ships per-level `libggml-cpu-*.so` chosen at run time. `admin/cmacs-isa-check.sh` refuses `%ymm`/`%zmm` (SVE on aarch64) elsewhere; the Containerfile runs it over the staged image, `just isa-check` over the tree plus qemu Nehalem/Haswell.
+
 ```bash
 ./install-from-container --check && echo "up to date"
 ./build-container 44 --jobs 8

@@ -31,7 +31,9 @@ CMake-only — the in-tree build runs:
 #+begin_src bash
 git submodule update --init deps/whisper.cpp
 cd deps/whisper.cpp
-cmake -B build -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF \
+cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON \
+      -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=OFF \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
       -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF \
       -DCMAKE_C_STANDARD=11 -DCMAKE_CXX_STANDARD=17 \
       -DCMAKE_C_STANDARD_REQUIRED=ON -DCMAKE_CXX_STANDARD_REQUIRED=ON
@@ -44,15 +46,68 @@ feature-detection table that doesn't yet know about GCC 16+
 (without them ~target_compile_features(... c_std_11 cxx_std_17)~
 errors at configure time).
 
-cmacs links the resulting static archives in this order:
+The arguments are recorded in =build/.cmacs-cmake-args=; when they
+change (or a build directory predates them) the rule removes
+=deps/whisper.cpp/build= and configures again, because a cmake cache
+never forgets a =-D= it was once given.
+
+cmacs links the resulting *shared* libraries, from
+=deps/whisper.cpp/build/bin= in a tree and =$(libdir)/cmacs= once
+installed (the binary's RUNPATH names both; a container install also
+lists the directory in =/etc/ld.so.conf.d/cmacs.conf=):
 
 #+begin_src text
-deps/whisper.cpp/build/src/libwhisper.a
-deps/whisper.cpp/build/ggml/src/libggml.a
-deps/whisper.cpp/build/ggml/src/libggml-cpu.a
-deps/whisper.cpp/build/ggml/src/libggml-base.a
--lm -lstdc++ -lpthread
+-lwhisper -lggml -lggml-base -lm -lstdc++ -lpthread
 #+end_src
+
+** CPU portability: ggml's CPU backend is chosen at run time
+
+ggml's CPU code is *not* linked into Emacs.  It is built once per
+instruction level, as =libggml-cpu-<level>.so= --- on x86_64 =x64=,
+=sse42=, =sandybridge=, =ivybridge=, =piledriver=, =haswell=,
+=alderlake=, =skylakex=, =cannonlake=, =cascadelake=, =icelake=,
+=cooperlake=, =zen4=, =sapphirerapids=; on aarch64 =armv8.0= up to
+=armv9.2= --- and installed beside =libggml=.  The first time whisper
+is used (a model or VAD load, or =cmacs-whisper-print-system-info=),
+=cmacs_whisper_backends_ensure()= loads them from the directory the
+running =libggml= came from, and ggml keeps the best one this CPU can
+execute.  =(cmacs-whisper-print-system-info)= shows the result: the
+=CPU := section lists the features of the chosen variant.
+
+Why it matters: cmacs ships as one container image that immutablue
+installs on every generation of x86_64.  ggml's CMake defaults to
+=GGML_NATIVE=ON=, i.e. =-march=native= for whichever machine *built*
+the image; an image built on an AVX-512 host SIGILLed in
+=ggml_cpu_init= on every CPU without AVX-512 the first time
+speech-to-text loaded a model, and under =--gowl= that is the whole
+desktop (venture #274).  =GGML_NATIVE=OFF= alone does not fix it: ggml
+then enables AVX2/FMA/F16C/BMI2 unconditionally, an x86-64-v3 floor
+that still crashes pre-Haswell machines.  Runtime selection is the one
+build that is safe on every CPU and fast on new ones.
+
+Three rules keep it that way:
+
+- *Never* =ggml_backend_load_all()=: its default search includes the
+  current working directory, and any =libggml-*.so= lying in Emacs's
+  cwd would be dlopened.  cmacs loads only from libggml's own
+  directory, or =CMACS_GGML_BACKEND_DIR= when set (a dev override).
+- The directory is found from the loaded-object list
+  (=dl_iterate_phdr=), not =dladdr()= on a ggml function: Emacs is a
+  non-PIE executable, so a library function's address taken in Emacs
+  is its PLT entry in the executable, and =dladdr= answers =src/emacs=.
+- No CPU backend is an *error*, never an abort: every model load asks
+  =cmacs_whisper_backends_ensure()= first, and a transcription then
+  returns =(:error . "cmacs-whisper: no ggml CPU backend ...")=
+  instead of letting whisper.cpp assert.
+
+=admin/cmacs-isa-check.sh= (=just isa-check=, and the Containerfile
+over the staged image) disassembles every shipped ELF file and refuses
+AVX/AVX-512 (=%ymm=/=%zmm=; SVE on aarch64) outside the
+=libggml-cpu-*.so= variants and an allow list of functions that check
+the CPU themselves.  With qemu-user installed, =just isa-check= also
+starts =src/emacs= on emulated Nehalem (SSE4.2) and Haswell (AVX2, no
+AVX-512) and loads the backend.  =cmacs-whisper-tests.el= runs the
+static half and a source guard on the CMake arguments.
 
 Build host needs a C++ compiler (~gcc-c++~ on Fedora, ~g++~ on
 Debian).  ~install-deps~ pulls it in via ~PKGS_AUDIO~.
@@ -261,9 +316,19 @@ The tool goes through [[file:cmacs-speech.org::*RPC surfaces][cmacs-speech]], so
 
 ** Slow inference
 
-CPU only?  Try the tiny/base model.  For a Mac with Metal:
-rebuild ~deps/whisper.cpp~ with ~WHISPER_COREML=1 make libwhisper.a~.
-For NVIDIA: ~WHISPER_CUDA=1 make~.
+CPU only?  Try the tiny/base model, and check the =CPU := line of
+=(cmacs-whisper-print-system-info)=: a machine with AVX2 should show
+=AVX2 = 1=.  A GPU backend would be another dynamic backend
+(=-DGGML_CUDA=ON= / =-DGGML_VULKAN=ON= in the CMake arguments in
+=src/Makefile.in=), built as =libggml-<name>.so= beside the CPU
+variants and loaded the same way.
+
+** "no ggml CPU backend this CPU can run"
+
+=deps/whisper.cpp/build/bin= (or =$(libdir)/cmacs=) has no
+=libggml-cpu-*.so= this CPU can execute --- usually an install that
+copied =libggml= without its variants.  Re-run =make install=, or point
+=CMACS_GGML_BACKEND_DIR= at a directory that has them.
 
 ** Empty transcription
 

@@ -127,13 +127,14 @@ build/release/obj/%.o: src/%.c
     ("deps/bacon/build/release/obj/.cflags" 300 "cmacs")
     ("deps/bacon/build/release/obj/cmacs.o" 150 "")
     ("deps/bacon/build/release/libbacon.a" 100 "")
-    ;; cmake: an archive, its CMakeFiles/<T>.dir object and .o.d.
+    ;; cmake: a shared library (whisper.cpp builds them into build/bin,
+    ;; away from its CMakeFiles/<T>.dir), its object and .o.d.
     ("deps/whisper.cpp/build/CMakeCache.txt" 300 "")
     ("deps/whisper.cpp/include/whisper.h" 300 "")
     ("deps/whisper.cpp/build/src/CMakeFiles/whisper.dir/whisper.cpp.o.d" 300
      "src/CMakeFiles/whisper.dir/whisper.cpp.o: \\\n @ROOT@/deps/whisper.cpp/include/whisper.h\n")
     ("deps/whisper.cpp/build/src/CMakeFiles/whisper.dir/whisper.cpp.o" 150 "")
-    ("deps/whisper.cpp/build/src/libwhisper.a" 100 "")
+    ("deps/whisper.cpp/build/bin/libwhisper.so.1.9.3" 100 "")
     ;; cmake with an archive output directory and an install step
     ;; (sherpa-onnx): build/lib/libX.a is made from a CMakeFiles/X.dir
     ;; elsewhere in the tree.  The installed copy carries a whole-second
@@ -251,10 +252,10 @@ younger than everything it is built from, so the tree is fresh.")
                                     "deps/bacon/build/release/libbacon.a")
 (cmacs-verify-fresh-tests--deftouch cmake-header "dep-whisper"
                                     "deps/whisper.cpp/include/whisper.h"
-                                    "deps/whisper.cpp/build/src/libwhisper.a")
+                                    "deps/whisper.cpp/build/bin/libwhisper.so.1.9.3")
 (cmacs-verify-fresh-tests--deftouch cmake-object "dep-whisper"
                                     "deps/whisper.cpp/build/src/CMakeFiles/whisper.dir/whisper.cpp.o"
-                                    "deps/whisper.cpp/build/src/libwhisper.a")
+                                    "deps/whisper.cpp/build/bin/libwhisper.so.1.9.3")
 (cmacs-verify-fresh-tests--deftouch cmake-output-dir "dep-sherpa"
                                     "deps/sherpa-onnx/build/sherpa-onnx/c-api/CMakeFiles/sherpa-onnx-c-api.dir/c-api.cc.o"
                                     "deps/sherpa-onnx/build/lib/libsherpa-onnx-c-api.a")

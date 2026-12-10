@@ -668,6 +668,27 @@ ifeq (${ns_self_contained},no)
 	umask 022; ${MKDIR_P} "$(DESTDIR)${cmacsapidir}"
 	${INSTALL_PROGRAM} $(srcdir)/cmacs/api/libcmacs-api.so "$(DESTDIR)${cmacsapidir}/libcmacs-api.so"
 	${INSTALL_DATA} $(srcdir)/cmacs/api/cmacs-api.h "$(DESTDIR)${cmacsapidir}/cmacs-api.h"
+	## The bundled whisper.cpp and ggml, shared, beside libcmacs-api.so.
+	## ggml's CPU code is one libggml-cpu-<level>.so per instruction
+	## level, chosen at run time for the CPU in front of it
+	## (cmacs/whisper/cmacs-whisper-context.c), so every one of them
+	## ships: leaving one out leaves that class of machine without
+	## speech-to-text.  Symlinks are recreated as symlinks so the
+	## sonames resolve.  A system whisper builds nothing here.
+	@bin=$(srcdir)/deps/whisper.cpp/build/bin; \
+	if test -f "$$bin/libwhisper.so"; then \
+	  umask 022; ${MKDIR_P} "$(DESTDIR)${cmacsapidir}"; \
+	  for f in "$$bin"/libwhisper.so* "$$bin"/libggml*.so*; do \
+	    test -e "$$f" || continue; \
+	    b=$${f##*/}; \
+	    if test -h "$$f"; then \
+	      ln -sf "`readlink "$$f"`" "$(DESTDIR)${cmacsapidir}/$$b" || exit 1; \
+	    else \
+	      ${INSTALL_PROGRAM} "$$f" "$(DESTDIR)${cmacsapidir}/$$b" || exit 1; \
+	    fi; \
+	  done; \
+	  echo "Installed whisper.cpp + ggml CPU backends in ${cmacsapidir}"; \
+	fi
 	@if test -f src/emacsctl${EXEEXT}; then \
 	  ctl_name=`echo emacsctl | sed '$(TRANSFORM)'`${EXEEXT}; \
 	  cctl_name=`echo cmacsctl | sed '$(TRANSFORM)'`${EXEEXT}; \

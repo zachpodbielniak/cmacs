@@ -33,6 +33,7 @@ struct whisper_context;
 
 /* --- cmacs-whisper-context.c --- */
 extern void     cmacs_whisper_context_init (void);
+extern gboolean cmacs_whisper_backends_ensure (GError **error);
 extern struct whisper_context *cmacs_whisper_context_get (const char *path,
                                                           GError **error);
 extern void     cmacs_whisper_context_free_all (void);

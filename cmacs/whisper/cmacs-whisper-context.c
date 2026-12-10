@@ -25,6 +25,18 @@
  * ten times a second, which would fill the journal of a `--gowl'
  * session.  Only WARN and ERROR reach stderr unless the environment
  * variable CMACS_WHISPER_DEBUG is set.
+ *
+ * And it loads ggml's CPU backend.  The bundled ggml is built with
+ * GGML_BACKEND_DL + GGML_CPU_ALL_VARIANTS: the CPU code is not linked
+ * into Emacs but shipped as one libggml-cpu-<level>.so per instruction
+ * level (sse42 ... haswell ... zen4), and the best one this CPU can run
+ * is chosen by cpuid at load time.  That is what keeps one container
+ * image runnable on every x86_64 (and aarch64) machine; a build that
+ * compiled ggml for the builder's CPU SIGILLed on any machine without
+ * that CPU's extensions (venture #274).  whisper.cpp never loads
+ * backends itself, so nothing works until
+ * cmacs_whisper_backends_ensure() has run -- every model load goes
+ * through it.
  */
 
 #include <config.h>
@@ -33,8 +45,11 @@
 
 #include <glib.h>
 #include <whisper.h>
+#include <ggml-backend.h>
 
+#include <link.h>
 #include <stdio.h>
+#include <string.h>
 #include "cmacs-whisper.h"
 
 static GHashTable *contexts = NULL;
@@ -69,6 +84,126 @@ cmacs_whisper__log (enum ggml_log_level level, const char *text, void *user)
     fputs (text, stderr);
 }
 
+/* The answer of the one backend load: NULL when a CPU backend is
+   registered, else why not.  Written once inside the GOnce.  */
+static gchar *backends_error = NULL;
+
+/* cmacs_whisper__find_ggml:
+ * @info: one loaded object.
+ * @size: sizeof *@info.
+ * @data: (out): a gchar ** receiving the directory of libggml.
+ *
+ * dl_iterate_phdr() callback: stop at the object whose file name is
+ * libggml.so[.N...] and record its directory.
+ *
+ * Returns: non-zero (stop) once found.  */
+static int
+cmacs_whisper__find_ggml (struct dl_phdr_info *info, size_t size, void *data)
+{
+  gchar **dir = data;
+  const char *base;
+
+  (void) size;
+  if (info->dlpi_name == NULL || info->dlpi_name[0] == '\0')
+    return 0;
+  base = strrchr (info->dlpi_name, '/');
+  base = base != NULL ? base + 1 : info->dlpi_name;
+  if (strcmp (base, "libggml.so") != 0
+      && strncmp (base, "libggml.so.", strlen ("libggml.so.")) != 0)
+    return 0;
+  *dir = g_path_get_dirname (info->dlpi_name);
+  return 1;
+}
+
+/* cmacs_whisper__backend_dir:
+ *
+ * Where to look for ggml's dynamic backends.  CMACS_GGML_BACKEND_DIR
+ * when set (a dev override, like CMACS_MODULE_DIR); otherwise the
+ * directory the running libggml was loaded from, as the dynamic linker
+ * resolved it.  The variants are built and installed beside libggml --
+ * deps/whisper.cpp/build/bin in a tree, $(libdir)/cmacs when installed
+ * -- so this needs no compile-time path and is right for both.
+ *
+ * The loaded-object list, not dladdr() on a ggml function: Emacs is
+ * linked as a non-PIE executable, so the address of a library function
+ * taken in Emacs is its PLT entry IN THE EXECUTABLE, and dladdr()
+ * answers "src/emacs" -- which looked for backends in src/.
+ *
+ * Deliberately NOT ggml_backend_load_all(): its default search includes
+ * the current working directory, and Emacs's cwd is wherever the user
+ * happens to be, so any libggml-*.so lying there would be dlopened.
+ *
+ * Returns: (transfer full) (nullable): a directory, or NULL.  */
+static gchar *
+cmacs_whisper__backend_dir (void)
+{
+  const char *env;
+  gchar *dir;
+
+  env = g_getenv ("CMACS_GGML_BACKEND_DIR");
+  if (env != NULL && *env != '\0')
+    return g_strdup (env);
+  dir = NULL;
+  dl_iterate_phdr (cmacs_whisper__find_ggml, &dir);
+  return dir;
+}
+
+/* cmacs_whisper__backends_load:
+ * @data: unused.
+ *
+ * The body of the once-only backend load.  A ggml with the CPU backend
+ * linked in (a system whisper built that way) already has a CPU device,
+ * and nothing is loaded.
+ *
+ * Returns: NULL (the result lives in backends_error).  */
+static gpointer
+cmacs_whisper__backends_load (gpointer data)
+{
+  g_autofree gchar *dir = NULL;
+
+  (void) data;
+  if (ggml_backend_dev_by_type (GGML_BACKEND_DEVICE_TYPE_CPU) != NULL)
+    return NULL;
+
+  dir = cmacs_whisper__backend_dir ();
+  if (dir != NULL)
+    ggml_backend_load_all_from_path (dir);
+
+  if (ggml_backend_dev_by_type (GGML_BACKEND_DEVICE_TYPE_CPU) == NULL)
+    {
+      backends_error = g_strdup_printf (
+        "cmacs-whisper: no ggml CPU backend this CPU can run in %s "
+        "(expected libggml-cpu-*.so; set CMACS_GGML_BACKEND_DIR to "
+        "override)", dir != NULL ? dir : "(unknown directory)");
+      g_printerr ("%s\n", backends_error);
+    }
+  return NULL;
+}
+
+/* cmacs_whisper_backends_ensure:
+ * @error: (out) (optional): set when no CPU backend could be loaded.
+ *
+ * Load ggml's CPU backend, once per process.  Safe from any thread;
+ * the first caller does the work and the rest wait for it.
+ *
+ * Returns: TRUE when a CPU backend is registered and whisper may be
+ * used; FALSE, with @error set, when there is none -- whisper.cpp
+ * would otherwise abort the whole process on the first model load.  */
+gboolean
+cmacs_whisper_backends_ensure (GError **error)
+{
+  static GOnce once = G_ONCE_INIT;
+
+  g_once (&once, cmacs_whisper__backends_load, NULL);
+  if (backends_error != NULL)
+    {
+      g_set_error_literal (error, G_FILE_ERROR, G_FILE_ERROR_NOENT,
+                           backends_error);
+      return FALSE;
+    }
+  return TRUE;
+}
+
 void
 cmacs_whisper_context_init (void)
 {
@@ -92,6 +227,8 @@ cmacs_whisper_context_get (const char *path, GError **error)
       return NULL;
     }
   cmacs_whisper_context_init ();
+  if (!cmacs_whisper_backends_ensure (error))
+    return NULL;
   g_mutex_lock (&ctx_mtx);
   struct whisper_context *ctx = g_hash_table_lookup (contexts, path);
   if (!ctx)

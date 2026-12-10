@@ -1195,7 +1195,51 @@ endif
 ## C++ compiler at build time (gcc-c++ on Fedora, g++ on Debian); the
 ## install-deps script pulls these in.
 ifeq ($(CMACS_WHISPER_BUNDLED),yes)
-CMACS_WHISPER_STATIC_LIB = $(srcdir)/../deps/whisper.cpp/build/src/libwhisper.a
+## ggml is built SHARED, with its CPU code as one dynamically loaded
+## backend per instruction level (GGML_BACKEND_DL +
+## GGML_CPU_ALL_VARIANTS): libggml-cpu-{x64,sse42,sandybridge,haswell,
+## skylakex,zen4,...}.so on x86_64, armv8.0 ... armv9.2 on aarch64.
+## cmacs-whisper-context.c loads them from the directory libggml was
+## loaded from, and ggml picks the best one the running CPU supports.
+##
+## It used to be static and built with ggml's default GGML_NATIVE=ON,
+## i.e. -march=native for whichever machine built the image.  A
+## container built on an AVX-512 host then SIGILLed in ggml_cpu_init on
+## every CPU without AVX-512 the first time speech-to-text loaded a
+## model, taking the --gowl session with it (venture #274).  Plain
+## GGML_NATIVE=OFF is not enough either: ggml then enables AVX2/FMA/
+## F16C/BMI2 unconditionally, an x86-64-v3 floor that still crashes
+## pre-Haswell machines.  Runtime selection is the only build that is
+## both safe on every CPU and fast on new ones.
+##
+## Other architectures have no variant list in ggml; they get one
+## portable libggml-cpu.so (GGML_NATIVE=OFF), still never -march=native.
+CMACS_WHISPER_BUILD = $(srcdir)/../deps/whisper.cpp/build
+CMACS_WHISPER_LIBDIR = $(CMACS_WHISPER_BUILD)/bin
+CMACS_WHISPER_SHARED_LIB = $(CMACS_WHISPER_LIBDIR)/libwhisper.so
+ifneq ($(filter x86_64 amd64 aarch64 arm64,$(shell uname -m)),)
+CMACS_WHISPER_GGML_CPU = -DGGML_CPU_ALL_VARIANTS=ON
+else
+CMACS_WHISPER_GGML_CPU =
+endif
+## CMAKE_BUILD_RPATH_USE_ORIGIN: the libraries find each other through
+## $ORIGIN, so they work wherever the directory is copied to.
+## The -DCMAKE_C/CXX_STANDARD flags work around a CMake 4.x feature-
+## detection table that doesn't yet know about GCC 16; setting the
+## standards explicitly makes target_compile_features a no-op.
+CMACS_WHISPER_CMAKE_ARGS = -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON \
+  -DGGML_NATIVE=OFF $(CMACS_WHISPER_GGML_CPU) -DGGML_OPENMP=OFF \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
+  -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF \
+  -DCMAKE_C_STANDARD=11 -DCMAKE_CXX_STANDARD=17 \
+  -DCMAKE_C_STANDARD_REQUIRED=ON -DCMAKE_CXX_STANDARD_REQUIRED=ON
+## Where the linked Emacs looks for them: beside the tree (src/emacs,
+## src/temacs and the numbered copies are all in src/), then the
+## installed $(cmacsapidir).  A container install also lists that
+## directory in /etc/ld.so.conf.d/cmacs.conf.
+cmacsapidir = @cmacsapidir@
+CMACS_WHISPER_RPATH = -Wl,-rpath,'$$ORIGIN/../deps/whisper.cpp/build/bin' \
+  -Wl,-rpath,$(cmacsapidir)
 ## FORCE, for the same reason as ai-glib above, and this one was learned
 ## the hard way: the rule used to have NO prerequisites, so make checked
 ## only that libwhisper.a existed.  Bumping the submodule (v1.8.4 ->
@@ -1203,24 +1247,25 @@ CMACS_WHISPER_STATIC_LIB = $(srcdir)/../deps/whisper.cpp/build/src/libwhisper.a
 ## three-month-old archive, and the build exited 0 -- an ABI mismatch
 ## that surfaces as a non-deterministic crash rather than an error.
 ##
-## Configure only when there is no cache to reuse; after that always
-## `cmake --build', which is a fast no-op when nothing changed and
-## re-runs cmake itself when CMakeLists.txt moved (cmake generates that
-## check into its own build system).  So the archive tracks the source
-## without paying for a reconfigure on every make.
-$(CMACS_WHISPER_STATIC_LIB): FORCE
+## Configure only when the cache was made with other arguments: they
+## are recorded in build/.cmacs-cmake-args, and a build directory whose
+## cache predates them (or used different ones -- the old static,
+## native build) is removed and configured again.  A cmake cache never
+## forgets a -D it was once given, and only a fresh directory drops the
+## old build's archives, so changing the flags without this did
+## nothing.  After that always `cmake --build', which is a fast no-op
+## when nothing changed and re-runs cmake itself when CMakeLists.txt
+## moved.  The removal is the literal deps/whisper.cpp/build: the
+## recipe has already cd'd there.
+$(CMACS_WHISPER_SHARED_LIB): FORCE
 	cd $(srcdir)/../deps/whisper.cpp && \
-	  { test -f build/CMakeCache.txt || \
-	    cmake -B build -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF \
-	      -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF \
-	      -DCMAKE_C_STANDARD=11 -DCMAKE_CXX_STANDARD=17 \
-	      -DCMAKE_C_STANDARD_REQUIRED=ON \
-	      -DCMAKE_CXX_STANDARD_REQUIRED=ON ; } && \
+	  args='$(CMACS_WHISPER_CMAKE_ARGS)' && \
+	  { { test -f build/CMakeCache.txt && \
+	      test "$$(cat build/.cmacs-cmake-args 2>/dev/null)" = "$$args" ; } || \
+	    { rm -rf build && cmake -B build $$args && \
+	      printf '%s\n' "$$args" > build/.cmacs-cmake-args ; } ; } && \
 	  cmake --build build --config Release --parallel
-# The -DCMAKE_C/CXX_STANDARD flags work around a CMake 4.x feature-
-# detection table that doesn't yet know about GCC 16; setting the
-# standards explicitly makes target_compile_features a no-op.
-$(CMACS_WHISPER_OBJ): $(CMACS_WHISPER_STATIC_LIB)
+$(CMACS_WHISPER_OBJ): $(CMACS_WHISPER_SHARED_LIB)
 endif
 
 ## Bundled sherpa-onnx (cmacs/sherpa).  CMake builds static archives,

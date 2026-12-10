@@ -519,12 +519,14 @@ RUN CANON_DIRS="CRISPY_DIR=/build/cmacs/deps/crispy \
 #
 # deps/whisper.cpp is NOT built here: the `make -j$(nproc)' below
 # triggers its CMake build automatically as a prerequisite of the
-# whisper .o files (via the $(CMACS_WHISPER_STATIC_LIB) rule in
-# src/Makefile.in), with the right -DCMAKE_C_STANDARD=11 etc. flags
-# for the CMake 4.x + GCC 16 feature-detection workaround.  Doing it
-# manually here with `make -C deps/whisper.cpp libwhisper.a' is both
-# redundant AND broken (recent whisper.cpp is CMake-only and no
-# longer ships a libwhisper.a Make target).
+# whisper .o files (via the $(CMACS_WHISPER_SHARED_LIB) rule in
+# src/Makefile.in), with the flags that matter kept in one place: the
+# CMake 4.x + GCC 16 standard workaround and, above all, ggml's CPU
+# code built as runtime-selected backends (libggml-cpu-<level>.so)
+# rather than -march=native for this builder.  An image built on an
+# AVX-512 machine used to SIGILL on every CPU without AVX-512 (venture
+# #274); `make install' ships every variant to /usr/lib*/cmacs and
+# admin/cmacs-isa-check.sh below refuses an image that regresses.
 
 # Pre-build cad-glib's vendored geometry kernels (Manifold + its
 # FetchContent'd Clipper2, SolveSpace's libslvs + mimalloc) serially,
@@ -622,7 +624,8 @@ RUN ./autogen.sh \
         --enable-cmacs-cpatch \
         --enable-cmacs-deps-debug \
     && make -j"${CMACS_JOBS:-$(nproc)}" \
-    && make -j"${CMACS_JOBS:-$(nproc)}" install DESTDIR=/build/stage
+    && make -j"${CMACS_JOBS:-$(nproc)}" install DESTDIR=/build/stage \
+    && admin/cmacs-isa-check.sh /build/stage/usr
 
 # ---------------------------------------------------------------------
 # Register the cmacs API library path so bacon modules can find

@@ -551,6 +551,17 @@ cmacs_whisper__vad_load (CmacsWhisperVad *v)
   if (v->load_error)
     return FALSE;
 
+  {
+    g_autoptr(GError) berr = NULL;
+
+    /* The VAD runs on ggml too: no CPU backend, no model.  */
+    if (!cmacs_whisper_backends_ensure (&berr))
+      {
+        v->load_error = g_strdup (berr->message);
+        return FALSE;
+      }
+  }
+
   struct whisper_vad_context_params cp = whisper_vad_default_context_params ();
   cp.n_threads = v->n_threads > 0 ? v->n_threads : 1;
   cp.use_gpu   = false;

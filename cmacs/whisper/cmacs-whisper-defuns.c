@@ -77,9 +77,15 @@ DEFUN ("cmacs-whisper-supported-p", Fcmacs_whisper_supported_p,
 DEFUN ("cmacs-whisper-print-system-info",
        Fcmacs_whisper_print_system_info,
        Scmacs_whisper_print_system_info, 0, 0, 0,
-       doc: /* Print whisper.cpp build/runtime capability info to *Messages*.  */)
+       doc: /* Print whisper.cpp build/runtime capability info to *Messages*.
+The CPU features listed are those of the ggml CPU backend chosen for
+this machine, so this also shows which instruction level runs here
+\(e.g. AVX2 but no AVX512 on a CPU without it).  */)
   (void)
 {
+  /* Load the CPU backend first: with dynamic backends nothing is
+     registered until then, and the report would list no CPU at all.  */
+  cmacs_whisper_backends_ensure (NULL);
   const char *info = whisper_print_system_info ();
   if (info && *info)
     message ("%s", info);

@@ -602,6 +602,18 @@ package install is identical, because it is all `make`.
   **every installed** wlroots version rather than the selected one — checking the selected
   one would reproduce the blind spot. `make WLROOTS=0.19` in `deps/gowl` builds the older
   path locally, which is vastly cheaper than finding out inside a container.
+- **Never compile shipped code for the builder's CPU.** The image is installed on
+  every generation of x86_64 (and aarch64); `-march=native`, or a CMake project's
+  `*_NATIVE` default, makes it SIGILL on any CPU without the builder's extensions --
+  bundled ggml did, on an AVX-512 builder, and took `--gowl` sessions down on the
+  first speech-to-text call (venture #274). ggml is now shared with one
+  `libggml-cpu-<level>.so` per instruction level, chosen at run time by
+  `cmacs_whisper_backends_ensure()` (never `ggml_backend_load_all()`: it searches the
+  cwd). Faster code elsewhere asks the CPU first (`__builtin_cpu_supports`) and keeps
+  a fallback. `admin/cmacs-isa-check.sh` refuses `%ymm`/`%zmm` outside the variants
+  and its allow list -- the Containerfile runs it over the staged image, `just
+  isa-check` over the tree and, with qemu-user, starts Emacs on emulated Nehalem and
+  Haswell.
 
 ## Android APK build
 

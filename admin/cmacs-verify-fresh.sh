@@ -16,7 +16,7 @@
 #     src/Makefile.in builds only when they are ABSENT;
 #   - gowl module .so files and xdg-desktop-portal-gowl, which a test
 #     dlopened or executed from a previous build;
-#   - bundled dep archives (libwhisper.a) linked against new headers;
+#   - bundled dep libraries (libwhisper) linked against new headers;
 #   - src/temacs not relinked after a dep archive it links changed,
 #     because LIBES archives are link inputs, not prerequisites.
 #
@@ -207,9 +207,10 @@ vf_cleanup () {
 #                      vf:selfheal=FILE:ERE    when FILE matches ERE, the
 #                                       run that consumes these rebuilds
 #                                       them itself: report, do not fail
-#           cmake    DIR is a cmake build tree: every lib<T>.a against
-#                    the objects of CMakeFiles/<T>.dir, every object
-#                    against its compiler .o.d file.
+#           cmake    DIR is a cmake build tree: every lib<T>.a and
+#                    lib<T>.so[.N...] against the objects of
+#                    CMakeFiles/<T>.dir, every object against its
+#                    compiler .o.d file.
 # DIR     relative to the tree root.
 # SELECT  makedb: ERE over root-relative artifact paths; pattern: glob.
 # FIX     shell command, run from the tree root.  `{+}' becomes the stale
@@ -380,11 +381,12 @@ vf_register_classes () {
 			vf:submake "vf:find=build/${dep_type}"
 	done
 
-	# cmake: whisper.cpp and its ggml archives.  The top-level make
-	# FORCEs `cmake --build', then relinks.
+	# cmake: whisper.cpp and its ggml shared libraries, including the
+	# per-CPU libggml-cpu-<level>.so backends (build/bin).  The
+	# top-level make FORCEs `cmake --build', then relinks.
 	vf_class dep-whisper cmake deps/whisper.cpp/build '' \
 		'make -j"$(nproc)"' \
-		'whisper.cpp / ggml archives (cmake)'
+		'whisper.cpp / ggml libraries (cmake)'
 
 	# cmake: sherpa-onnx.  Its archives land in build/lib (checked) and
 	# are installed to build/install/lib, which temacs links; the
@@ -1190,7 +1192,10 @@ vf_edges_cmake () {
 	| VF_SEL='^$' xargs -r -0 awk -v MODE=dfile -v ROOT="${vf_root}" \
 		-v DIRABS="${dir}" -v CANDS="${cands}" "${VF_AWK_PARSE}" "${cands}" >>"${out}"
 
-	# Archives against the objects of their own CMakeFiles/<T>.dir.
+	# Archives and shared libraries against the objects of their own
+	# CMakeFiles/<T>.dir.  A shared library is checked through its real
+	# file (libT.so.1.2.3); the libT.so / libT.so.1 symlinks are skipped
+	# by -type f and name nothing new.
 	# That directory sits beside the archive unless the project sets an
 	# archive output directory (sherpa-onnx: build/lib); then it is
 	# wherever the target was defined in the tree.  Installed copies
@@ -1203,6 +1208,7 @@ vf_edges_cmake () {
 	do
 		name="${lib##*/lib}"
 		name="${name%.a}"
+		name="${name%%.so*}"
 		tdir="${lib%/*}/CMakeFiles/${name}.dir"
 		if [[ ! -d ${tdir} ]]
 		then
@@ -1217,7 +1223,9 @@ vf_edges_cmake () {
 		do
 			printf 'E\t%s\t%s\n' "${lib#"${vf_root}"/}" "${obj#"${vf_root}"/}" >>"${out}"
 		done < <(find "${tdir}" -name '*.o' -type f -print0 2>/dev/null)
-	done < <(find "${dir}" -path "${dir}/install" -prune -o -name 'lib*.a' -type f -print0 2>/dev/null)
+	done < <(find "${dir}" -path "${dir}/install" -prune -o \
+		\( -name 'lib*.a' -o -name 'lib*.so' -o -name 'lib*.so.*' \) \
+		-type f -print0 2>/dev/null)
 	return 0
 }
 

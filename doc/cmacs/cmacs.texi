@@ -8944,7 +8944,9 @@ present, configure falls back to the vendored
 @code{deps/whisper.cpp/} submodule.  The CMake build is invoked with:
 
 @example
-cmake -B build -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF \
+cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON \
+      -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=OFF \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
       -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF \
       -DCMAKE_C_STANDARD=11 -DCMAKE_CXX_STANDARD=17 \
       -DCMAKE_C_STANDARD_REQUIRED=ON -DCMAKE_CXX_STANDARD_REQUIRED=ON
@@ -8954,15 +8956,50 @@ The C/CXX standard flags are a workaround for a CMake 4.x feature-
 detection table that doesn't yet know about GCC 16+; setting the
 standards explicitly makes @code{target_compile_features} a no-op.
 
-cmacs links the resulting static libraries in this order:
+The arguments are recorded in @file{build/.cmacs-cmake-args}; when
+they change, the rule removes @file{deps/whisper.cpp/build} and
+configures again, because a CMake cache never forgets a @code{-D} it was
+once given.
+
+cmacs links the resulting @emph{shared} libraries, from
+@file{deps/whisper.cpp/build/bin} in a tree and @file{$(libdir)/cmacs}
+once installed (the binary's RUNPATH names both; a container install
+also lists the directory in @file{/etc/ld.so.conf.d/cmacs.conf}):
 
 @example
-deps/whisper.cpp/build/src/libwhisper.a
-deps/whisper.cpp/build/ggml/src/libggml.a
-deps/whisper.cpp/build/ggml/src/libggml-cpu.a
-deps/whisper.cpp/build/ggml/src/libggml-base.a
--lm -lstdc++ -lpthread
+-lwhisper -lggml -lggml-base -lm -lstdc++ -lpthread
 @end example
+
+@subsection CPU portability
+
+@vindex CMACS_GGML_BACKEND_DIR
+ggml's CPU code is not linked into Emacs.  It is built once per
+instruction level as @file{libggml-cpu-@var{level}.so} (on x86_64
+@code{x64}, @code{sse42}, @code{sandybridge}, @dots{}, @code{haswell},
+@dots{}, @code{zen4}, @code{sapphirerapids}; on aarch64 @code{armv8.0}
+to @code{armv9.2}) and installed beside @file{libggml}.  On first use
+cmacs loads them from the directory the running @file{libggml} came
+from (or @env{CMACS_GGML_BACKEND_DIR}), and ggml keeps the best one
+this CPU can execute; @code{cmacs-whisper-print-system-info} lists the
+chosen variant's features.
+
+This is what lets one container image run on every CPU immutablue is
+installed on.  ggml's default, @code{GGML_NATIVE=ON}, compiles for the
+machine that @emph{builds} the image: one built on an AVX-512 host
+crashed with SIGILL on every CPU without AVX-512 the first time
+speech-to-text loaded a model, which under @code{--gowl} is the whole
+desktop (venture #274).  @code{GGML_NATIVE=OFF} alone still requires
+AVX2.  cmacs never calls @code{ggml_backend_load_all}, whose search
+includes the current directory; it finds @file{libggml} with
+@code{dl_iterate_phdr}, because @code{dladdr} on a library function
+answers the (non-PIE) executable; and a missing CPU backend is an
+@code{:error} result, never an abort.
+
+@file{admin/cmacs-isa-check.sh} (@kbd{just isa-check}, and the
+Containerfile over the staged image) refuses AVX/AVX-512 (SVE on
+aarch64) in shipped code outside the @file{libggml-cpu-*.so} variants
+and functions that check the CPU themselves; with qemu-user installed
+it also starts Emacs on emulated Nehalem and Haswell CPUs.
 
 Requires @code{gcc-c++} (Fedora) or @code{g++} (Debian) on the build
 host — installed by @code{install-deps}.
@@ -16346,6 +16383,26 @@ out.  Prefer a check that inspects every version installed over one
 that inspects the version that would be chosen.  @code{make
 WLROOTS=0.19} builds gowl against the older wlroots explicitly, which
 is far cheaper than a container round trip.
+
+@subsection Every CPU the Image Lands On
+
+An image is built on one machine and installed on many, across every
+generation of x86_64 (and aarch64).  Anything compiled for the builder's
+CPU --- @code{-march=native}, a project whose CMake defaults to it,
+@code{-mavx2} on a whole file --- runs there and SIGILLs elsewhere, and
+nothing at build time notices: the build is green and the tests pass on
+the machine that ran them.  That is how ggml, built
+@code{GGML_NATIVE=ON} on an AVX-512 builder, crashed @code{--gowl}
+sessions on CPUs without it (venture #274).
+
+The rule: shipped code targets the distro baseline, and anything faster
+is chosen at run time --- ggml's per-level backends, or a function that
+asks the CPU first (@code{__builtin_cpu_supports}) and keeps a fallback.
+@file{admin/cmacs-isa-check.sh} enforces it: the Containerfile runs it
+over @file{/build/stage/usr} after @code{make install}, and
+@kbd{just isa-check} runs it over the tree, with qemu-user CPU models
+when installed.  A new dependency with a CMake @code{*_NATIVE} option
+gets it turned off in the same commit.
 
 @subsection Installing Onto a Host
 

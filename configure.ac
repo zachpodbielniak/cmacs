@@ -2120,7 +2120,7 @@ AC_SUBST(CMACS_AUDIO_LIBS)
 
 # CMACS Whisper: offline speech-to-text via vendored whisper.cpp.
 # Tries system pkg-config (`whisper') first, falls back to bundled
-# deps/whisper.cpp/libwhisper.a.  Requires --with-cmacs-audio for
+# deps/whisper.cpp (shared libwhisper + libggml).  Requires --with-cmacs-audio for
 # capture PCM plumbing.  Async transcription routes through libdex
 # via mcp-glib's runloop integration.
 HAVE_CMACS_WHISPER=no
@@ -2150,13 +2150,15 @@ if test "$with_cmacs_whisper" != "no"; then
          CMACS_WHISPER_CFLAGS="-I\$(srcdir)/../deps/whisper.cpp/include \
            -I\$(srcdir)/../deps/whisper.cpp/ggml/include \
            $CMACS_WHISPER_DEPS_CFLAGS"
-         dnl Recent whisper.cpp is CMake-only and writes into
-         dnl deps/whisper.cpp/build/{src,ggml/src}/.  We link the
-         dnl whole ggml backend set (-base, -cpu) plus the main libs.
-         CMACS_WHISPER_LIBS="\$(srcdir)/../deps/whisper.cpp/build/src/libwhisper.a \
-           \$(srcdir)/../deps/whisper.cpp/build/ggml/src/libggml.a \
-           \$(srcdir)/../deps/whisper.cpp/build/ggml/src/libggml-cpu.a \
-           \$(srcdir)/../deps/whisper.cpp/build/ggml/src/libggml-base.a \
+         dnl whisper.cpp and ggml are built SHARED into
+         dnl deps/whisper.cpp/build/bin, with ggml's CPU code as
+         dnl runtime-selected backends (libggml-cpu-<level>.so) rather
+         dnl than linked in: a static, -march=native ggml crashed on
+         dnl every CPU older than the builder's (venture #274).  The
+         dnl make variables are defined beside the build rule in
+         dnl src/Makefile.in.
+         CMACS_WHISPER_LIBS="-L\$(CMACS_WHISPER_LIBDIR) -lwhisper -lggml -lggml-base \
+           \$(CMACS_WHISPER_RPATH) \
            -lm -lstdc++ -lpthread $CMACS_WHISPER_DEPS_LIBS"
          CMACS_WHISPER_BUNDLED=yes
          HAVE_CMACS_WHISPER=yes
