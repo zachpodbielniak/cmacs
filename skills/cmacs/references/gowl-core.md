@@ -6,7 +6,7 @@ Drive, query and configure gowl (the wlroots compositor linked into cmacs) witho
 
 - gowl is a C library compositor; cmacs exposes it as `gowl-*` DEFUNs (`cmacs/gowl/*.c`) plus Elisp in `lisp/cmacs/cmacs-gowl*.el`.
 - `emacs --gowl` starts cmacs AS the Wayland session: Emacs is the window manager. Under it **the compositor thread is the Emacs main thread** -- anything you eval blocks every window.
-- `M-x cmacs-gowl-mode` toggles it inside an already-running Emacs (`--gowl` enables it automatically). `gowl-start` creates/attaches; `gowl-stop` (mode off) runs every module's shutdown hook, then releases the compositor. `gowl-running-p` says whether it is up.
+- `M-x cmacs-gowl-mode` toggles it inside an already-running Emacs (`--gowl` enables it automatically). `gowl-start` creates/attaches (on a running compositor it returns t and loads only the missing default modules + wallpaper, running only their startup hooks); `gowl-stop` (mode off) runs every module's shutdown hook, joins the dispatch thread, then closes the IPC socket and releases the compositor. `gowl-stop` signals when called with the gowl lock held (from an Elisp layout or a synchronous compositor callback): stop from a timer or a command. `gowl-running-p` says whether it is up.
 - A seat session starts `gowl-session.target` (`deps/gowl/data/gowl-session.target`), which pulls in `graphical-session.target` and the Secret Service GNOME would start (`oo7-daemon.service`, `oo7-portal.service`); the Secret portal routes `oo7-portal;gnome-keyring` (`deps/gowl/data/gowl-portals.conf`). A "login keyring did not get unlocked" prompt under gowl means gnome-keyring got activated instead -- check `busctl --user status org.freedesktop.secrets` and for a stale copy of either file under `~/.config` (`doc_org/cmacs/gowl.org`, *The login keyring did not get unlocked*).
 - Never free config/module manager yourself: the compositor owns them (`cmacs_gowl_hand_over_config_and_modules`). `gowl-reload-config` with no PATH replaces the config with built-in defaults (it never searches; `gowl-reload-config-from-search-path` does); take `gowl-config-object` again afterwards.
 
@@ -23,9 +23,13 @@ Drive, query and configure gowl (the wlroots compositor linked into cmacs) witho
 
 - The dispatch thread holds the recursive `cmacs_gowl_mutex` across every `wl_event_loop_dispatch`.
 - Every DEFUN that calls any `gowl_` function takes `cmacs_gowl_lock_scoped()` first and returns through `unbind_to (count, ...)`; it records the unlock on the specpdl so an `error` longjmp cannot leave the mutex held (a held mutex = frozen desktop).
+- The lock must come before the FIRST gowl call, including one reached through a static helper (`cmacs-gowl-lock-test-no-compositor-reach-before-the-lock`, `test/cmacs/cmacs-gowl-lock-tests.el`). Main-thread code uses `cmacs_gowl_lock`/`cmacs_gowl_unlock`, never raw `pthread_mutex_*`.
+- Scoped locks bind `inhibit-debugger`: an error under the lock reaches the caller but never opens the debugger (a recursive edit under the lock froze the session), whatever `debug-on-error`/`-signal`/`-quit` say.
+- No echo-area message under the lock: use `cmacs_gowl_unbind_to_and_message`.
 - RPC dispatch functions in `cmacs/glib/cmacs-eval-dispatch.c` (`cmacs_dispatch_gowl_*`) lock/unlock explicitly, with no `return` between.
 - gowl never registers work on GLib's default context (`g_timeout_add`, `g_idle_add`, ...): under cmacs that context runs on Emacs's thread without the lock. Defer on the `wl_event_loop`.
-- Calls from Emacs's thread that queue Wayland events must flush (`wl_display_flush_clients`).
+- The outermost `cmacs_gowl_unlock` from any thread but the dispatch thread wakes it (an eventfd), so what Emacs's thread queued goes out at once -- no hand flushing.
+- Elisp layouts (`gowl-register-layout`) run under the lock with no debugger: they must not block (no prompts, `sleep-for`, waiting on processes, real I/O); `gowl-stop` inside one is refused; errors go to `*Messages*`.
 - Code moving seat focus asks `gowl_compositor_keyboard_is_grabbed()` first.
 - Guards in `test/cmacs/cmacs-gowl-tests.el` (`cmacs-gowl-test-gowl-object-defuns-take-the-lock`, ...) fail the suite otherwise.
 
@@ -42,8 +46,8 @@ Drive, query and configure gowl (the wlroots compositor linked into cmacs) witho
 | Rules | APP-ID/TITLE globs, TAGS bitmask, FLOATING, MONITOR (-1 any) | `gowl-add-rule`, `gowl-add-rule-full`, `gowl-list-rules`, `gowl-clear-rules`; defcustom `cmacs-gowl-float-rules` |
 | Keybinds | `"Super+Return"` notation; first match wins, so remove before add | `gowl-add-keybind`, `gowl-remove-keybind`, `gowl-list-keybinds`, `gowl-run-keybind` |
 | Config | YAML under `~/.config/gowl/` (gated by `cmacs-gowl-config-evaluation`) | `gowl-reload-config`, `gowl-reload-config-from-search-path`, `gowl-config-get`, `gowl-config-problems` |
-| Compositor commands | the IPC text-command line | `gowl-run-command` |
-| Events | Elisp signal hooks | `cmacs-gowl-on-focus-changed`, `cmacs-gowl-on-client-added`, `cmacs-gowl-on-tag-changed`, `cmacs-gowl-signal-disconnect` |
+| Compositor commands | the IPC text-command line; while locked the socket refuses focus/view/dispatch/action/tray/`key.dispatch`/`action.run` and module commands (read-only queries excepted); batches capped at 256, event filters at 64 per connection, connections at 128, geometry clamped; no `unlock` | `gowl-run-command` |
+| Events | Elisp signal hooks | `cmacs-gowl-on-focus-changed`, `cmacs-gowl-on-client-added`, `cmacs-gowl-on-tag-changed`, `cmacs-gowl-signal-disconnect`; hooks `cmacs-gowl-*-functions` (each function runs isolated: one that signals is logged and the rest still run; monitor bridges are dropped on unplug) |
 
 Useful defcustoms: `cmacs-gowl-autostart`, `cmacs-gowl-terminal-command`, `cmacs-gowl-default-keybindings`, `cmacs-gowl-default-layout`, `cmacs-gowl-border-width`, `cmacs-gowl-tag-transition`, `cmacs-gowl-backdrop`.
 
@@ -59,7 +63,7 @@ Useful defcustoms: `cmacs-gowl-autostart`, `cmacs-gowl-terminal-command`, `cmacs
 | Staged windows | `stage_spawn`, `stage_windows`, `stage_screenshot`, `stage_click`, `stage_drag`, `stage_scroll`, `stage_hover`, `stage_key`, `stage_type`, `stage_resize`, `stage_ready`, `stage_close` |
 | Agent desktop | `desktop_launch`, `desktop_windows`, `desktop_screenshot`, `desktop_click`, `desktop_scroll`, `desktop_key`, `desktop_type`, `desktop_text`, `desktop_present` |
 
-Redaction: windows excluded by `cmacs-redact` rules are absent from lists and answer like nonexistent windows. Destructive tools declare `:undo` (see `action_log` / `action_undo`).
+Redaction: windows excluded by `cmacs-redact` rules are absent from lists and answer like nonexistent windows. So is a staged window the caller does not own (owner from `cmacs-gowl-stage-caller`); `gowl_focus_client` / `gowl_set_client_geometry` refuse every staged window (drive it with `stage_*`). Privileged (named in an allowlist, never swept in by `*`): the clipboard tools, `gowl_*_recording`, `gowl_macro_record`/`_run`/`_voice_match`, `gowl_hotkey_history`, `gowl_hotkey_add`, `gowl_hotkey_send`. Destructive tools declare `:undo` (see `action_log` / `action_undo`).
 
 ## Read-only DEFUNs (safe single evals)
 
@@ -67,8 +71,11 @@ Redaction: windows excluded by `cmacs-redact` rules are absent from lists and an
 
 ## Clipboard
 
-- `gowl-clipboard-get` (NOT O(1): it waits for the owning client to answer, so avoid it in a live-session eval) / `gowl-clipboard-set`; `gowl-primary-selection-get` / `-set`; `gowl-clipboard-set-transient` (marked so history skips it).
-- `gowl-clipboard-watch` pushes Wayland copies into the kill ring; `cmacs-gowl-kill-ring-sync` sets that up.
+- `gowl-clipboard-get` (NOT O(1): it waits for the owning client to answer, so avoid it in a live-session eval) / `gowl-clipboard-set`; `gowl-primary-selection-get` / `-set`; `gowl-clipboard-set-transient` (marked so history skips it). A selection this Emacs owns is read through `pgtk-get-selection-internal` with no Wayland round trip (only when Emacs's GDK display is gowl's own socket; a nested session still goes over Wayland). nil means "no text".
+- `gowl-clipboard-transient-p` (no args): t when the current clipboard offers `x-kde-passwordManagerHint` (a password-manager copy or a gabbrev paste); nil with no clipboard or no gowl. Reads no data, so it is cheap.
+- `gowl-unlock` is the user's escape hatch only: refused in any RPC/agent context; D-Bus `Compositor.Unlock`, `emacsctl compositor unlock`, `cmacsctl gowl unlock`, bacon `GowlUnlock`, podomation `unlock` all return an error. gowl's socket has no `unlock`.
+- `gowl-clipboard-watch` pushes Wayland copies into the kill ring; `cmacs-gowl-clipboard-sync-mode` turns watch + `interprogram-cut/paste-function` on (and restores the previous functions when turned off). The paste side returns nil while `gowl-clipboard-transient-p` (a password-manager copy), so it never reaches the kill ring.
+- `cmacs-gowl-kill-ring-sync` puts the kill-ring top on the clipboard and sends IPC subscribers only `EVENT clipboard emacs LENGTH` -- never the text.
 - History: Super+Alt+v (menu), MCP `gowl_clipboard_list`.
 
 ## Screenshots and recording
@@ -81,12 +88,14 @@ Redaction: windows excluded by `cmacs-redact` rules are absent from lists and an
 
 - A staged window runs in the user's session but on a private headless output: not in the layout, not a monitor, never focused, on no tag.
 - Loop: `stage_spawn` -> `stage_screenshot` -> `stage_click`/`stage_type`/... -> `stage_ready` with a note. **No tool presents a window**; the user does (bar toast, `M-x cmacs-gowl-staged`, `cmacs-gowl-stage-present`).
-- Ownership: an agent sees only windows it owns (owner from the brigade caller, never arguments).
+- Ownership: an agent sees only windows it owns (owner from the brigade caller -- `cmacs-brigade-current-call` via `cmacs-gowl-stage-caller` -- never arguments). The general `gowl_*` window tools apply the same rule.
+- An agent's `stage_spawn` stages EVERY window the program maps (`cmacs-gowl-stage-spawn ... :every t` -> `gowl-stage-pid PID W H t`) until one is presented.
+- `gowl-embed`'s no-pid-match fallback never takes a staged window; a pending embed expires after `gowl-embed-pending-timeout` (10 s).
 - Lisp: `gowl-stage-spawn`, `gowl-stage-pointer`, `gowl-stage-ready`, `gowl-present-client`, `gowl-staged-clients`, `cmacs-gowl-stage-spawn`, `cmacs-gowl-stage-peek`; hook `cmacs-gowl-stage-changed-functions`.
 
 ## gowl-hop / desktop_present
 
-- Programs on an agent's private desktop run under gowl-hop; `desktop_present` (`program`, `note`) moves one live into the user's session as staged, already-ready windows (`cmacs-gowl-stage-expect`). X11 programs move via `xwayland-satellite`.
+- Programs on an agent's private desktop run under gowl-hop; `desktop_present` (`program`, `note`) moves one live into the user's session as staged, already-ready windows (`cmacs-gowl-stage-expect`). X11 programs move via `xwayland-satellite`. A program is `moving` for the whole call (a concurrent present is refused); a failed move forgets the stage entry only when `hop.status` says it is attached and not in the session -- a move that may still land keeps it.
 - Details: `deps/gowl/docs/hop.org` and the **gowl-hop** skill.
 
 ## Examples
@@ -127,3 +136,4 @@ Redaction: windows excluded by `cmacs-redact` rules are absent from lists and an
 - `deps/gowl/docs/stage.org`, `deps/gowl/docs/hop.org`, `deps/gowl/docs/ipc.org`, `deps/gowl/docs/architecture.org`, `deps/gowl/docs/mcp.org`
 - `AGENTS.md` (gowl row, gowl lock, gowl-stop paragraphs)
 - Skills: **gowl-msg** (IPC socket / JSON-RPC from a program), **gowl-hop** (live migration)
+- Sandboxed Wayland clients (security-context, e.g. Flatpak) do not see privileged globals: input capture, virtual keyboard/pointer, data-control, screencopy/image-copy-capture, output management/power, gamma, session lock, foreign-toplevel management, workspace, drm-lease. A Flatpak that needs one goes through a portal.

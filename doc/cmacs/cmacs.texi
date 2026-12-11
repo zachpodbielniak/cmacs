@@ -2686,9 +2686,11 @@ bacon> cmacsgi monitor transform WL-1 0   @r{;; back to normal}
 
 @subsubsection Compositor: lock + screensaver wallpaper
 
-The @code{gowl} command group covers session lock/unlock and the animated
-libregnum screensaver wallpaper.  (Lock/unlock are exposed over cmacsgi,
-D-Bus, and @command{emacsctl}, but deliberately @emph{not} over MCP.)
+The @code{gowl} command group covers session lock and the animated
+libregnum screensaver wallpaper.  (Lock is exposed over cmacsgi, D-Bus,
+and @command{emacsctl}, but deliberately @emph{not} over MCP.  Unlock is
+refused on every one of them, and for agents: a passwordless unlock is
+only @kbd{M-x gowl-unlock}, typed in the session.)
 
 @example
 bacon> cmacsgi gowl lock
@@ -2816,7 +2818,18 @@ Commands run on the compositor's dispatch thread, inside the lock a
 keybind runs under, and do only what the compositor can already be
 asked to do --- nothing arriving here evaluates Lisp.  Anyone who can
 open the socket can drive the desktop, which is why it lives in the
-user's runtime directory.
+user's runtime directory.  While the session is locked it refuses
+focus, view, dispatch, actions, tray, @code{key.dispatch},
+@code{action.run} and module commands (read-only queries excepted), and
+it has no @code{unlock}.  Batches are capped at 256 requests, event
+filters at 64 per connection and connections at 128, and geometry is
+clamped.
+
+A Wayland client in a security context (@code{wp_security_context_v1},
+as Flatpak sets up) does not see gowl's privileged globals: input
+capture, virtual keyboard and pointer, data-control, screencopy and
+image-copy-capture, output management and power, gamma, session lock,
+foreign-toplevel management, workspaces and DRM leasing.
 
 @subsubheading The wire protocol
 
@@ -3152,8 +3165,15 @@ The @code{stage_*} tools (@code{stage_spawn}, @code{stage_windows},
 relay, and external MCP clients.  Every staged window has an owner --
 the brigade task that opened it, @samp{mcp}, or @samp{user} -- and an
 agent sees and drives only its own; the owner is taken from who the
-brigade says is calling, never from the arguments.  No tool presents a
-window.  Screenshots respect @code{cmacs-redact}.
+brigade says is calling (@code{cmacs-brigade-current-call}, read by
+@code{cmacs-gowl-stage-caller}), never from the arguments.  The general
+window tools (@code{gowl_list_clients}, @code{gowl_find_client},
+@code{gowl_close_client}, ...) do not show a caller a staged window it
+does not own, and @code{gowl_focus_client} and
+@code{gowl_set_client_geometry} refuse every staged window.  An agent's
+@code{stage_spawn} stages @emph{every} window the program maps, not only
+the first, so a second window it opens cannot reach your screen.  No
+tool presents a window.  Screenshots respect @code{cmacs-redact}.
 
 From Lisp: @code{gowl-stage-spawn}, @code{gowl-stage-client},
 @code{gowl-present-client}, @code{gowl-staged-clients},
@@ -3947,7 +3967,11 @@ hotkeys are suspended and @samp{HK:@var{mode}} in a mode.  The hooks
 checked in C and the arguments are escaped.  @samp{emacsctl compositor
 hotkey suspend toggle}.  MCP: @code{gowl_hotkey_status}, @code{_list},
 @code{_history}, @code{_add}, @code{_remove}, @code{_set},
-@code{_send}, @code{_fire}.
+@code{_send}, @code{_fire}.  For the brigade @code{_history} (the last
+64 keys typed, passwords included), @code{_add} (a lasting bind to
+@code{send:} or @code{shell:} actions) and @code{_send} are privileged:
+they work when named, and @samp{*} does not include them.
+@code{_fire} is not: it runs a hotkey someone already defined.
 
 @subsection Hotkey cookbook
 
@@ -4161,7 +4185,14 @@ Release the embedded client back to normal tiling.
 @code{gowl-embed} spawns a Wayland client and pre-registers its PID
 so the compositor floats and hides it on map.
 @item
-A 100ms timer polls @code{gowl-list-clients} to match the PID.
+A 100ms timer polls @code{gowl-list-clients} to match the PID@.  When
+no window has that PID (a flatpak or sandbox launcher maps it under
+another), any embedded window no embed buffer owns is taken instead,
+but never a @emph{staged} one (@code{gowl-client-staged-p}): staged
+windows are embedded to gowl too, and the fallback used to show an
+agent's staged window in your Emacs.  A spawn that maps no window
+within @code{gowl-embed-pending-timeout} seconds (default 10) is
+dropped with a message, and the poll stops once nothing is pending.
 @item
 Once matched, the client is positioned on the compositor's OVERLAY
 layer at the Emacs window's monitor-absolute coordinates
@@ -4274,13 +4305,28 @@ Core compositor control:
 
 @table @code
 @item gowl-start
-Start the compositor.
+Start the compositor.  On a running compositor it attaches and returns
+@code{t}, loading only the missing default modules and wallpaper and
+running only their startup hooks.
 @item gowl-stop
 Stop the compositor.  Every module's shutdown hook runs while the
 compositor is still alive; then the compositor is released, taking its
 module manager and config with it.  A Lisp wrapper of the compositor
 that has not been collected yet (@code{gowl-compositor}) keeps all
-three alive until it is.
+three alive until it is.  The dispatch thread is joined before the IPC
+socket closes.  Called with the gowl lock held (from an Elisp layout or
+another synchronous compositor callback) it signals instead of
+deadlocking: stop from a timer or a command.
+@item gowl-register-layout NAME SYMBOL FUNCTION
+Add an Elisp layout.  @var{function} runs at every arrange with the
+gowl lock held and with no debugger, so it must not block (no prompts,
+@code{sleep-for}, waiting on processes, real I/O); @code{gowl-stop}
+inside it is refused and errors go to @file{*Messages*}.  More
+generally, inside any gowl-locked DEFUN @code{inhibit-debugger} is
+bound: @code{debug-on-error}, @code{debug-on-signal} and
+@code{debug-on-quit} do not enter the debugger, because a recursive
+edit under the lock would freeze the session; the error still reaches
+the caller.
 @item gowl-running-p
 Check if compositor is running.
 @item gowl-spawn COMMAND
@@ -5058,7 +5104,16 @@ Clipboard and primary selection:
 
 @table @code
 @item gowl-clipboard-get
-Return the current clipboard text as a string, or @code{nil}.
+Return the current clipboard text as a string, or @code{nil} (no
+text).  A selection this Emacs owns is read through
+@code{pgtk-get-selection-internal} with no Wayland round trip, when
+Emacs's GDK display is gowl's own socket; a nested session still asks
+over Wayland.  @code{gowl-primary-selection-get} does the same.
+@item gowl-clipboard-transient-p
+Return @code{t} when the current clipboard offers
+@code{x-kde-passwordManagerHint} (a password-manager copy, or a gabbrev
+paste); @code{nil} with no clipboard or no gowl.  Reads no data.  The
+interprogram paste function uses it.
 @item gowl-clipboard-set TEXT
 Set the clipboard contents to @var{TEXT}.
 @item gowl-primary-selection-get
@@ -5122,8 +5177,24 @@ Text copied by Wayland clients is pushed to the kill-ring.
 @item
 Text killed in Emacs is placed on the Wayland clipboard.
 @item
-@kbd{C-y} checks the Wayland clipboard before the kill-ring.
+@kbd{C-y} checks the Wayland clipboard before the kill-ring, except
+when it holds a transient (password-manager) selection
+(@code{gowl-clipboard-transient-p}): that is never copied into the
+kill ring, the same rule @code{gowl-clipboard-watch} applies.
 @end itemize
+Turning the mode off restores the @code{interprogram-cut-function} and
+@code{interprogram-paste-function} it replaced (normally
+@code{gui-select-text} and @code{gui-selection-value}), rather than
+setting them to @code{nil}.
+@end defun
+
+@defun cmacs-gowl-kill-ring-sync
+Put the top of the kill ring on the Wayland clipboard
+(@code{gowl-clipboard-set}) and send IPC subscribers the notice
+@samp{EVENT clipboard emacs @var{length}}.  The text itself is never in
+the event: an event is one line broadcast to every subscriber, so raw
+text forged extra event lines with its newlines and handed the kill
+ring to every program listening.
 @end defun
 
 @noindent
@@ -5164,8 +5235,9 @@ event hasn't been flushed to the client yet.
 
 The sync @code{gowl-clipboard-get} DEFUN still exists for
 peeking at the current clipboard state; it works reliably for
-compositor-owned sources (text set via @code{gowl-clipboard-set})
-and is used by @code{interprogram-paste-function}.
+compositor-owned sources (text set via @code{gowl-clipboard-set}) and
+for a selection this Emacs owns (read through pgtk, with no Wayland
+round trip), and is used by @code{interprogram-paste-function}.
 
 @noindent
 Bar control:
@@ -5332,7 +5404,8 @@ the freshly-built modules rather than a system-installed copy.
 @table @code
 @item gowl-start
 Initialize module loading and Elisp integration.  Safe to call
-when the compositor is already running (idempotent).
+when the compositor is already running: it attaches, returns @code{t},
+and loads and starts only the default modules that are missing.
 @item gowl-enable-module @var{name}
 Find and load a module by name, activate it, and dispatch startup.
 @item gowl-disable-module @var{name}
@@ -6135,6 +6208,11 @@ working PAM service, and engages the lock so the password prompt is
 drawn.  Use @code{gowl-configure-screenlock} to set colors, font, PAM
 service, and auto-lock timeout; @code{gowl-locked-p} queries state and
 @code{gowl-unlock} force-unlocks (administrative override, no password).
+It is the user's own escape hatch only: it signals in an RPC or agent
+context (D-Bus @code{Compositor.Unlock}, @samp{emacsctl compositor
+unlock}, @samp{cmacsctl gowl unlock}, bacon @code{GowlUnlock},
+podomation @code{unlock}, MCP), and gowl's own socket has no
+@code{unlock} command.
 
 @example
 (gowl-lock)     ; load screenlock if needed, then lock
@@ -6482,6 +6560,15 @@ hears every key but @key{ESC} first, and the mouse wheel over it.
 The Elisp layer in @file{lisp/cmacs/cmacs-gowl.el} provides
 higher-level wrappers around the C primitives.
 
+The compositor's signals are also hooks (@code{cmacs-gowl-*-functions},
+listed in @file{doc_org/cmacs/gowl.org}).  Every function on such a hook
+runs on its own: one that signals is reported in @file{*Messages*} and
+the others still run, because the hooks are shared by unrelated packages
+(a gabbrev render into a read-only buffer used to cost every later
+@code{cmacs-gowl-module-event-functions} handler).  A monitor's own
+signals are connected when it is plugged in and disconnected when it is
+unplugged.
+
 @noindent
 Signal connection helpers:
 
@@ -6513,7 +6600,10 @@ Swap the focused client with the master client.
 Interactively set the keyboard repeat rate and delay.
 @item cmacs-gowl-spatial-mode
 Minor mode that maps tags to Org files, providing a spatial workspace
-workflow.
+workflow: @code{cmacs-gowl-spatial-map} is an alist of
+@code{(@var{tag} . @var{file})}, and when the focused monitor's view
+changes the lowest tag it shows picks the file and its saved window
+configuration.  Runs from @code{cmacs-gowl-tag-changed-functions}.
 @item cmacs-gowl-dashboard
 Open a WM configuration dashboard buffer for inspecting and adjusting
 compositor settings.
@@ -7362,7 +7452,8 @@ available when built with @option{--with-cmacs-gowl}.
 @item @code{lock}
   @tab (none) @tab Lock the session
 @item @code{unlock}
-  @tab (none) @tab Unlock the session
+  @tab (none) @tab Refused, always an error: no passwordless unlock
+from an automation
 @item @code{reload_config}
   @tab (none) @tab Reload compositor config
 @item @code{config_get}

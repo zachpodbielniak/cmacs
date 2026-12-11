@@ -933,15 +933,14 @@ cmacsgi monitor disable NAME
 Group: =gowl=
 
 Compositor session control and the animated screensaver wallpaper (=--gowl=
-mode).  Unlike the MCP surface, =cmacsgi= *does* expose lock/unlock.
+mode).  Unlike the MCP surface, =cmacsgi= exposes =lock=.
 
 ** gowl lock / gowl unlock
 
-Lock or unlock the session screen (PAM-backed; see the Gowl chapter).
+=gowl lock= locks the session screen (PAM-backed; see the Gowl chapter).  =gowl unlock= is refused and returns an error: unlocking with no password is the user's own escape hatch (=M-x gowl-unlock= in the session), never an RPC.  D-Bus =Compositor.Unlock=, =emacsctl compositor unlock=, =cmacsctl gowl unlock=, bacon's =GowlUnlock= and podomation's =unlock= all answer the same way.
 
 #+begin_example
 bacon> cmacsgi gowl lock
-bacon> cmacsgi gowl unlock
 #+end_example
 
 ** gowl screensaver [CONFIG]

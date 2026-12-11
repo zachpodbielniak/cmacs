@@ -36,6 +36,10 @@ cmacs's own per-compositor state -- the clipboard watch, the focus-redirect toke
 
 The config is handled the same way when it is replaced.  =gowl-reload-config= with no file makes a new config object and releases the one it replaced, which used to be kept forever, about 4 kB a call; a =gowl-config-object= taken before the reset still names the old one, so take it again.  gowl's own =reload_config= keybind makes configs the compositor releases itself, and never releases the one cmacs gave it.
 
+=gowl-stop= joins the compositor's dispatch thread before it closes the IPC socket, so no request is half-served on a socket being freed.  It refuses (signals) when called with the gowl lock held --- from an Elisp layout or another synchronous compositor callback --- because joining the thread that waits for that lock would deadlock; stop from a timer or a command instead.
+
+=gowl-start= on a compositor that is already running attaches and returns t: it loads only the default modules (and the wallpaper) that are missing and runs only their startup hooks.  Before, each call loaded =wallpaper.so= again and re-ran every module's startup.
+
 =test/cmacs/cmacs-gowl-tests.el= starts and stops a real headless compositor in a second cmacs, twice, plus a start that fails and a config reset -- through the keybind reload first -- with GLib criticals fatal.
 
 ** Desktop launchers and =emacsclient --gowl=
@@ -1379,7 +1383,7 @@ The same from the shell: =emacsctl compositor macro sort-windows reverse=.  With
 | =cmacs-gowl-macro-run=               | Run a macro by name with arguments; returns its reply     |
 | =cmacs-gowl-macro-stop=              | Stop running macros (a name, an id, or all)              |
 | =cmacs-gowl-macro-define= / =-undefine= | Give an Elisp function a macro name / take it back     |
-| =cmacs-gowl-macro-bind=              | A compositor key that runs a macro                        |
+| =cmacs-gowl-macro-bind=              | A compositor key that runs a macro (replaces any bind the key had) |
 | =cmacs-gowl-macro-list-macros=       | Buffer of every runnable macro                            |
 | =cmacs-gowl-macro-new= / =-visit=    | Start a macro file / open the one a name resolves to      |
 | =cmacs-gowl-macro-clear=             | Let a held-back macro run again                           |
@@ -1558,7 +1562,7 @@ gdbus call --session -d org.cmacs.Editor1 -o /org/cmacs/Editor1 \
     -m org.cmacs.Editor1.Compositor.Hotkey list ''
 #+end_src
 
-MCP has =gowl_hotkey_status=, =gowl_hotkey_list=, =gowl_hotkey_history=, =gowl_hotkey_add= (a hotkey object or one line of YAML, optionally under an =id=), =gowl_hotkey_remove=, =gowl_hotkey_set= (one hotkey on or off, suspend, or the mode), =gowl_hotkey_send= and =gowl_hotkey_fire=.  The module's own text commands and JSON-RPC methods (=hotkey.list=, =hotkey.set=, ...) work on cmacs's gowl IPC socket as they do standalone, and its events reach =gowl-msg -s=.
+MCP has =gowl_hotkey_status=, =gowl_hotkey_list=, =gowl_hotkey_history=, =gowl_hotkey_add= (a hotkey object or one line of YAML, optionally under an =id=), =gowl_hotkey_remove=, =gowl_hotkey_set= (one hotkey on or off, suspend, or the mode), =gowl_hotkey_send= and =gowl_hotkey_fire=; =gowl_hotkey_history=, =gowl_hotkey_add= and =gowl_hotkey_send= are privileged for the brigade (see [[*MCP tools for macros, hotkeys, the screen and the clipboard][the MCP tools]]).  The module's own text commands and JSON-RPC methods (=hotkey.list=, =hotkey.set=, ...) work on cmacs's gowl IPC socket as they do standalone, and its events reach =gowl-msg -s=.
 
 *** Options
 :PROPERTIES:
@@ -1843,7 +1847,7 @@ The =stage_*= tools (=lisp/cmacs/cmacs-gowl-stage-tools.el=) reach in-process br
 
 | Tool | Does |
 |------+------|
-| =stage_spawn= | start a program staged; returns its pid |
+| =stage_spawn= | start a program staged -- *every* window it maps, not only the first; returns its pid |
 | =stage_windows= | the caller's staged windows, as JSON |
 | =stage_screenshot= | a PNG of one, and its size; tool coordinates are pixels in it |
 | =stage_click=, =stage_drag=, =stage_scroll=, =stage_hover= | pointer input at a pixel; one call is one gesture |
@@ -1852,13 +1856,13 @@ The =stage_*= tools (=lisp/cmacs/cmacs-gowl-stage-tools.el=) reach in-process br
 | =stage_ready= | "this is done", with a sentence for you; nothing moves |
 | =stage_close= | ask it to close |
 
-*Ownership is the invariant.*  Every staged window has an owner: the brigade task that opened it, "mcp" for an MCP client that is no brigade task, or "user" for one you staged.  An agent sees and drives only its own; an id it does not own is answered exactly as one that does not exist, and the owner is taken from who the brigade says is calling, never from the arguments.  *No tool presents a window* -- only you do.  Screenshots respect =cmacs-redact= (a window your rules exclude is refused), and every acting tool declares an undo decision (=stage_spawn= closes what it opened, =stage_resize= restores the size, input is irreversible).
+*Ownership is the invariant.*  Every staged window has an owner: the brigade task that opened it, "mcp" for an MCP client that is no brigade task, or "user" for one you staged.  An agent sees and drives only its own; an id it does not own is answered exactly as one that does not exist, and the owner is taken from who the brigade says is calling, never from the arguments --- read from =cmacs-brigade-current-call=, the request the dispatch binds around the handler (=cmacs-gowl-stage-caller=).  It used to be handed over through a global set by a before-tool-call hook, which a later hook's veto left set for the next stage call.  The general window tools follow the same rule: =gowl_list_clients=, =gowl_find_client=, =gowl_focused_client=, =gowl_close_client=, =gowl_focus_client= and =gowl_set_client_geometry= do not show a caller a staged window it does not own (answered as no window), and =gowl_focus_client= / =gowl_set_client_geometry= refuse even its own: a staged window is put on a screen only by you.  An agent's =stage_spawn= stages every window the program maps (=gowl-stage-pid= EVERY, as =cmacs-gowl-stage-expect= does) until one is presented --- staged only the first, Ctrl+N in a staged browser opened a real window on your screen with the focus.  =cmacs-gowl-stage-spawn= takes =:every= for the same from Lisp; yours stages the first window only, as before.  *No tool presents a window* -- only you do.  Screenshots respect =cmacs-redact= (a window your rules exclude is refused), and every acting tool declares an undo decision (=stage_spawn= closes what it opened, =stage_resize= restores the size, input is irreversible).
 
 *** From Lisp and C
 DEFUNs: =gowl-stage-available-p=, =gowl-stage-spawn=, =gowl-stage-pid= (with EVERY, every window the pid maps, until one is presented), =gowl-stage-forget-pid=, =gowl-stage-client=, =gowl-present-client=, =gowl-staged-clients=, =gowl-client-staged-p=, =gowl-stage-info=, =gowl-stage-resize=, =gowl-stage-ready=, =gowl-stage-pointer= (a list of =(:type click :x X :y Y)= steps), and =gowl-client-type-text= / =gowl-client-send-key=, which work on any window without moving focus.  =gowl-screenshot-client= renders a staged window's own output.  The hook =cmacs-gowl-stage-changed-functions= runs with =(CLIENT WHAT NOTE)= for "staged", "presented", "ready" and "closed".  The IPC socket has =stage.list=, =window.stage=, =window.present=, =window.stage_ready=, =window.stage_resize=, =window.pointer= and =spawn {stage: true}=.
 
 *** From an agent's desktop
-A program an agent ran on its own desktop (=cmacs-brigade-desktop.org=) reaches you through the same toast.  Programs there run under gowl-hop, and =desktop_present= moves one into this session as staged windows that are already ready: =cmacs-gowl-stage-expect= tells gowl, before the move, to stage every window gowl-hop's pid maps, owned by the agent's task and marked ready with its note.  Presenting one of them presents the program.  =M-x cmacs-brigade-desktop-hand-back= sends it back to the desktop.
+A program an agent ran on its own desktop (=cmacs-brigade-desktop.org=) reaches you through the same toast.  Programs there run under gowl-hop, and =desktop_present= moves one into this session as staged windows that are already ready: =cmacs-gowl-stage-expect= tells gowl, before the move, to stage every window gowl-hop's pid maps, owned by the agent's task and marked ready with its note.  Presenting one of them presents the program.  The program is marked moving for the whole call, and a second =desktop_present= of it meanwhile is refused.  A failed move only takes the stage entry back (=cmacs-gowl-stage-forget=) when gowl-hop, asked again, says the program is attached and not in this session: a lost or late =hop.migrate= answer is not proof nothing moved, and forgetting the entry while gowl-hop was still rebuilding the windows let them arrive unstaged, focused, on your screen.  If it is in the session the move counts as done; if it is still migrating or cannot be asked, the entry stays, so whatever lands is staged and the agent's.  =M-x cmacs-brigade-desktop-hand-back= sends it back to the desktop.
 
 ** Floating desktop
 :PROPERTIES:
@@ -2074,7 +2078,7 @@ A =macro= variable runs a gowl macro by name and types what it gave =gowl_macro_
 
 Both ways.  *Your abbrevs everywhere*: the tables in =cmacs-gowl-gabbrev-abbrev-tables= (=global-abbrev-table= by default) expand in every window as abbrev-mode expands them in a buffer --- as whole words, following the case typed unless the abbrev or table is =:case-fixed=, running an abbrev's hook (in a scratch buffer holding the expansion, whose text afterwards is what is typed) --- and they follow =define-abbrev= by themselves.  =cmacs-gowl-gabbrev-abbrev-prefix= puts something before them outside Emacs (=","= for =,ty=); =:system= abbrevs stay home unless =cmacs-gowl-gabbrev-abbrev-include-system=.
 
-*gabbrev's triggers in Emacs*: =cmacs-gowl-gabbrev-emacs-mode= expands them inside buffers, through the same renderer --- =;today= is the date in a buffer too --- as buffer edits, one undo step, the text arriving when its variables have answered.  Emacs's own frames are otherwise left out of the compositor's expansion (=cmacs-gowl-gabbrev-in-emacs=, nil by default): there Backspaces would be typed at whatever the keys mean in the current mode.  =M-x cmacs-gowl-gabbrev-insert= inserts any match at point.
+*gabbrev's triggers in Emacs*: =cmacs-gowl-gabbrev-emacs-mode= expands them inside buffers, through the same renderer --- =;today= is the date in a buffer too --- as buffer edits, one undo step, the text arriving when its variables have answered.  Emacs's own frames are otherwise left out of the compositor's expansion (=cmacs-gowl-gabbrev-in-emacs=, nil by default): there Backspaces would be typed at whatever the keys mean in the current mode.  =M-x cmacs-gowl-gabbrev-insert= inserts any match at point.  When the text arrives, point ends after it if it was where the text went (whatever the insertion type of the marker the render was given); a buffer that became read-only meanwhile gets a message, not an error.
 
 *** Pruning, learning and the rest
 :PROPERTIES:
@@ -2103,7 +2107,7 @@ Both ways.  *Your abbrevs everywhere*: the tables in =cmacs-gowl-gabbrev-abbrev-
 | =cmacs-gowl-gabbrev-matches=                | nil                     | matches as plists                                        |
 | =cmacs-gowl-gabbrev-in-emacs=               | nil                     | expand into Emacs's own frames too                       |
 | =cmacs-gowl-gabbrev-deny-filter=            | nil (module's default)  | windows never expanded into; =+EXPR= adds                |
-| =cmacs-gowl-gabbrev-search-key=             | =Super+Alt+e=           | pick any match and type it                               |
+| =cmacs-gowl-gabbrev-search-key=             | =Super+Alt+e=           | pick any match and type it (rebinding removes the old key first) |
 | =cmacs-gowl-gabbrev-toggle-key=             | nil                     | espanso's toggle key                                     |
 | =cmacs-gowl-gabbrev-use-minibuffer=         | t                       | pickers in the minibuffer                                |
 | =cmacs-gowl-gabbrev-ai-rewrite=             | t                       | ;reword and ;fix through cmacs-ai                        |
@@ -2157,7 +2161,7 @@ The pre-map hook is the earliest one, but it is *no longer before the first fram
               (gowl-set-client-sticky c t))))
 #+end_src
 
-These functions run on the Lisp thread, queued there from the compositor's dispatch thread --- as does any handler connected with =gobject-connect=.  Keep them quick anyway: they run at idle in the main loop, so a slow one delays redisplay rather than the compositor.  An error in one is reported and does not stop the compositor.  Monitor hooks are connected for the monitors present when the mode starts.
+These functions run on the Lisp thread, queued there from the compositor's dispatch thread --- as does any handler connected with =gobject-connect=.  Keep them quick anyway: they run at idle in the main loop, so a slow one delays redisplay rather than the compositor.  An error in one is reported (a =*Messages*= line naming the hook and the function) and does not stop the compositor *or the other functions on the same hook*: each function runs on its own (=cmacs-gowl--run-hook-isolated=), because these hooks are shared by unrelated packages --- with plain =run-hook-with-args= a gabbrev render into a read-only buffer cost every later =cmacs-gowl-module-event-functions= handler that event.  Monitor hooks are connected for the monitors present when the mode starts and for every one plugged in later; an output's connections are dropped again when it is unplugged (=cmacs-gowl--unbridge-monitor=, on =cmacs-gowl-monitor-removed-functions=), so hotplugging no longer leaves a dead monitor's handlers, and the wrapper keeping it alive, behind.
 
 ** Layouts written in Elisp
 
@@ -2178,7 +2182,7 @@ These functions run on the Lisp thread, queued there from the compositor's dispa
 (gowl-set-layout "columns")
 #+end_src
 
-The function receives the monitor, the window area as =(X Y WIDTH HEIGHT)= and the tiled clients in stack order, and returns =(CLIENT X Y WIDTH HEIGHT)= placements in layout coordinates, borders included; a client it leaves out keeps its place.  It runs on the compositor's thread every time the monitor is arranged, so it should be arithmetic over its arguments and nothing else; an error leaves the windows where they were and is reported in =*Messages*=.  =gowl-unregister-layout= removes it.
+The function receives the monitor, the window area as =(X Y WIDTH HEIGHT)= and the tiled clients in stack order, and returns =(CLIENT X Y WIDTH HEIGHT)= placements in layout coordinates, borders included; a client it leaves out keeps its place.  It runs every time the monitor is arranged, *with the gowl lock held and with no debugger* (=inhibit-debugger= is bound), so it should be arithmetic over its arguments and nothing else: no prompts, no =sleep-for=, no waiting on processes, no real I/O --- anything that blocks freezes the whole session.  =gowl-stop= inside one is refused.  An error leaves the windows where they were and is reported in =*Messages*=.  =gowl-unregister-layout= removes it.
 
 ** D-Bus signals and =emacsctl=
 
@@ -3931,6 +3935,8 @@ It is on by default; =cmacs-gowl-ipc= turns it off (nil) or moves it (a path str
 
 Commands run on the compositor's dispatch thread, inside the lock a keybind runs under, and do only what the compositor can already be asked to do — this is not =emacsctl='s eval, and nothing arriving here evaluates Lisp. That said, anyone who can open the socket can drive your desktop, which is why it lives in your runtime directory. See =deps/gowl/docs/ipc.org= for the full command and event list.
 
+While the session is locked the socket refuses what would act behind the lock: focus, view, dispatch, actions, tray, =key.dispatch=, =action.run= and module commands (read-only queries excepted).  There is no =unlock= command.  A batch holds at most 256 requests, a connection at most 64 event filters, the socket at most 128 connections, and geometry is clamped before it reaches the compositor --- a single oversized line used to abort the session.
+
 *** The wire protocol: driving the session from a program
 
 The same socket speaks the gowl wire protocol: JSON-RPC 2.0, one object per line, told apart from a text command by its leading ={= (or =[= for a batch). It is the interface for a /program/ -- a tool laying out its own windows, a launcher placing what it starts, an agent arranging a workspace. Every target is named (a window id, an output name), parameters are named and checked (a misspelt one is an error naming the ones the method takes), errors carry a code, a batch lands in one frame, =mine=true= finds the calling process's own windows and its children's, and the compositor describes itself: =gowl-msg -d= lists every method and event.
@@ -4156,7 +4162,7 @@ compositor's focus-follows-mouse.
 
 1. =gowl-embed= spawns a Wayland client and pre-registers its PID so
    the compositor floats and hides it on map.
-2. A 100ms timer polls =gowl-list-clients= to match the PID.
+2. A 100ms timer polls =gowl-list-clients= to match the PID.  When no window has that PID (a flatpak or sandbox launcher maps it under another), any embedded window no embed buffer owns is taken instead --- but never a *staged* one (=gowl-client-staged-p=): a staged window is =isembedded= to gowl too, and the fallback used to take an agent's staged window and show it in your Emacs.  A spawn that maps no window within =gowl-embed-pending-timeout= seconds (default 10) is dropped with a message, and the poll stops once nothing is pending; before, it polled for the rest of the session, ready to grab whatever unowned embedded window appeared next.
 3. Once matched, the client is positioned on the OVERLAY layer at
    the Emacs window's monitor-absolute coordinates.  The frame's
    compositor geometry (from =gowl-client-info=) is added to the
@@ -4446,6 +4452,25 @@ plain unlock per path because nothing there signals.  Three tests in
 =test/cmacs/cmacs-gowl-tests.el= fail the suite if a new call site
 skips either half.
 
+The lock comes before the *first* call into gowl, including one reached
+through a static helper: =cmacs-gowl-lock-test-no-compositor-reach-before-the-lock=
+(=test/cmacs/cmacs-gowl-lock-tests.el=) follows the helpers and fails a
+DEFUN that reads the focused monitor, a client's geometry or the module
+set before locking.  Main-thread C uses =cmacs_gowl_lock= /
+=cmacs_gowl_unlock=, never raw =pthread_mutex_*=: the outermost unlock
+from any thread but the dispatch thread wakes it (an eventfd), so what
+Emacs's thread queued --- a close, a focus, an injected click --- goes out
+at once instead of waiting for an unrelated event.
+
+A scoped lock also binds =inhibit-debugger=.  Emacs enters the debugger
+at the signal, before unwinding, so with =debug-on-error= (or
+=debug-on-signal=, or =debug-on-quit= and a =C-g=) an error under the
+lock opened a recursive edit with the lock still held: the compositor
+could not draw it or take a key, and the session froze.  The error
+still reaches the caller.  For the same reason nothing writes to the
+echo area under the lock (=cmacs_gowl_unbind_to_and_message= releases
+first), and Elisp layouts run under it with the debugger off.
+
 Releasing the lock early is safe only for values already copied out of
 the compositor.  =gowl-get-border-color-specs= reads its three strings
 with =g_object_get=, which hands back copies, and builds the Lisp list
@@ -4453,6 +4478,10 @@ afterwards with the lock dropped.  A pointer that still points *into*
 the config --- a palette, a rule array, a keybind's string --- has to
 be used under the same lock that fetched it, because a reload frees
 the whole config and not just the field being read.
+
+** Sandboxed clients
+
+A Wayland client running in a security context (=wp_security_context_v1=, which Flatpak sets up) does not see gowl's privileged globals: input capture, virtual keyboard and pointer, data-control, screencopy and image-copy-capture, output management and power, gamma, session lock, foreign-toplevel management, workspaces and DRM leasing.  Before, any Flatpak could bind input capture and read every key typed.  A sandboxed program that needs one of these goes through the portal.
 
 * Compositor Signals
 
@@ -5294,6 +5323,10 @@ sudo make install-cmacs-pam      # or it runs as part of `sudo make install'
 =M-x gowl-unlock= opens the session with no password: the administrative
 override, reachable only from inside the already-running session.  It is
 the escape hatch for a lock program that is broken, not a second door.
+It signals in an RPC or agent context (=inhibit-interaction= or a brigade
+call): D-Bus =Compositor.Unlock=, =emacsctl compositor unlock=,
+=cmacsctl gowl unlock=, bacon's =GowlUnlock=, podomation's =unlock= and
+MCP all return an error, and gowl's own socket no longer has =unlock=.
 
 *** The in-process module
 
@@ -5569,7 +5602,7 @@ On cmacs's MCP server, each a thin call into the Elisp above or in =cmacs-gowl-m
 | =gowl_hotkey_send=         | =keys= (Send syntax) or =text=              | Type into the focused window                               |
 | =gowl_hotkey_fire=         | =id=                                        | Run a hotkey's actions as if pressed                       |
 
-Three rules shape them.  *Recording needs consent from here*: Super+Alt+r needs none because you pressed it, but =gowl_macro_record start= passes =--require-consent= and is refused until =input-recording: true=.  *Nothing turns the microphone on*: =gowl_macro_voice_match= takes the sentence instead.  *Reading the screen leaves the clipboard alone*.  For the brigade, =gowl_macro_record=, =gowl_macro_run=, =gowl_macro_voice_match= and the three clipboard tools are /privileged/ --- named in an allowlist they work, =*= does not sweep them in --- because they watch your input, run code in the compositor, or read everything you copied.
+Three rules shape them.  *Recording needs consent from here*: Super+Alt+r needs none because you pressed it, but =gowl_macro_record start= passes =--require-consent= and is refused until =input-recording: true=.  *Nothing turns the microphone on*: =gowl_macro_voice_match= takes the sentence instead.  *Reading the screen leaves the clipboard alone*.  For the brigade, =gowl_macro_record=, =gowl_macro_run=, =gowl_macro_voice_match=, the three clipboard tools, =gowl_hotkey_history=, =gowl_hotkey_add= and =gowl_hotkey_send= are /privileged/ --- named in an allowlist they work, =*= does not sweep them in --- because they watch your input, run code in the compositor, or read everything you copied.  The hotkey history is the last 64 keys the module saw on the real keyboard, passwords included (and asking for it loads the module, which starts the logging); adding a hotkey binds a real key to ={send:}= or ={shell:}= actions that outlive the call.  =gowl_hotkey_fire= is not privileged: it runs a hotkey someone already defined, and defining one is.
 
 What gowl puts on the clipboard itself --- OCR text, a picked colour, a screenshot, your kills --- is in the history.  A history entry put back on the clipboard is served from gowl's event loop, not Emacs's thread, so yanking it afterwards no longer hangs Emacs (it could, before: Emacs reads the clipboard with a blocking read, and the writer was waiting for Emacs).
 
@@ -5636,15 +5669,15 @@ calling =gobject-connect=.
 
 ** cmacs-gowl-spatial-mode
 
-A minor mode that replaces the default tag-based workspace switching
-with spatial directional navigation.  Move focus between clients
-using directional keys (left, right, up, down) instead of tag
-numbers.  Useful for multi-monitor setups where spatial reasoning is
-more natural than numbered workspaces.
+A global minor mode mapping tags to Org files.  =cmacs-gowl-spatial-map= is an alist of =(TAG . FILE)= (tags 1-9); when the focused monitor's view changes, the lowest tag it now shows picks the file, the window configuration of the tag left is saved and the one of the tag arrived at is restored (or its file opened the first time).  It runs from =cmacs-gowl-tag-changed-functions=, so it follows every way a tag changes.
 
-#+begin_example
-M-x cmacs-gowl-spatial-mode
-#+end_example
+#+begin_src emacs-lisp
+(setq cmacs-gowl-spatial-map '((1 . "~/Documents/notes/00_inbox/00_index.org")
+                               (2 . "~/Documents/notes/01_projects/00_index.org")))
+(cmacs-gowl-spatial-mode 1)
+#+end_src
+
+Until 2026-12 the mode did nothing: it read the tag mask from a key =gowl-monitor-info= never had (=active-tags=; the key is =tags=) and tested it with =logbitp=, which Emacs does not have.
 
 ** cmacs-gowl-dashboard
 

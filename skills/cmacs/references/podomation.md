@@ -61,7 +61,7 @@ Handlers include Lisp eval (`eval`, `eval_async`), buffer actions/queries (`buff
 
 ## The `gowl` module (under `--with-cmacs-gowl`)
 
-Events: `on_client_map`, `on_client_unmap`, `on_focus_change` (`app_id`, `title`, `client_id`); `on_tag_change` reserved. Handlers: `list_clients`, `focused_client`, `find_client`, `spawn`, monitor queries/setters (`list_monitors`, `set_monitor_mode`, `set_monitor_scale`, ...), `view_tags` (bitmask), `set_mfact`, `set_nmaster`, `set_layout`, `add_keybind`, `list_keybinds`, `add_rule`, `list_rules`, `lock`, `unlock`, `reload_config`, `config_get`. These call `cmacs_dispatch_gowl_*` directly (locked, no Lisp).
+Events: `on_client_map`, `on_client_unmap`, `on_focus_change` (`app_id`, `title`, `client_id`); `on_tag_change` reserved. Handlers: `list_clients`, `focused_client`, `find_client`, `spawn`, monitor queries/setters (`list_monitors`, `set_monitor_mode`, `set_monitor_scale`, ...), `view_tags` (bitmask), `set_mfact`, `set_nmaster`, `set_layout`, `add_keybind`, `list_keybinds`, `add_rule`, `list_rules`, `lock`, `unlock` (refused: always an error, no passwordless unlock over RPC), `reload_config`, `config_get`. These call `cmacs_dispatch_gowl_*` directly (locked, no Lisp).
 
 ## Events other cmacs subsystems emit (via `cmacs-podomation-emit-event`)
 

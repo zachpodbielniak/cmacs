@@ -34,6 +34,8 @@ Or add to your =--gowl= startup config:
 
 The mode lighter is =GowlClip= in the mode line.
 
+Turning the mode off puts back the =interprogram-cut-function= and =interprogram-paste-function= that were there when it was turned on (normally =gui-select-text= and =gui-selection-value=), and only if they are still the mode's own: something set after enabling wins.  It used to set both to nil, which left kill and yank with no clipboard at all.
+
 The watch belongs to one compositor.  =gowl-stop= takes it off that compositor's seat, and a later =gowl-start= does not put it back by itself: turn the mode off and on again (or call =gowl-clipboard-watch=) once the compositor is up.  Before =gowl-stop= reset it, =gowl-clipboard-watch= answered "already watching" after a restart and connected nothing, and turning the mode off first tried to disconnect handlers the old seat had taken with it.
 
 * How It Works
@@ -80,6 +82,12 @@ Notes" below for the background.
    new text is returned and inserted
 4. Otherwise, normal kill-ring yank proceeds
 
+A *transient* selection never reaches the kill ring this way: when =gowl-clipboard-transient-p= answers t -- the clipboard holds a copy a password manager (or gabbrev's own paste) marked with =x-kde-passwordManagerHint= -- the paste function returns nil, so =C-y= yanks the kill ring as if nothing new had been copied.  It is the rule the watch path already applied; before, a yank copied the password into the kill ring the watch had kept it out of.
+
+** cmacs-gowl-kill-ring-sync
+
+=M-x cmacs-gowl-kill-ring-sync= puts the top of the kill ring on the Wayland clipboard with =gowl-clipboard-set=, and tells IPC subscribers only that it did: =EVENT clipboard emacs LENGTH= (LENGTH in characters).  It never puts the text in the event.  An IPC event is one line sent to every subscriber of the socket, so raw kill text forged extra event lines with its newlines and handed the kill ring to every program listening; a subscriber that wants the text reads the clipboard, which honours the password-manager hint.
+
 ** Deduplication
 
 The sync tracks the last known clipboard value to prevent loops:
@@ -90,11 +98,14 @@ The sync tracks the last known clipboard value to prevent loops:
 
 * Low-Level Primitives
 
+=gowl-clipboard-get= and =gowl-primary-selection-get= read a selection this Emacs owns through =pgtk-get-selection-internal=, with no Wayland round trip --- only when Emacs's GDK display is gowl's own socket; a nested session still asks over Wayland.  Before, the read waited on its own thread for Emacs to answer, stalled 3 s and returned nil, and the edit field then "restored" an empty clipboard.  nil means "no text".  =gowl-clipboard-transient-p= (no arguments) answers t when the current clipboard offers =x-kde-passwordManagerHint=, nil when there is no clipboard or no gowl; it reads none of the data.
+
 These DEFUNs are available independently of the sync mode:
 
 | Function                       | Description                        |
 |--------------------------------+------------------------------------|
 | =gowl-clipboard-get=          | Read Wayland clipboard text        |
+| =gowl-clipboard-transient-p=  | t when the clipboard is a password-manager (or gabbrev) copy; reads no data |
 | =gowl-clipboard-set TEXT=     | Set Wayland clipboard to TEXT      |
 | =gowl-primary-selection-get=  | Read Wayland primary selection     |
 | =gowl-primary-selection-set TEXT= | Set primary selection to TEXT |

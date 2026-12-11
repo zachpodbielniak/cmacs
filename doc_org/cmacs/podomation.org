@@ -442,7 +442,7 @@ when built with =--with-cmacs-gowl=.
 | =add_rule=             | =(rule_spec)=                  | Add a client rule              |
 | =list_rules=           | (none)                         | List all client rules          |
 | =lock=                 | (none)                         | Lock the session               |
-| =unlock=               | (none)                         | Unlock the session             |
+| =unlock=               | (none)                         | Refused, always an error: no passwordless unlock from an automation |
 | =reload_config=        | (none)                         | Reload compositor config       |
 | =config_get=           | =(property)=                   | Get a config property          |
 
