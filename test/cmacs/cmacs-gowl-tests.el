@@ -37,11 +37,14 @@
 ;;; Start/stop lifecycle tests
 
 (ert-deftest cmacs-gowl-test-start-already-running ()
-  "Test that `gowl-start' errors when compositor is already running."
+  "`gowl-start' on a running compositor attaches instead of signalling.
+That is what its docstring, the manual and `cmacs-gowl--start' (which
+calls it unconditionally after --gowl) all say; the attach loads only
+what is not loaded yet.  The headless half is
+`cmacs-gowl-lock-test-headless'."
   (skip-unless (cmacs-feature-p 'gowl))
   (skip-unless (gowl-running-p))
-  (should-error (gowl-start)
-                :type 'error))
+  (should (eq (gowl-start) t)))
 
 (ert-deftest cmacs-gowl-test-stop-returns-nil ()
   "Test that `gowl-stop' returns nil."
@@ -2027,7 +2030,9 @@ Emacs thread, so it must hold the compositor lock while it does."
     (let ((bodies (cmacs-gowl-tests--defun-bodies
                    source "gowl_scratchpad_handler_toggle_scratchpad")))
       (should (= (length bodies) 1))
-      (should (string-match-p "cmacs_gowl_lock ()" (car bodies))))))
+      (should (string-match-p
+               (rx (or "cmacs_gowl_lock ()" "cmacs_gowl_lock_scoped ()"))
+               (car bodies))))))
 
 (ert-deftest cmacs-gowl-test-config-defuns-take-the-lock ()
   "Every Emacs-thread path to the compositor's config holds the gowl lock.
@@ -2089,9 +2094,12 @@ one that hands the seat a key while the dispatch thread is inside
 wlroots is two threads in a library written for one.  Sixty of them
 did, in 2026-09; `gowl-list-clients' was the first.
 
-The one exception is `gowl-stop', which joins the dispatch thread: a
+The exceptions are `gowl-stop', which joins the dispatch thread: a
 lock held across that join is a deadlock, and once the thread is gone
-there is nobody to race."
+there is nobody to race; and `gowl-start', whose fresh path builds a
+compositor that no thread runs until its last line starts one (its
+attach path, for a compositor already running, locks in
+`cmacs_gowl_attach_running')."
   (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c"))
         ;; The injected-pointer DEFUNs live beside it.
         (pointer (cmacs-gowl-tests--source-file
@@ -2105,7 +2113,7 @@ there is nobody to race."
                                   (cmacs-gowl-tests--defun-chunks pointer))))
         (let ((name (car chunk))
               (text (cdr chunk)))
-          (when (and (not (equal name "gowl-stop"))
+          (when (and (not (member name '("gowl-stop" "gowl-start")))
                      (string-match-p "cmacs_gowl_compositor" text)
                      (string-match-p "\\_<gowl_[a-z_]+[[:space:]]*(" text))
             (setq checked (1+ checked))
@@ -2176,8 +2184,9 @@ and writes the recorder's ring."
                         (string-prefix-p "gowl_tray_" fn)
                         (string-prefix-p "gowl_gabbrev_" fn))
               (setq reaches fn))))
-        ;; `gowl-stop' joins the dispatch thread; see the test above.
-        (when (and reaches (not (equal name "gowl-stop")))
+        ;; `gowl-stop' joins the dispatch thread, and `gowl-start'
+        ;; builds a compositor no thread runs yet; see the test above.
+        (when (and reaches (not (member name '("gowl-stop" "gowl-start"))))
           (setq checked (1+ checked))
           (unless (string-match-p
                    (rx (or "cmacs_gowl_lock_scoped ()"
@@ -2281,11 +2290,19 @@ added the lock."
             (scoped 0))
         (while (re-search-forward "cmacs_gowl_lock_scoped ()" nil t)
           (setq scoped (1+ scoped))
-          ;; From the lock to the end of its enclosing function.
+          ;; From the lock to the end of its enclosing function -- or to
+          ;; an `unbind_to' standing as a statement of its own at the
+          ;; top level of the body, which releases the lock for the rest
+          ;; of it (`gowl-record-stop' does, before waiting on ffmpeg).
+          ;; Only the top level: one inside a branch releases nothing on
+          ;; the other branches.
           (let ((end (save-excursion
                        (if (re-search-forward "^}" nil t)
                            (point)
                          (point-max)))))
+            (save-excursion
+              (when (re-search-forward "^  unbind_to (" end t)
+                (setq end (match-beginning 0))))
             (save-excursion
               (while (re-search-forward "^.*\\_<return\\_>.*$" end t)
                 (let ((line (match-string 0)))

@@ -210,21 +210,63 @@ cmacs_gowl_ensure_mutex (void)
   pthread_once (&cmacs_gowl_mutex_once, cmacs_gowl_mutex_init);
 }
 
+/* How deep the calling thread is in cmacs_gowl_lock, and whether it
+   is the dispatch thread.  Per thread, so neither needs a lock.
+
+   The depth is what lets the outermost unlock tell it is the last
+   one, and what lets `gowl-stop' refuse to run with the lock held
+   (it joins the dispatch thread, which would wait on that lock
+   forever).  The dispatch thread's own loop locks the mutex directly
+   and is not counted; callbacks it runs that take the lock again
+   are.  */
+static __thread int cmacs_gowl_lock_depth;
+static __thread bool cmacs_gowl_on_dispatch_thread;
+
+static void cmacs_gowl_wake_dispatch (void);
+
 /* Public wrappers around the compositor dispatch mutex so other cmacs
    subsystems (e.g. cmacs-screensaver pushing raw frames into the scene
    graph) can serialise against the gowl dispatch thread, which mutates and
    renders the scene under this same (recursive) lock. */
+
 void
 cmacs_gowl_lock (void)
 {
   cmacs_gowl_ensure_mutex ();
   pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock_depth++;
 }
 
+/* Release the lock.  When this is the calling thread's outermost
+   release and the thread is not the dispatch thread, wake the
+   dispatch thread.
+
+   That thread sleeps in poll() on the event loop's fd and on the wake
+   eventfd, nothing else.  What a DEFUN does under the lock queues work
+   that neither fd announces: events for clients (sent only when the
+   dispatch thread next flushes), a frame scheduled through an idle
+   source on the event loop (run only when it next dispatches).  So a
+   `gowl-close-client', an injected click or a moved scene node took
+   effect whenever some unrelated event next arrived -- an MCP
+   `desktop_click' could wait seconds for its own click.  Waking it
+   makes it flush and dispatch at once.
+
+   Every outermost release wakes, read-only or not: telling them apart
+   would mean annotating several hundred call sites, and a needless
+   wake costs one eventfd write and one empty dispatch.  */
 void
 cmacs_gowl_unlock (void)
 {
+  bool outermost;
+
+  cmacs_gowl_lock_depth--;
+  outermost = cmacs_gowl_lock_depth <= 0;
+  if (cmacs_gowl_lock_depth < 0)
+    cmacs_gowl_lock_depth = 0;
   pthread_mutex_unlock (&cmacs_gowl_mutex);
+
+  if (outermost && !cmacs_gowl_on_dispatch_thread)
+    cmacs_gowl_wake_dispatch ();
 }
 
 /* Clipboard sync: signal handler ID (0 = not watching) */
@@ -258,6 +300,18 @@ struct gowl_embed_view
   int view_w, view_h;          /* Widget display size */
   gboolean dirty;              /* New frame available */
   guint idle_id;               /* Pending idle capture source, or 0 */
+  /* The main-thread teardown scheduled by the surface's destroy
+     listener, or 0.  Written on the dispatch thread under the gowl
+     lock, read and cancelled under it by gowl_embed_view_free, so a
+     view freed by a DEFUN or a killed xwidget before the idle runs
+     never reaches the idle a second time.  */
+  guint destroy_idle_id;
+  /* The xwidget this view belongs to, when xwidget_managed, so the
+     destroy idle can clear the xwidget's pointer to it.  Without
+     this, a client that exited by itself left `xw->gowl_view'
+     pointing at a freed view, and killing the buffer freed it
+     again.  */
+  struct xwidget *xw;
 };
 
 static GHashTable *embed_views = NULL; /* GowlClient* -> gowl_embed_view* */
@@ -289,6 +343,43 @@ static struct gowl_embed_view *direct_embed_kb_owner;
 static GowlFocusToken *cmacs_gowl_active_focus_token = NULL;
 static gboolean        cmacs_gowl_redirect_is_sticky  = FALSE;
 
+/* The compositor cmacs_gowl_connect_dbus_signals last connected its
+   handlers to, or NULL.  File scope (not a static inside that
+   function) so cmacs_gowl_forget_compositor_state can reset it.  */
+static gpointer cmacs_gowl_signals_connected_for = NULL;
+
+/* The token above records the client that held the keyboard as a raw
+   pointer (gowl_focus_token_new takes no reference).  When that
+   client goes -- the embedded app exits while Emacs holds the
+   redirect -- the token is replaced by one that saved nothing, so the
+   later `gowl-return-focus-to-embed' restores nobody instead of
+   focusing freed memory.  Runs on the dispatch thread, from the
+   compositor's `client-removed', which fires while the client is
+   still alive.  */
+static void
+cmacs_gowl_focus_token_on_client_removed (GowlCompositor *comp,
+                                          GowlClient *client,
+                                          gpointer data)
+{
+  GowlFocusToken *old;
+
+  (void) comp;
+  (void) data;
+
+  /* The dispatch thread already holds the lock; taken again (it is
+     recursive) so every access to the token is visibly under it.  */
+  cmacs_gowl_lock ();
+  old = cmacs_gowl_active_focus_token;
+  if (old != NULL
+      && gowl_focus_token_get_saved_client (old) == (gpointer) client)
+    {
+      cmacs_gowl_active_focus_token
+        = gowl_focus_token_new (NULL, gowl_focus_token_get_reason (old));
+      gowl_focus_token_free (old);
+    }
+  cmacs_gowl_unlock ();
+}
+
 /* ── Pending embed counter (for client-map callback) ─────────────────
  * Incremented by gowl-embed-expect-client, decremented by the
  * client-map callback.  When > 0, newly mapped clients that weren't
@@ -305,16 +396,20 @@ gowl_embed_view_capture (struct gowl_embed_view *view)
   size_t src_stride, needed;
   int tw, th;
 
-  if (view->client == NULL)
-    return;
-
   /* Access pixel data directly from the buffer -- no EGL needed, so
      the GTK main thread can do it.  Under the compositor's lock,
      though, for the whole of the read: `surface->buffer' is the
      buffer of the LAST commit, and the dispatch thread swaps it out
      and drops its reference on the next one.  Unlocked, this was a
-     memcpy from a buffer that could be released halfway through.  */
+     memcpy from a buffer that could be released halfway through.
+     `view->client' is read under it too: the surface's destroy
+     listener clears it on the dispatch thread.  */
   cmacs_gowl_lock ();
+  if (view->client == NULL)
+    {
+      cmacs_gowl_unlock ();
+      return;
+    }
   surface = gowl_client_get_wlr_surface (view->client);
   if (surface == NULL || surface->buffer == NULL)
     {
@@ -398,8 +493,12 @@ gowl_embed_view_idle_capture (gpointer data)
 {
   struct gowl_embed_view *view = data;
 
+  /* Cleared under the lock: the surface's destroy listener reads and
+     cancels it on the dispatch thread.  */
+  cmacs_gowl_lock ();
   view->idle_id = 0;
-  if (view->client == NULL || !view->dirty || view->widget == NULL)
+  cmacs_gowl_unlock ();
+  if (!view->dirty || view->widget == NULL)
     return G_SOURCE_REMOVE;
 
   /* Read pixels via wlr_buffer CPU access (no EGL needed): no GL
@@ -439,6 +538,12 @@ gowl_embed_view_destroy_idle (gpointer data)
 {
   struct gowl_embed_view *view = data;
 
+  /* This source is running, so there is nothing left for
+     gowl_embed_view_free to cancel.  */
+  cmacs_gowl_lock ();
+  view->destroy_idle_id = 0;
+  cmacs_gowl_unlock ();
+
   /* Remove from the embed_views hash table. The client pointer was
      saved in the hash key — iterate to find our entry.  */
   if (embed_views != NULL)
@@ -466,6 +571,20 @@ gowl_embed_view_destroy_idle (gpointer data)
       if (view->widget != NULL)
         gtk_widget_hide (view->widget);
       view->widget = NULL;
+
+      /* The xwidget still points at this view, which is about to be
+         freed.  Clear that, or killing the xwidget later frees the
+         view a second time (cmacs_gowl_xwidget_teardown).  The
+         client the xwidget holds is its own reference, released
+         there; the `destroy' watch tells it not to close it.  */
+#ifdef HAVE_XWIDGETS
+      if (view->xw != NULL)
+        {
+          if (view->xw->gowl_view == view)
+            view->xw->gowl_view = NULL;
+          view->xw = NULL;
+        }
+#endif
     }
 
   gowl_embed_view_free (view);
@@ -492,7 +611,6 @@ gowl_embed_view_on_surface_destroy (struct wl_listener *listener, void *data)
   wl_list_init (&view->commit.link);
   wl_list_remove (&view->destroy.link);
   wl_list_init (&view->destroy.link);
-  cmacs_gowl_unlock ();
 
   /* Cancel any pending idle capture — the surface is gone and the
      view will be freed shortly.  g_source_remove is thread-safe for
@@ -503,29 +621,58 @@ gowl_embed_view_on_surface_destroy (struct wl_listener *listener, void *data)
       view->idle_id = 0;
     }
 
-  /* Mark client gone so event/draw handlers don't dereference it.  */
+  /* Mark client gone so event/draw handlers don't dereference it.
+     Under the lock: the main-thread readers check it under the same
+     lock before touching the surface.  */
   view->client = NULL;
 
-  /* Schedule GTK teardown on the main thread.  */
-  g_idle_add (gowl_embed_view_destroy_idle, view);
+  /* Schedule GTK teardown on the main thread, and remember the
+     source, so a view freed first (a DEFUN, a killed xwidget) cancels
+     it instead of leaving it to free the view again.  */
+  if (view->destroy_idle_id == 0)
+    view->destroy_idle_id = g_idle_add (gowl_embed_view_destroy_idle, view);
+  cmacs_gowl_unlock ();
 }
 
+/* Forward one GDK event on an embed view's widget to its Wayland
+   client.  Runs on Emacs's thread.
+
+   The whole of it runs under the gowl lock, and the client and its
+   surface are read only once the lock is held: the surface's destroy
+   listener clears `view->client' on the dispatch thread, and a surface
+   looked up before the lock could be freed by the time wlroots is
+   handed it (the client closing while the pointer hovers its embed).
+   Every case leaves through the one unlock at the bottom.  */
 static gboolean
 gowl_embed_view_event (GtkWidget *widget, GdkEvent *event, gpointer data)
 {
   struct gowl_embed_view *view = data;
   struct wlr_seat *seat;
   struct wlr_surface *surface;
+  struct wl_display *wl_dpy;
   uint32_t time_ms;
+  gboolean handled = FALSE;
+  gboolean kb_owner_set = FALSE;
+  gboolean kb_owner_cleared = FALSE;
   (void) widget;
 
-  if (view->client == NULL)
+  if (cmacs_gowl_compositor == NULL)
     return FALSE;
 
+  cmacs_gowl_lock ();
+  if (view->client == NULL)
+    {
+      cmacs_gowl_unlock ();
+      return FALSE;
+    }
   seat = gowl_compositor_get_wlr_seat (cmacs_gowl_compositor);
   surface = gowl_client_get_wlr_surface (view->client);
+  wl_dpy = gowl_compositor_get_wl_display (cmacs_gowl_compositor);
   if (seat == NULL || surface == NULL)
-    return FALSE;
+    {
+      cmacs_gowl_unlock ();
+      return FALSE;
+    }
 
   /* No cast: gdk_event_get_time() already returns guint32, and the mask
      makes the intent explicit without naming a type the compiler then
@@ -538,28 +685,25 @@ gowl_embed_view_event (GtkWidget *widget, GdkEvent *event, gpointer data)
       /* Pointer focus only — keyboard focus is given on click so that
          ESC can reliably return control to Emacs without hover
          immediately re-focusing the embedded client. */
-      pthread_mutex_lock (&cmacs_gowl_mutex);
       wlr_seat_pointer_notify_enter (seat, surface,
                                      event->crossing.x, event->crossing.y);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
-      return TRUE;
+      handled = TRUE;
+      break;
 
     case GDK_LEAVE_NOTIFY:
-      pthread_mutex_lock (&cmacs_gowl_mutex);
       wlr_seat_pointer_notify_clear_focus (seat);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
-      return TRUE;
+      handled = TRUE;
+      break;
 
     case GDK_MOTION_NOTIFY:
-      pthread_mutex_lock (&cmacs_gowl_mutex);
       /* Ensure pointer focus — GDK_ENTER_NOTIFY may not have fired
          if the widget appeared under an already-stationary pointer. */
       wlr_seat_pointer_notify_enter (seat, surface,
                                      event->motion.x, event->motion.y);
       wlr_seat_pointer_notify_motion (seat, time_ms,
                                       event->motion.x, event->motion.y);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
-      return TRUE;
+      handled = TRUE;
+      break;
 
     case GDK_BUTTON_PRESS:
     case GDK_BUTTON_RELEASE:
@@ -573,7 +717,6 @@ gowl_embed_view_event (GtkWidget *widget, GdkEvent *event, gpointer data)
           ? WL_POINTER_BUTTON_STATE_PRESSED
           : WL_POINTER_BUTTON_STATE_RELEASED;
 
-        pthread_mutex_lock (&cmacs_gowl_mutex);
         /* Ensure pointer focus — see GDK_MOTION_NOTIFY comment. */
         wlr_seat_pointer_notify_enter (seat, surface,
                                        event->button.x, event->button.y);
@@ -600,13 +743,9 @@ gowl_embed_view_event (GtkWidget *widget, GdkEvent *event, gpointer data)
               wlr_seat_keyboard_notify_enter (seat, surface,
                                               NULL, 0, NULL);
           }
-        /* Flush immediately so the client sees the events without
-           waiting for the dispatch thread's next 16ms cycle. */
-        wl_display_flush_clients (
-          gowl_compositor_get_wl_display (cmacs_gowl_compositor));
-        pthread_mutex_unlock (&cmacs_gowl_mutex);
-        direct_embed_kb_owner = view;
-        return TRUE;
+        kb_owner_set = TRUE;
+        handled = TRUE;
+        break;
       }
 
     case GDK_SCROLL:
@@ -626,7 +765,6 @@ gowl_embed_view_event (GtkWidget *widget, GdkEvent *event, gpointer data)
         else if (event->scroll.direction == GDK_SCROLL_RIGHT)
           dx = 15.0;
 
-        pthread_mutex_lock (&cmacs_gowl_mutex);
         /* Ensure pointer focus — see GDK_MOTION_NOTIFY comment. */
         wlr_seat_pointer_notify_enter (seat, surface,
                                        event->scroll.x, event->scroll.y);
@@ -643,8 +781,8 @@ gowl_embed_view_event (GtkWidget *widget, GdkEvent *event, gpointer data)
                                         (int32_t) dx,
                                         WL_POINTER_AXIS_SOURCE_WHEEL,
                                         WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
-        pthread_mutex_unlock (&cmacs_gowl_mutex);
-        return TRUE;
+        handled = TRUE;
+        break;
       }
 
     case GDK_KEY_PRESS:
@@ -659,34 +797,40 @@ gowl_embed_view_event (GtkWidget *widget, GdkEvent *event, gpointer data)
                The forwarder in xwidget.c manages the focus state —
                do NOT call gtk_widget_grab_focus here, as that
                triggers spurious frame focus-out events. */
-            pthread_mutex_lock (&cmacs_gowl_mutex);
             wlr_seat_keyboard_notify_clear_focus (seat);
-            wl_display_flush_clients (
-              gowl_compositor_get_wl_display (cmacs_gowl_compositor));
-            pthread_mutex_unlock (&cmacs_gowl_mutex);
-            direct_embed_kb_owner = NULL;
-            return TRUE;
+            kb_owner_cleared = TRUE;
+            handled = TRUE;
+            break;
           }
 
         /* Forward other keys to the embedded Wayland client. */
-        uint32_t keycode = event->key.hardware_keycode - 8;
-        enum wl_keyboard_key_state wl_state =
-          (event->type == GDK_KEY_PRESS)
-          ? WL_KEYBOARD_KEY_STATE_PRESSED
-          : WL_KEYBOARD_KEY_STATE_RELEASED;
-        pthread_mutex_lock (&cmacs_gowl_mutex);
-        wlr_seat_keyboard_notify_key (seat, time_ms, keycode, wl_state);
-        wl_display_flush_clients (
-          gowl_compositor_get_wl_display (cmacs_gowl_compositor));
-        pthread_mutex_unlock (&cmacs_gowl_mutex);
-        return TRUE;
+        {
+          uint32_t keycode = event->key.hardware_keycode - 8;
+          enum wl_keyboard_key_state wl_state =
+            (event->type == GDK_KEY_PRESS)
+            ? WL_KEYBOARD_KEY_STATE_PRESSED
+            : WL_KEYBOARD_KEY_STATE_RELEASED;
+          wlr_seat_keyboard_notify_key (seat, time_ms, keycode, wl_state);
+        }
+        handled = TRUE;
+        break;
       }
 
     default:
       break;
     }
 
-  return FALSE;
+  /* Flush now so the client sees the events without waiting for the
+     dispatch thread to wake for an unrelated reason.  */
+  if (handled && wl_dpy != NULL)
+    wl_display_flush_clients (wl_dpy);
+  cmacs_gowl_unlock ();
+
+  if (kb_owner_set)
+    direct_embed_kb_owner = view;
+  else if (kb_owner_cleared)
+    direct_embed_kb_owner = NULL;
+  return handled;
 }
 
 static void
@@ -704,14 +848,33 @@ gowl_embed_view_free (struct gowl_embed_view *view)
      locked here rather than at each caller; the lock is recursive.  */
   cmacs_gowl_lock ();
   wl_list_remove (&view->commit.link);
+  wl_list_init (&view->commit.link);
   wl_list_remove (&view->destroy.link);
-  cmacs_gowl_unlock ();
+  wl_list_init (&view->destroy.link);
 
   if (view->idle_id != 0)
     {
       g_source_remove (view->idle_id);
       view->idle_id = 0;
     }
+
+  /* The surface may already be gone, with its teardown queued for the
+     main thread.  This free is that teardown now; the queued one
+     would run on freed memory.  */
+  if (view->destroy_idle_id != 0)
+    {
+      g_source_remove (view->destroy_idle_id);
+      view->destroy_idle_id = 0;
+    }
+  view->client = NULL;
+  cmacs_gowl_unlock ();
+
+#ifdef HAVE_XWIDGETS
+  /* Never leave the xwidget naming a freed view.  */
+  if (view->xw != NULL && view->xw->gowl_view == view)
+    view->xw->gowl_view = NULL;
+  view->xw = NULL;
+#endif
 
   if (view->widget != NULL)
     {
@@ -737,28 +900,36 @@ gowl_embed_view_free (struct gowl_embed_view *view)
 void
 cmacs_gowl_xwidget_keyboard_enter (struct xwidget *xw)
 {
+  struct gowl_embed_view *gview;
+  struct wlr_seat *seat;
+  struct wlr_surface *surface;
+  struct wlr_keyboard *kb;
+
   /* Xwidget focus-follows-mouse overrides direct-embed click-to-focus. */
   direct_embed_kb_owner = NULL;
 
-  struct gowl_embed_view *gview = xw->gowl_view;
-  if (gview == NULL)
+  gview = xw->gowl_view;
+  if (gview == NULL || cmacs_gowl_compositor == NULL)
     return;
 
-  struct wlr_seat *seat
-    = gowl_compositor_get_wlr_seat (cmacs_gowl_compositor);
-  struct wlr_surface *surface
-    = gowl_client_get_wlr_surface (gview->client);
-  if (seat == NULL || surface == NULL)
-    return;
+  /* Lock first, then look: the surface's destroy listener clears
+     `gview->client' on the dispatch thread, and a surface looked up
+     before the lock could be freed by the time wlroots gets it.  */
+  cmacs_gowl_lock ();
+  seat = gowl_compositor_get_wlr_seat (cmacs_gowl_compositor);
+  surface = (gview->client != NULL
+             ? gowl_client_get_wlr_surface (gview->client) : NULL);
 
   /* Focus-follows-mouse must not fight a launcher for the keyboard:
      the pointer crossing an xwidget while wofi is up is incidental,
      not intent.  See cmacs_gowl_keyboard_is_grabbed. */
-  if (cmacs_gowl_keyboard_is_grabbed ())
-    return;
+  if (seat == NULL || surface == NULL || cmacs_gowl_keyboard_is_grabbed ())
+    {
+      cmacs_gowl_unlock ();
+      return;
+    }
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
-  struct wlr_keyboard *kb = wlr_seat_get_keyboard (seat);
+  kb = wlr_seat_get_keyboard (seat);
   if (kb)
     wlr_seat_keyboard_notify_enter (seat, surface,
                                     kb->keycodes, kb->num_keycodes,
@@ -767,7 +938,7 @@ cmacs_gowl_xwidget_keyboard_enter (struct xwidget *xw)
     wlr_seat_keyboard_notify_enter (seat, surface, NULL, 0, NULL);
   wl_display_flush_clients (
     gowl_compositor_get_wl_display (cmacs_gowl_compositor));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
 }
 
 /* Clear keyboard focus from any embedded Wayland client.
@@ -779,19 +950,21 @@ cmacs_gowl_xwidget_keyboard_leave (void)
   /* Don't clear compositor keyboard focus if a direct gowl-embed view
      owns it (click-to-focus model).  The xwidget's focus-follows-mouse
      leave should not interfere with a persistent click-based focus.  */
-  if (direct_embed_kb_owner != NULL)
+  struct wlr_seat *seat;
+
+  if (direct_embed_kb_owner != NULL || cmacs_gowl_compositor == NULL)
     return;
 
-  struct wlr_seat *seat
-    = gowl_compositor_get_wlr_seat (cmacs_gowl_compositor);
-  if (seat == NULL)
-    return;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
-  wlr_seat_keyboard_notify_clear_focus (seat);
-  wl_display_flush_clients (
-    gowl_compositor_get_wl_display (cmacs_gowl_compositor));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  /* Lock before asking the compositor for anything.  */
+  cmacs_gowl_lock ();
+  seat = gowl_compositor_get_wlr_seat (cmacs_gowl_compositor);
+  if (seat != NULL)
+    {
+      wlr_seat_keyboard_notify_clear_focus (seat);
+      wl_display_flush_clients (
+        gowl_compositor_get_wl_display (cmacs_gowl_compositor));
+    }
+  cmacs_gowl_unlock ();
 }
 
 /* ── Keyboard shortcut inhibition for nested mode ────────────────────
@@ -1034,10 +1207,30 @@ cmacs_gowl_inhibit_parent_shortcuts (GowlCompositor *comp)
 static pthread_t cmacs_gowl_thread;
 static volatile int cmacs_gowl_thread_running = 0;
 
-/* eventfd used to wake the dispatch thread out of poll() on shutdown.
-   Without it, a blocking poll() would never notice the running flag
-   going to 0 and pthread_join() would hang. */
+/* eventfd used to wake the dispatch thread out of poll(): on shutdown,
+   so it notices the running flag going to 0 (else pthread_join()
+   hangs), and after every Emacs-thread release of the gowl lock, so
+   what was done under it is flushed and dispatched now (see
+   cmacs_gowl_unlock).
+
+   Created once and never closed.  Any thread may write it from
+   cmacs_gowl_unlock, including while `gowl-stop' runs; closing it
+   would let such a write land on whatever the descriptor number was
+   reused for.  */
 static int cmacs_gowl_wake_fd = -1;
+
+static void
+cmacs_gowl_wake_dispatch (void)
+{
+  int fd = cmacs_gowl_wake_fd;
+
+  if (fd >= 0 && cmacs_gowl_thread_running)
+    {
+      uint64_t val = 1;
+      ssize_t r = write (fd, &val, sizeof val);
+      (void) r;
+    }
+}
 
 /* cmacs_gowl_mutex is defined near the top of this file. */
 
@@ -1049,6 +1242,10 @@ cmacs_gowl_dispatch_thread (void *data)
   struct wl_event_loop *loop = gowl_compositor_get_event_loop (comp);
   int fd = wl_event_loop_get_fd (loop);
   struct pollfd pfds[2];
+
+  /* Lets cmacs_gowl_unlock skip the wake for this thread's own
+     callbacks: it is about to flush and go back to poll() anyway.  */
+  cmacs_gowl_on_dispatch_thread = true;
 
   pfds[0].fd = fd;
   pfds[0].events = POLLIN;
@@ -1220,9 +1417,8 @@ cmacs_gowl_start_thread (void)
                       cmacs_gowl_dispatch_thread,
                       cmacs_gowl_compositor) != 0)
     {
+      /* The eventfd stays: see cmacs_gowl_wake_fd.  */
       cmacs_gowl_thread_running = 0;
-      close (cmacs_gowl_wake_fd);
-      cmacs_gowl_wake_fd = -1;
       fprintf (stderr, "cmacs: failed to create gowl dispatch thread\n");
     }
 }
@@ -1245,11 +1441,9 @@ cmacs_gowl_stop_thread (void)
 
   pthread_join (cmacs_gowl_thread, NULL);
 
-  if (cmacs_gowl_wake_fd >= 0)
-    {
-      close (cmacs_gowl_wake_fd);
-      cmacs_gowl_wake_fd = -1;
-    }
+  /* The eventfd is kept for the next compositor; see
+     cmacs_gowl_wake_fd.  A wake written after this point is drained
+     by the next dispatch thread's first poll().  */
 }
 
 /* ── Helper: get focused monitor ──────────────────────────────────── */
@@ -1310,6 +1504,31 @@ gowl_resolve_client (Lisp_Object client)
          error ("Gowl compositor not running"); }    \
   while (0)
 
+/* Release the gowl lock taken at COUNT, THEN show TEXT in the echo
+   area, and return VALUE.  TEXT is a g_malloc'd string, freed here.
+
+   No Lisp runs under the gowl lock: the echo area means redisplay,
+   which runs hooks, fontification and whatever else, and the
+   compositor's dispatch thread is stopped for as long as any of it
+   takes.  The DEFUNs that report something do it through here, so the
+   report always comes after the release.  The name carries
+   `unbind_to' on purpose: it is the call that ends the locked
+   region, and the source guard
+   (cmacs-gowl-test-scoped-lock-returns-unwind) looks for exactly
+   that on every return.  */
+static Lisp_Object
+cmacs_gowl_unbind_to_and_message (specpdl_ref count, Lisp_Object value,
+                                  gchar *text)
+{
+  value = unbind_to (count, value);
+  if (text != NULL)
+    {
+      message ("%s", text);
+      g_free (text);
+    }
+  return value;
+}
+
 /* Take the gowl lock for the rest of this Lisp call, and return the
    specpdl mark to hand `unbind_to' on the way out.
 
@@ -1337,6 +1556,7 @@ cmacs_gowl_lock_scoped (void)
      lock this call did not take.  */
   cmacs_gowl_lock ();
   record_unwind_protect_void (cmacs_gowl_unlock);
+
   return count;
 }
 
@@ -1638,9 +1858,25 @@ cmacs_gowl_find_tool (const gchar *name)
   return g_find_program_in_path (name);
 }
 
+static gboolean cmacs_gowl_load_default_modules_into (GowlCompositor *comp,
+                                                      GPtrArray *fresh,
+                                                      GError **error);
+
 /* Load required plugins before clients map, including pre-Lisp startup. */
 gboolean
 cmacs_gowl_load_default_modules (GowlCompositor *comp, GError **error)
+{
+  return cmacs_gowl_load_default_modules_into (comp, NULL, error);
+}
+
+/* As cmacs_gowl_load_default_modules, and when FRESH is non-NULL, add
+   to it every module this call loaded and activated (borrowed
+   pointers; the manager owns them).  `gowl-start' on a compositor that
+   is already running uses that to give startup hooks to only the
+   modules it added, not a second time to the ones --gowl started.  */
+static gboolean
+cmacs_gowl_load_default_modules_into (GowlCompositor *comp,
+                                      GPtrArray *fresh, GError **error)
 {
   /* The visual-effect plugins, all of which CMacs loads by default and
      standalone gowl leaves to the user's config.
@@ -1839,6 +2075,8 @@ cmacs_gowl_load_default_modules (GowlCompositor *comp, GError **error)
                            "Failed to activate Gowl module %s", names[i]);
               return FALSE;
             }
+          if (fresh != NULL)
+            g_ptr_array_add (fresh, mod);
         }
     }
   gowl_layout_adopt_providers (comp);
@@ -1997,9 +2235,16 @@ cmacs_gowl_forget_compositor_state (void)
 
   cmacs_gowl_pointer_history_forget ();
   cmacs_gowl_textfield_forget ();
+  /* The token names a redirect on a seat that goes with the
+     compositor; it is freed with it rather than popped.  */
+  gowl_focus_token_free (cmacs_gowl_active_focus_token);
   cmacs_gowl_active_focus_token = NULL;
   cmacs_gowl_redirect_is_sticky = FALSE;
   cmacs_embed_pending_count = 0;
+
+  /* So the next compositor gets its D-Bus signals and the focus-token
+     watch, even if it lands at this one's address.  */
+  cmacs_gowl_signals_connected_for = NULL;
 
   /* What a compiled C config resolves against this process names the
      running compositor, and there is about to be none.  */
@@ -2053,60 +2298,104 @@ cmacs_gowl_detect_nested (void)
   return nested;
 }
 
+/* `gowl-start' on a compositor that is already running -- started
+   early by --gowl, or by an earlier call.  Load whatever of the
+   default set and the wallpaper is not loaded yet, give startup hooks
+   to exactly those, and make sure the dispatch thread runs.
+   Everything already loaded -- which after --gowl is nearly all of it
+   -- is left alone: re-dispatching startup to a module that has
+   started, or loading a second wallpaper instance beside the first,
+   is what calling `gowl-start' twice used to do.  */
+static Lisp_Object
+cmacs_gowl_attach_running (void)
+{
+  GError *err = NULL;
+  specpdl_ref count = cmacs_gowl_lock_scoped ();
+  GPtrArray *fresh = g_ptr_array_new ();
+  GowlModuleManager *mgr;
+  guint i;
+
+  if (!cmacs_gowl_load_default_modules_into (cmacs_gowl_compositor,
+                                             fresh, &err))
+    {
+      /* Copied out and freed before the signal: a longjmp runs no
+         cleanup.  */
+      Lisp_Object msg = build_string (err->message);
+      g_error_free (err);
+      g_ptr_array_unref (fresh);
+      xsignal1 (Qgowl_error, msg);
+    }
+
+  mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
+  if (mgr != NULL
+      && gowl_module_manager_find_module (mgr, "wallpaper") == NULL)
+    {
+      gchar *wallpaper_so = cmacs_gowl_find_module ("wallpaper");
+
+      if (wallpaper_so != NULL)
+        {
+          GError *mod_err = NULL;
+
+          if (!gowl_module_manager_load_module (mgr, wallpaper_so,
+                                                &mod_err))
+            {
+              g_warning ("gowl: failed to load wallpaper module: %s",
+                         mod_err != NULL ? mod_err->message : "?");
+              g_clear_error (&mod_err);
+            }
+          else
+            {
+              GowlModule *mod
+                = gowl_module_manager_find_module (mgr, "wallpaper");
+
+              if (mod != NULL && gowl_module_activate (mod))
+                g_ptr_array_add (fresh, mod);
+            }
+          g_free (wallpaper_so);
+        }
+    }
+
+  /* Startup, to the newcomers only.  The compositor is already
+     running, so this is the same point in their life the early
+     path's dispatch was for the others.  */
+  for (i = 0; i < fresh->len; i++)
+    {
+      GowlModule *mod = g_ptr_array_index (fresh, i);
+
+      if (GOWL_IS_STARTUP_HANDLER (mod) && gowl_module_get_is_active (mod))
+        gowl_startup_handler_on_startup (GOWL_STARTUP_HANDLER (mod),
+                                         cmacs_gowl_compositor);
+    }
+  g_ptr_array_unref (fresh);
+
+  gowl_compositor_set_key_intercept (cmacs_gowl_compositor,
+                                     cmacs_gowl_key_intercept,
+                                     NULL);
+
+  /* Starting the thread under the lock is fine: it only waits for
+     the lock before its first dispatch.  */
+  cmacs_gowl_start_thread ();
+  return unbind_to (count, Qt);
+}
+
 DEFUN ("gowl-start", Fgowl_start, Sgowl_start, 0, 0, 0,
        doc: /* Create and start the gowl Wayland compositor.
-Returns non-nil on success.  Signals an error if already running.
-If the compositor was pre-started via --gowl, this just attaches
-the event loop source and returns. */)
+Returns non-nil on success.
+
+When a compositor is already running -- started early by `--gowl', or
+by an earlier call -- this does not start another and does not signal.
+It loads whichever of the default modules and the wallpaper module are
+not loaded yet, runs the startup hook of those modules only, and makes
+sure the dispatch thread is running.  Calling it again is therefore
+harmless: nothing already loaded is loaded or started twice.  */)
   (void)
 {
   GError *err = NULL;
 
-  /* If already started (e.g. via --gowl early init), load remaining
-     default modules, set up the
-     intercept/timer, and ensure the dispatch thread is running. */
+  /* Already running (the --gowl early start, or an earlier call):
+     attach instead of starting another.  */
   if (cmacs_gowl_compositor != NULL)
-    {
-      cmacs_gowl_lock ();
-      if (!cmacs_gowl_load_default_modules (cmacs_gowl_compositor, &err))
-        {
-          cmacs_gowl_unlock ();
-          Lisp_Object msg = build_string (err->message);
-          g_error_free (err);
-          xsignal1 (Qgowl_error, msg);
-        }
-
-      /* The early path already loaded animation and the cube; attach the
-         other bundled defaults before dispatching startup hooks. */
-      {
-        GowlModuleManager *mgr =
-          gowl_compositor_get_module_manager (cmacs_gowl_compositor);
-        if (mgr != NULL)
-          {
-            g_autofree gchar *wallpaper_so =
-              cmacs_gowl_find_module ("wallpaper");
-            if (wallpaper_so != NULL)
-              {
-                g_autoptr (GError) mod_err = NULL;
-                if (!gowl_module_manager_load_module (mgr, wallpaper_so,
-                                                      &mod_err))
-                  g_warning ("gowl: failed to load wallpaper module: %s",
-                             mod_err->message);
-              }
-            gowl_module_manager_activate_all (mgr);
-            gowl_module_manager_dispatch_startup (mgr,
-                                                  cmacs_gowl_compositor);
-          }
-      }
-
-      cmacs_gowl_unlock ();
-
-      gowl_compositor_set_key_intercept (cmacs_gowl_compositor,
-                                         cmacs_gowl_key_intercept,
-                                         NULL);
-      cmacs_gowl_start_thread ();
-      return Qt;
-    }
+    return cmacs_gowl_attach_running ();
 
   /* If running inside an existing Wayland session, tell wlroots to use
      the nested Wayland backend rather than trying DRM/libseat.  The
@@ -2258,18 +2547,42 @@ Every module's shutdown hook runs while the compositor is still alive;
 then the compositor is released, and it takes its module manager and
 config with it.  A Lisp wrapper of the compositor that has not been
 collected yet (see `gowl-compositor') keeps all three alive until it
-is.  */)
+is.
+
+Signals `error' when called while this thread holds the gowl lock --
+from inside a layout function registered with `gowl-register-layout',
+say, or a handler the compositor runs synchronously.  Stopping joins
+the compositor's thread, which would wait on that lock forever, so the
+call is refused instead of freezing the session.  Stop from a timer or
+a command instead.  */)
   (void)
 {
   if (cmacs_gowl_compositor != NULL)
     {
       GowlModuleManager *mgr;
 
-      /* Before the compositor: the listener is an event source on its
-         event loop, and the socket file has to be unlinked.  */
-      cmacs_gowl_ipc_shutdown ();
+      /* The dispatch thread is about to be joined, and it takes this
+         lock on every pass.  Held here, that join never returns: the
+         whole session freezes.  */
+      if (cmacs_gowl_lock_depth > 0)
+        error ("gowl-stop called with the gowl lock held "
+               "(from a layout function or a compositor callback); "
+               "stop the compositor from a timer or a command instead");
 
+      /* The dispatch thread first.  Until it has stopped it may be
+         inside the IPC listener -- accepting, answering, or pushing
+         an event to a subscriber such as the bar -- and closing the
+         listener under it freed the source and objects it was using.
+         Once it is joined nothing else runs the event loop.  */
       cmacs_gowl_stop_thread ();
+
+      /* Before the compositor: the listener is an event source on its
+         event loop, and the socket file has to be unlinked.  Locked
+         anyway, against any other thread that takes the gowl lock.  */
+      cmacs_gowl_lock ();
+      cmacs_gowl_ipc_shutdown ();
+      cmacs_gowl_unlock ();
+
       gowl_compositor_quit (cmacs_gowl_compositor);
 
       /* The last point at which a module can let go of the compositor
@@ -2446,7 +2759,10 @@ cmacs `--gowl' installs a `GowlFrameWorkspaceManager' at mode
 enable; standalone gowl leaves the compositor without a provider.  */)
   (void)
 {
-  return cmacs_gowl_provider_or_null () != NULL ? Qt : Qnil;
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
+
+  return unbind_to (lock_count,
+                    cmacs_gowl_provider_or_null () != NULL ? Qt : Qnil);
 }
 
 DEFUN ("gowl-install-frame-workspace-manager",
@@ -2461,26 +2777,22 @@ retained).
 Returns t on success, nil if gowl is not running.  */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlWorkspaceProvider *existing;
   GowlFrameWorkspaceManager *mgr;
 
   GOWL_CHECK_RUNNING ();
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   existing = gowl_compositor_get_workspace_provider (cmacs_gowl_compositor);
   if (existing != NULL)
-    {
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
-      return Qt;
-    }
+    return unbind_to (lock_count, Qt);
 
   mgr = gowl_frame_workspace_manager_new ();
   gowl_compositor_set_workspace_provider (
       cmacs_gowl_compositor,
       GOWL_WORKSPACE_PROVIDER (mgr));
   g_object_unref (mgr);  /* compositor holds its own ref */
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-uninstall-workspace-provider",
@@ -2493,11 +2805,11 @@ disabling cmacs-gowl-mode while keeping gowl running.
 Returns t on success.  */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
+
   GOWL_CHECK_RUNNING ();
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_compositor_set_workspace_provider (cmacs_gowl_compositor, NULL);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-workspace-create", Fgowl_workspace_create,
@@ -2511,6 +2823,7 @@ Returns the new workspace id (integer), or nil when no workspace
 provider is installed.  */)
   (Lisp_Object name, Lisp_Object tag_mask)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlWorkspaceProvider *provider;
   GowlWorkspace         *ws;
   const gchar           *name_c = NULL;
@@ -2518,27 +2831,24 @@ provider is installed.  */)
   guint64                id_val;
 
   GOWL_CHECK_RUNNING ();
+  /* The provider is asked for under the lock: it can be replaced by
+     `gowl-uninstall-workspace-provider' or a module.  */
   provider = cmacs_gowl_provider_or_null ();
   if (provider == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
   if (STRINGP (name))
     name_c = SSDATA (name);
   if (FIXNUMP (tag_mask))
     mask = (guint32) XFIXNUM (tag_mask);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   ws = gowl_workspace_provider_create (provider, name_c, mask);
   if (ws == NULL)
-    {
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
-      return Qnil;
-    }
+    return unbind_to (lock_count, Qnil);
   gowl_compositor_emit_workspace_created (cmacs_gowl_compositor, ws);
   id_val = gowl_workspace_get_id (ws);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return make_uint (id_val);
+  return unbind_to (lock_count, make_uint (id_val));
 }
 
 DEFUN ("gowl-workspace-switch", Fgowl_workspace_switch,
@@ -2549,6 +2859,7 @@ Returns t on success, nil if no provider is installed, the id is
 unknown, or the workspace was already active.  */)
   (Lisp_Object id)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlWorkspaceProvider *provider;
   GowlWorkspace         *from;
   GowlWorkspace         *to;
@@ -2557,27 +2868,19 @@ unknown, or the workspace was already active.  */)
   GOWL_CHECK_RUNNING ();
   provider = cmacs_gowl_provider_or_null ();
   if (provider == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   to = gowl_workspace_provider_lookup (provider, XFIXNUM (id));
   if (to == NULL)
-    {
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
-      return Qnil;
-    }
+    return unbind_to (lock_count, Qnil);
 
   from = gowl_workspace_provider_get_current (provider);
   if (!gowl_workspace_provider_switch_to (provider, to))
-    {
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
-      return Qnil;
-    }
+    return unbind_to (lock_count, Qnil);
 
   gowl_compositor_emit_workspace_switched (cmacs_gowl_compositor,
                                             from, to);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-workspace-destroy", Fgowl_workspace_destroy,
@@ -2587,6 +2890,7 @@ Emits `workspace-destroyed'.  Returns t on success, nil on
 unknown id or when no provider is installed.  */)
   (Lisp_Object id)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlWorkspaceProvider *provider;
   GowlWorkspace         *ws;
 
@@ -2594,15 +2898,11 @@ unknown id or when no provider is installed.  */)
   GOWL_CHECK_RUNNING ();
   provider = cmacs_gowl_provider_or_null ();
   if (provider == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   ws = gowl_workspace_provider_lookup (provider, XFIXNUM (id));
   if (ws == NULL)
-    {
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
-      return Qnil;
-    }
+    return unbind_to (lock_count, Qnil);
 
   /* Hold a reference across the emit — the provider is about to
      drop its last ref when destroy() returns, and we want
@@ -2611,9 +2911,8 @@ unknown id or when no provider is installed.  */)
   gowl_compositor_emit_workspace_destroyed (cmacs_gowl_compositor, ws);
   gowl_workspace_provider_destroy (provider, ws);
   g_object_unref (ws);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-workspace-current", Fgowl_workspace_current,
@@ -2646,18 +2945,18 @@ Each entry is (:id ID :name NAME :tag-mask MASK).  Empty when no
 provider is installed.  */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlWorkspaceProvider *provider;
   GList                 *all, *it;
   Lisp_Object            result = Qnil;
 
   if (cmacs_gowl_compositor == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
   provider = cmacs_gowl_provider_or_null ();
   if (provider == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   all = gowl_workspace_provider_list (provider);
   for (it = all; it != NULL; it = it->next)
     {
@@ -2678,10 +2977,10 @@ provider is installed.  */)
       result = Fcons (plist, result);
     }
   g_list_free (all);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return Fnreverse (result);
+  return unbind_to (lock_count, Fnreverse (result));
 }
+
 
 /* Singleton default session provider, lazily created on first use. */
 static GowlSessionProvider *cmacs_gowl_session_provider = NULL;
@@ -2711,16 +3010,16 @@ error (with message) or the path on success.  */)
   GOWL_CHECK_RUNNING ();
 
   file = g_file_new_for_path (SSDATA (path));
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   if (!gowl_session_provider_save (cmacs_gowl_get_session_provider (),
                                    cmacs_gowl_compositor, file, &err))
     {
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
+      cmacs_gowl_unlock ();
       message ("gowl-session-save failed: %s",
                err != NULL ? err->message : "(unknown)");
       return Qnil;
     }
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return path;
 }
 
@@ -2742,16 +3041,16 @@ Returns t on success, nil on error.  */)
   GOWL_CHECK_RUNNING ();
 
   file = g_file_new_for_path (SSDATA (path));
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   if (!gowl_session_provider_load (cmacs_gowl_get_session_provider (),
                                    cmacs_gowl_compositor, file, &err))
     {
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
+      cmacs_gowl_unlock ();
       message ("gowl-session-restore failed: %s",
                err != NULL ? err->message : "(unknown)");
       return Qnil;
     }
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return Qt;
 }
 
@@ -2777,9 +3076,9 @@ Returns t on success.  */)
 
   if (NILP (keys))
     {
-      pthread_mutex_lock (&cmacs_gowl_mutex);
+      cmacs_gowl_lock ();
       gowl_compositor_set_prefix_key_policy (cmacs_gowl_compositor, NULL);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
+      cmacs_gowl_unlock ();
       return Qt;
     }
 
@@ -2798,11 +3097,11 @@ Returns t on success.  */)
       }
   }
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   gowl_compositor_set_prefix_key_policy (
       cmacs_gowl_compositor,
       GOWL_PREFIX_KEY_POLICY (policy));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   /* set_prefix_key_policy takes its own ref; drop ours. */
   g_object_unref (policy);
 
@@ -2949,9 +3248,9 @@ focus stays with Emacs. */)
   GOWL_CHECK_RUNNING ();
   c = gowl_resolve_client (client);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   gowl_compositor_show_client (cmacs_gowl_compositor, c);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
 
   return Qt;
 }
@@ -2961,11 +3260,17 @@ DEFUN ("gowl-close-client", Fgowl_close_client, Sgowl_close_client,
        doc: /* Close CLIENT window. */)
   (Lisp_Object client)
 {
-  GowlClient *resolved = gowl_resolve_client (client);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
+  GowlClient *resolved;
+
+  /* A wrapper kept across `gowl-stop' names a client of a compositor
+     that is gone; closing it would reach freed wlroots state.  */
+  GOWL_CHECK_RUNNING ();
+  resolved = gowl_resolve_client (client);
   gowl_client_close (resolved);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
-  return Qnil;
+  /* The close request is a protocol event: cmacs_gowl_unlock wakes
+     the dispatch thread so it goes out now.  */
+  return unbind_to (lock_count, Qnil);
 }
 
 DEFUN ("gowl-client-info", Fgowl_client_info, Sgowl_client_info,
@@ -3010,6 +3315,7 @@ DEFUN ("gowl-move-client", Fgowl_move_client, Sgowl_move_client,
 Updates the scene graph and sends a configure to the client. */)
   (Lisp_Object client, Lisp_Object x, Lisp_Object y)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlClient *c;
   gint cx, cy, cw, ch;
 
@@ -3017,14 +3323,14 @@ Updates the scene graph and sends a configure to the client. */)
   CHECK_FIXNUM (x);
   CHECK_FIXNUM (y);
 
+  /* The geometry is read under the lock too: it is the dispatch
+     thread's, and the size kept here must be the size it has now.  */
   c = gowl_resolve_client (client);
   gowl_client_get_geometry (c, &cx, &cy, &cw, &ch);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_compositor_resize_client (cmacs_gowl_compositor, c,
                                  (gint) XFIXNUM (x), (gint) XFIXNUM (y),
                                  cw, ch);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
-  return Qnil;
+  return unbind_to (lock_count, Qnil);
 }
 
 DEFUN ("gowl-resize-client", Fgowl_resize_client, Sgowl_resize_client,
@@ -3033,6 +3339,7 @@ DEFUN ("gowl-resize-client", Fgowl_resize_client, Sgowl_resize_client,
 Updates the scene graph and sends a configure to the client. */)
   (Lisp_Object client, Lisp_Object w, Lisp_Object h)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlClient *c;
   gint cx, cy, cw, ch;
 
@@ -3040,14 +3347,13 @@ Updates the scene graph and sends a configure to the client. */)
   CHECK_FIXNUM (w);
   CHECK_FIXNUM (h);
 
+  /* Position read under the lock, as in `gowl-move-client'.  */
   c = gowl_resolve_client (client);
   gowl_client_get_geometry (c, &cx, &cy, &cw, &ch);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_compositor_resize_client (cmacs_gowl_compositor, c,
                                  cx, cy,
                                  (gint) XFIXNUM (w), (gint) XFIXNUM (h));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
-  return Qnil;
+  return unbind_to (lock_count, Qnil);
 }
 
 DEFUN ("gowl-client-set-geometry", Fgowl_client_set_geometry,
@@ -3070,11 +3376,11 @@ to the compositor on every Emacs window change.  */)
   CHECK_FIXNUM (h);
 
   c = gowl_resolve_client (client);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   gowl_compositor_resize_client (cmacs_gowl_compositor, c,
                                  (gint) XFIXNUM (x), (gint) XFIXNUM (y),
                                  (gint) XFIXNUM (w), (gint) XFIXNUM (h));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return Qt;
 }
 
@@ -3102,11 +3408,11 @@ Returns nil on failure.  */)
   CHECK_FIXNUM (h);
 
   c = gowl_resolve_client (client);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   m = gowl_client_add_mirror (c,
                                (gint) XFIXNUM (x), (gint) XFIXNUM (y),
                                (gint) XFIXNUM (w), (gint) XFIXNUM (h));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   if (m == NULL)
     return Qnil;
 
@@ -3137,7 +3443,7 @@ t on success, nil if VIEW-ID does not match any mirror of CLIENT.  */)
   c = gowl_resolve_client (client);
   target = (guint64) XFIXNUM (view_id);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   match = NULL;
   all = gowl_client_list_mirrors (c);
   for (it = all; it != NULL; it = it->next)
@@ -3153,14 +3459,14 @@ t on success, nil if VIEW-ID does not match any mirror of CLIENT.  */)
 
   if (match == NULL)
     {
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
+      cmacs_gowl_unlock ();
       return Qnil;
     }
 
   gowl_client_update_mirror (c, match,
                               (gint) XFIXNUM (x), (gint) XFIXNUM (y),
                               (gint) XFIXNUM (w), (gint) XFIXNUM (h));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return Qt;
 }
 
@@ -3182,7 +3488,7 @@ Returns t on success, nil if VIEW-ID does not match.  */)
   c = gowl_resolve_client (client);
   target = (guint64) XFIXNUM (view_id);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   match = NULL;
   all = gowl_client_list_mirrors (c);
   for (it = all; it != NULL; it = it->next)
@@ -3198,12 +3504,12 @@ Returns t on success, nil if VIEW-ID does not match.  */)
 
   if (match == NULL)
     {
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
+      cmacs_gowl_unlock ();
       return Qnil;
     }
 
   gowl_client_remove_mirror (c, match);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return Qt;
 }
 
@@ -3221,7 +3527,7 @@ CLIENT has no mirrors.  */)
   GOWL_CHECK_RUNNING ();
   c = gowl_resolve_client (client);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   all = gowl_client_list_mirrors (c);
   for (it = all; it != NULL; it = it->next)
     {
@@ -3244,7 +3550,7 @@ CLIENT has no mirrors.  */)
       result = Fcons (plist, result);
     }
   g_list_free (all);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
 
   return Fnreverse (result);
 }
@@ -3269,14 +3575,19 @@ or yield space.  Signals an error if CLIENT is embedded — use
 `cmacs-gowl-embed-release' to free an embedded client first. */)
   (Lisp_Object client)
 {
-  GowlClient *c = gowl_resolve_client (client);
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
+  GowlClient *c;
+
+  /* A wrapper kept across `gowl-stop' names a client of a compositor
+     that is gone.  */
+  GOWL_CHECK_RUNNING ();
+  c = gowl_resolve_client (client);
+  /* Signals under the scoped lock, which the specpdl releases.  */
   if (gowl_client_get_embedded (c))
     error ("gowl: client is embedded; release it first");
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_compositor_set_floating (cmacs_gowl_compositor, c,
                                  !gowl_client_get_floating (c));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
-  return gowl_client_get_floating (c) ? Qt : Qnil;
+  return unbind_to (lock_count, gowl_client_get_floating (c) ? Qt : Qnil);
 }
 
 DEFUN ("gowl-set-client-floating", Fgowl_set_client_floating,
@@ -3290,9 +3601,9 @@ and then use this to move the client into the float layer. */)
   (Lisp_Object client, Lisp_Object floating)
 {
   GowlClient *c = gowl_resolve_client (client);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   gowl_compositor_set_floating (cmacs_gowl_compositor, c, !NILP (floating));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return NILP (floating) ? Qnil : Qt;
 }
 
@@ -3403,7 +3714,8 @@ or `pid' (PATTERN is a PID integer). */)
 gboolean
 cmacs_gowl_spawn_command (const gchar *command, GPid *pid, GError **error)
 {
-  const gchar *socket;
+  gchar *socket;
+  gchar *xdisplay;
   gchar **argv;
   gchar **envp;
   GPid child_pid = 0;
@@ -3419,8 +3731,17 @@ cmacs_gowl_spawn_command (const gchar *command, GPid *pid, GError **error)
   if (!g_shell_parse_argv (command, NULL, &argv, error))
     return FALSE;
 
+  /* The two names are the compositor's, copied out under the gowl
+     lock; the fork and exec below need no lock, and holding it across
+     a spawn would stall the desktop for as long as that takes.
+     Nothing in between signals.  */
+  cmacs_gowl_lock ();
+  socket = g_strdup (gowl_compositor_get_socket_name (cmacs_gowl_compositor));
+  xdisplay = g_strdup (
+    gowl_compositor_get_xwayland_display (cmacs_gowl_compositor));
+  cmacs_gowl_unlock ();
+
   /* Build environment: inherit current env, set Wayland hints. */
-  socket = gowl_compositor_get_socket_name (cmacs_gowl_compositor);
   {
     gchar **parent_env = g_get_environ ();
     envp = g_environ_setenv (parent_env, "WAYLAND_DISPLAY",
@@ -3437,20 +3758,19 @@ cmacs_gowl_spawn_command (const gchar *command, GPid *pid, GError **error)
        DISPLAY inside the session (e.g. raylib/GLFW apps).  Falls back to
        unsetting DISPLAY when gowl has no XWayland, so toolkits prefer
        Wayland and never connect to an inherited parent X server. */
-    {
-      const gchar *xdisplay =
-        gowl_compositor_get_xwayland_display (cmacs_gowl_compositor);
-      if (xdisplay != NULL && xdisplay[0] != '\0')
-        envp = g_environ_setenv (envp, "DISPLAY", xdisplay, TRUE);
-      else
-        envp = g_environ_unsetenv (envp, "DISPLAY");
-    }
+    if (xdisplay != NULL && xdisplay[0] != '\0')
+      envp = g_environ_setenv (envp, "DISPLAY", xdisplay, TRUE);
+    else
+      envp = g_environ_unsetenv (envp, "DISPLAY");
   }
+  g_free (socket);
+  g_free (xdisplay);
 
   ok = g_spawn_async (NULL, argv, envp, G_SPAWN_SEARCH_PATH,
                       NULL, NULL, &child_pid, error);
   g_strfreev (argv);
   g_strfreev (envp);
+
 
   if (ok && pid != NULL)
     *pid = child_pid;
@@ -3499,13 +3819,13 @@ DEFUN ("gowl-set-client-border-width",
 
   CHECK_FIXNAT (width);
   c = gowl_resolve_client (client);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   gowl_client_set_border_width (c, (guint) XFIXNAT (width));
   /* Keep the active decorator (e.g. roundcorners) in sync with the
      new border width -- gowl_client_set_border_width only touches
      the legacy wlr_scene_rect borders. */
   gowl_compositor_refresh_client_decoration (cmacs_gowl_compositor, c);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return Qnil;
 }
 
@@ -3517,9 +3837,9 @@ Non-nil VISIBLE shows the client, nil hides it. */)
   (Lisp_Object client, Lisp_Object visible)
 {
   GowlClient *c = gowl_resolve_client (client);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   gowl_client_set_visible (c, !NILP (visible));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return Qnil;
 }
 
@@ -3530,18 +3850,18 @@ non-floating clients.  Call this after programmatically changing
 a client's floating state. */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
 
   GOWL_CHECK_RUNNING ();
+  /* The focused monitor is looked up under the lock: it comes from
+     the live client and monitor lists.  */
   mon = gowl_get_focused_monitor ();
   if (mon != NULL)
-    {
-      pthread_mutex_lock (&cmacs_gowl_mutex);
-      gowl_compositor_arrange (cmacs_gowl_compositor, mon);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
-    }
-  return Qnil;
+    gowl_compositor_arrange (cmacs_gowl_compositor, mon);
+  return unbind_to (lock_count, Qnil);
 }
+
 
 DEFUN ("gowl-prefloat-pid", Fgowl_prefloat_pid, Sgowl_prefloat_pid,
        1, 1, 0,
@@ -3603,10 +3923,10 @@ LAYER is an integer index: 0=bg, 1=bottom, 2=tile, 3=float,
   GOWL_CHECK_RUNNING ();
   CHECK_FIXNAT (layer);
   c = gowl_resolve_client (client);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   gowl_compositor_reparent_client (cmacs_gowl_compositor, c,
                                    (gint) XFIXNAT (layer));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return Qnil;
 }
 
@@ -3680,12 +4000,12 @@ Directly sets the scene node position and sends an XDG configure. */)
   CHECK_FIXNUM (w);
   CHECK_FIXNUM (h);
   c = gowl_resolve_client (client);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   gowl_compositor_position_embedded (
     cmacs_gowl_compositor, c,
     (gint) XFIXNUM (x), (gint) XFIXNUM (y),
     (gint) XFIXNUM (w), (gint) XFIXNUM (h));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
   return Qnil;
 }
 
@@ -3910,6 +4230,7 @@ surface (a launcher such as wofi) holds the keyboard -- taking it
 would leave that launcher visible on top of the output and deaf. */)
   (Lisp_Object client)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlClient *c = gowl_resolve_client (client);
   struct wlr_seat *seat;
   struct wlr_surface *surf;
@@ -3920,15 +4241,17 @@ would leave that launcher visible on top of the output and deaf. */)
   if (c == NULL)
     error ("Invalid client");
 
+  /* Everything from here reads the seat and the client's surface,
+     which the dispatch thread changes, so the lock is taken before
+     any of it -- including the grab check.  */
   if (cmacs_gowl_keyboard_is_grabbed ())
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
   seat = gowl_compositor_get_wlr_seat (cmacs_gowl_compositor);
   surf = gowl_client_get_wlr_surface (c);
   if (seat == NULL || surf == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   kb = wlr_seat_get_keyboard (seat);
   if (kb != NULL)
     wlr_seat_keyboard_notify_enter (seat, surf,
@@ -3936,10 +4259,12 @@ would leave that launcher visible on top of the output and deaf. */)
                                     &kb->modifiers);
   else
     wlr_seat_keyboard_notify_enter (seat, surf, NULL, 0, NULL);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return Qt;
+  /* The enter is a protocol event; the release wakes the dispatch
+     thread to flush it (cmacs_gowl_unlock).  */
+  return unbind_to (lock_count, Qt);
 }
+
 
 DEFUN ("gowl-embed-set-visible", Fgowl_embed_set_visible,
        Sgowl_embed_set_visible, 2, 2, 0,
@@ -4067,6 +4392,7 @@ enabled, scale, transform, current-mode, modes.
 MONITOR defaults to the focused monitor. */)
   (Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   gint x, y, w, h;
   Lisp_Object result, modes_list, cur_mode_val;
@@ -4074,15 +4400,13 @@ MONITOR defaults to the focused monitor. */)
   GOWL_CHECK_RUNNING ();
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
   gowl_monitor_get_geometry (mon, &x, &y, &w, &h);
 
   /* Build modes list and current-mode under mutex (reads wlr_output). */
   modes_list = Qnil;
   cur_mode_val = Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   {
     GList *modes, *ml;
     GowlOutputMode *cur;
@@ -4138,9 +4462,8 @@ MONITOR defaults to the focused monitor. */)
       Fcons (intern_c_string ("current-mode"), cur_mode_val),
       Fcons (intern_c_string ("modes"), modes_list));
   }
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return result;
+  return unbind_to (lock_count, result);
 }
 
 DEFUN ("gowl-monitor-modes", Fgowl_monitor_modes,
@@ -4150,6 +4473,7 @@ Each element is (WIDTH HEIGHT REFRESH-MHZ).
 MONITOR defaults to the focused monitor. */)
   (Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   GList *modes, *l;
   Lisp_Object result = Qnil;
@@ -4157,11 +4481,8 @@ MONITOR defaults to the focused monitor. */)
   GOWL_CHECK_RUNNING ();
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   modes = gowl_monitor_get_modes (mon);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
   for (l = modes; l != NULL; l = l->next)
     {
@@ -4174,7 +4495,7 @@ MONITOR defaults to the focused monitor. */)
     }
   g_list_free (modes);
 
-  return Fnreverse (result);
+  return unbind_to (lock_count, Fnreverse (result));
 }
 
 DEFUN ("gowl-monitor-current-mode", Fgowl_monitor_current_mode,
@@ -4183,6 +4504,7 @@ DEFUN ("gowl-monitor-current-mode", Fgowl_monitor_current_mode,
 Returns nil if no mode is set.  MONITOR defaults to focused. */)
   (Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   GowlOutputMode *cur;
   Lisp_Object result;
@@ -4190,20 +4512,17 @@ Returns nil if no mode is set.  MONITOR defaults to focused. */)
   GOWL_CHECK_RUNNING ();
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   cur = gowl_monitor_get_current_mode (mon);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
   if (cur == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
   result = list3 (make_fixnum (cur->width),
                   make_fixnum (cur->height),
                   make_fixnum (cur->refresh_mhz));
   gowl_output_mode_free (cur);
-  return result;
+  return unbind_to (lock_count, result);
 }
 
 DEFUN ("gowl-set-monitor-mode", Fgowl_set_monitor_mode,
@@ -4213,6 +4532,7 @@ Returns t on success, nil on failure.  MONITOR defaults to focused. */)
   (Lisp_Object width, Lisp_Object height, Lisp_Object refresh,
    Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   gboolean ok;
 
@@ -4223,15 +4543,12 @@ Returns t on success, nil on failure.  MONITOR defaults to focused. */)
 
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   ok = gowl_monitor_set_mode (mon, (gint)XFIXNUM (width),
                                (gint)XFIXNUM (height),
                                (gint)XFIXNUM (refresh));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return ok ? Qt : Qnil;
+  return unbind_to (lock_count, ok ? Qt : Qnil);
 }
 
 DEFUN ("gowl-monitor-position", Fgowl_monitor_position,
@@ -4259,6 +4576,7 @@ DEFUN ("gowl-set-monitor-position", Fgowl_set_monitor_position,
 Returns t on success, nil on failure.  MONITOR defaults to focused. */)
   (Lisp_Object x, Lisp_Object y, Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   gboolean ok;
 
@@ -4268,14 +4586,11 @@ Returns t on success, nil on failure.  MONITOR defaults to focused. */)
 
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   ok = gowl_monitor_set_position (mon, (gint)XFIXNUM (x),
                                    (gint)XFIXNUM (y));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return ok ? Qt : Qnil;
+  return unbind_to (lock_count, ok ? Qt : Qnil);
 }
 
 DEFUN ("gowl-monitor-enabled-p", Fgowl_monitor_enabled_p,
@@ -4284,19 +4599,17 @@ DEFUN ("gowl-monitor-enabled-p", Fgowl_monitor_enabled_p,
 MONITOR defaults to focused. */)
   (Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   gboolean enabled;
 
   GOWL_CHECK_RUNNING ();
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   enabled = gowl_monitor_get_enabled (mon);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return enabled ? Qt : Qnil;
+  return unbind_to (lock_count, enabled ? Qt : Qnil);
 }
 
 DEFUN ("gowl-set-monitor-enabled", Fgowl_set_monitor_enabled,
@@ -4305,19 +4618,17 @@ DEFUN ("gowl-set-monitor-enabled", Fgowl_set_monitor_enabled,
 Returns t on success, nil on failure.  MONITOR defaults to focused. */)
   (Lisp_Object enabled, Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   gboolean ok;
 
   GOWL_CHECK_RUNNING ();
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   ok = gowl_monitor_set_enabled (mon, !NILP (enabled));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return ok ? Qt : Qnil;
+  return unbind_to (lock_count, ok ? Qt : Qnil);
 }
 
 DEFUN ("gowl-monitor-scale", Fgowl_monitor_scale,
@@ -4326,19 +4637,17 @@ DEFUN ("gowl-monitor-scale", Fgowl_monitor_scale,
 MONITOR defaults to focused. */)
   (Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   gdouble scale;
 
   GOWL_CHECK_RUNNING ();
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   scale = gowl_monitor_get_scale (mon);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return make_float (scale);
+  return unbind_to (lock_count, make_float (scale));
 }
 
 DEFUN ("gowl-set-monitor-scale", Fgowl_set_monitor_scale,
@@ -4348,6 +4657,7 @@ SCALE is a number (e.g. 1.0, 1.5, 2.0).
 Returns t on success, nil on failure.  MONITOR defaults to focused. */)
   (Lisp_Object scale, Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   gboolean ok;
 
@@ -4356,13 +4666,10 @@ Returns t on success, nil on failure.  MONITOR defaults to focused. */)
 
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   ok = gowl_monitor_set_scale (mon, XFLOATINT (scale));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return ok ? Qt : Qnil;
+  return unbind_to (lock_count, ok ? Qt : Qnil);
 }
 
 DEFUN ("gowl-monitor-transform", Fgowl_monitor_transform,
@@ -4373,29 +4680,27 @@ flipped-90, flipped-180, flipped-270.
 MONITOR defaults to focused. */)
   (Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   gint xform;
 
   GOWL_CHECK_RUNNING ();
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   xform = gowl_monitor_get_transform (mon);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
   switch (xform)
     {
-    case 0: return Qnormal;
-    case 1: return Q90;
-    case 2: return Q180;
-    case 3: return Q270;
-    case 4: return Qflipped;
-    case 5: return Qflipped_90;
-    case 6: return Qflipped_180;
-    case 7: return Qflipped_270;
-    default: return make_fixnum (xform);
+    case 0: return unbind_to (lock_count, Qnormal);
+    case 1: return unbind_to (lock_count, Q90);
+    case 2: return unbind_to (lock_count, Q180);
+    case 3: return unbind_to (lock_count, Q270);
+    case 4: return unbind_to (lock_count, Qflipped);
+    case 5: return unbind_to (lock_count, Qflipped_90);
+    case 6: return unbind_to (lock_count, Qflipped_180);
+    case 7: return unbind_to (lock_count, Qflipped_270);
+    default: return unbind_to (lock_count, make_fixnum (xform));
     }
 }
 
@@ -4441,6 +4746,7 @@ flipped, flipped-90, flipped-180, flipped-270.
 Returns t on success, nil on failure.  MONITOR defaults to focused. */)
   (Lisp_Object transform, Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
   gint xform;
   gboolean ok;
@@ -4450,13 +4756,10 @@ Returns t on success, nil on failure.  MONITOR defaults to focused. */)
   xform = cmacs_gowl_parse_transform (transform);
   mon = gowl_resolve_monitor (monitor);
   if (mon == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   ok = gowl_monitor_set_transform (mon, xform);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
-  return ok ? Qt : Qnil;
+  return unbind_to (lock_count, ok ? Qt : Qnil);
 }
 
 
@@ -4471,6 +4774,7 @@ Performs a full dwm view(): shows/hides clients, selects the
 monitor, focuses its top client, and re-tiles. */)
   (Lisp_Object tagmask, Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
 
   CHECK_FIXNAT (tagmask);
@@ -4479,13 +4783,11 @@ monitor, focuses its top client, and re-tiles. */)
   mon = gowl_resolve_monitor (monitor);
   if (mon != NULL)
     {
-      pthread_mutex_lock (&cmacs_gowl_mutex);
       gowl_compositor_view_tags (cmacs_gowl_compositor, mon,
                                  (guint32)XFIXNAT (tagmask));
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
     }
 
-  return Qnil;
+  return unbind_to (lock_count, Qnil);
 }
 
 DEFUN ("gowl-toggle-tag-view", Fgowl_toggle_tag_view,
@@ -4634,18 +4936,17 @@ Vsplit puts the master row on top and the stack row on the bottom
 restores the normal left/right split.  Re-arranges immediately. */)
   (Lisp_Object vsplit, Lisp_Object monitor)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlMonitor *mon;
 
   GOWL_CHECK_RUNNING ();
   mon = gowl_resolve_monitor (monitor);
   if (mon != NULL)
     {
-      pthread_mutex_lock (&cmacs_gowl_mutex);
       gowl_monitor_set_vsplit (mon, !NILP (vsplit));
       gowl_compositor_arrange (cmacs_gowl_compositor, mon);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
     }
-  return Qnil;
+  return unbind_to (lock_count, Qnil);
 }
 
 DEFUN ("gowl-get-vsplit", Fgowl_get_vsplit, Sgowl_get_vsplit, 0, 1, 0,
@@ -4696,16 +4997,21 @@ build an eval expression and immediately free it without running it.
 So it worked only by accident, and reported success either way. */)
   (Lisp_Object layout, Lisp_Object monitor)
 {
+  specpdl_ref count;
+  gboolean changed;
+
   CHECK_STRING (layout);
   GOWL_CHECK_RUNNING ();
 
-  {
-    gboolean changed;
-    cmacs_gowl_lock ();
-    changed = gowl_layout_set (cmacs_gowl_compositor, gowl_resolve_monitor (monitor), SSDATA (layout));
-    cmacs_gowl_unlock ();
-    return changed ? Qt : Qnil;
-  }
+  /* Scoped, not a plain lock/unlock pair: `gowl_resolve_monitor'
+     signals on an argument that is not a monitor (an output name such
+     as "DP-1", say), and the longjmp went straight past the unlock --
+     the mutex stayed held and the dispatch thread blocked on it for
+     good, a frozen desktop from one bad argument.  */
+  count = cmacs_gowl_lock_scoped ();
+  changed = gowl_layout_set (cmacs_gowl_compositor,
+                             gowl_resolve_monitor (monitor), SSDATA (layout));
+  return unbind_to (count, changed ? Qt : Qnil);
 }
 
 DEFUN ("gowl-list-layouts", Fgowl_list_layouts, Sgowl_list_layouts,
@@ -5306,19 +5612,20 @@ focused, and signals an error if the focused client is embedded
 (use `cmacs-gowl-embed-release' to free an embedded client). */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlClient *c;
 
   GOWL_CHECK_RUNNING ();
+  /* The focused client is the dispatch thread's to change; asked for
+     under the lock, and it cannot be freed before the toggle.  */
   c = gowl_compositor_get_focused_client (cmacs_gowl_compositor);
   if (c == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
   if (gowl_client_get_embedded (c))
     error ("gowl: focused client is embedded; release it first");
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_compositor_set_floating (cmacs_gowl_compositor, c,
                                  !gowl_client_get_floating (c));
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-module-dispatch-key", Fgowl_module_dispatch_key,
@@ -5336,25 +5643,22 @@ Example — toggle the first dropdown bound to Super+grave (keysym
     (gowl-module-dispatch-key 64 #x0060)  ; Super + ` (grave) */)
   (Lisp_Object modifiers, Lisp_Object keysym)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   guint mods;
   guint sym;
+  gboolean handled;
 
   GOWL_CHECK_RUNNING ();
   CHECK_FIXNAT (modifiers);
   CHECK_FIXNAT (keysym);
   mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
   if (mgr == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
   mods = (guint)XFIXNAT (modifiers);
   sym  = (guint)XFIXNAT (keysym);
-  {
-    gboolean handled;
-    cmacs_gowl_lock ();
-    handled = gowl_module_manager_dispatch_key (mgr, mods, sym, TRUE);
-    cmacs_gowl_unlock ();
-    return handled ? Qt : Qnil;
-  }
+  handled = gowl_module_manager_dispatch_key (mgr, mods, sym, TRUE);
+  return unbind_to (lock_count, handled ? Qt : Qnil);
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -5459,18 +5763,19 @@ number of newly adopted entries, or nil if no dropdown provider
 module is loaded. */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlDropdownProvider *prov;
   guint                 adopted;
 
   GOWL_CHECK_RUNNING ();
+  /* The provider lookup walks the module list: under the lock.  */
   prov = cmacs_gowl_find_dropdown_provider ();
   if (prov == NULL)
-    return Qnil;
-  cmacs_gowl_lock ();
+    return unbind_to (lock_count, Qnil);
   adopted = gowl_dropdown_provider_refresh (prov);
-  cmacs_gowl_unlock ();
-  return make_fixnum ((EMACS_INT)adopted);
+  return unbind_to (lock_count, make_fixnum ((EMACS_INT)adopted));
 }
+
 
 DEFUN ("gowl-dropdown-toggle", Fgowl_dropdown_toggle,
        Sgowl_dropdown_toggle, 0, 1, 0,
@@ -5499,10 +5804,8 @@ lets callers type `(gowl-dropdown-toggle)' for the common case. */)
   count = cmacs_gowl_lock_scoped ();
   prov = cmacs_gowl_find_dropdown_provider ();
   if (prov == NULL)
-    {
-      message ("dropdown module not loaded");
-      return unbind_to (count, Qnil);
-    }
+    return cmacs_gowl_unbind_to_and_message (
+      count, Qnil, g_strdup ("dropdown module not loaded"));
   if (STRINGP (name))
     {
       target = SSDATA (name);
@@ -5515,10 +5818,8 @@ lets callers type `(gowl-dropdown-toggle)' for the common case. */)
         return unbind_to (count, Qnil);
       arr = gowl_config_get_dropdowns (config);
       if (arr == NULL || arr->len == 0)
-        {
-          message ("no dropdowns registered in gowl config");
-          return unbind_to (count, Qnil);
-        }
+        return cmacs_gowl_unbind_to_and_message (
+          count, Qnil, g_strdup ("no dropdowns registered in gowl config"));
       {
         GowlDropdownEntry *e = g_ptr_array_index (arr, 0);
         if (e == NULL || e->name == NULL)
@@ -5631,14 +5932,23 @@ cmacs_gowl_ensure_screenlock (GowlModuleManager *mgr)
     }
 
   {
-    g_autofree gchar *so_path = cmacs_gowl_find_module ("screenlock");
-    g_autoptr (GError) err = NULL;
+    gchar *so_path = cmacs_gowl_find_module ("screenlock");
+    GError *err = NULL;
 
     if (so_path == NULL)
       xsignal1 (Qgowl_error,
                 build_string ("Cannot lock: screenlock module not found"));
     if (!gowl_module_manager_load_module (mgr, so_path, &err))
-      xsignal1 (Qgowl_error, build_string (err->message));
+      {
+        /* Copied out and freed before the signal: a longjmp runs no
+           g_auto cleanup.  */
+        Lisp_Object msg = build_string (err != NULL ? err->message
+                                        : "could not load screenlock");
+        g_clear_error (&err);
+        g_free (so_path);
+        xsignal1 (Qgowl_error, msg);
+      }
+    g_free (so_path);
   }
 
   mod = gowl_module_manager_find_module (mgr, "screenlock");
@@ -5677,6 +5987,7 @@ Unlock with your account password, or `M-x gowl-unlock' as an
 administrative override.  */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   GowlConfig *config;
   const gchar *cmd;
@@ -5686,33 +5997,27 @@ administrative override.  */)
 
   GOWL_CHECK_RUNNING ();
 
+  /* All of it under the gowl lock, from the first question: the
+     locked state, the config (which the dispatch thread REPLACES
+     outright on a reload) and the module set are the dispatch
+     thread's.  Scoped, because the fallback below signals -- no PAM
+     service, no screenlock module -- and the specpdl releases the
+     lock on the way out.  */
   if (gowl_compositor_is_locked (cmacs_gowl_compositor))
-    return Qt;
+    return unbind_to (lock_count, Qt);
 
   /* The separate program, when there is one.  The compositor spawns it
      and owns the locked state, so there is nothing to wait for here:
      the lock is up when the client takes the session, and
-     `gowl-locked-p' (or `cmacs-gowl-lock-changed-functions') says so.
-
-     The config is read under the lock: the dispatch thread REPLACES the
-     object outright on a reload, so a read from this thread without it
-     can be reading one that is being released.
-
-     A plain lock/unlock rather than the scoped one, because nothing
-     between them can signal -- no Lisp is allocated, and spawning a
-     program does not longjmp -- and because a scoped lock here would
-     have to be unwound before the module fallback below, which is the
-     shape the `cmacs_gowl_lock_scoped' guard exists to forbid. */
-  cmacs_gowl_lock ();
+     `gowl-locked-p' (or `cmacs-gowl-lock-changed-functions') says so.  */
   config = gowl_compositor_get_config (cmacs_gowl_compositor);
   cmd = config != NULL ? gowl_config_get_lock_command (config) : NULL;
   external = cmd != NULL && cmd[0] != '\0';
   if (external)
-    gowl_compositor_lock_session (cmacs_gowl_compositor);
-  cmacs_gowl_unlock ();
-
-  if (external)
-    return Qt;
+    {
+      gowl_compositor_lock_session (cmacs_gowl_compositor);
+      return unbind_to (lock_count, Qt);
+    }
 
   mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
   if (mgr == NULL)
@@ -5736,10 +6041,8 @@ administrative override.  */)
   outer = g_hash_table_new (g_str_hash, g_str_equal);
   g_hash_table_insert (outer, (gpointer) "screenlock", inner);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
   gowl_module_manager_dispatch_lock (mgr, (gpointer) cmacs_gowl_compositor);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
@@ -5749,7 +6052,7 @@ administrative override.  */)
     xsignal1 (Qgowl_error,
               build_string ("Lock handler failed to engage the session"));
 
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-unlock", Fgowl_unlock, Sgowl_unlock, 0, 0, "",
@@ -8436,9 +8739,24 @@ so a `gowl-config-object' taken earlier stays valid.  */)
  * ordinary window.
  */
 
+/* Signal `gowl-error' with ERR's message, consuming it.  A longjmp
+   runs no g_auto cleanup, so a GError still live when `xsignal' runs
+   is leaked; this is the one place the copy-then-free-then-signal
+   order is written.  Used by the recording and staging DEFUNs.  */
+static AVOID
+cmacs_gowl_signal_gerror (GError *err)
+{
+  Lisp_Object msg = build_string (err != NULL ? err->message
+                                              : "gowl: failed");
+  if (err != NULL)
+    g_error_free (err);
+  xsignal1 (Qgowl_error, msg);
+}
+
 /* The compositor's recorder, or signal if gowl is not running.  A
  * missing recorder and a recorder that refuses must not read the
  * same. */
+
 static GowlInputRecorder *
 cmacs_gowl_recorder (void)
 {
@@ -8472,9 +8790,10 @@ Super+Shift+Escape, stops it at any time. */)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
   GowlInputRecorder *rec;
-  g_autoptr (GError) err = NULL;
-  g_autofree gchar *token = NULL;
-  g_autofree gchar *status = NULL;
+  GError *err = NULL;
+  gchar *token;
+  gchar *status;
+  Lisp_Object result;
   guint secs, events;
 
   rec = cmacs_gowl_recorder ();
@@ -8494,12 +8813,18 @@ Super+Shift+Escape, stops it at any time. */)
         events = (guint) XFIXNUM (max_events);
     }
 
+  /* No g_auto* in these recording DEFUNs: every one of them signals,
+     and a longjmp runs no cleanup, so each GError and string is freed
+     by hand before the signal or the return.  */
   token = gowl_input_recorder_start (rec, secs, events, &err);
   if (token == NULL)
-    xsignal1 (Qgowl_error, build_string (err->message));
+    cmacs_gowl_signal_gerror (err);
+  g_free (token);
 
   status = gowl_input_recorder_status (rec);
-  return unbind_to (count, build_string (status ? : "{}"));
+  result = build_string (status ? : "{}");
+  g_free (status);
+  return unbind_to (count, result);
 }
 
 DEFUN ("gowl-drain-recording", Fgowl_drain_recording,
@@ -8513,17 +8838,20 @@ rather than passed off as complete, plus `active' and `stop_reason'. */)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
   GowlInputRecorder *rec;
-  g_autoptr (GError) err = NULL;
-  g_autofree gchar *json = NULL;
+  GError *err = NULL;
+  gchar *json;
+  Lisp_Object result;
 
   CHECK_STRING (token);
   rec = cmacs_gowl_recorder ();
 
   json = gowl_input_recorder_drain (rec, SSDATA (token), &err);
   if (json == NULL)
-    xsignal1 (Qgowl_error, build_string (err->message));
+    cmacs_gowl_signal_gerror (err);
 
-  return unbind_to (count, build_string (json));
+  result = build_string (json);
+  g_free (json);
+  return unbind_to (count, result);
 }
 
 DEFUN ("gowl-stop-recording", Fgowl_stop_recording,
@@ -8540,8 +8868,9 @@ them; the stop ends the capture, not the read. */)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
   GowlInputRecorder *rec;
-  g_autoptr (GError) err = NULL;
-  g_autofree gchar *json = NULL;
+  GError *err = NULL;
+  gchar *json;
+  Lisp_Object result;
 
   rec = cmacs_gowl_recorder ();
 
@@ -8554,9 +8883,11 @@ them; the stop ends the capture, not the read. */)
   CHECK_STRING (token);
   json = gowl_input_recorder_stop (rec, SSDATA (token), &err);
   if (json == NULL)
-    xsignal1 (Qgowl_error, build_string (err->message));
+    cmacs_gowl_signal_gerror (err);
 
-  return unbind_to (count, build_string (json));
+  result = build_string (json);
+  g_free (json);
+  return unbind_to (count, result);
 }
 
 DEFUN ("gowl-recording-status", Fgowl_recording_status,
@@ -8570,12 +8901,15 @@ cannot see. */)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
   GowlInputRecorder *rec;
-  g_autofree gchar *json = NULL;
+  gchar *json;
+  Lisp_Object result;
 
   rec = cmacs_gowl_recorder ();
   json = gowl_input_recorder_status (rec);
+  result = build_string (json ? : "{}");
+  g_free (json);
 
-  return unbind_to (count, build_string (json ? : "{}"));
+  return unbind_to (count, result);
 }
 
 DEFUN ("gowl-recording-active-p", Fgowl_recording_active_p,
@@ -8820,21 +9154,24 @@ Returns t on success.  Signals `gowl-error' if the module cannot be
 found or fails to load. */)
   (Lisp_Object name)
 {
+  specpdl_ref lock_count;
   GowlModuleManager *mgr;
   GowlModule *mod;
-  g_autofree gchar *so_path = NULL;
-  g_autoptr (GError) err = NULL;
+  gchar *so_path = NULL;
+  GError *err = NULL;
 
   CHECK_STRING (name);
   GOWL_CHECK_RUNNING ();
 
+  /* Scene-effect activation and startup mutate the scene. Serialize
+     them with the compositor frame loop, including reactivation --
+     and from the first question to the compositor, the module
+     manager.  */
+  lock_count = cmacs_gowl_lock_scoped ();
   mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
   if (mgr == NULL)
     error ("No module manager");
 
-  /* Scene-effect activation and startup mutate the scene. Serialize
-     them with the compositor frame loop, including reactivation. */
-  cmacs_gowl_lock ();
   mod = cmacs_gowl_find_loaded_module (SSDATA (name));
   if (mod == NULL)
     {
@@ -8867,12 +9204,21 @@ found or fails to load. */)
       for (item = monitors; item != NULL; item = item->next)
         gowl_compositor_arrange (cmacs_gowl_compositor, item->data);
     }
-  cmacs_gowl_unlock ();
+  g_free (so_path);
   if (err != NULL)
-    xsignal1 (Qgowl_error, build_string (err->message));
+    {
+      /* Copied out and freed before the signal: a longjmp runs no
+         g_auto cleanup, so the old g_autoptr leaked the error.  The
+         specpdl releases the lock.  */
+      Lisp_Object msg = build_string (err->message);
+      g_error_free (err);
+      xsignal1 (Qgowl_error, msg);
+    }
 
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
+
+
 
 DEFUN ("gowl-disable-module", Fgowl_disable_module, Sgowl_disable_module,
        1, 1, 0,
@@ -8908,6 +9254,7 @@ and VALUE are strings.  Builds the module config hash and calls
 gowl_module_manager_configure_all. */)
   (Lisp_Object name, Lisp_Object alist)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   GHashTable *inner, *outer;
   Lisp_Object tail, pair;
@@ -8939,13 +9286,11 @@ gowl_module_manager_configure_all. */)
 
   /* Lock the compositor mutex — configure may trigger scene graph
      modifications (e.g. bar_redraw_all calls wlr_scene_buffer_set_buffer). */
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 
@@ -9108,6 +9453,7 @@ Optional MODE is a scaling mode string: "fill" (default), "fit",
 Configures the wallpaper module and applies to all current monitors. */)
   (Lisp_Object image_path, Lisp_Object mode)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   GHashTable *outer, *inner;
   GList *monitors, *l;
@@ -9132,8 +9478,6 @@ Configures the wallpaper module and applies to all current monitors. */)
 
   outer = g_hash_table_new (g_str_hash, g_str_equal);
   g_hash_table_insert (outer, (gpointer) "wallpaper", inner);
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
   /* Re-dispatch wallpaper on every monitor to apply immediately. */
   monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
@@ -9141,7 +9485,6 @@ Configures the wallpaper module and applies to all current monitors. */)
     gowl_module_manager_dispatch_wallpaper_output (mgr,
                                                    cmacs_gowl_compositor,
                                                    l->data);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
@@ -9152,7 +9495,7 @@ Configures the wallpaper module and applies to all current monitors. */)
   g_free (cmacs_wallpaper_mode);
   cmacs_wallpaper_mode = g_strdup (mode_str);
 
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-set-output-wallpaper", Fgowl_set_output_wallpaper,
@@ -9319,11 +9662,11 @@ alone.  Returns the number of clients affected. */)
       count++;
     }
 
-  message1 (SSDATA (CALLN (Fformat,
-    build_string ("gowl: set alpha %.2f on %d clients"),
-    alpha, make_fixnum (count))));
-
-  return unbind_to (lock_count, make_fixnum (count));
+  /* The text is made here, in C; the echo area waits for the lock to
+     go (see cmacs_gowl_unbind_to_and_message).  */
+  return cmacs_gowl_unbind_to_and_message (
+    lock_count, make_fixnum (count),
+    g_strdup_printf ("gowl: set alpha %.2f on %d clients", val, count));
 }
 
 DEFUN ("gowl-set-focused-alpha", Fgowl_set_focused_alpha,
@@ -9332,6 +9675,7 @@ DEFUN ("gowl-set-focused-alpha", Fgowl_set_focused_alpha,
 Configures the alpha module and re-applies immediately. */)
   (Lisp_Object alpha)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   GHashTable *inner, *outer;
   /* 320, not 64: "%.4f" of an unconstrained double wants up to 315
@@ -9365,12 +9709,10 @@ Configures the alpha module and re-applies immediately. */)
   g_hash_table_insert (inner, (gpointer) "focused-alpha", buf);
   outer = g_hash_table_new (g_str_hash, g_str_equal);
   g_hash_table_insert (outer, (gpointer) "alpha", inner);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-set-unfocused-alpha", Fgowl_set_unfocused_alpha,
@@ -9379,6 +9721,7 @@ DEFUN ("gowl-set-unfocused-alpha", Fgowl_set_unfocused_alpha,
 Configures the alpha module and re-applies immediately. */)
   (Lisp_Object alpha)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   GHashTable *inner, *outer;
   /* 320, not 64: "%.4f" of an unconstrained double wants up to 315
@@ -9412,12 +9755,10 @@ Configures the alpha module and re-applies immediately. */)
   g_hash_table_insert (inner, (gpointer) "unfocused-alpha", buf);
   outer = g_hash_table_new (g_str_hash, g_str_equal);
   g_hash_table_insert (outer, (gpointer) "alpha", inner);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-alpha-info", Fgowl_alpha_info, Sgowl_alpha_info,
@@ -9427,18 +9768,19 @@ Returns ((focused-alpha . F) (unfocused-alpha . F)) or nil if
 the alpha module has never been configured. */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModule *mod;
 
   GOWL_CHECK_RUNNING ();
 
   mod = cmacs_gowl_find_loaded_module ("alpha");
   if (mod == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
-  return list2 (Fcons (intern ("focused-alpha"),
+  return unbind_to (lock_count, list2 (Fcons (intern ("focused-alpha"),
                        make_float (cmacs_alpha_focused)),
                 Fcons (intern ("unfocused-alpha"),
-                       make_float (cmacs_alpha_unfocused)));
+                       make_float (cmacs_alpha_unfocused))));
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -9452,6 +9794,7 @@ ALIST is an alist of string key-value pairs.  Supported keys:
 Re-arranges all monitors immediately. */)
   (Lisp_Object alist)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   GHashTable *inner, *outer;
   GList *monitors, *l;
@@ -9479,17 +9822,15 @@ Re-arranges all monitors immediately. */)
 
   outer = g_hash_table_new (g_str_hash, g_str_equal);
   g_hash_table_insert (outer, (gpointer) "vanitygaps", inner);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
   /* Re-arrange all monitors so gaps take effect immediately. */
   monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
   for (l = monitors; l != NULL; l = l->next)
     gowl_compositor_arrange (cmacs_gowl_compositor, l->data);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
 
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 /*
@@ -9688,7 +10029,7 @@ whether they follow a palette change at all.  */)
 
   GOWL_CHECK_RUNNING ();
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   config = gowl_compositor_get_config (cmacs_gowl_compositor);
   if (config != NULL)
     g_object_get (config,
@@ -9696,7 +10037,7 @@ whether they follow a palette change at all.  */)
 		  "border-color-unfocus", &unfocus,
 		  "border-color-urgent", &urgent,
 		  NULL);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
 
   return list3 (focus != NULL ? build_string (focus) : Qnil,
 		unfocus != NULL ? build_string (unfocus) : Qnil,
@@ -9762,6 +10103,7 @@ ALIST is an alist of string key-value pairs.  Supported keys:
 "indicator-color", "error-color", "font", "font-size". */)
   (Lisp_Object alist)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   GHashTable *inner, *outer;
   Lisp_Object tail, pair;
@@ -9788,12 +10130,10 @@ ALIST is an alist of string key-value pairs.  Supported keys:
 
   outer = g_hash_table_new (g_str_hash, g_str_equal);
   g_hash_table_insert (outer, (gpointer) "screenlock", inner);
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -9814,6 +10154,7 @@ with `cmacs-gowl-scratchpad-add' and `cmacs-gowl-scratchpad-remove', and
 `gowl-run-command' reaches every scratchpad command by name. */)
   (Lisp_Object name)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   GowlModule        *mod;
 
@@ -9828,15 +10169,13 @@ with `cmacs-gowl-scratchpad-add' and `cmacs-gowl-scratchpad-remove', and
   if (mod == NULL
       || !GOWL_IS_SCRATCHPAD_HANDLER (mod)
       || !gowl_module_get_is_active (mod))
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
   /* Toggling presents windows and moves keyboard focus -- compositor
      state -- so it runs under the lock, like every call that changes it. */
-  cmacs_gowl_lock ();
   gowl_scratchpad_handler_toggle_scratchpad (
     GOWL_SCRATCHPAD_HANDLER (mod), SSDATA (name));
-  cmacs_gowl_unlock ();
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 
@@ -9906,11 +10245,11 @@ area on all monitors so tiling accounts for the bar height. */)
 
   /* Recalculate usable area (subtracts bar height) and re-tile.
      Must hold mutex — arrangelayers modifies the scene graph. */
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
   for (l = monitors; l != NULL; l = l->next)
     gowl_compositor_arrangelayers (cmacs_gowl_compositor, l->data);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
 
   return Qt;
 }
@@ -9928,11 +10267,11 @@ Deactivates the bar module and reclaims the tiling space. */)
 
   /* Recalculate usable area (bar height now 0) and re-tile.
      Must hold mutex — arrangelayers modifies the scene graph. */
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
   for (l = monitors; l != NULL; l = l->next)
     gowl_compositor_arrangelayers (cmacs_gowl_compositor, l->data);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
 
   return Qt;
 }
@@ -9956,11 +10295,11 @@ Re-arranges monitors if height changed. */)
 
   /* Recalculate usable area in case height changed.
      Must hold mutex — arrangelayers modifies the scene graph. */
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
   for (l = monitors; l != NULL; l = l->next)
     gowl_compositor_arrangelayers (cmacs_gowl_compositor, l->data);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
 
   return Qt;
 }
@@ -9970,21 +10309,19 @@ DEFUN ("gowl-bar-redraw", Fgowl_bar_redraw, Sgowl_bar_redraw,
        doc: /* Force a full redraw of all bar surfaces. */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlModuleManager *mgr;
   GList *monitors, *l;
 
   GOWL_CHECK_RUNNING ();
   mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
   if (mgr == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+    return unbind_to (lock_count, Qnil);
   monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
   for (l = monitors; l != NULL; l = l->next)
     gowl_module_manager_dispatch_bar_render (mgr, cmacs_gowl_compositor,
                                              l->data);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-bar-set-title", Fgowl_bar_set_title,
@@ -9999,6 +10336,7 @@ Optional POSITION selects which bar slot receives the title:
 Triggers an immediate redraw. */)
   (Lisp_Object title, Lisp_Object position)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GHashTable *inner, *outer;
   GowlModuleManager *mgr;
   const char *pos_str;
@@ -10006,7 +10344,7 @@ Triggers an immediate redraw. */)
   GOWL_CHECK_RUNNING ();
   mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
   if (mgr == NULL)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
   /* Resolve POSITION.  Symbols `top and `bottom are accepted;
      anything else (including nil) defaults to `top. */
@@ -10024,13 +10362,11 @@ Triggers an immediate redraw. */)
 
   /* Lock the compositor mutex — configure triggers bar_redraw_all
      which modifies the scene graph (wlr_scene_buffer_set_buffer). */
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 /* Send one command to the bar module's IPC surface and return its reply
@@ -10050,13 +10386,15 @@ cmacs_gowl_bar_command (const char *command, const char *args)
   GowlModuleManager *mgr;
   gchar *reply;
 
+  /* The manager is asked for under the lock as well as the command;
+     the reply is a copy, turned into a Lisp string after the release
+     (nothing between the two can signal).  */
+  cmacs_gowl_lock ();
   mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
-  if (mgr == NULL)
-    return Qnil;
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
-  reply = gowl_module_manager_dispatch_command (mgr, command, args);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  reply = (mgr != NULL
+           ? gowl_module_manager_dispatch_command (mgr, command, args)
+           : NULL);
+  cmacs_gowl_unlock ();
 
   if (reply == NULL)
     return Qnil;
@@ -10243,6 +10581,44 @@ DEFUN ("gowl-bar-dismiss", Fgowl_bar_dismiss, Sgowl_bar_dismiss, 0, 0, 0,
 
 #ifdef HAVE_XWIDGETS
 
+/* Object-data key set on a GowlClient once its `destroy' signal has
+   fired, and the key recording that the watch is connected.  */
+#define CMACS_GOWL_CLIENT_DESTROYED_KEY "cmacs-gowl-client-destroyed"
+#define CMACS_GOWL_CLIENT_WATCHED_KEY   "cmacs-gowl-client-watched"
+
+/* `destroy' handler: runs on the dispatch thread, under the gowl lock,
+   just before gowl drops its own reference.  The xwidget's reference
+   keeps the object, so the flag stays readable after it.  */
+static void
+cmacs_gowl_xwidget_on_client_destroy (GowlClient *client, gpointer data)
+{
+  (void) data;
+  g_object_set_data (G_OBJECT (client), CMACS_GOWL_CLIENT_DESTROYED_KEY,
+                     GINT_TO_POINTER (1));
+}
+
+/* Connect the destroy watch to CLIENT once.  Call under the gowl
+   lock.  */
+static void
+cmacs_gowl_xwidget_watch_client (GowlClient *client)
+{
+  if (g_object_get_data (G_OBJECT (client), CMACS_GOWL_CLIENT_WATCHED_KEY)
+      != NULL)
+    return;
+  g_signal_connect (client, "destroy",
+                    G_CALLBACK (cmacs_gowl_xwidget_on_client_destroy), NULL);
+  g_object_set_data (G_OBJECT (client), CMACS_GOWL_CLIENT_WATCHED_KEY,
+                     GINT_TO_POINTER (1));
+}
+
+/* Whether CLIENT's Wayland side is gone.  */
+static gboolean
+cmacs_gowl_xwidget_client_destroyed (GowlClient *client)
+{
+  return g_object_get_data (G_OBJECT (client),
+                            CMACS_GOWL_CLIENT_DESTROYED_KEY) != NULL;
+}
+
 void
 cmacs_gowl_xwidget_setup (struct xwidget *xw, GtkWidget *view_widget,
                           struct frame *frame)
@@ -10251,8 +10627,34 @@ cmacs_gowl_xwidget_setup (struct xwidget *xw, GtkWidget *view_widget,
   struct wlr_surface *surface;
   GowlClient *c = (GowlClient *) xw->gowl_client;
 
-  if (c == NULL)
+  if (c == NULL || cmacs_gowl_compositor == NULL)
     return;
+
+  /* Asked under the lock, which the dispatch thread holds while it
+     emits the client's `destroy': a client that has gone gets no
+     view.  */
+  cmacs_gowl_lock ();
+  if (cmacs_gowl_xwidget_client_destroyed (c))
+    {
+      cmacs_gowl_unlock ();
+      return;
+    }
+
+  /* A second view of the same xwidget (the buffer shown in another
+     window) replaces the first.  Free the first properly -- its
+     listeners are still on the surface -- but leave its widget alone,
+     which belongs to the xwidget system.  */
+  if (xw->gowl_view != NULL)
+    {
+      struct gowl_embed_view *old = xw->gowl_view;
+
+      old->widget = NULL;
+      if (embed_views != NULL
+          && g_hash_table_lookup (embed_views, c) == old)
+        g_hash_table_remove (embed_views, c);
+      gowl_embed_view_free (old);
+      xw->gowl_view = NULL;
+    }
 
   view = g_new0 (struct gowl_embed_view, 1);
   view->client = c;
@@ -10261,6 +10663,7 @@ cmacs_gowl_xwidget_setup (struct xwidget *xw, GtkWidget *view_widget,
   view->view_w = xw->width;
   view->view_h = xw->height;
   view->xwidget_managed = TRUE;
+  view->xw = xw;
 
   /* Configure the client to render at widget size, and listen for
      its commits.  Called from xwidget.c on the main thread: the
@@ -10294,6 +10697,9 @@ cmacs_gowl_xwidget_setup (struct xwidget *xw, GtkWidget *view_widget,
   if (embed_views == NULL)
     embed_views = g_hash_table_new (g_direct_hash, g_direct_equal);
   g_hash_table_insert (embed_views, c, view);
+
+  /* Balances the lock taken for the destroyed-client check.  */
+  cmacs_gowl_unlock ();
 }
 
 GtkWidget *
@@ -10311,25 +10717,40 @@ cmacs_gowl_xwidget_teardown (struct xwidget *xw)
   struct gowl_embed_view *view = (struct gowl_embed_view *) xw->gowl_view;
   GowlClient *c = (GowlClient *) xw->gowl_client;
 
-  if (view == NULL)
-    return;
-
-  /* The xwidget system destroys the GtkWidget — don't double-free. */
-  view->widget = NULL;
-
-  if (embed_views != NULL && c != NULL)
-    g_hash_table_remove (embed_views, c);
-
-  gowl_embed_view_free (view);
-  xw->gowl_view = NULL;
-
-  /* Close the Wayland client. */
-  if (c != NULL && cmacs_gowl_compositor != NULL)
+  /* The view is NULL when the client went away by itself (the destroy
+     idle already freed it and cleared this pointer) or when the
+     xwidget was never displayed.  The client reference still has to
+     go either way.  */
+  if (view != NULL)
     {
-      pthread_mutex_lock (&cmacs_gowl_mutex);
-      gowl_client_close (c);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
+      /* The xwidget system destroys the GtkWidget — don't double-free. */
+      view->widget = NULL;
+
+      /* Only our own entry: the direct embed path keys the same table
+         by the same client.  */
+      if (embed_views != NULL && c != NULL
+          && g_hash_table_lookup (embed_views, c) == view)
+        g_hash_table_remove (embed_views, c);
+
+      gowl_embed_view_free (view);
+      xw->gowl_view = NULL;
     }
+
+  if (c == NULL)
+    return;
+  xw->gowl_client = NULL;
+
+  /* Close the Wayland client -- unless it is already destroyed, which
+     the flag set from its `destroy' signal says.  The reference taken
+     in `gowl-make-xwidget' kept the object, not the surface: closing
+     a destroyed client would reach its freed toplevel.  The reference
+     goes under the lock as well, since it may be the last one.  */
+  cmacs_gowl_lock ();
+  if (cmacs_gowl_compositor != NULL
+      && !cmacs_gowl_xwidget_client_destroyed (c))
+    gowl_client_close (c);
+  g_object_unref (c);
+  cmacs_gowl_unlock ();
 }
 
 gboolean
@@ -10417,6 +10838,7 @@ Returns an xwidget object suitable for use in display properties. */)
   GowlClient *c;
   struct xwidget *xw;
   Lisp_Object val;
+  specpdl_ref count;
 
   GOWL_CHECK_RUNNING ();
   CHECK_FIXNAT (width);
@@ -10427,9 +10849,15 @@ Returns an xwidget object suitable for use in display properties. */)
   val = cmacs_xwidget_allocate_gowl (buffer, XFIXNAT (width),
                                       XFIXNAT (height));
   xw = XXWIDGET (val);
-  xw->gowl_client = c;
 
-  return val;
+  /* A reference, so the pointer stays an object for as long as the
+     xwidget holds it, and a watch on the client's `destroy' signal,
+     so the teardown knows whether the Wayland side is still there.
+     Dropped in cmacs_gowl_xwidget_teardown.  */
+  count = cmacs_gowl_lock_scoped ();
+  cmacs_gowl_xwidget_watch_client (c);
+  xw->gowl_client = g_object_ref (c);
+  return unbind_to (count, val);
 }
 
 #endif /* HAVE_XWIDGETS */
@@ -10810,16 +11238,92 @@ of RGBA pixel data, or nil on failure. */)
  * Clipboard
  * ══════════════════════════════════════════════════════════════════════ */
 
+/* When this Emacs process itself owns the clipboard (CLIPBOARD true)
+   or the primary selection on gowl's seat, read
+   it through Emacs and store it in *TEXT, returning true; otherwise
+   return false and leave *TEXT alone.
+
+   Reading a selection over Wayland means asking the owning client to
+   write it into a pipe, and waiting.  When the owner is this process
+   -- Emacs's own frames, or a GTK widget it hosts (a gsurf page) --
+   the client that has to answer is GDK, on this very thread, which is
+   blocked in the wait.  It could only answer once the wait gave up:
+   a three-second stall, then nil, which callers read as "the
+   clipboard is empty" -- the edit field then restored that empty
+   clipboard over the user's copy.  So that case never goes through
+   the pipe: the text comes from Emacs's own selection machinery
+   (`pgtk-get-selection-internal'), which answers its own selection
+   locally.
+
+   "Ours" is asked of GDK, which records the owning window whenever
+   this process sets the selection, and of Emacs's own record of what
+   it owns.  Only when GDK talks to gowl's own socket, though: in a
+   nested session Emacs's display is the PARENT compositor, whose
+   clipboard is another one entirely.
+
+   May signal (from the pgtk side); the caller holds no lock.  */
+static bool
+cmacs_gowl_read_own_selection (bool clipboard, Lisp_Object *text)
+{
+#if defined (HAVE_PGTK) && defined (GDK_WINDOWING_WAYLAND)
+  Lisp_Object selection = clipboard ? QCLIPBOARD : QPRIMARY;
+  GdkDisplay *dpy = gdk_display_get_default ();
+  const gchar *dpy_name;
+  gchar *socket;
+  bool same_display;
+  bool ours;
+  Lisp_Object value;
+
+  if (dpy == NULL || !GDK_IS_WAYLAND_DISPLAY (dpy)
+      || cmacs_gowl_compositor == NULL)
+    return false;
+
+  cmacs_gowl_lock ();
+  socket = g_strdup (gowl_compositor_get_socket_name (cmacs_gowl_compositor));
+  cmacs_gowl_unlock ();
+  dpy_name = gdk_display_get_name (dpy);
+  same_display = (socket != NULL && dpy_name != NULL
+                  && (strcmp (socket, dpy_name) == 0
+                      || g_str_has_suffix (dpy_name, socket)));
+  g_free (socket);
+  if (!same_display)
+    return false;
+
+  ours = (gdk_selection_owner_get_for_display (
+            dpy, clipboard ? GDK_SELECTION_CLIPBOARD : GDK_SELECTION_PRIMARY)
+          != NULL)
+         || !NILP (Fpgtk_selection_owner_p (selection, Qnil));
+  if (!ours)
+    return false;
+
+  value = Fpgtk_get_selection_internal (selection, QUTF8_STRING, Qnil, Qnil);
+  *text = STRINGP (value) ? value : Qnil;
+  return true;
+#else
+  (void) clipboard;
+  (void) text;
+  return false;
+#endif
+}
+
 DEFUN ("gowl-clipboard-get", Fgowl_clipboard_get,
        Sgowl_clipboard_get, 0, 0, 0,
-       doc: /* Get the current Wayland clipboard text, or nil. */)
+       doc: /* Get the current Wayland clipboard text, or nil.
+When this Emacs owns the clipboard, the text comes from Emacs's own
+selection (`pgtk-get-selection-internal') rather than over Wayland,
+where this thread would be waiting on itself.  nil means the clipboard
+holds no text.  */)
   (void)
 {
   GowlSeat *seat;
   gchar *text;
   gint fd;
+  Lisp_Object own;
 
   GOWL_CHECK_RUNNING ();
+  if (cmacs_gowl_read_own_selection (true, &own))
+    return own;
+
   /* The lock covers asking the owner and flushing the request; the
      read that follows waits on the owning client, which can only
      answer while the dispatch thread is free to run it.  Holding the
@@ -10841,6 +11345,29 @@ DEFUN ("gowl-clipboard-get", Fgowl_clipboard_get,
   }
 }
 
+DEFUN ("gowl-clipboard-transient-p", Fgowl_clipboard_transient_p,
+       Sgowl_clipboard_transient_p, 0, 0, 0,
+       doc: /* Return t if the current clipboard asks not to be kept.
+That is a clipboard whose source offers the
+`x-kde-passwordManagerHint' type: a password manager's copy (KeePassXC
+marks one), or a gabbrev expansion on its way to a paste.  A
+clipboard history, or a kill ring, should not keep it.  Returns nil
+when it is an ordinary clipboard, when there is none, or when gowl is
+not running.  Asks the compositor only; reads no clipboard data.  */)
+  (void)
+{
+  specpdl_ref count = cmacs_gowl_lock_scoped ();
+  GowlSeat *seat;
+  bool transient = false;
+
+  if (cmacs_gowl_compositor != NULL)
+    {
+      seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
+      transient = seat != NULL && gowl_seat_clipboard_is_transient (seat);
+    }
+  return unbind_to (count, transient ? Qt : Qnil);
+}
+
 DEFUN ("gowl-clipboard-set", Fgowl_clipboard_set,
        Sgowl_clipboard_set, 1, 1, 0,
        doc: /* Set the Wayland clipboard to TEXT. */)
@@ -10859,15 +11386,21 @@ DEFUN ("gowl-clipboard-set", Fgowl_clipboard_set,
 
 DEFUN ("gowl-primary-selection-get", Fgowl_primary_selection_get,
        Sgowl_primary_selection_get, 0, 0, 0,
-       doc: /* Get the current Wayland primary selection text, or nil. */)
+       doc: /* Get the current Wayland primary selection text, or nil.
+As `gowl-clipboard-get', a primary selection this Emacs owns is read
+through Emacs itself.  */)
   (void)
 {
   GowlSeat *seat;
   gchar *text;
   gint fd;
+  Lisp_Object own;
 
   GOWL_CHECK_RUNNING ();
-  /* As `gowl-clipboard-get': lock the ask, not the wait.  */
+  /* As `gowl-clipboard-get': our own selection through Emacs, and
+     otherwise lock the ask, not the wait.  */
+  if (cmacs_gowl_read_own_selection (false, &own))
+    return own;
   cmacs_gowl_lock ();
   seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
   fd = seat != NULL ? gowl_seat_open_primary_selection (seat) : -1;
@@ -10911,6 +11444,7 @@ roundcorners module to be enabled.
 Returns t on success, signals `gowl-error' if the module is not loaded. */)
   (Lisp_Object radius)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GHashTable *inner, *outer;
   GowlModuleManager *mgr;
   gchar radstr[16];
@@ -10927,8 +11461,6 @@ Returns t on success, signals `gowl-error' if the module is not loaded. */)
 
   outer = g_hash_table_new (g_str_hash, g_str_equal);
   g_hash_table_insert (outer, (gpointer) "roundcorners", inner);
-
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
   /* Force re-render all clients */
   gowl_compositor_arrange (cmacs_gowl_compositor,
@@ -10936,12 +11468,11 @@ Returns t on success, signals `gowl-error' if the module is not loaded. */)
           ? GOWL_MONITOR (gowl_compositor_get_monitors (
                 cmacs_gowl_compositor)->data)
           : NULL);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
 
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 DEFUN ("gowl-corner-radius", Fgowl_corner_radius,
@@ -11111,12 +11642,13 @@ DEFUN ("gowl-clipboard-unwatch", Fgowl_clipboard_unwatch,
 Returns t if watching was stopped, nil if not watching. */)
   (void)
 {
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
   GowlSeat *seat;
 
   GOWL_CHECK_RUNNING ();
 
   if (cmacs_clipboard_handler_id == 0)
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
   seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
   if (seat != NULL)
@@ -11128,7 +11660,7 @@ Returns t if watching was stopped, nil if not watching. */)
   cmacs_clipboard_handler_id = 0;
   cmacs_psel_handler_id = 0;
 
-  return Qt;
+  return unbind_to (lock_count, Qt);
 }
 
 
@@ -11171,9 +11703,15 @@ bar_configure_slot (const char *position, const char *key, const char *value)
   GHashTable *inner, *outer;
   GowlModuleManager *mgr;
 
+  /* Locked from the first question to the compositor; nothing here
+     signals.  */
+  cmacs_gowl_lock ();
   mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
   if (mgr == NULL)
-    return;
+    {
+      cmacs_gowl_unlock ();
+      return;
+    }
 
   inner = g_hash_table_new (g_str_hash, g_str_equal);
   g_hash_table_insert (inner, (gpointer) "position", (gpointer) position);
@@ -11182,9 +11720,8 @@ bar_configure_slot (const char *position, const char *key, const char *value)
   outer = g_hash_table_new (g_str_hash, g_str_equal);
   g_hash_table_insert (outer, (gpointer) "bar", inner);
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_module_manager_configure_all (mgr, outer);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
 
   g_hash_table_unref (outer);
   g_hash_table_unref (inner);
@@ -11351,17 +11888,6 @@ cmacs_gowl_stage_dim (Lisp_Object v)
     return 0;
   CHECK_FIXNAT (v);
   return (gint) XFIXNAT (v);
-}
-
-/* Signal `gowl-error' with ERR's message, consuming it. */
-static AVOID
-cmacs_gowl_signal_gerror (GError *err)
-{
-  Lisp_Object msg = build_string (err != NULL ? err->message
-                                              : "gowl: failed");
-  if (err != NULL)
-    g_error_free (err);
-  xsignal1 (Qgowl_error, msg);
 }
 
 DEFUN ("gowl-stage-available-p", Fgowl_stage_available_p,
@@ -11906,28 +12432,28 @@ Returns the saved file path as a string. */)
   /* Capture based on mode */
   if (EQ (mode, intern_c_string ("desktop")))
     {
-      pthread_mutex_lock (&cmacs_gowl_mutex);
+      cmacs_gowl_lock ();
       data = gowl_compositor_screenshot_output (cmacs_gowl_compositor,
                                                  NULL, &w, &h, &err);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
+      cmacs_gowl_unlock ();
     }
   else if (EQ (mode, intern_c_string ("window")))
     {
       GowlClient *focused;
 
-      pthread_mutex_lock (&cmacs_gowl_mutex);
+      cmacs_gowl_lock ();
       focused = gowl_compositor_get_focused_client (cmacs_gowl_compositor);
       if (focused != NULL)
         data = gowl_compositor_screenshot_client (cmacs_gowl_compositor,
                                                    focused, &w, &h, &err);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
+      cmacs_gowl_unlock ();
     }
   else if (EQ (mode, intern_c_string ("all")))
     {
-      pthread_mutex_lock (&cmacs_gowl_mutex);
+      cmacs_gowl_lock ();
       data = gowl_compositor_screenshot_all (cmacs_gowl_compositor,
                                               &w, &h, &err);
-      pthread_mutex_unlock (&cmacs_gowl_mutex);
+      cmacs_gowl_unlock ();
     }
   else
     {
@@ -12042,10 +12568,10 @@ of RGBA pixel data, or nil on failure. */)
 
   GOWL_CHECK_RUNNING ();
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  cmacs_gowl_lock ();
   bytes = gowl_compositor_screenshot_all (cmacs_gowl_compositor,
                                            &w, &h, &err);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  cmacs_gowl_unlock ();
 
   if (bytes == NULL)
     {
@@ -12076,12 +12602,14 @@ Returns the output file path.
 Signals `gowl-error' if ffmpeg is not found or a recording is active. */)
   (Lisp_Object mode, Lisp_Object path)
 {
+  specpdl_ref lock_count;
   GowlModuleManager *mgr;
   GowlModule *mod;
   GError *err = NULL;
   GowlCaptureMode capture_mode;
-  g_autofree gchar *save_path = NULL;
+  gchar *save_path;
   gboolean ok;
+  Lisp_Object result;
 
   GOWL_CHECK_RUNNING ();
 
@@ -12090,12 +12618,6 @@ Signals `gowl-error' if ffmpeg is not found or a recording is active. */)
     mode = intern_c_string ("desktop");
   else
     CHECK_SYMBOL (mode);
-
-  mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
-  mod = gowl_module_manager_find_module (mgr, "recording");
-  if (mod == NULL || !GOWL_IS_RECORDING_PROVIDER (mod))
-    xsignal1 (Qgowl_error,
-              build_string ("Recording module not loaded"));
 
   /* Map mode symbol to enum */
   if (EQ (mode, intern_c_string ("desktop")))
@@ -12108,7 +12630,24 @@ Signals `gowl-error' if ffmpeg is not found or a recording is active. */)
     xsignal1 (Qgowl_error,
               build_string ("Unknown mode: use desktop, window, or all"));
 
-  /* Determine save path */
+  /* Is there a recorder at all?  Asked under the lock (the module set
+     is the dispatch thread's too), and asked before any directory is
+     made for a recording that cannot happen.  The specpdl releases the
+     lock if this signals.  Only this thread loads and unloads modules,
+     so the module stays put across the short unlocked stretch
+     below.  */
+  lock_count = cmacs_gowl_lock_scoped ();
+  mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
+  mod = mgr != NULL ? gowl_module_manager_find_module (mgr, "recording") : NULL;
+  if (mod == NULL || !GOWL_IS_RECORDING_PROVIDER (mod))
+    xsignal1 (Qgowl_error,
+              build_string ("Recording module not loaded"));
+  unbind_to (lock_count, Qnil);
+
+  /* Determine save path -- with the lock released, since making the
+     directory is file system work.  Plain g_malloc'd strings, freed by
+     hand: every exit below may signal, and a longjmp runs no g_auto
+     cleanup.  */
   if (STRINGP (path))
     {
       save_path = g_strdup (SSDATA (path));
@@ -12119,7 +12658,7 @@ Signals `gowl-error' if ffmpeg is not found or a recording is active. */)
       time_t t = time (NULL);
       struct tm tm;
       const char *home = getenv ("HOME");
-      g_autofree gchar *dir = NULL;
+      gchar *dir;
 
       localtime_r (&t, &tm);
       strftime (timebuf, sizeof (timebuf),
@@ -12129,28 +12668,27 @@ Signals `gowl-error' if ffmpeg is not found or a recording is active. */)
                              home ? home : "/tmp");
       g_mkdir_with_parents (dir, 0755);
       save_path = g_strdup_printf ("%s/%s.mp4", dir, timebuf);
+      g_free (dir);
     }
 
-  pthread_mutex_lock (&cmacs_gowl_mutex);
+  lock_count = cmacs_gowl_lock_scoped ();
   ok = gowl_recording_provider_start (
            GOWL_RECORDING_PROVIDER (mod),
            capture_mode, NULL, NULL,
            0, 0, 0, 0,
            save_path, &err);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
 
   if (!ok)
     {
+      g_free (save_path);
       if (err != NULL)
-        {
-          Lisp_Object msg = build_string (err->message);
-          g_error_free (err);
-          xsignal1 (Qgowl_error, msg);
-        }
-      return Qnil;
+        cmacs_gowl_signal_gerror (err);
+      return unbind_to (lock_count, Qnil);
     }
 
-  return build_string (save_path);
+  result = build_string (save_path);
+  g_free (save_path);
+  return unbind_to (lock_count, result);
 }
 
 DEFUN ("gowl-record-stop", Fgowl_record_stop, Sgowl_record_stop,
@@ -12159,40 +12697,48 @@ DEFUN ("gowl-record-stop", Fgowl_record_stop, Sgowl_record_stop,
 Returns the output file path, or nil if not recording. */)
   (void)
 {
+  specpdl_ref lock_count;
   GowlModuleManager *mgr;
   GowlModule *mod;
   GError *err = NULL;
-  g_autofree gchar *out_path = NULL;
+  gchar *out_path = NULL;
+  Lisp_Object result = Qnil;
 
   GOWL_CHECK_RUNNING ();
 
+  /* Lookup and the fast cleanup (disconnect signal, close pipe) under
+     the lock, taken before the first question to the compositor.  */
+  lock_count = cmacs_gowl_lock_scoped ();
   mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
-  mod = gowl_module_manager_find_module (mgr, "recording");
+  mod = mgr != NULL ? gowl_module_manager_find_module (mgr, "recording") : NULL;
   if (mod == NULL || !GOWL_IS_RECORDING_PROVIDER (mod))
-    return Qnil;
+    return unbind_to (lock_count, Qnil);
 
-  /* Fast cleanup (disconnect signal, close pipe) under the mutex. */
-  pthread_mutex_lock (&cmacs_gowl_mutex);
   gowl_recording_provider_stop (GOWL_RECORDING_PROVIDER (mod),
                                  &out_path, &err);
-  pthread_mutex_unlock (&cmacs_gowl_mutex);
+  unbind_to (lock_count, Qnil);
 
   /* Wait for ffmpeg to finalize the file OUTSIDE the mutex.
    * waitpid can block for hundreds of milliseconds; holding the
    * compositor mutex during that time deadlocks the dispatch
-   * thread which needs the mutex to run the Wayland event loop. */
+   * thread which needs the mutex to run the Wayland event loop.
+   * The module cannot go meanwhile: only this thread unloads one. */
   gowl_recording_provider_finalize (GOWL_RECORDING_PROVIDER (mod));
 
+  /* Strings copied and freed before any signal: a longjmp runs no
+     g_auto cleanup.  */
   if (err != NULL)
     {
-      Lisp_Object msg = build_string (err->message);
-      g_error_free (err);
-      xsignal1 (Qgowl_error, msg);
+      g_free (out_path);
+      cmacs_gowl_signal_gerror (err);
     }
 
   if (out_path != NULL)
-    return build_string (out_path);
-  return Qnil;
+    {
+      result = build_string (out_path);
+      g_free (out_path);
+    }
+  return result;
 }
 
 DEFUN ("gowl-recording-p", Fgowl_recording_p, Sgowl_recording_p,
@@ -13351,7 +13897,10 @@ effect on devices already plugged in.  New devices get it on arrival. */)
  * `gobject-connect' does (see cmacs-gclosure.c): the function is called
  * through safe_funcall, so an error in it is reported, not fatal, and
  * that arrange simply places nothing.  Keep such a function quick --
- * pure arithmetic over the list it is given.
+ * pure arithmetic over the list it is given.  It runs with the gowl
+ * lock held (every caller of an arrange holds it), so a layout that
+ * blocks freezes the desktop, and `gowl-stop' from one is refused
+ * (cmacs_gowl_lock_depth) instead of deadlocking on the join.
  *
  * It runs on the LISP thread, never on the compositor's.  An arrange
  * asked for from the compositor thread queues itself back here rather
@@ -13500,6 +14049,13 @@ Once registered the layout is one of `gowl-list-layouts': select it with
 FUNCTION runs on the Lisp thread every time the monitor is arranged, so
 keep it to arithmetic over its arguments.  An error in it is reported in
 *Messages* and leaves the windows where they were.
+
+It runs while the gowl lock is held, so the whole desktop -- every
+window's input and frames -- waits for it to return.  It must not
+block: no prompts, no `sleep-for', no processes waited on, no I/O
+beyond the trivial.  It must not stop the compositor either:
+`gowl-stop' called from inside it signals an error rather than
+deadlock.  Defer anything slow to a timer.
 
 An arrange asked for by the compositor itself -- a window mapping, a tag
 changing -- happens on its own thread, where Elisp must not run at all.
@@ -13701,15 +14257,22 @@ cmacs_gowl_on_module_event_dbus (GowlCompositor *comp, const gchar *module,
 }
 
 /* Connect once per compositor; the handlers hold nothing that outlives
-   it. */
+   it.  The record of which compositor they were connected to is
+   cmacs_gowl_signals_connected_for, reset by
+   cmacs_gowl_forget_compositor_state: a function-local static was
+   never reset, so a compositor allocated at the address of the one
+   `gowl-stop' released got no D-Bus signals at all.  The focus-token
+   watch rides along, since it wants exactly the same once-per-
+   compositor connection.  */
 static void
 cmacs_gowl_connect_dbus_signals (GowlCompositor *comp)
 {
-  static gpointer connected_for = NULL;
-
-  if (comp == NULL || connected_for == comp)
+  if (comp == NULL || cmacs_gowl_signals_connected_for == comp)
     return;
-  connected_for = comp;
+  cmacs_gowl_signals_connected_for = comp;
+  g_signal_connect (comp, "client-removed",
+                    G_CALLBACK (cmacs_gowl_focus_token_on_client_removed),
+                    NULL);
   g_signal_connect (comp, "client-added",
                     G_CALLBACK (cmacs_gowl_on_client_added_dbus), NULL);
   g_signal_connect (comp, "client-removed",
@@ -14151,6 +14714,7 @@ The elisp layer uses this to auto-enable `cmacs-gowl-mode'. */);
 
   /* Clipboard */
   defsubr (&Sgowl_clipboard_get);
+  defsubr (&Sgowl_clipboard_transient_p);
   defsubr (&Sgowl_clipboard_set);
   defsubr (&Sgowl_primary_selection_get);
   defsubr (&Sgowl_primary_selection_set);
