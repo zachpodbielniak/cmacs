@@ -45,6 +45,8 @@ By hand:
 make -j"$(nproc)"
 ```
 
+`cmacs-submodules.sh` writes per-repo skip config for nested copies of deps cmacs already carries (`ai-glib`, `bacon`, `gsurf`, `libregnum`, `podomation`, ...), which a fresh clone lacks. It also deinits a skipped copy cloned before its skip, which otherwise shows as "modified content" after every `just sync`. A copy with uncommitted edits, or with a HEAD no remote branch contains, is kept with a warning.
+
 ## Rebuild rules
 
 | You changed | Do |

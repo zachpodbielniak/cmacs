@@ -20,10 +20,9 @@ How to configure and drive `cmacs-ai` (`--with-cmacs-ai`, gate on `IS-CMACS-AI`)
 | `openai-compatible` | HTTP | `OPENAI_COMPATIBLE_BASE_URL` / `_API_KEY`, or named endpoints (below) |
 | `acp` | CLI | Agent Client Protocol agents named in `cmacs-ai-acp-agents` |
 
-- **Defaults:** `cmacs-ai-default-provider` (`'claude`), `cmacs-ai-default-model` (nil means the provider's own default), `cmacs-ai-system-prompt`.
-- **Second accounts for CLI providers:** `cmacs-ai-cli-config-dirs` maps a provider to a config directory, for example `((codex-cli . "~/.codex-work"))`.
-- **Turn suffix (every CLI):** `cmacs-ai-cli-turn-suffix` -- nil keeps ai-glib's "always end with a plain text answer" instruction (`AI_CLI_CLIENT_DEFAULT_TURN_SUFFIX`), `""` sends none, a string replaces it. Live: `(cmacs-ai-client-set-turn-suffix HANDLE SUFFIX)`, `(cmacs-ai-client-turn-suffix HANDLE)` (text actually sent); HTTP clients refuse.
-- **Cgroup per CLI:** `cmacs-ai-cli-cgroup` nil (default) / `auto` (child of Emacs's own cgroup) / a cgroup v2 dir. Cancel (`cmacs-ai-chat-cancel`, `cmacs-ai-harness-cancel`) then writes `cgroup.kill`, ending jobs that left the process group. Failure to make/join is one `*Messages*` line and the CLI runs without one -- never breaks a turn. `(cmacs-ai-client-cgroup HANDLE)` / `(cmacs-ai-harness-cgroup H)` return the dir or nil.
+- **Defaults:** `cmacs-ai-default-provider` (`'claude`), `cmacs-ai-default-model` (nil means the provider's own default), `cmacs-ai-system-prompt`. Second CLI accounts: `cmacs-ai-cli-config-dirs`, e.g. `((codex-cli . "~/.codex-work"))`.
+- **Turn suffix (every CLI, applied when a client is built):** `cmacs-ai-cli-turn-suffix` -- nil keeps ai-glib's "always end with a plain text answer" instruction (`AI_CLI_CLIENT_DEFAULT_TURN_SUFFIX`), `""` sends none, a string is sent verbatim (start it with two newlines). Live, from the next turn: `(cmacs-ai-client-set-turn-suffix HANDLE SUFFIX)` (nil restores the default; signals on an HTTP client); `(cmacs-ai-client-turn-suffix HANDLE)` returns the text actually sent (nil for HTTP).
+- **Cgroup per CLI:** `cmacs-ai-cli-cgroup` nil (default; needs a delegated cgroup v2) / `auto` (child of Emacs's own cgroup; works under a systemd user session) / a cgroup v2 dir you own. Each client gets `cmacs-ai-PID-N`; cancel (`cmacs-ai-chat-cancel`, `cmacs-ai-harness-cancel`, i.e. `C-c C-k`) then writes `cgroup.kill`, ending jobs that `setsid()` out of the process group; freeing the client kills and removes it. Any failure is one `*Messages*` line and the CLI runs without a cgroup -- never breaks a turn. claude-tmux is skipped. `(cmacs-ai-client-cgroup HANDLE)` / `(cmacs-ai-harness-cgroup H)` return the dir or nil.
 - **Model names:** `claude-code` accepts `ollama/NAME`, which runs a local model through the claude CLI. `cmacs-ai-read-model-timeout` bounds how long model completion waits.
 - **`grok` and `grok-build` are different backends.** `grok-build` and `opencode` carry no cmacs MCP tools.
 
@@ -46,9 +45,8 @@ The keys are `:base-url`, `:model`, `:api-key`, `:api-key-env`, `:image-model` a
 ## Chat buffers (Org)
 
 - **Opening a chat:** `M-x cmacs-ai-chat`, `cmacs-ai-chat-with-provider`, `cmacs-ai-chat-with-provider-in-directory`, `cmacs-ai-chat-here`. A CLI agent's directory decides which `CLAUDE.md` and project it sees.
-- **Resuming:** `cmacs-ai-resume-chat` reopens a chat and replays its visible turns into a new session.
-- **Forking:** `M-x cmacs-ai-chat-fork` (claude-code, opencode only) opens a new chat with the same transcript whose first turn resumes a COPY of this chat's CLI session (`--fork-session` / `--fork`); the original is untouched. `user-error` on other providers, before the first answer, or mid-turn. Lisp: `cmacs-ai-client-supports-fork-p`, `cmacs-ai-client-session-id`, `(cmacs-ai-client-fork-from HANDLE SOURCE)`, `cmacs-ai-client-fork-pending-p` (one-shot flag; a failed turn keeps it).
-- **Saving:** chats autosave to `cmacs-ai-chat-dir` (controlled by `cmacs-ai-chat-autosave` and `cmacs-ai-chat-save-name-format`).
+- **Resuming and saving:** `cmacs-ai-resume-chat` reopens a chat and replays its visible turns into a new session. Chats autosave to `cmacs-ai-chat-dir` (`cmacs-ai-chat-autosave`, `cmacs-ai-chat-save-name-format`).
+- **Forking:** `M-x cmacs-ai-chat-fork` (no key; claude-code and opencode only) opens a new chat with this transcript, provider, model and directory, whose first turn resumes a COPY of this chat's CLI session (`--fork-session` / `--fork`); the original is untouched and the fork is archived to a new file. `user-error` on any other provider (claude-tmux and HTTP included), before the first answer, or mid-turn. Lisp: `cmacs-ai-client-supports-fork-p`, `cmacs-ai-client-session-id`, `(cmacs-ai-client-fork-from HANDLE SOURCE)`, `cmacs-ai-client-fork-pending-p` (one-shot flag: a successful turn clears it, a failed one keeps it so the next send retries the fork).
 - **The transcript is sealed** with a `read-only` text property. Do not try to edit history above `* Compose`.
 
 | Key | Command |
@@ -106,9 +104,9 @@ Answers stream into a result window (`cmacs-ai-output.el`). Its session stays al
 ## The harness (agent sessions)
 
 - **What it is:** `M-x cmacs-ai-harness`, `cmacs-ai-harness-with-provider`, `-with-provider-in-directory`. The transcript belongs to ai-glib. It has grouped tool calls, `/commands` and `@path` mentions.
-- **Keys:** `C-c C-c` send (steers a running turn), `C-c C-k` cancel or clear, `C-c C-p` switch provider (carries CLI history), `C-c C-r` reset, `C-c C-f` fork (`cmacs-ai-harness-fork-session`: a second harness on a copy of the CLI session; claude-code/opencode), `C-c C-e`/`C-c E` export Org/markdown, `C-c C-u` usage.
-- **Settings:** `cmacs-ai-harness-provider`, `cmacs-ai-harness-model`, `cmacs-ai-harness-enable-tools`, `cmacs-ai-harness-cli-tool-allowlist`, `cmacs-ai-harness-turn-suffix` (overrides `cmacs-ai-cli-turn-suffix` for harness sessions).
-- **Fork from Lisp:** `(cmacs-ai-harness-fork H)` returns a new handle (history, prompt, dir, settings copied; tools re-wired by the caller); `cmacs-ai-harness-supports-fork-p`, `cmacs-ai-harness-session-id`, `cmacs-ai-harness-fork-pending-p`; `cmacs-ai-harness-set-turn-suffix` / `cmacs-ai-harness-turn-suffix`.
+- **Keys:** `C-c C-c` send (steers a running turn), `C-c C-k` cancel or clear (`cmacs-ai-harness-kill`), `C-c C-p` switch provider (carries CLI history), `C-c C-r` reset, `C-c C-f` fork (`cmacs-ai-harness-fork-session`: a second harness on a copy of the CLI session; claude-code/opencode, same refusals as the chat fork), `C-c C-e`/`C-c E` export Org/markdown, `C-c C-u` usage.
+- **Settings:** `cmacs-ai-harness-provider`, `cmacs-ai-harness-model`, `cmacs-ai-harness-enable-tools`, `cmacs-ai-harness-cli-tool-allowlist`, `cmacs-ai-harness-turn-suffix` (nil = whatever `cmacs-ai-cli-turn-suffix` gave; a string overrides it for harness sessions).
+- **Lisp:** `(cmacs-ai-harness-fork H)` returns a new handle with history, system prompt, dir and settings, but not custom tools, MCP config or `cmacs-ai-harness-set-env` variables (re-wire them, as after a reset); `cmacs-ai-harness-supports-fork-p`, `cmacs-ai-harness-session-id`, `cmacs-ai-harness-fork-pending-p`, `cmacs-ai-harness-set-turn-suffix`, `cmacs-ai-harness-turn-suffix`.
 
 ## One-shot calls: `cmacs-ai-call`
 
@@ -191,14 +189,10 @@ src/emacsctl tool ai call --prompt 'What is in ./README.org?' --tools
 - **Image settings:** `cmacs-ai-image-provider` (`'gemini`), `cmacs-ai-image-model`, `cmacs-ai-image-aspect`.
 - **Generating from outside:** MCP `generate_image` (`references` is a comma-separated `PATH::ROLE` string), or `emacsctl ai generate-image -p gemini -a 16:9 "PROMPT"`. Both block the main thread for tens of seconds.
 - **Vision input:** the `:images` argument on `cmacs-ai-call`, `ai_prompt` and `ai_call`. If the model cannot take images the call is refused, never silently stripped (`cmacs-ai-vision-*` defcustoms).
-- **Paid image, video and 3D jobs** go through the spend gate; see `ai-media.md`.
+- **Image, video, 3D and music jobs** (ComfyUI, ACE-Step, Higgsfield, Meshy, PixelLab) go through the C spend gate; see [ai-media.md](ai-media.md).
 
 ## Read more
 
-- doc_org/cmacs/cmacs-ai.org
-- doc_org/cmacs/cmacs-ai-menu.org
-- doc_org/cmacs/cmacs-ai-harness.org
-- doc_org/cmacs/cmacs-ai-images.org
-- doc_org/cmacs/cmacs-ai-0.13.org
-- doc_org/cmacs/cmacs-redact.org
-- doc_org/cmacs/cmacs-secondbrain.org
+- `doc_org/cmacs/cmacs-ai.org`, `doc_org/cmacs/cmacs-ai-harness.org`, `doc_org/cmacs/cmacs-ai-menu.org`, `doc_org/cmacs/cmacs-ai-images.org`
+- `doc_org/cmacs/cmacs-ai-0.13.org`, `doc_org/cmacs/cmacs-redact.org`, `doc_org/cmacs/cmacs-secondbrain.org`
+- `cmacs/ai/cmacs-ai-client.c` (fork, turn suffix, cgroup), `cmacs/ai/cmacs-ai-harness.c`

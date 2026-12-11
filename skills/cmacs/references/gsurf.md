@@ -38,14 +38,14 @@ Drive cmacs's live WebKitGTK browser buffers (and their text-only gsurf-lite twi
 | Fill a secret (human only) | `cmacs-gsurf-fill-secret` (cmd; auth-source by the page's host, focused field or `C-u` selector + submit) |
 | Frames | `cmacs-gsurf-frames` (BUF CB → `(:frames JSON)`), `cmacs-gsurf-run-javascript-in-frame` (BUF FRAME SCRIPT CB &optional REQUIRE → `(:value S :x :y :frame-id)`), `cmacs-gsurf-click-in-frame`, `cmacs-gsurf-type-in-frame`; cmds `cmacs-gsurf-list-frames`, `cmacs-gsurf-eval-in-frame`. Failures are `(:error MSG)` |
 | Export | `cmacs-gsurf-export` (cmd: `pdf`/`mhtml`/`print`), `cmacs-gsurf-export-page` (BUF KIND &optional FILE CB) |
-| Site zoom | `cmacs-gsurf-remember-zoom` (default nil), `cmacs-gsurf-site-zoom-file`, `cmacs-gsurf-site-zoom-lookup`, `cmacs-gsurf-site-zoom-remember`, `cmacs-gsurf-site-for-uri`, hook `cmacs-gsurf-zoom-changed-functions` |
+| Site zoom | `cmacs-gsurf-remember-zoom` (default nil; only zoom the user sets with `+`/`-`/`0` is kept, never `gsurf_set_zoom`), `cmacs-gsurf-site-zoom-file`, `cmacs-gsurf-site-zoom-lookup`, `cmacs-gsurf-site-zoom-remember`, `cmacs-gsurf-site-for-uri`, hook `cmacs-gsurf-zoom-changed-functions` |
 
 Page hooks (abnormal): `cmacs-gsurf-load-changed-functions`, `-uri-changed-functions`, `-title-changed-functions`, `-hovered-uri-changed-functions`, `-progress-changed-functions`, `-crashed-functions`, `-favicon-changed-functions`, `-download-changed-functions` (ID URI DEST RECEIVED TOTAL STATE), `-permission-request-functions` (BUFFER ORIGIN TYPE). Popups follow `cmacs-gsurf-popup-display-function`; new-tab requests `cmacs-gsurf-new-view-display-function`.
 
 ## Secret hold, secret fill, frames (gsurf 0.7)
 
-- **Secret hold.** Once a secret is typed into a page, every cmacs read of it is refused with one fixed message until it navigates away: `cmacs-gsurf-run-javascript(-async)`, `-snapshot`, `-print-to-pdf`, `-export-page`, `-frames`, `-run-javascript-in-frame`, so `gsurf_eval_js`, `gsurf_snapshot`, `gsurf_print_pdf`, `gsurf_export`, `gsurf_frames`, `gsurf_extract_text` (gsurf-lite: refused while the page a password was typed into is shown; password fields read as bullets) and their D-Bus methods / `emacsctl` verbs. The gate is in C. Clicks, keys and typing are not reads and are allowed. Whole-screen gowl captures are governed by redaction, not by the hold.
-- **Filling a secret is human only**: `M-x cmacs-gsurf-fill-secret`. It refuses under `inhibit-interaction`, in a brigade tool call or `cmacs-redact-as-model`. There is **no** MCP tool, D-Bus method or `emacsctl` verb for it — do not look for one, do not add one.
+- **Secret hold.** Once a secret is typed into a page, every cmacs read of it is refused with one fixed message until it navigates away: `cmacs-gsurf-run-javascript(-async)`, `-snapshot`, `-print-to-pdf`, `-export-page`, `-frames`, `-run-javascript-in-frame`, so `gsurf_eval_js`, `gsurf_snapshot`, `gsurf_print_pdf`, `gsurf_export`, `gsurf_frames`, `gsurf_extract_text` (gsurf-lite: refused while the page a password was typed into is shown; password fields read as bullets) and D-Bus `EvalJs` `Snapshot` `PrintPdf` `ExtractText` `Frames` `Export` / `emacsctl gsurf js snapshot pdf text frames export`. The gate is in C (`cmacs_gsurf_require_no_secret`); an async answer that lands after the hold went on is dropped. Clicks, keys and typing are not reads and are allowed. Whole-screen gowl captures are governed by redaction, not by the hold.
+- **Filling a secret is human only**: `M-x cmacs-gsurf-fill-secret`. It holds the page *before* typing and re-checks the host in C at typing time. It refuses with `cmacs-gsurf-fill-secret-refusal` under `inhibit-interaction` (every RPC dispatch), in a brigade tool call or `cmacs-redact-as-model`; the internal `cmacs-gsurf--fill-secret` refuses under `inhibit-interaction` too. There is **no** MCP tool, D-Bus method or `emacsctl` verb for it — do not look for one, do not add one.
 - **Frames**: a frame is an **id** from `gsurf_frames` or a **site** (`host`, `host:port`, `*.host`), never URI text (`/` or `?` is refused). Needs gsurf's `frames` module (loaded by default; works in container views too).
 
 ## Caret mode and gsurf-lite
@@ -95,12 +95,12 @@ MCP tools (registry tools; `buffer` defaults to the most recently opened gsurf b
 | `gsurf_lite_open` / `gsurf_extract_text` | url / [buffer] — read page text |
 | `gsurf_click` `gsurf_click_element` `gsurf_type_text` `gsurf_press_key` | trusted input; `gsurf_click` and `gsurf_type_text` take [frame] (type also [selector]) — async in a frame |
 | `gsurf_frames` | [buffer] — read-only JSON of the page's frames (URIs redacted), async |
-| `gsurf_export` | kind (`mhtml`/`pdf`), file (absolute, must not exist), [buffer] — async |
+| `gsurf_export` | kind (`mhtml`/`pdf`; never the print dialog), file (absolute, must not exist), [buffer] — async, destructive, asks |
 | `gsurf_set_cookie` `gsurf_set_zoom` `gsurf_permission_policy` `gsurf_toggle_module` | state |
 | `gsurf_run_action` `gsurf_list_actions` `gsurf_list_containers` | actions |
 | `gsurf_download_list` `gsurf_download_cancel` | downloads |
 | `gsurf_snapshot` `gsurf_print_pdf` | file, async |
-| `gsurf_eval_js` | script, [buffer], [frame] — fire-and-forget, no return value |
+| `gsurf_eval_js` | script, [buffer], [frame] — fire-and-forget, no return value; destructive, asks |
 
 D-Bus interface `org.cmacs.Editor1.Gsurf`; `emacsctl gsurf` verbs: `open navigate back forward reload stop url title current list modules zoom lite text downloads download-cancel click click-element module action actions containers frames export js snapshot pdf permission type key cookie`. The `frame` parameter is reached with `emacsctl tool gsurf eval-js|click|type-text --frame ...`.
 
@@ -131,6 +131,7 @@ src/emacsctl gsurf snapshot /tmp/lwn.png
 ## Read more
 
 - doc_org/cmacs/cmacs-gsurf.org
-- lisp/cmacs/cmacs-gsurf.el, lisp/cmacs/cmacs-gsurf-control.el, lisp/cmacs/cmacs-gsurf-lite.el, lisp/cmacs/cmacs-gsurf-tools.el
+- lisp/cmacs/cmacs-gsurf.el, lisp/cmacs/cmacs-gsurf-control.el, lisp/cmacs/cmacs-gsurf-page.el, lisp/cmacs/cmacs-gsurf-lite.el, lisp/cmacs/cmacs-gsurf-tools.el
+- cmacs/gsurf/cmacs-gsurf-control.c (secret hold, frames, export, site zoom)
 - cmacs/dbus/cmacs-dbus-forward-table.h (Gsurf rows), cmacs/emacsctl/ctl-cmd-alias.c
 - deps/gsurf/skills/gsurf (the separate `gsurf` skill)

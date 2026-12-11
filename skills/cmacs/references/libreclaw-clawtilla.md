@@ -12,7 +12,7 @@ Chat with agents from org buffers (libreclaw) and drive a clawtilla agent fleet 
 
 ## libreclaw: embedded gateway
 
-In-process `LcApp` on cmacs's GMainContext, sharing cmacs's podomation engine. Channels: matrix, email, webhook, local, and the `cmacs` channel (one room per project root). The `cmacs` channel declares reactions because cmacs registers a reaction callback: an agent's reaction is drawn as a line `AGENT reacted 👍` by `cmacs-libreclaw--on-cmacs-reaction` (and `cmacs-libreclaw-message-hook` runs with `:reaction`), not sent as a message holding the emoji.
+In-process `LcApp` on cmacs's GMainContext, sharing cmacs's podomation engine. Channels: matrix, email, webhook, local, and the `cmacs` channel (one room per project root). The `cmacs` channel declares reactions because cmacs registers a reaction callback: an agent's reaction is drawn as its own line (`AGENT reacted 👍` / `took back 👍`) by `cmacs-libreclaw--on-cmacs-reaction`, and `cmacs-libreclaw-message-hook` runs with `"cmacs" ROOM (:sender-name :reaction :added :message)` — it is never a message holding the emoji.
 
 | Command / DEFUN | What |
 |---|---|
@@ -74,22 +74,24 @@ Buffers (each: `?` transient, `gr` refresh, `TAB` fold / next page, `C-j`/`C-k` 
 | Buffer | Command | Notable keys |
 |---|---|---|
 | fleet `*clawtilla: NAME*` | `cmacs-clawtilla-fleet` | `RET` chat, `o` page, `s`/`S`/`R` start/stop/restart, `i` interrupt, `!` reset session, `D` remove, `P` linked fleets |
-| conversation `*clawtilla: AGENT*` (a named session: `*clawtilla: AGENT · NAME*`) | `cmacs-clawtilla-chat`, `cmacs-clawtilla-chat-session-open` | `RET`/`i` compose buffer: `C-c C-c` send, `C-c C-k` abandon, `completion-at-point` completes `@name` and `:shortcode` (expanded on send); `/help` lists 21 slash commands incl. `/session [new NAME\|switch\|rename NAME\|archive\|delete\|reset]`; `+`/`-` react / take back on the message at point (chips under a message are buttons); `Y` fork from the message at point; menu `?`: `w` switch session, `W` new, `R` rename, `A` archive, `X` delete |
+| conversation `*clawtilla: AGENT*` (a named session: `*clawtilla: AGENT · NAME*`) | `cmacs-clawtilla-chat`, `cmacs-clawtilla-chat-session-open` | `RET`/`i` compose buffer: `C-c C-c` send, `C-c C-k` abandon, `completion-at-point` (`M-TAB`) completes `@name` and `:shortcode` (`cmacs-clawtilla-chat-complete-emoji`; every `:shortcode:` expanded on send); `/help` lists 21 slash commands incl. `/session [new NAME\|switch\|rename NAME\|archive\|delete\|reset]`; `+`/`-` react / take back on the message at point (chips under a message are buttons); `Y` fork from the message at point; menu `?`: `w` switch session, `W` new, `R` rename, `A` archive, `X` delete |
 | agent page | `cmacs-clawtilla-agent` | `RET` edit field, `A` account, `S` shared computer, `W`/`w` browser, `r`/`R`/`E` action rules |
 | computer | `cmacs-clawtilla-computer` | `!` exec, `v`/`V` frame/screen, `o`/`O` watch, `u`/`U` take over/hand back (`i` typing refused until taken over); menu `w` opens remote-viewer (`computer.viewer` + `cmacs-clawtilla--vnc-viewer-launch`, password via a private file) |
 | work | `cmacs-clawtilla-work` | Tasks, Decisions (`a` answer, `d` dismiss, `x` delete), Flow, Activity (`s` stop, `c` steer), Fleet, Grok, Office |
-| automation | `cmacs-clawtilla-automation` | `A` add routine (`C-u`: model, flags, `notify_result`), `U` update field (incl. `notify_result`), `E` edit trigger, `h` rehearse the routine/trigger/task at point, `g h` Rehearsals |
-| one task | `cmacs-clawtilla-task` | `d` changes (`y` on a line there: Why?, `provenance.why`), `y` Why? by file+line, best-of: `A` Accept the pick, `C` choose, `x` reject all, `S` compare; `z` rehearse |
+| automation | `cmacs-clawtilla-automation` | `A` add routine (`C-u`: model, flags, `notify_result`), `U` update field (incl. `notify_result`), `E` edit trigger; section menu `h` rehearses the routine/trigger at point (also a task on Work's Tasks), `g h` Rehearsals |
+| one task | `cmacs-clawtilla-task` | `d` changes in `diff-mode` (`y` on a line there: Why?, `provenance.why`, answer in `*clawtilla why: PATH:LINE*`), `y` Why? by typed file+line, best-of: `A` Accept the pick, `C` choose, `x` reject all, `S` compare; `z` rehearse |
 | rehearsals | `cmacs-clawtilla-rehearsals` (also `r` in `cmacs-clawtilla-more-menu`) | `RET` report (held calls in `cmacs-clawtilla-rehearsal-held`), `i` rehearse a brief (`cmacs-clawtilla-rehearse-form`; `H` in an agent's menu), `x` cancel, `D` remove |
 | library / settings | `cmacs-clawtilla-library`, `cmacs-clawtilla-settings` | Skills, Memory; eight settings panels (connectors never show secrets) |
 | alerts | `cmacs-clawtilla-alerts` | Daemon-owned read marks, shared by every client |
-| others | `cmacs-clawtilla-board`, `-mail`, `-federation`, `-projects`, `-spending` (group by `tag`: kind of work), `-devices`, `-teach` | |
+| others | `cmacs-clawtilla-board`, `-mail`, `-federation`, `-projects`, `-spending` (`o` group by, incl. `tag`: kind of work), `-devices`, `-teach` | |
+
+0.83 commands (all `interactive`): sessions `cmacs-clawtilla-chat-session-switch`/`-new`/`-rename`/`-archive`/`-delete`/`-reset`, `cmacs-clawtilla-chat-sessions-list`, `cmacs-clawtilla-chat-fork`, `cmacs-clawtilla-chat-react`/`-unreact`; `cmacs-clawtilla-rehearsals-show`/`-cancel`/`-delete`, `cmacs-clawtilla-section-rehearse`, `cmacs-clawtilla-tasks-rehearse`; `cmacs-clawtilla-tasks-why`, `-tasks-diff-why`, best-of `cmacs-clawtilla-tasks-accept-pick`/`-choose-candidate`/`-reject-all`/`-compare` (all send `task.rank`); `cmacs-clawtilla-computer-vnc-viewer`. From Lisp: `cmacs-clawtilla-chat-session-open (CONN AGENT ROW)`, `cmacs-clawtilla-rehearse (PAYLOAD)` (exactly one source: `agent_id`+`brief`, `routine_id`, `trigger_id` or `task_id`). Faces: `cmacs-clawtilla-chat-reaction`, `-chat-reaction-mine`, `cmacs-clawtilla-rehearsal-held`.
 
 Defcustoms: `cmacs-clawtilla-resume-last`, `cmacs-clawtilla-auto-reconnect`, `cmacs-clawtilla-request-timeout`, `cmacs-clawtilla-display-buffer-function` (default takes over the window; set `pop-to-buffer` to split), `cmacs-clawtilla-fleet-no-team-first`, `cmacs-clawtilla-chat-fold-tool-runs`, `cmacs-clawtilla-chat-follow`, `cmacs-clawtilla-daemon-program`, hook `cmacs-clawtilla-connect-hook`.
 
 Rules when driving it:
 - Destructive verbs (`D` remove, `!` reset, Activity `s` which ends *every* turn of that agent, `X` stop idle, Decisions `x`) need the user's yes. A reset drops the session; a restart keeps it.
-- Never reimplement a label, tally, tier or enum in Lisp — clawtilla's rule is that libclawt answers; `admin/cmacs-clawtilla-parity.sh` (`just clawtilla-parity`) fails on drift.
+- Never reimplement a label, tally, tier or enum in Lisp — clawtilla's rule is that libclawt answers (ask it with `cmacs-clawtilla-ask`, e.g. `session-lineage`, `reactions`, `emoji-complete`, `rehearsal-report`, `diff-locate`, `why-text`; enums via `cmacs-clawtilla-enum`, e.g. `routine-notify`); `admin/cmacs-clawtilla-parity.sh` (`just clawtilla-parity`) fails on drift.
 - Booleans to the daemon are JSON `t`/`:false`, never strings — a string is read as the default and silently succeeds.
 - Rehearsals (`cmacs-clawtilla-rehearse PAYLOAD`) cost money: start one only when the user asks. Forking, deleting a session and reacting act as the operator — ask first.
 

@@ -25,7 +25,9 @@ Keys:
 | `y` | Copy the PNG to the clipboard (the annotation hand-off) |
 | `D` | `cmacs-imgedit-diagnose` |
 
-Settings: `cmacs-imgedit-default-zoom`, `cmacs-imgedit-text-size`, `cmacs-imgedit-canvas-background`.
+Settings: `cmacs-imgedit-default-zoom`, `cmacs-imgedit-text-size`, `cmacs-imgedit-canvas-background`, `cmacs-imgedit-antialias` (nil), `cmacs-imgedit-resize-filter` (`lanczos3`).
+
+Unbound 0.14 commands: `cmacs-imgedit-toggle-antialias`, `-draw-rounded-rect-cmd`, `-gaussian-blur-layer` (`C-u` asks SIGMA), `-noise-layer`, `-resize-image` (the filter option, but nearest for documents 128 px wide or less; `C-u` asks).
 
 **Right-click menu.** It is built from a click context:
 - `:layer`, `:layer-hit`, `:x`, `:y`, `:selection`, `:source`, `:buffer`, `:handle`.
@@ -41,8 +43,8 @@ Model DEFUNs. Layers are indexed bottom-up from 0, and colours are RGBA 0-255.
 | Documents | `cmacs-imgedit-new W H`, `-open PATH`, `-save HANDLE PATH`, `-export-png-bytes`, `-free` |
 | Layers | `-add-layer HANDLE &optional NAME`, `-n-layers`, `-set-active-layer` |
 | Drawing | `-set-color H R G B A`, `-fill`, `-draw-line`, `-draw-arrow`, `-draw-rect H X Y W H FILLED THICK`, `-draw-circle H CX CY R FILLED THICK`, `-draw-rounded-rect H X Y W H RADIUS &optional FILLED THICK` (always anti-aliased), `-draw-text H X Y TEXT &optional SIZE`, `-flood-fill` |
-| Anti-aliasing | `-set-antialias H ON`, `-antialias-p H`: rect/circle/ellipse as SDFs with a 1-px coverage ramp. Off by default (pixel art); option `cmacs-imgedit-antialias` |
-| Filters (0.14) | `-gaussian-blur H RADIUS &optional SIGMA` (CPU `LrgBlur`), `-noise H &optional AMP FREQ SEED KIND OCTAVES` (KIND `value`, `simplex`, `fbm`), `-resize H W H FILTER` (FILTER nil bilinear, `box`/`mitchell`/`lanczos3` linear-light downsample, other non-nil nearest) |
+| Anti-aliasing | `-set-antialias H ON`, `-antialias-p H`: rect/circle/ellipse as SDFs with a 1-px coverage ramp. Off by default, because edge blends add colours outside a pixel-art palette |
+| Filters (0.14) | `-gaussian-blur H RADIUS &optional SIGMA` (CPU `LrgBlur`), `-noise H &optional AMP FREQ SEED KIND OCTAVES` (KIND `value`, `simplex`, `fbm`), `-resize H W H &optional FILTER` (nil bilinear; `box`/`mitchell`/`lanczos3` shrink in linear light, enlarging stays bilinear; other non-nil nearest) |
 | Undo | `-push-undo` before an edit, then `-undo` / `-redo` |
 
 MCP tools. All need `handle*` except `imgedit_new` and `imgedit_open`.
@@ -90,9 +92,9 @@ Model DEFUNs:
 | Transitions and effects | `-set-transition H CLIP TYPE OVERLAP EASING`, `-add-effect H CLIP TYPE` |
 | Editing | `-split-clip` |
 | Audio | `-add-audio-file` |
-| Output | `-export-still H FRAME PATH`, `-export-video H PATH &optional CODEC` (0 h264, 1 vp9, 2 h265, 3 prores, 4 av1; returns the encoder that ran, signals when ffmpeg has none for CODEC), `-set-export-threads H N` (vp9 only), `-export-gif` |
-| Skeleton2D (0.14) | `-add-skeleton2d-clip H TRACK PATH &optional ANIM DUR` (`.rskel2d` rig), `-set-skeleton2d-placement H CLIP X Y &optional SCALE FLIP`, `-set-skeleton2d-playback H CLIP &optional ANIM SPEED LOOP`, `-skeleton2d-blink H CLIP SLOT ...`, `-skeleton2d-breathe H CLIP SLOT ...`, `-skeleton2d-lip-sync H CLIP SLOT &optional AUDIO-ID PHONEME-FILE START THRESHOLD CROSSFADE`, `-add-skeleton2d-shape-key H CLIP SLOT SHAPE TIME WEIGHT`, `-skeleton2d-info`, `-skeleton2d-file-info PATH` |
-| Talking head | `M-x cmacs-vidstudio-talking-head`: TTS (`cmacs-piper-synthesize-to-file`) → audio lane → character lip-synced by loudness + blinking. For full visemes pass a forced aligner's `start,end,phoneme` CSV as PHONEME-FILE |
+| Output | `-export-still H FRAME PATH`, `-export-video H PATH &optional CODEC` (0 h264, 1 vp9, 2 h265, 3 prores, 4 av1; returns the encoder that ran, signals when ffmpeg has none for CODEC), `-set-export-threads H N` / `-export-threads H` (vp9 only; 0 = CPU count), `-export-gif` |
+| Skeleton2D (0.14) | `-add-skeleton2d-clip H TRACK PATH &optional ANIM DUR` (`.rskel2d` rig), `-set-skeleton2d-placement H CLIP X Y &optional SCALE FLIP-X`, `-set-skeleton2d-playback H CLIP &optional ANIM SPEED LOOP`, `-skeleton2d-blink H CLIP SLOT &optional MIN MAX DURATION SEED`, `-skeleton2d-breathe H CLIP SLOT &optional PERIOD AMOUNT`, `-skeleton2d-lip-sync H CLIP SLOT &optional AUDIO-ID PHONEME-FILE START THRESHOLD CROSSFADE` (returns the viseme key count; neither source switches it off), `-add-skeleton2d-shape-key H CLIP SLOT SHAPE TIME WEIGHT`, `-clear-skeleton2d-shape-keys H CLIP`, `-skeleton2d-info H CLIP`, `-skeleton2d-file-info PATH`. Commands `cmacs-vidstudio-add-skeleton2d`, `-skeleton2d-place`, `-skeleton2d-playback`, `-skeleton2d-set-blink`, `-skeleton2d-set-breathe`, `-skeleton2d-lip-sync-cmd`, `-skeleton2d-key-shape`, `-set-export-threads-cmd` |
+| Talking head | `M-x cmacs-vidstudio-talking-head`: TTS (`cmacs-piper-synthesize-to-file`) → audio lane → character lip-synced by loudness + blinking. Options `cmacs-vidstudio-skeleton2d-mouth-slot` (`"mouth"`), `-skeleton2d-eye-slot` (`"eyes"`), `-lip-sync-threshold` (0.03), `-talking-head-voice`, `-talking-head-directory`. For full visemes pass a forced aligner's `start,end,phoneme` CSV (or YAML) as PHONEME-FILE |
 | Decode state | `-clip-ready-p`: video decodes in the background |
 
 MCP tools. All need `handle*` except `vidstudio_new`.
