@@ -105,6 +105,27 @@ then
 	warn "${skill_md}: description is ${#desc} chars (aim for under 400)"
 fi
 
+# ---- sync point --------------------------------------------------------------
+
+# SKILL.md records the commit the skill was last checked against, so
+# admin/cmacs-skill-drift.sh can list what changed since.  It must be a
+# full SHA and, when this is a git checkout, a commit on HEAD's history:
+# a stamp from an unmerged branch would diff against the wrong base.
+synced="$(sed -n 's/^synced-to:[[:space:]]*//p' -- "${skill_md}" | head -n 1)"
+if [[ -z "${synced}" ]]
+then
+	err "${skill_md}: no 'synced-to: SHA' line (see admin/cmacs-skill-drift.sh --stamp)"
+elif [[ ! "${synced}" =~ ^[0-9a-f]{40}$ ]]
+then
+	err "${skill_md}: synced-to '${synced}' is not a full 40-character SHA"
+elif git -C "${bundle}" rev-parse --git-dir >/dev/null 2>&1
+then
+	if ! git -C "${bundle}" merge-base --is-ancestor "${synced}" HEAD 2>/dev/null
+	then
+		err "${skill_md}: synced-to ${synced} is not a commit in HEAD's history"
+	fi
+fi
+
 # ---- links -------------------------------------------------------------------
 
 declare -A linked=()

@@ -1116,6 +1116,15 @@ The dep skills are =gowl-msg= and =gowl-hop= (=deps/gowl=), =gsurf=, =lql=, =tal
 
 The skill is only useful while it is true.  Every change that adds, renames or removes something a user or agent can reach --- a subsystem, configure flag, command, MCP tool family, =emacsctl= verb, key binding, launch mode, invariant --- updates the matching =skills/cmacs/references/*.md= (and the routing table in =SKILL.md= when routing changes) in the same commit.  =test/cmacs/cmacs-skill-tests.el= fails when a name in =cmacs_feature_names[]= has no routing row, when =make check-skill= reports an error (frontmatter, a broken or missing link, ShellCheck), or when the installer misbehaves in a throwaway =HOME=; it cannot check prose, so the rest is review.
 
+*Sync point.*  The end of =SKILL.md= records the commit the skill was last checked against:
+
+#+begin_example
+synced-to: 9aff7f436d89aa3739edde48af8d249af7067af4
+synced-on: 2026-12-05
+#+end_example
+
+=make skill-drift= (=just skill-drift=, =admin/cmacs-skill-drift.sh=) lists the commits and files changed since that commit, leaving out =skills/= itself, so a catch-up works from a list instead of from memory.  =--log=, =--stat= and =--diff= show one view each, and =-- PATH...= narrows them.  =--since= prints the stamp, e.g. for =git diff "$(admin/cmacs-skill-drift.sh --since)" -- doc_org/cmacs=.  Once the skill is true for everything up to HEAD, =admin/cmacs-skill-drift.sh --stamp= moves the stamp to HEAD; commit it together with the skill edits.  The stamp names the commit that was /checked/, not the one that writes it, because a commit cannot name its own hash.  A commit that updates only part of the skill leaves the stamp where it is.  =make check-skill= fails when the stamp is missing, is not a full SHA, or is not in HEAD's history.
+
 * Known Issues
 
 - The pdumper image must be regenerated after changes to temacs-linked

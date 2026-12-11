@@ -180,3 +180,12 @@ It is now `my_word_count` over MCP, `emacsctl tool my word-count --buffer notes.
 - Never pattern-kill processes, run `bootc usr-overlay`, or install host packages without asking.
 - Never test GUI or compositor behaviour on the live session — use the rig or a private headless gowl.
 - Never `DEFSYM` a name another file already DEFSYMs, never use `-Wl,-z,muldefs`, never store an unprotected `Lisp_Object` in GLib memory (see `AGENTS.md`).
+
+## Sync point
+
+This skill was checked against the cmacs source at the commit below. Anything committed after it may be missing here or described wrongly. To bring the skill up to date, run `admin/cmacs-skill-drift.sh` (`make skill-drift`), which lists every change since that commit outside `skills/`. Update the skill for each one, then run `admin/cmacs-skill-drift.sh --stamp` to move this commit forward.
+
+```text
+synced-to: 9aff7f436d89aa3739edde48af8d249af7067af4
+synced-on: 2026-12-05
+```

@@ -18,7 +18,10 @@
 ;; - admin/cmacs-skill-check.sh (frontmatter, links, ShellCheck) passes;
 ;; - skills/install-skill.sh installs, reinstalls, archives a collision,
 ;;   leaves a foreign checkout's link alone and uninstalls, all inside a
-;;   throwaway HOME -- never the real one.
+;;   throwaway HOME -- never the real one;
+;; - SKILL.md's `synced-to:' line names a commit, and
+;;   admin/cmacs-skill-drift.sh lists what changed after it (outside
+;;   skills/) and moves it with --stamp -- checked in a throwaway repo.
 
 ;;; Code:
 
@@ -142,5 +145,74 @@
         (delete-directory home t)))))
 
 (provide 'cmacs-skill-tests)
+
+(defun cmacs-skill-tests--git (dir &rest args)
+  "Run git ARGS in DIR with a fixed identity; return trimmed stdout."
+  (with-temp-buffer
+    (let ((process-environment
+           (append '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t"
+                     "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t"
+                     "GIT_CONFIG_NOSYSTEM=1" "GIT_CONFIG_GLOBAL=/dev/null")
+                   process-environment))
+          (default-directory (file-name-as-directory dir)))
+      (unless (zerop (apply #'call-process "git" nil t nil args))
+        (error "git %S failed: %s" args (buffer-string)))
+      (string-trim (buffer-string)))))
+
+(ert-deftest cmacs-skill-test-drift-and-stamp ()
+  "drift lists only non-skill changes after synced-to; --stamp moves it."
+  (let ((root (cmacs-skill-tests--root)))
+    (skip-unless (and root (executable-find "git")))
+    (setq root (file-truename root))
+    (let ((repo (file-truename (make-temp-file "cmacs-skill-drift " t))))
+      (unwind-protect
+          (let* ((script (expand-file-name "admin/cmacs-skill-drift.sh" repo))
+                 (skill (expand-file-name "skills/cmacs/SKILL.md" repo))
+                 (run (lambda (&rest args)
+                        (with-temp-buffer
+                          (list (apply #'call-process script nil t nil args)
+                                (buffer-string))))))
+            (make-directory (file-name-directory script) t)
+            (make-directory (file-name-directory skill) t)
+            (copy-file (expand-file-name "admin/cmacs-skill-drift.sh" root)
+                       script)
+            (set-file-modes script #o755)
+            (cmacs-skill-tests--git repo "init" "-q")
+            (with-temp-file skill
+              (insert "x\nsynced-to: " (make-string 40 ?0)
+                      "\nsynced-on: 2000-01-01\n"))
+            (cmacs-skill-tests--git repo "add" "-A")
+            (cmacs-skill-tests--git repo "commit" "-qm" "base")
+            (let ((base (cmacs-skill-tests--git repo "rev-parse" "HEAD")))
+              ;; Stamp the base, then change one source file and the
+              ;; skill: only the source change is drift.
+              (should (zerop (car (funcall run "--stamp"))))
+              (should (equal (string-trim (cadr (funcall run "--since")))
+                             base))
+              (cmacs-skill-tests--git repo "commit" "-qam" "stamp")
+              (with-temp-file (expand-file-name "feature.c" repo)
+                (insert "int x;\n"))
+              (with-temp-file skill
+                (insert-file-contents skill)
+                (goto-char (point-max))
+                (insert "more\n"))
+              (cmacs-skill-tests--git repo "add" "-A")
+              (cmacs-skill-tests--git repo "commit" "-qm" "feat: x")
+              (let ((stat (funcall run "--stat")))
+                (should (zerop (car stat)))
+                (should (string-match-p "feature\\.c" (cadr stat)))
+                (should-not (string-match-p "SKILL\\.md" (cadr stat))))
+              (should (string-match-p "feat: x" (cadr (funcall run "--log"))))
+              ;; Moving the stamp to HEAD leaves no drift.
+              (should (zerop (car (funcall run "--stamp"))))
+              (should (equal (string-trim (cadr (funcall run "--since")))
+                             (cmacs-skill-tests--git repo "rev-parse" "HEAD")))
+              (should (string-empty-p
+                       (string-trim (cadr (funcall run "--log")))))
+              ;; A stamp that names no commit is refused.
+              (with-temp-file skill
+                (insert "synced-to: " (make-string 40 ?f) "\n"))
+              (should-not (zerop (car (funcall run "--since"))))))
+        (delete-directory repo t)))))
 
 ;;; cmacs-skill-tests.el ends here

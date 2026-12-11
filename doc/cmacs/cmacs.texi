@@ -16642,6 +16642,16 @@ name has no routing row in @file{SKILL.md}, when @code{make check-skill}
 reports an error, or when the installer misbehaves in a throwaway
 @env{HOME}.
 
+The end of @file{SKILL.md} records the commit the skill was last checked
+against, as a @samp{synced-to: @var{sha}} line.  @code{make skill-drift}
+(@file{admin/cmacs-skill-drift.sh}; @option{--log}, @option{--stat},
+@option{--diff}) lists every commit and file changed since then, outside
+@file{skills/}.  After the skill is true for everything up to
+@code{HEAD}, @samp{admin/cmacs-skill-drift.sh --stamp} moves the stamp;
+commit it together with the skill edits.  A commit that updates only part
+of the skill leaves the stamp alone.  @code{make check-skill} refuses a
+stamp that is missing or is not in @code{HEAD}'s history.
+
 @section Testing
 
 @example

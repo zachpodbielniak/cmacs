@@ -57,6 +57,13 @@ cmacs tracks upstream GNU Emacs and merges it in every few weeks. Keep merges pa
   validates the bundle and `test/cmacs/cmacs-skill-tests.el` fails when a feature in
   `cmacs_feature_names[]` has no routing row -- that guard covers only the feature
   list, everything else is on you. `make install-skills` refreshes the installed copy.
+  **The skill records the commit it was last checked against**: the `synced-to:` line
+  at the end of `SKILL.md`. `make skill-drift` (`admin/cmacs-skill-drift.sh`, `--log`/
+  `--stat`/`--diff`) lists every change since that commit outside `skills/` -- the
+  to-do list for a catch-up. After bringing the skill up to date for everything up to
+  HEAD, run `admin/cmacs-skill-drift.sh --stamp` and commit it with the skill edits. A
+  commit that only partly updates the skill does NOT move the stamp. `make check-skill`
+  refuses a missing stamp, or one that is not in HEAD's history.
 
 Current upstream touch-points (keep minimal): `process.c` pselect hooks (GLib loop),
 `src/pgtkterm.c` paint hooks (video / libregnum / ink overlays), `src/emacs.c` early

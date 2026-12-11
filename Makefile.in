@@ -1828,6 +1828,8 @@ check-cmacs-printer:
 ## dep skills.  SKILLS_LINK=1 links the checkout instead of copying;
 ## FORCE=1 replaces a dep skill linked to another checkout.
 ## `check-skill' validates the bundle (admin/cmacs-skill-check.sh).
+## `skill-drift' lists what changed since the skill's synced-to commit
+## (admin/cmacs-skill-drift.sh; --stamp moves it after an update).
 
 AGENTS_HOME ?= $(HOME)/.agents
 CLAUDE_DIR ?= $(HOME)/.claude
@@ -1836,7 +1838,7 @@ cmacs_skill_env = AGENTS_HOME="$(AGENTS_HOME)" CLAUDE_DIR="$(CLAUDE_DIR)" \
   GROK_DIR="$(GROK_DIR)" SKILLS_LINK="$(SKILLS_LINK)" FORCE="$(FORCE)"
 
 .PHONY: install-skill install-skills uninstall-skill uninstall-skills
-.PHONY: list-skills check-skill
+.PHONY: list-skills check-skill skill-drift
 
 install-skill:
 	$(cmacs_skill_env) $(srcdir)/skills/install-skill.sh install cmacs
@@ -1850,3 +1852,5 @@ list-skills:
 	$(cmacs_skill_env) $(srcdir)/skills/install-skill.sh list all
 check-skill:
 	$(srcdir)/admin/cmacs-skill-check.sh $(srcdir)/skills/cmacs
+skill-drift:
+	$(srcdir)/admin/cmacs-skill-drift.sh

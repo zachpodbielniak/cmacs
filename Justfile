@@ -417,6 +417,11 @@ uninstall-skills:
 check-skill:
     @./admin/cmacs-skill-check.sh skills/cmacs
 
+# What changed since the skill's synced-to commit (ARGS: --log/--stat/--diff/--stamp).
+[group('test')]
+skill-drift *ARGS:
+    @./admin/cmacs-skill-drift.sh {{ARGS}}
+
 # Install a per-user IPP-Everywhere "cmacs" printer.  No sudo, works on
 # Silverblue / Atomic / NixOS / any read-only-rootfs system.  Uses
 # ippeveprinter + a systemd user service; cups-browsed picks it up via mDNS.
