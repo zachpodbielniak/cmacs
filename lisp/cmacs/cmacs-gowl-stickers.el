@@ -105,6 +105,7 @@ default a sticker is only copied there.")
     (condition-case err
         (if value
             (cmacs-gowl-stickers-start)
+          (cmacs-gowl-stickers--unbind-key)
           (gowl-disable-module cmacs-gowl-stickers--module))
       (error (message "cmacs-gowl-stickers: %s" (error-message-string err))))))
 
@@ -345,16 +346,35 @@ The second argument is `pasted' or `copied'.")
            'cmacs-gowl-module-event-functions
            #'cmacs-gowl-stickers--on-module-event))
 
+(declare-function gowl-add-keybind "cmacs-gowl.c" (key action &optional arg description))
+(declare-function gowl-remove-keybind "cmacs-gowl.c" (key))
+
+(defvar cmacs-gowl-stickers--bound-key nil
+  "The gowl key `cmacs-gowl-stickers--bind-key' last bound, or nil.")
+
+(defun cmacs-gowl-stickers--unbind-key ()
+  "Remove the gowl key `cmacs-gowl-stickers--bind-key' bound, if any."
+  (when (and cmacs-gowl-stickers--bound-key (fboundp 'gowl-remove-keybind))
+    (ignore-errors (gowl-remove-keybind cmacs-gowl-stickers--bound-key)))
+  (setq cmacs-gowl-stickers--bound-key nil))
+
 (defun cmacs-gowl-stickers--bind-key ()
-  "Bind `cmacs-gowl-stickers-key' in gowl."
+  "Bind `cmacs-gowl-stickers-key' in gowl.
+Removes before it adds: the key this bound last time (it may have been
+changed since) and any existing bind on the new key -- gowl dispatches
+the first matching entry, so every restart or toggle otherwise stacked
+another duplicate and a changed key left the old one bound."
+  (cmacs-gowl-stickers--unbind-key)
   (when (and cmacs-gowl-stickers-key (fboundp 'gowl-add-keybind))
     (condition-case err
-        (gowl-add-keybind cmacs-gowl-stickers-key 'ipc-command
-                          "menu-filter ;" "Search stickers")
+        (progn
+          (when (fboundp 'gowl-remove-keybind)
+            (gowl-remove-keybind cmacs-gowl-stickers-key))
+          (gowl-add-keybind cmacs-gowl-stickers-key 'ipc-command
+                            "menu-filter ;" "Search stickers")
+          (setq cmacs-gowl-stickers--bound-key cmacs-gowl-stickers-key))
       (error (message "cmacs-gowl-stickers: cannot bind %s: %s"
                       cmacs-gowl-stickers-key (error-message-string err))))))
-
-(declare-function gowl-add-keybind "cmacs-gowl.c" (key action &optional arg description))
 
 ;;;###autoload
 (defun cmacs-gowl-stickers-start ()

@@ -40,6 +40,8 @@
 (defvar cmacs-gowl-emoji-enabled)
 (defvar cmacs-gowl-emoji-key)
 (defvar cmacs-gowl-stickers-key)
+(defvar cmacs-gowl-emoji--bound-key)
+(defvar cmacs-gowl-stickers--bound-key)
 
 (defconst cmacs-emoji-tests--root
   (expand-file-name "../.." (file-name-directory
@@ -118,9 +120,14 @@
   (skip-unless (fboundp 'cmacs-gowl-emoji--bind-key))
   (let ((binds nil)
         (cmacs-gowl-emoji-key "Super+Ctrl+period")
-        (cmacs-gowl-stickers-key "Super+semicolon"))
+        (cmacs-gowl-stickers-key "Super+semicolon")
+        (cmacs-gowl-emoji--bound-key nil)
+        (cmacs-gowl-stickers--bound-key nil))
     (cl-letf (((symbol-function 'gowl-add-keybind)
-               (lambda (&rest args) (push args binds))))
+               (lambda (&rest args) (push args binds)))
+              ;; Each bind removes the key's old binds first.
+              ((symbol-function 'gowl-remove-keybind)
+               (lambda (&rest _) 0)))
       (cmacs-gowl-emoji--bind-key)
       (cmacs-gowl-stickers--bind-key))
     (should (member '("Super+Ctrl+period" ipc-command "menu-filter :" "Search emoji")

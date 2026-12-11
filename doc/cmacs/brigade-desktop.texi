@@ -481,8 +481,14 @@ task and already marked ready with the agent's note
 (@code{cmacs-gowl-stage-expect}), and asks gowl-hop to move it into your
 session.  The windows arrive on no screen, the ready toast is raised,
 and you decide when to look; the agent can keep working in them with the
-@code{stage_*} tools.  A move that fails takes the stage entry back and
-leaves the program on the desktop as it was.
+@code{stage_*} tools.  The program is marked moving for the whole call,
+and a second @code{desktop_present} of it meanwhile is refused.  A move
+that fails takes the stage entry back and leaves the program on the
+desktop as it was---but only once gowl-hop, asked again, says the
+program is attached and not in your session.  A lost or late answer is
+not proof nothing moved: if the program is in your session the move
+counts as done, and if it is still migrating or cannot be asked the
+entry stays, so whatever lands is staged and the agent's.
 @item
 @emph{Handing back.}  @kbd{M-x cmacs-brigade-desktop-hand-back} moves a
 program you were shown back onto its desktop.  There is no tool for it.

@@ -60,7 +60,7 @@ Every setting is a variable, pushed into the shared index and the running module
 | =cmacs-gowl-emoji-toast-on-copy= | =t= | say so when it only copied |
 | =cmacs-gowl-emoji-emacs-insert= | =t= | Emacs frames insert the emoji at point themselves |
 | =cmacs-gowl-emoji-custom-file= | =nil= | your entries; =nil= is =~/.config/gowl/emoji.yaml= |
-| =cmacs-gowl-emoji-key= | ="Super+Ctrl+period"= | a gowl key opening the menu with =:= typed; =nil= binds none |
+| =cmacs-gowl-emoji-key= | ="Super+Ctrl+period"= | a gowl key opening the menu with =:= typed; =nil= binds none.  Binding removes the key bound last time and any bind on the new key first, and switching the module off unbinds it |
 | =cmacs-gowl-emoji-save-rules= | =t= | =allow-app= and =deny-app= save their change with Customize |
 
 Globs (=*=, =?=) match a window's app_id case-insensitively; an X11 window's app_id is its WM_CLASS class.

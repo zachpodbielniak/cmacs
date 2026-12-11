@@ -45,6 +45,7 @@
 (declare-function gowl-configure-module "cmacs-gowl.c" (module settings))
 (declare-function gowl-enable-module "cmacs-gowl.c" (module))
 (declare-function gowl-disable-module "cmacs-gowl.c" (module))
+(declare-function gowl-remove-keybind "cmacs-gowl.c" (key))
 (declare-function gowl-focused-client "cmacs-gowl.c" ())
 (declare-function gowl-client-info "cmacs-gowl.c" (client))
 (declare-function gowl-add-keybind "cmacs-gowl.c" (key action &optional arg description))
@@ -89,6 +90,7 @@
     (condition-case err
         (if value
             (cmacs-gowl-emoji-start)
+          (cmacs-gowl-emoji--unbind-key)
           (gowl-disable-module cmacs-gowl-emoji--module))
       (error (message "cmacs-gowl-emoji: %s" (error-message-string err))))))
 
@@ -417,12 +419,30 @@ The emoji text is always last, and may hold spaces (a kaomoji)."
            'cmacs-gowl-module-event-functions
            #'cmacs-gowl-emoji--on-module-event))
 
+(defvar cmacs-gowl-emoji--bound-key nil
+  "The gowl key `cmacs-gowl-emoji--bind-key' last bound, or nil.")
+
+(defun cmacs-gowl-emoji--unbind-key ()
+  "Remove the gowl key `cmacs-gowl-emoji--bind-key' bound, if any."
+  (when (and cmacs-gowl-emoji--bound-key (fboundp 'gowl-remove-keybind))
+    (ignore-errors (gowl-remove-keybind cmacs-gowl-emoji--bound-key)))
+  (setq cmacs-gowl-emoji--bound-key nil))
+
 (defun cmacs-gowl-emoji--bind-key ()
-  "Bind `cmacs-gowl-emoji-key' in gowl."
+  "Bind `cmacs-gowl-emoji-key' in gowl.
+Removes before it adds: the key this bound last time (it may have been
+changed since) and any existing bind on the new key -- gowl dispatches
+the first matching entry, so every restart or toggle otherwise stacked
+another duplicate and a changed key left the old one bound."
+  (cmacs-gowl-emoji--unbind-key)
   (when (and cmacs-gowl-emoji-key (fboundp 'gowl-add-keybind))
     (condition-case err
-        (gowl-add-keybind cmacs-gowl-emoji-key 'ipc-command
-                          "menu-filter :" "Search emoji")
+        (progn
+          (when (fboundp 'gowl-remove-keybind)
+            (gowl-remove-keybind cmacs-gowl-emoji-key))
+          (gowl-add-keybind cmacs-gowl-emoji-key 'ipc-command
+                            "menu-filter :" "Search emoji")
+          (setq cmacs-gowl-emoji--bound-key cmacs-gowl-emoji-key))
       (error (message "cmacs-gowl-emoji: cannot bind %s: %s"
                       cmacs-gowl-emoji-key (error-message-string err))))))
 

@@ -50,26 +50,20 @@
 
 ;;;; Who is calling
 
-(defvar cmacs-gowl-stage-tools--caller nil
-  "The owner string of the stage tool call being dispatched, or nil.
-Noted by `cmacs-gowl-stage-tools--note-caller' immediately before the
-handler runs, and taken by the handler as its first act.")
-
-(defun cmacs-gowl-stage-tools--note-caller (request)
-  "Remember who is making the stage tool call REQUEST.  Never vetoes."
-  (when (string-prefix-p "stage_" (or (plist-get request :tool) ""))
-    (setq cmacs-gowl-stage-tools--caller
-          (let ((task (plist-get request :task)))
-            (if task (format "%s" task) "mcp"))))
-  t)
-
-(add-hook 'cmacs-brigade-before-tool-call-functions
-          #'cmacs-gowl-stage-tools--note-caller)
-
 (defun cmacs-gowl-stage-tools--owner ()
-  "Take the noted caller; \"mcp\" when nothing was noted."
-  (prog1 (or cmacs-gowl-stage-tools--caller "mcp")
-    (setq cmacs-gowl-stage-tools--caller nil)))
+  "Return the owner string of the stage tool call being dispatched.
+`cmacs-gowl-stage-caller': read from `cmacs-brigade-current-call', the
+request plist the dispatch binds around the handler -- the task of an
+in-process or relayed CLI agent, or \"mcp\" for a caller that is no
+brigade task.  Never from anything the model wrote.
+
+This used to be handed over through a global set by a
+`cmacs-brigade-before-tool-call-functions' hook and cleared by the
+handler.  A later hook that vetoed the call left it set for whichever
+stage tool ran next -- that call then acted as the vetoed caller -- and
+a handler that yielded before taking it could have it overwritten.  A
+dynamic binding belongs to its call and ends with it."
+  (cmacs-gowl-stage-caller))
 
 (defun cmacs-gowl-stage-tools--available ()
   "Signal a sentence when this session cannot stage windows."
@@ -142,8 +136,11 @@ handler runs, and taken by the handler as its first act.")
   :undo 'cmacs-gowl-stage-tools--capture-spawn
   (let ((owner (cmacs-gowl-stage-tools--owner)))
     (cmacs-gowl-stage-tools--available)
+    ;; :every -- stage every window the program maps, not only its
+    ;; first.  With only the first staged, Ctrl+N in a staged browser
+    ;; mapped a real window on the person's screen and took their focus.
     (let ((pid (cmacs-gowl-stage-spawn command :width width :height height
-                                       :owner owner)))
+                                       :owner owner :every t)))
       (format "Started %s staged (pid %d).  It may take a moment to open its window; stage_windows shows it."
               command pid))))
 

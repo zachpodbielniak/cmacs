@@ -67,6 +67,7 @@
 (declare-function gowl-disable-module "cmacs-gowl")
 (declare-function gowl-configure-module "cmacs-gowl")
 (declare-function gowl-add-keybind "cmacs-gowl")
+(declare-function gowl-remove-keybind "cmacs-gowl")
 (declare-function cmacs-notify "cmacs-notify")
 (declare-function cmacs-whisper-model-path "cmacs-whisper")
 (declare-function cmacs-voice-ptt-start "cmacs-voice" (id &rest keys))
@@ -871,8 +872,12 @@ a macro with `cmacs-gowl-macro-voice-text'.  Bound to Super+Alt+m."
 (defun cmacs-gowl-macro-bind (key name &rest args)
   "Bind gowl KEY (\"Super+s\") to run macro NAME with ARGS.
 A compositor keybind, so it works whichever window has focus.  Loads
-the module."
+the module.  Any bind KEY already has is removed first: gowl dispatches
+the first matching entry, so binding a key again (another macro, or a
+re-run of the init file) otherwise left the old bind winning."
   (cmacs-gowl-macro-ensure)
+  (when (fboundp 'gowl-remove-keybind)
+    (gowl-remove-keybind key))
   (gowl-add-keybind key 'ipc-command
                     (mapconcat #'identity
                                (append (list "macro-run"

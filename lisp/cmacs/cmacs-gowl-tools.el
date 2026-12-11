@@ -67,6 +67,9 @@
 ;;; Code:
 
 (require 'cmacs-brigade-registry)
+;; Whose a staged window is (`cmacs-gowl-stage-caller'): these tools hide
+;; the ones the caller does not own, as the stage tools do.
+(require 'cmacs-gowl-stage)
 
 (declare-function gowl-running-p "cmacs-gowl.c" ())
 (declare-function gowl-list-clients "cmacs-gowl.c" ())
@@ -215,16 +218,45 @@ For this file's own decisions only; what a caller is shown comes from
           :pid (gowl-client-pid client)
           :geometry (or geometry '(0 0 0 0)))))
 
+(defun cmacs-gowl-tools--staged-p (raw)
+  "Non-nil when the client of RAW (`cmacs-gowl-tools--client-raw') is staged."
+  (memql (plist-get raw :id) (cmacs-gowl-stage-staged-ids)))
+
+(defun cmacs-gowl-tools--foreign-staged-p (raw)
+  "Non-nil when RAW's client is staged and the caller does not own it.
+The stage tools keep an agent to the staged windows it owns
+\(cmacs-gowl-stage-tools.el); these tools list, find, focus, close and
+move any window, so without this they were a way round that -- another
+agent's staged window, or one the person staged, listed and closed by
+id.  The owner is `cmacs-gowl-stage-caller', the same answer the stage
+tools get."
+  (and (cmacs-gowl-tools--staged-p raw)
+       (not (equal (cmacs-gowl-stage-id-owner (plist-get raw :id))
+                   (cmacs-gowl-stage-caller)))))
+
+(defun cmacs-gowl-tools--refuse-staged (client)
+  "Signal when CLIENT is staged: it is driven with the stage tools.
+For the tools that would put a window somewhere (focus, geometry).  A
+staged window is on no screen on purpose and only the person presents
+it; one the caller does not own never gets this far, because
+`cmacs-gowl-tools--client' does not show it."
+  (when (cmacs-gowl-tools--staged-p (cmacs-gowl-tools--client-raw client))
+    (error "That window is staged: drive it with the stage_* tools, \
+and call stage_ready when the person should see it")))
+
 (defun cmacs-gowl-tools--client (client)
   "Return CLIENT as the caller may see it, or nil when the rules exclude it.
 The plist is `cmacs-gowl-tools--client-raw' with :app and :title
 rewritten; :raw-app and :raw-title keep what gowl said, so a caller can
-tell whether the name it would match on is the one being shown."
+tell whether the name it would match on is the one being shown.  A
+staged window the caller does not own is excluded too
+\(`cmacs-gowl-tools--foreign-staged-p'), answered exactly as no window."
   (let* ((raw (cmacs-gowl-tools--client-raw client))
          (app (plist-get raw :app))
          (title (plist-get raw :title))
-         (shown (cmacs-gowl-tools--redact-window
-                 app title (plist-get raw :pid))))
+         (shown (and (not (cmacs-gowl-tools--foreign-staged-p raw))
+                     (cmacs-gowl-tools--redact-window
+                      app title (plist-get raw :pid)))))
     (when shown
       (append (list :app (or (car shown) "")
                     :title (or (cdr shown) "")
@@ -388,7 +420,9 @@ redaction rules withhold"))))
          :optional t :enum ("app-id" "title")))
   :group 'gowl :destructive t
   :undo 'cmacs-brigade-undo-capture-gowl-focus
-  (gowl-focus-client (cmacs-gowl-tools--find-or-signal pattern by))
+  (let ((client (cmacs-gowl-tools--find-or-signal pattern by)))
+    (cmacs-gowl-tools--refuse-staged client)
+    (gowl-focus-client client))
   (cmacs-gowl-tools--quoted "focused"))
 
 (cmacs-brigade-deftool gowl-close-client
@@ -414,8 +448,9 @@ redaction rules withhold"))))
   :undo 'cmacs-brigade-undo-capture-gowl-geometry
   (unless (and (integerp x) (integerp y) (integerp width) (integerp height))
     (cmacs-gowl-tools--missing "pattern, x, y, width, height"))
-  (gowl-client-set-geometry (cmacs-gowl-tools--find-or-signal pattern by)
-                            x y width height)
+  (let ((client (cmacs-gowl-tools--find-or-signal pattern by)))
+    (cmacs-gowl-tools--refuse-staged client)
+    (gowl-client-set-geometry client x y width height))
   (cmacs-gowl-tools--quoted "geometry set"))
 
 (cmacs-brigade-deftool gowl-spawn

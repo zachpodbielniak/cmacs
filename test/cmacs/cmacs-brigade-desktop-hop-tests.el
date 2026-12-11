@@ -242,6 +242,113 @@
                       'desktop)))
       (advice-remove 'cmacs-brigade-desktop--rpc 'hop-test-fail))))
 
+;; A test of `cmacs-brigade-desktop-hop--settle-failed': a migrate that
+;; fails with STATUS (the alist the second `hop.status' answers, or
+;; :unreachable) leaves the stage entry and the record as CHECKS say.
+(defmacro cmacs-brigade-desktop-hop-tests--failed-move (status &rest checks)
+  "Present h1 with `hop.migrate' failing and the next status STATUS."
+  (declare (indent 1))
+  `(let ((statuses 0) (later ,status))
+     (cmacs-brigade-desktop-hop-tests--present nil
+         (progn
+           (cmacs-brigade-desktop-hop-tests--add "h1" 'desktop)
+           (advice-add 'cmacs-brigade-desktop--rpc :around
+                       (lambda (orig socket requests callback &rest rest)
+                         (pcase (plist-get (car requests) :method)
+                           ("hop.migrate"
+                            (funcall callback nil "failed: did not answer in time"))
+                           ("hop.status"
+                            (if (= (cl-incf statuses) 1)
+                                (apply orig socket requests callback rest)
+                              (if (eq later :unreachable)
+                                  (funcall callback nil "connection refused")
+                                (funcall callback t later))))
+                           (_ (apply orig socket requests callback rest))))
+                       '((name . hop-test-late))))
+       (unwind-protect
+           (progn ,@checks)
+         (advice-remove 'cmacs-brigade-desktop--rpc 'hop-test-late)))))
+
+(ert-deftest cmacs-brigade-desktop-hop-test-failed-move-still-migrating ()
+  "A move that may still land keeps its stage entry (bug-hunt #54).
+Forgetting it while gowl-hop was still rebuilding the windows let them
+arrive unstaged, focused, on the person's screen."
+  (cmacs-brigade-desktop-hop-tests--failed-move
+      '((pid . 4242) (state . "migrating")
+        (display . "/run/user/1000/d/t1/run/wayland-0")
+        (windows ((title . "w"))))
+    (should (eq (car answer) nil))
+    (should (string-match-p "may still be moving" (cadr answer)))
+    (should-not (assq 'forget expected))
+    (should (eq (plist-get (car (cmacs-brigade-desktop-hop-programs "t1"))
+                           :where)
+                'desktop))))
+
+(ert-deftest cmacs-brigade-desktop-hop-test-failed-move-unreachable ()
+  "A move whose outcome cannot be asked keeps its stage entry too."
+  (cmacs-brigade-desktop-hop-tests--failed-move :unreachable
+    (should (eq (car answer) nil))
+    (should-not (assq 'forget expected))))
+
+(ert-deftest cmacs-brigade-desktop-hop-test-failed-move-landed-late ()
+  "A move that answered late but is on the session counts as moved."
+  (cmacs-brigade-desktop-hop-tests--failed-move
+      '((pid . 4242) (state . "attached")
+        (display . "/run/user/1000/wayland-0")
+        (windows ((title . "w"))))
+    (should (eq (car answer) t))
+    (should-not (assq 'forget expected))
+    (should (eq (plist-get (car (cmacs-brigade-desktop-hop-programs "t1"))
+                           :where)
+                'session))))
+
+(ert-deftest cmacs-brigade-desktop-hop-test-failed-move-attached-forgets ()
+  "Attached and not on the session: nothing moved, so the entry goes."
+  (cmacs-brigade-desktop-hop-tests--failed-move
+      '((pid . 4242) (state . "attached")
+        (display . "/run/user/1000/d/t1/run/wayland-0")
+        (windows ((title . "w"))))
+    (should (eq (car answer) nil))
+    (should (equal (assq 'forget expected) '(forget 4242)))))
+
+(ert-deftest cmacs-brigade-desktop-hop-test-present-refuses-while-moving ()
+  "A second present while the first is in flight is refused, moving nothing."
+  (let ((held nil))
+    (cmacs-brigade-desktop-hop-tests--present nil
+        (progn
+          (cmacs-brigade-desktop-hop-tests--add "h1" 'desktop)
+          ;; Hold the first call's status answer, as a slow socket would.
+          (advice-add 'cmacs-brigade-desktop--rpc :around
+                      (lambda (orig socket requests callback &rest rest)
+                        (if (and (null held)
+                                 (equal (plist-get (car requests) :method)
+                                        "hop.status"))
+                            (setq held (lambda ()
+                                         (apply orig socket requests
+                                                callback rest)))
+                          (apply orig socket requests callback rest)))
+                      '((name . hop-test-hold))))
+      (unwind-protect
+          (progn
+            ;; The first is in flight: claimed as moving.
+            (should-not answer)
+            (should (eq (plist-get (car (cmacs-brigade-desktop-hop-programs
+                                         "t1"))
+                                   :where)
+                        'moving))
+            (let ((second nil))
+              (cmacs-brigade-desktop-present
+               "t1" nil "again"
+               (lambda (ok value) (setq second (list ok value))) 'human)
+              (should (eq (car second) nil))
+              (should (string-match-p "being moved already" (cadr second))))
+            ;; Nothing reached gowl-hop for the second, and the first's
+            ;; status request is still held.
+            (should-not rpcs)
+            (funcall held)
+            (should (eq (car answer) t)))
+        (advice-remove 'cmacs-brigade-desktop--rpc 'hop-test-hold)))))
+
 (ert-deftest cmacs-brigade-desktop-hop-test-present-is-an-acting-tool ()
   "Refused while a person holds the desktop and without the act grant."
   (should (eq (cmacs-brigade-desktop--tool-class "desktop_present") 'act))

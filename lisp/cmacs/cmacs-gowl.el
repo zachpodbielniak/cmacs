@@ -1920,6 +1920,12 @@ Added to `after-make-frame-functions'; see
     ;; created before this hook runs.
     (set-frame-parameter frame 'fullscreen nil)))
 
+(defun cmacs-gowl--tile-server-frame ()
+  "Tile the frame `emacsclient -c' just made.
+For `server-after-make-frame-hook', which passes no frame: the new one
+is selected while it runs."
+  (cmacs-gowl--tile-new-frame (selected-frame)))
+
 (defun cmacs-gowl--start ()
   "Start the Gowl compositor and apply configuration.
 When launched with --gowl, the compositor is already running and
@@ -1939,8 +1945,11 @@ thread is running and applies configuration."
     (setq default-frame-alist
           (assq-delete-all 'fullscreen default-frame-alist))
     (add-hook 'after-make-frame-functions #'cmacs-gowl--tile-new-frame)
+    ;; A named function, not a lambda: `add-hook' only de-duplicates by
+    ;; `equal', and every start added a fresh closure, so the hook grew
+    ;; by one per `gowl-start' and could never be removed by name.
     (add-hook 'server-after-make-frame-hook
-              (lambda () (cmacs-gowl--tile-new-frame (selected-frame)))))
+              #'cmacs-gowl--tile-server-frame))
   ;; Reflect the Elisp defcustom onto the live GowlConfig so any
   ;; later `gowl-reload-config' honours it.
   (cmacs-gowl-apply-config-evaluation)
@@ -2915,7 +2924,20 @@ control to Emacs."
   "The xwidget displaying the embedded client, or nil.")
 
 (defvar gowl-embed--pending nil
-  "List of (PID WINDOW BUFFER) for spawned clients awaiting map.")
+  "List of (PID WINDOW COMMAND DEADLINE) for spawned clients awaiting map.
+DEADLINE is a `float-time' after which the entry is dropped unmatched;
+see `gowl-embed-pending-timeout'.")
+
+(defcustom gowl-embed-pending-timeout 10.0
+  "Seconds `gowl-embed' waits for the program it spawned to map a window.
+An entry still unmatched after this long is dropped with a message,
+and the poll stops once nothing is pending.  Before this there was no
+deadline: a program that never mapped a window (it failed, or handed
+off to an already-running instance) left a 10 Hz poll running for the
+rest of the session, ready to grab whatever unowned embedded window
+appeared next."
+  :type 'number
+  :group 'cmacs-gowl)
 
 (defvar gowl-embed--pending-timer nil
   "Timer polling for pending embeds.")
@@ -3000,17 +3022,48 @@ to replace the buffer (clearing the dedication)."
                  (and buf-pid (= buf-pid pid))))
              (buffer-list))))
 
+(defun gowl-embed--client-staged-p (client)
+  "Return non-nil when CLIENT is on a stage.
+A staged window is `isembedded' to the compositor too (that is how it
+stays out of every layout), so the embed fallback below would
+otherwise take an agent's staged window and present it in the user's
+Emacs.  An error reading it counts as staged: refusing is the safe
+answer."
+  (and (fboundp 'gowl-client-staged-p)
+       (condition-case nil
+           (gowl-client-staged-p client)
+         (error t))))
+
+(defun gowl-embed--stop-pending-timer ()
+  "Cancel the pending-embed poll."
+  (when gowl-embed--pending-timer
+    (cancel-timer gowl-embed--pending-timer)
+    (setq gowl-embed--pending-timer nil)))
+
 (defun gowl-embed--check-pending ()
   "Match pending embeds to newly mapped gowl clients.
 First tries PID matching (works for direct processes).  If that
 fails, falls back to matching any embedded client that doesn't
-have an embed view yet (catches flatpak/sandbox launchers)."
+have an embed view yet (catches flatpak/sandbox launchers).
+Staged clients are never matched (`gowl-embed--client-staged-p').
+An entry past its deadline (`gowl-embed-pending-timeout') is dropped,
+as is one whose window is gone; the poll stops when none are left."
+  (let ((now (float-time)))
+    ;; Expire first, so a stale entry cannot match a window that
+    ;; appeared long after the program it was waiting for gave up.
+    (dolist (entry (copy-sequence gowl-embed--pending))
+      (let ((deadline (nth 3 entry)))
+        (cond
+         ((not (window-live-p (nth 1 entry)))
+          (setq gowl-embed--pending (delq entry gowl-embed--pending)))
+         ((and (numberp deadline) (> now deadline))
+          (setq gowl-embed--pending (delq entry gowl-embed--pending))
+          (message "gowl-embed: %s mapped no window within %ss; gave up"
+                   (nth 2 entry) gowl-embed-pending-timeout))))))
   (if (null gowl-embed--pending)
-      (progn
-        (when gowl-embed--pending-timer
-          (cancel-timer gowl-embed--pending-timer)
-          (setq gowl-embed--pending-timer nil)))
-    (let ((clients (gowl-list-clients)))
+      (gowl-embed--stop-pending-timer)
+    (let ((clients (seq-remove #'gowl-embed--client-staged-p
+                               (gowl-list-clients))))
       (dolist (entry (copy-sequence gowl-embed--pending))
         (let* ((pid (nth 0 entry))
                (window (nth 1 entry))
@@ -3029,13 +3082,18 @@ have an embed view yet (catches flatpak/sandbox launchers)."
                                   (not (gowl-embed--client-has-buffer-p c))))
                            clients))))
           (when client
+            ;; A client matched once is taken off the candidate list,
+            ;; so two pending entries never embed the same window.
+            (setq clients (delq client clients))
             (setq gowl-embed--pending (delq entry gowl-embed--pending))
             (when (window-live-p window)
               (let ((buf (generate-new-buffer
                           (format "*gowl: %s*" command))))
                 (gowl-embed--setup-buffer buf command)
                 (gowl-embed--display-buffer buf window)
-                (gowl-embed--do-embed client window buf)))))))))
+                (gowl-embed--do-embed client window buf)))))))
+    (unless gowl-embed--pending
+      (gowl-embed--stop-pending-timer))))
 
 (defun gowl-embed--start-pending-timer ()
   "Start the timer that checks for pending embeds."
@@ -3251,7 +3309,9 @@ with the window and hides/shows with buffer switching."
          (win (selected-window)))
     (gowl-prefloat-pid pid)
     (gowl-embed-expect-client)
-    (push (list pid win command) gowl-embed--pending)
+    (push (list pid win command
+                (+ (float-time) gowl-embed-pending-timeout))
+          gowl-embed--pending)
     (gowl-embed--start-pending-timer)
     (message "Spawning %s…" command)))
 
@@ -3509,29 +3569,86 @@ see `cmacs-gowl-stage' and gowl's docs/stage.org.")
   "Functions run with a monitor when its layout changes.")
 
 (defvar cmacs-gowl--hook-bridges nil
-  "Signal handles installed by `cmacs-gowl--install-hook-bridges'.")
+  "Signal handles installed by `cmacs-gowl--install-hook-bridges'.
+Each entry is (OBJECT . HANDLE) for a compositor signal.")
+
+(defvar cmacs-gowl--monitor-bridges nil
+  "Per-monitor signal handles installed by `cmacs-gowl--bridge-monitor'.
+Each entry is (NAME MONITOR . HANDLE).  NAME is the output's name,
+kept because two wrappers of one monitor are never `eq', so it is the
+only way `cmacs-gowl--unbridge-monitor' can find the entries of an
+output that was unplugged.")
+
+(defun cmacs-gowl--run-hook-isolated (hook args)
+  "Run every function on HOOK with ARGS, each on its own.
+A function that signals is reported with `message' and the rest still
+run.  `run-hook-with-args' stops at the first error, and these hooks
+are shared by unrelated packages: one gabbrev render into a read-only
+buffer used to cost every later `cmacs-gowl-module-event-functions'
+handler that event."
+  (run-hook-wrapped
+   hook
+   (lambda (fn)
+     (condition-case-unless-debug err
+         (apply fn args)
+       (error
+        (message "cmacs-gowl: %s handler %S failed: %s"
+                 hook fn (error-message-string err))))
+     ;; nil keeps `run-hook-wrapped' going to the next function.
+     nil)))
 
 (defun cmacs-gowl--bridge (hook &optional lead)
   "Return a function running HOOK with the signal's arguments.
 LEAD, when non-nil, is passed before them: a monitor signal carries
-no argument of its own, so the monitor is supplied."
+no argument of its own, so the monitor is supplied.  Each function on
+HOOK runs isolated from the others (`cmacs-gowl--run-hook-isolated')."
   (lambda (&rest args)
-    (apply #'run-hook-with-args hook (if lead (cons lead args) args))))
+    (cmacs-gowl--run-hook-isolated hook (if lead (cons lead args) args))))
+
+(defun cmacs-gowl--monitor-name (monitor)
+  "Return MONITOR's output name, or nil when it cannot be read."
+  (and (fboundp 'gowl-monitor-info)
+       (ignore-errors (cdr (assq 'name (gowl-monitor-info monitor))))))
 
 (defun cmacs-gowl--bridge-monitor (monitor)
   "Connect MONITOR's own signals to the per-monitor hooks.
 A monitor's \"tag-changed\" and \"layout-changed\" live on the monitor,
 not the compositor, so every output needs its own connection -- and an
 output plugged in after the mode started needs one too, which is why
-this runs from `cmacs-gowl-monitor-added-functions' as well."
-  (dolist (pair '(("tag-changed" . cmacs-gowl-tag-changed-functions)
-                  ("layout-changed" . cmacs-gowl-layout-changed-functions)))
-    (condition-case nil
-        (push (cons monitor
-                    (gobject-connect monitor (car pair)
-                                     (cmacs-gowl--bridge (cdr pair) monitor)))
-              cmacs-gowl--hook-bridges)
-      (error nil))))
+this runs from `cmacs-gowl-monitor-added-functions' as well.  The
+connections are dropped again by `cmacs-gowl--unbridge-monitor' when
+the output goes."
+  (let ((name (cmacs-gowl--monitor-name monitor)))
+    (dolist (pair '(("tag-changed" . cmacs-gowl-tag-changed-functions)
+                    ("layout-changed" . cmacs-gowl-layout-changed-functions)))
+      (condition-case nil
+          (push (cons name
+                      (cons monitor
+                            (gobject-connect
+                             monitor (car pair)
+                             (cmacs-gowl--bridge (cdr pair) monitor))))
+                cmacs-gowl--monitor-bridges)
+        (error nil)))))
+
+(defun cmacs-gowl--unbridge-monitor (monitor)
+  "Drop the per-monitor connections of MONITOR, which was unplugged.
+Runs from `cmacs-gowl-monitor-removed-functions'.  Without it every
+hotplug left two handles, and the wrapper holding a reference to the
+dead output, on `cmacs-gowl--monitor-bridges' until the mode stopped.
+An entry goes when its name is MONITOR's, or when no output of that
+name is still connected -- the latter covers a monitor that can no
+longer be read by the time this runs."
+  (let* ((gone (cmacs-gowl--monitor-name monitor))
+         (live (delq nil (mapcar #'cmacs-gowl--monitor-name
+                                 (and (fboundp 'gowl-list-monitors)
+                                      (ignore-errors (gowl-list-monitors))))))
+         (keep nil))
+    (dolist (b cmacs-gowl--monitor-bridges)
+      (let ((name (car b)))
+        (if (and name (not (equal name gone)) (member name live))
+            (push b keep)
+          (ignore-errors (gobject-disconnect (cadr b) (cddr b))))))
+    (setq cmacs-gowl--monitor-bridges (nreverse keep))))
 
 (defun cmacs-gowl--install-hook-bridges ()
   "Connect the compositor's signals to the `cmacs-gowl-*-functions' hooks."
@@ -3577,15 +3694,22 @@ this runs from `cmacs-gowl-monitor-added-functions' as well."
       (dolist (m (ignore-errors (gowl-list-monitors)))
         (cmacs-gowl--bridge-monitor m))
       (add-hook 'cmacs-gowl-monitor-added-functions
-                #'cmacs-gowl--bridge-monitor))))
+                #'cmacs-gowl--bridge-monitor)
+      (add-hook 'cmacs-gowl-monitor-removed-functions
+                #'cmacs-gowl--unbridge-monitor))))
 
 (defun cmacs-gowl--remove-hook-bridges ()
   "Disconnect what `cmacs-gowl--install-hook-bridges' connected."
   (remove-hook 'cmacs-gowl-monitor-added-functions
                #'cmacs-gowl--bridge-monitor)
+  (remove-hook 'cmacs-gowl-monitor-removed-functions
+               #'cmacs-gowl--unbridge-monitor)
   (dolist (b cmacs-gowl--hook-bridges)
     (ignore-errors (gobject-disconnect (car b) (cdr b))))
-  (setq cmacs-gowl--hook-bridges nil))
+  (dolist (b cmacs-gowl--monitor-bridges)
+    (ignore-errors (gobject-disconnect (cadr b) (cddr b))))
+  (setq cmacs-gowl--hook-bridges nil
+        cmacs-gowl--monitor-bridges nil))
 
 (defun cmacs-gowl-signal-disconnect (handle)
   "Disconnect a signal connection identified by HANDLE.
@@ -3747,13 +3871,25 @@ CLIENT, when confined, names the window in the help echo.  Runs from
   (gowl-set-keyboard-repeat-rate rate)
   (gowl-set-keyboard-repeat-delay delay))
 
+(defvar cmacs-gowl--clipboard-last)   ; defined with the clipboard sync
+
 (defun cmacs-gowl-kill-ring-sync ()
   "Push the top of the Emacs kill ring to the Wayland clipboard.
-This uses the IPC event channel to notify external clipboard tools."
+The text goes through `gowl-clipboard-set', the way any other client's
+copy does.  IPC subscribers get only a notice, `EVENT clipboard emacs
+LENGTH' (LENGTH in characters), never the text: an IPC event is one
+line broadcast to every subscriber of the socket, so raw kill text
+would both forge extra event lines with its newlines and hand the kill
+ring to every program listening.  A subscriber that wants the text
+reads the clipboard, which honours the password-manager hint."
   (interactive)
-  (when (car kill-ring)
-    (gowl-ipc-push-event
-     (format "EVENT clipboard %s" (car kill-ring)))))
+  (let ((text (car kill-ring)))
+    (when (stringp text)
+      (when (fboundp 'gowl-clipboard-set)
+        (setq cmacs-gowl--clipboard-last text)
+        (gowl-clipboard-set (substring-no-properties text)))
+      (gowl-ipc-push-event
+       (format "EVENT clipboard emacs %d" (length text))))))
 
 ;;; Bar title sync — keeps the compositor bar in sync with the
 ;;; active Emacs buffer or embedded client.
@@ -3875,6 +4011,14 @@ Requires the roundcorners module to be enabled."
 (defvar cmacs-gowl--clipboard-last nil
   "Last clipboard text pushed from Wayland, for deduplication.")
 
+(defvar cmacs-gowl--saved-interprogram-cut #'gui-select-text
+  "`interprogram-cut-function' before `cmacs-gowl-clipboard-sync-mode'.
+Restored when the mode is turned off.")
+
+(defvar cmacs-gowl--saved-interprogram-paste #'gui-selection-value
+  "`interprogram-paste-function' before `cmacs-gowl-clipboard-sync-mode'.
+Restored when the mode is turned off.")
+
 (defun cmacs-gowl--on-clipboard-changed (text)
   "Called from C when a Wayland client changes the clipboard.
 Pushes TEXT to the kill-ring if it differs from the last known value."
@@ -3893,8 +4037,15 @@ Sends TEXT to the Wayland clipboard."
 
 (defun cmacs-gowl--interprogram-paste ()
   "Paste function for `interprogram-paste-function'.
-Returns the Wayland clipboard text if it differs from the kill-ring top."
-  (when (and (fboundp 'gowl-clipboard-get) (gowl-running-p))
+Returns the Wayland clipboard text if it differs from the kill-ring top.
+Returns nil when the clipboard holds a transient selection -- one a
+password manager (or gabbrev's own paste) marked with
+`x-kde-passwordManagerHint' (`gowl-clipboard-transient-p'): a yank
+then still inserts it through the clipboard, but it never lands in the
+kill ring, the same rule `gowl-clipboard-watch' applies."
+  (when (and (fboundp 'gowl-clipboard-get) (gowl-running-p)
+             (not (and (fboundp 'gowl-clipboard-transient-p)
+                       (gowl-clipboard-transient-p))))
     (let ((text (gowl-clipboard-get)))
       (when (and text (not (string-empty-p text))
                  (not (equal text (car kill-ring))))
@@ -3917,12 +4068,27 @@ When enabled:
       (progn
         (when (and (fboundp 'gowl-clipboard-watch) (gowl-running-p))
           (gowl-clipboard-watch))
+        ;; Remember what was there (normally `gui-select-text' and
+        ;; `gui-selection-value'), unless it is already ours -- a second
+        ;; enable must not save our own functions as the "previous" ones.
+        (unless (eq interprogram-cut-function #'cmacs-gowl--interprogram-cut)
+          (setq cmacs-gowl--saved-interprogram-cut interprogram-cut-function))
+        (unless (eq interprogram-paste-function
+                    #'cmacs-gowl--interprogram-paste)
+          (setq cmacs-gowl--saved-interprogram-paste
+                interprogram-paste-function))
         (setq interprogram-cut-function   #'cmacs-gowl--interprogram-cut
               interprogram-paste-function  #'cmacs-gowl--interprogram-paste))
     (when (fboundp 'gowl-clipboard-unwatch)
       (gowl-clipboard-unwatch))
-    (setq interprogram-cut-function   nil
-          interprogram-paste-function nil)))
+    ;; Put back what was there before, not nil: nil left kill and yank
+    ;; with no clipboard at all once the mode was turned off.  Only when
+    ;; the functions are still ours -- something set after enabling wins.
+    (when (eq interprogram-cut-function #'cmacs-gowl--interprogram-cut)
+      (setq interprogram-cut-function cmacs-gowl--saved-interprogram-cut))
+    (when (eq interprogram-paste-function #'cmacs-gowl--interprogram-paste)
+      (setq interprogram-paste-function
+            cmacs-gowl--saved-interprogram-paste))))
 
 
 ;;; ─── Screenshot & Recording ────────────────────────────────────────

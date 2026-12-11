@@ -182,6 +182,33 @@ Not removed: every window of the program is ready, not only the first."
                           all)
       all)))
 
+(defvar cmacs-brigade-current-call)     ; cmacs-brigade-tools.el
+
+(defun cmacs-gowl-stage-caller ()
+  "Return the owner string of the brigade tool call being dispatched.
+The task of an in-process or relayed CLI agent, from the request plist
+the dispatch binds around a handler (`cmacs-brigade-current-call'), or
+\"mcp\" for a caller that is no brigade task.  Never from an argument.
+The stage tools and the general `gowl_*' window tools both ask this, so
+the two cannot come to disagree about whose a staged window is."
+  (let ((task (plist-get (bound-and-true-p cmacs-brigade-current-call)
+                         :task)))
+    (if (and task (not (equal task "")))
+        (format "%s" task)
+      "mcp")))
+
+(defun cmacs-gowl-stage-staged-ids ()
+  "Return the ids of the staged windows, or nil when there are none.
+Never signals: no compositor, or one without staging, is no window."
+  (and (fboundp 'gowl-staged-clients)
+       (delq nil (mapcar #'cmacs-gowl-stage-client-id
+                         (ignore-errors (gowl-staged-clients))))))
+
+(defun cmacs-gowl-stage-id-owner (id)
+  "Return the owner recorded for the staged window whose id is ID.
+\"user\" when none was recorded -- a window the person staged."
+  (gethash id cmacs-gowl-stage--owners "user"))
+
 (defun cmacs-gowl-stage-find (id)
   "Return the staged client whose id is ID, or nil."
   (cl-find-if (lambda (c) (eql (cmacs-gowl-stage-client-id c) id))
@@ -194,13 +221,22 @@ Not removed: every window of the program is ready, not only the first."
   "Run COMMAND with its first window staged; return the pid.
 PLIST keys: :width and :height size the stage (default
 `cmacs-gowl-stage-default-size'), :owner names who it belongs to
-\(default \"user\")."
+\(default \"user\"), and :every, when non-nil, stages EVERY window the
+program maps rather than only the first (`gowl-stage-pid' EVERY), until
+one of them is presented -- what an agent's spawn uses, so a second
+window the program opens (Ctrl+N in a browser) cannot land on the
+person's screen."
   (interactive (list (read-shell-command "Run staged: ")))
   (unless (cmacs-gowl-stage-available-p)
     (user-error "Staging needs a running gowl that supports it"))
   (let* ((w (or (plist-get plist :width) (car cmacs-gowl-stage-default-size)))
          (h (or (plist-get plist :height) (cdr cmacs-gowl-stage-default-size)))
          (pid (gowl-stage-spawn command w h)))
+    (when (plist-get plist :every)
+      ;; The first window is already registered by `gowl-stage-spawn'
+      ;; (under the lock, so it cannot map first); this adds the rest.
+      (gowl-stage-pid pid w h t)
+      (puthash pid t cmacs-gowl-stage--expected))
     (puthash pid (or (plist-get plist :owner) "user") cmacs-gowl-stage--pending)
     (when (called-interactively-p 'interactive)
       (message "Started %s staged (pid %d)" command pid))

@@ -92,8 +92,8 @@ Past it the move fails and the program stays where it was, untouched."
 (defvar cmacs-brigade-desktop-hop--table (make-hash-table :test 'equal)
   "Desktop id -> list of programs under gowl-hop, newest first.
 Each is a plist: :name (gowl-hop's instance name), :command (what the
-agent asked for), :control (its control socket), :where (`desktop' or
-`session').")
+agent asked for), :control (its control socket), :where (`desktop',
+`moving' while `desktop_present' is moving it, or `session').")
 
 (defvar cmacs-brigade-desktop-hop--counter 0
   "The last instance number given out.  Names are h1, h2, ...: short,
@@ -109,8 +109,11 @@ because the control socket's path has to fit a unix socket address.")
     (if (and name (not (string-empty-p name)))
         (cl-find name all :key (lambda (p) (plist-get p :name))
                  :test #'equal)
+      ;; A program being moved still counts, so the only one there is
+      ;; is found and refused as moving rather than reported missing.
       (let ((here (cl-remove-if-not
-                   (lambda (p) (eq (plist-get p :where) 'desktop)) all)))
+                   (lambda (p) (memq (plist-get p :where) '(desktop moving)))
+                   all)))
         (and (= (length here) 1) (car here))))))
 
 (defun cmacs-brigade-desktop-hop--forget-desktop (id)
@@ -245,16 +248,29 @@ look.  CALLBACK gets (t SENTENCE) or (nil MESSAGE).  WHO is `agent' or
          (funcall callback nil
                   (format "%s is with the person already; work in it with the stage_* tools (stage_windows lists it)"
                           (plist-get program :name))))
+        ((eq (plist-get program :where) 'moving)
+         ;; A second present while the first is in flight: refused, not
+         ;; queued.  Two moves of one program raced to `forget' the stage
+         ;; entry the other still needed.
+         (funcall callback nil
+                  (format "%s is being moved already; wait for that to finish"
+                          (plist-get program :name))))
         (t
+         ;; Claimed before the first request goes out, so a concurrent
+         ;; call finds it moving.  Every path below that does not end in
+         ;; the session puts it back to `desktop'.
+         (setf (plist-get program :where) 'moving)
          (cmacs-brigade-desktop-hop--call
           program "hop.status" nil
           (lambda (ok status)
             (cond
              ((not ok)
+              (setf (plist-get program :where) 'desktop)
               (funcall callback nil
                        (format "%s cannot be reached: %s" (plist-get program :name)
                                status)))
              ((null (alist-get 'windows status))
+              (setf (plist-get program :where) 'desktop)
               (funcall callback nil
                        (format "%s has no window yet; wait for it to open one"
                                (plist-get program :name))))
@@ -262,6 +278,52 @@ look.  CALLBACK gets (t SENTENCE) or (nil MESSAGE).  WHO is `agent' or
               (cmacs-brigade-desktop-hop--migrate-in
                desktop program session (alist-get 'pid status) note
                callback)))))))))))
+
+(defun cmacs-brigade-desktop-hop--same-display-p (a b)
+  "Non-nil when the Wayland displays A and B name the same socket.
+Both are compared as absolute paths, a bare name being under this
+Emacs's runtime directory."
+  (and (stringp a) (stringp b)
+       (let ((runtime (or (getenv "XDG_RUNTIME_DIR") "/")))
+         (equal (expand-file-name a runtime) (expand-file-name b runtime)))))
+
+(defun cmacs-brigade-desktop-hop--settle-failed (desktop program session pid
+                                                         why callback)
+  "Decide what a failed move of PROGRAM (gowl-hop PID) left behind.
+WHY is the failure.  A failed `hop.migrate' answer is not proof nothing
+moved: the reply can be lost or time out here while gowl-hop goes on
+rebuilding the windows in SESSION.  Forgetting the stage entry then
+let those windows land unstaged -- on the person's screen, with the
+focus.  So gowl-hop is asked again, and the entry is taken back only
+when it says the program is attached and not on SESSION.  If it is on
+SESSION the move worked after all; if it is still migrating, or cannot
+be asked, the entry stays, so whatever lands is staged and owned."
+  (let ((name (plist-get program :name)))
+    (cmacs-brigade-desktop-hop--call
+     program "hop.status" nil
+     (lambda (ok status)
+       (let ((state (and ok (alist-get 'state status)))
+             (display (and ok (alist-get 'display status))))
+         (cond
+          ((and ok (cmacs-brigade-desktop-hop--same-display-p display session))
+           (setf (plist-get program :where) 'session)
+           (cmacs-brigade-desktop--changed desktop)
+           (funcall callback t
+                    (format "%s is now in the person's session, on no screen, and they have been told it is ready (the move answered late: %s).  To keep working in it use the stage_* tools."
+                            name why)))
+          ((and ok (not (equal state "migrating")))
+           (cmacs-gowl-stage-forget pid)
+           (setf (plist-get program :where) 'desktop)
+           (funcall callback nil
+                    (format "%s could not be moved, and is still on your desktop as it was: %s"
+                            name why)))
+          (t
+           ;; Unknown: keep the stage entry.  It is safe to leave -- it
+           ;; only ever stages, and goes when a window is presented.
+           (setf (plist-get program :where) 'desktop)
+           (funcall callback nil
+                    (format "%s may still be moving (%s); if its windows arrive they are staged and yours -- check stage_windows before trying again"
+                            name why)))))))))
 
 (defun cmacs-brigade-desktop-hop--migrate-in (desktop program session pid
                                                       note callback)
@@ -273,7 +335,8 @@ look.  CALLBACK gets (t SENTENCE) or (nil MESSAGE).  WHO is `agent' or
          :width (cmacs-brigade-desktop--layout-width desktop)
          :height (cmacs-brigade-desktop--layout-height desktop)
          :note (or note (format "From the desktop of %s" id)))
-      (error (funcall callback nil (error-message-string err))
+      (error (setf (plist-get program :where) 'desktop)
+             (funcall callback nil (error-message-string err))
              (setq pid nil)))
     (when pid
       (cmacs-brigade-desktop-hop--call
@@ -281,11 +344,8 @@ look.  CALLBACK gets (t SENTENCE) or (nil MESSAGE).  WHO is `agent' or
        (list :to session :timeout_ms cmacs-brigade-desktop-hop-migrate-timeout)
        (lambda (ok value)
          (if (not ok)
-             (progn
-               (cmacs-gowl-stage-forget pid)
-               (funcall callback nil
-                        (format "%s could not be moved, and is still on your desktop as it was: %s"
-                                (plist-get program :name) value)))
+             (cmacs-brigade-desktop-hop--settle-failed
+              desktop program session pid value callback)
            (setf (plist-get program :where) 'session)
            (cmacs-brigade-desktop--changed desktop)
            (funcall callback t

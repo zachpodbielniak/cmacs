@@ -41,7 +41,7 @@ What each gowl module does under `cmacs --gowl`, how to turn it on and configure
 - Notation: AHK (`#` Super, `!` Alt, `^` Ctrl, `+` Shift; `"CapsLock & j"`, `"F13 UP"`) or gowl (`"Super+Alt+c"`).
 - Suspend: `cmacs-gowl-hotkey-suspend-key` (Super+Shift+Pause). Hooks: `cmacs-gowl-hotkey-fired-functions`, `-fault-functions`.
 - Cookbook (tested, must stay in sync with the manual): `etc/cmacs/examples/gowl-hotkey-examples.el`.
-- MCP: `gowl_hotkey_add`, `gowl_hotkey_remove`, `gowl_hotkey_set`, `gowl_hotkey_list`, `gowl_hotkey_status`, `gowl_hotkey_history`, `gowl_hotkey_fire`, `gowl_hotkey_send` (privileged; types into the focused window).
+- MCP: `gowl_hotkey_add`, `gowl_hotkey_remove`, `gowl_hotkey_set`, `gowl_hotkey_list`, `gowl_hotkey_status`, `gowl_hotkey_history`, `gowl_hotkey_fire`, `gowl_hotkey_send`. Privileged (named, never via `*`): `gowl_hotkey_send` (types into the focused window), `gowl_hotkey_history` (the last 64 real keys, passwords included), `gowl_hotkey_add` (a lasting bind to `send:`/`shell:`). `gowl_hotkey_fire` is not: it only runs a hotkey already defined.
 
 ```elisp
 (setopt cmacs-gowl-hotkey-enable t)
@@ -94,7 +94,7 @@ What each gowl module does under `cmacs --gowl`, how to turn it on and configure
 
 ## Stickers and emoji
 
-- Super+space menu prefixes: `;` searches stickers, `:` searches emoji. Direct keys: `cmacs-gowl-stickers-key` (Super+semicolon), `cmacs-gowl-emoji-key` (Super+Ctrl+period).
+- Super+space menu prefixes: `;` searches stickers, `:` searches emoji. Direct keys: `cmacs-gowl-stickers-key` (Super+semicolon), `cmacs-gowl-emoji-key` (Super+Ctrl+period). Rebinding (a restart, a toggle, a changed key) removes the key bound last time and any bind on the new key first, so no duplicates and no stale old key; switching the module off unbinds it.
 - Paste vs copy-only rules: `cmacs-gowl-stickers-paste-mode`, `-copy-only-apps`, `-copy-only-apps-extra`, `-paste-apps`; `cmacs-gowl-stickers-deny-app` / `-allow-app` / `-rule-test`. Emoji: `cmacs-gowl-emoji-skin-tone`, `-paste-mode`, `-custom-file` (`~/.config/gowl/emoji.yaml`), `cmacs-gowl-emoji-doctor`.
 - In Emacs: `M-x cmacs-stickers` (manager), `cmacs-stickers-pick`, `cmacs-stickers-import`, `cmacs-emoji-insert`. Manager keys: `RET` insert, `p` paste, `w` copy, `i` import, `e` export, `c`/`C` new pack/collection, `a`/`A` add files/clipboard image, `t` tag, `d` trash, `g r` re-read, `?` help. `n`, `N` and `g` stay Evil's (the map is promoted over normal state).
 - Clipboard forms of a sticker: its own type, a PNG twin, and the file as a document-portal FileTransfer key (`application/vnd.portal.filetransfer`, libgowl `gowl_file_transfer_start()`), so Flatpak apps get the real file; a bare `text/uri-list` only when no portal is reachable (a Flatpak app attaches an empty file from that). Never both.
@@ -113,7 +113,7 @@ What each gowl module does under `cmacs --gowl`, how to turn it on and configure
 ## Macros
 
 - Crispy C macros and Elisp macros run by name from keys, `gowl-msg macro-run NAME`, D-Bus, MCP, the remapper. Record/replay: Super+Alt+r / Super+Alt+Shift+r; voice Super+Alt+m; stop `cmacs-gowl-macro-stop-key` (Super+Alt+Escape).
-- Elisp: `cmacs-gowl-macro-define NAME FUNCTION`, `cmacs-gowl-macro-run`, `cmacs-gowl-macro-bind KEY NAME &rest ARGS`, `cmacs-gowl-macro-definitions`, `cmacs-gowl-macro-directory`, hook `cmacs-gowl-macro-fault-functions`.
+- Elisp: `cmacs-gowl-macro-define NAME FUNCTION`, `cmacs-gowl-macro-run`, `cmacs-gowl-macro-bind KEY NAME &rest ARGS` (removes KEY's existing binds first), `cmacs-gowl-macro-definitions`, `cmacs-gowl-macro-directory`, hook `cmacs-gowl-macro-fault-functions`.
 - MCP: `gowl_macro_run`, `_list`, `_status`, `_stop`, `_record`, `_voice_match`, `_voice_status`. emacsctl: `compositor macro NAME ARGS`.
 
 ```elisp

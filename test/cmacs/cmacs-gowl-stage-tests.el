@@ -67,6 +67,8 @@ when the test is byte-compiled."
           (cmacs-gowl-stage-tests--log nil)
           (cmacs-gowl-stage--owners (make-hash-table :test 'eql))
           (cmacs-gowl-stage--pending (make-hash-table :test 'eql))
+          (cmacs-gowl-stage--expected (make-hash-table :test 'eql))
+          (cmacs-gowl-stage--ready-notes (make-hash-table :test 'eql))
           (cmacs-gowl-stage--ready nil)
           (cmacs-gowl-stage-bar-slot nil)
           (cmacs-gowl-stage-notify nil)
@@ -128,6 +130,15 @@ when the test is byte-compiled."
                     (lambda (cmd w h &rest _)
                       (push (list 'spawn cmd w h) cmacs-gowl-stage-tests--log)
                       4242))
+                   ((symbol-function 'gowl-stage-pid)
+                    (lambda (pid w h &optional every &rest _)
+                      (push (list 'stage-pid pid w h every)
+                            cmacs-gowl-stage-tests--log)
+                      t))
+                   ((symbol-function 'gowl-stage-forget-pid)
+                    (lambda (pid &rest _)
+                      (push (list 'forget-pid pid) cmacs-gowl-stage-tests--log)
+                      t))
                    ((symbol-function 'gowl-screenshot-client)
                     (lambda (&rest _) (list 2 2 (make-string 16 0))))
                    ((symbol-function 'gowl-screenshot-save-png)
@@ -165,8 +176,9 @@ when the test is byte-compiled."
       (should (equal (mapcar (lambda (w) (alist-get 'id w)) b) '(8))))
     ;; An MCP client that is no task owns nothing here.
     (should (equal (cmacs-brigade-call-tool "stage_windows" "{}" "mcp") "[]"))
-    ;; The caller noted for one call is not left for the next.
-    (should-not cmacs-gowl-stage-tools--caller)))
+    ;; Who calls is the dispatch's binding, not a hand-off global that
+    ;; could outlive its call (bug-hunt #62).
+    (should-not (boundp 'cmacs-gowl-stage-tools--caller))))
 
 (ert-deftest cmacs-gowl-stage-test-agent-cannot-drive-another ()
   "A window id the caller does not own reads as one that does not exist."
@@ -242,11 +254,131 @@ when the test is byte-compiled."
              (cmacs-brigade-call-tool "stage_spawn"
                                       "{\"command\":\"foot\",\"width\":900}"
                                       'tester nil "task-a")))
-    (should (equal (car cmacs-gowl-stage-tests--log) '(spawn "foot" 900 800)))
+    (should (equal (reverse cmacs-gowl-stage-tests--log)
+                   '((spawn "foot" 900 800) (stage-pid 4242 900 800 t))))
     (run-hook-with-args 'cmacs-gowl-stage-changed-functions
                         'win-new "staged" nil)
     (should (equal (cmacs-gowl-stage-owner 'win-new) "task-a"))
-    (should (equal (gethash 4242 cmacs-gowl-stage--pending) nil))))
+    ;; Every window of an agent's program is staged, so its owner is
+    ;; kept for the windows still to come (bug-hunt #53).
+    (should (equal (gethash 4242 cmacs-gowl-stage--pending) "task-a"))))
+
+(ert-deftest cmacs-gowl-stage-test-agent-spawn-stages-every-window ()
+  "An agent's spawn stages every window its program maps, not the first.
+With only the first staged, Ctrl+N in a staged browser put a real
+window on the person's screen and took their focus (bug-hunt #53)."
+  (cmacs-gowl-stage-tests--with-fake
+      (list (list :client 'win-1 :id 12 :pid 4242 :app "librewolf" :title "1"
+                  :staged t)
+            (list :client 'win-2 :id 13 :pid 4242 :app "librewolf" :title "2"
+                  :staged t))
+    (cmacs-brigade-call-tool "stage_spawn" "{\"command\":\"librewolf\"}"
+                             'tester nil "task-a")
+    (should (member '(stage-pid 4242 1280 800 t) cmacs-gowl-stage-tests--log))
+    (should (gethash 4242 cmacs-gowl-stage--expected))
+    ;; Both windows belong to the task when they map.
+    (run-hook-with-args 'cmacs-gowl-stage-changed-functions 'win-1 "staged" nil)
+    (run-hook-with-args 'cmacs-gowl-stage-changed-functions 'win-2 "staged" nil)
+    (should (equal (cmacs-gowl-stage-owner 'win-1) "task-a"))
+    (should (equal (cmacs-gowl-stage-owner 'win-2) "task-a"))
+    ;; A person's own staged spawn still stages only the first.
+    (setq cmacs-gowl-stage-tests--log nil)
+    (cmacs-gowl-stage-spawn "foot")
+    (should-not (assq 'stage-pid cmacs-gowl-stage-tests--log))))
+
+(ert-deftest cmacs-gowl-stage-test-owner-from-the-dispatch-binding ()
+  "The owner is read from `cmacs-brigade-current-call' (bug-hunt #62).
+A veto by a later before-tool-call hook used to leave a hand-off global
+set, and the next stage call ran as the vetoed caller."
+  (should (equal (let ((cmacs-brigade-current-call '(:tool "stage_windows"
+                                                     :task "task-a")))
+                   (cmacs-gowl-stage-tools--owner))
+                 "task-a"))
+  (should (equal (let ((cmacs-brigade-current-call nil))
+                   (cmacs-gowl-stage-tools--owner))
+                 "mcp"))
+  (cmacs-gowl-stage-tests--with-fake (cmacs-gowl-stage-tests--two-agents)
+    (cmacs-gowl-stage-tests--own '((7 . "task-a") (8 . "task-b")))
+    (let ((veto (lambda (req) (not (equal (plist-get req :task) "task-a")))))
+      (unwind-protect
+          (progn
+            (add-hook 'cmacs-brigade-before-tool-call-functions veto 90)
+            ;; task-a is vetoed...
+            (should (string-match-p
+                     "vetoed"
+                     (cmacs-brigade-call-tool "stage_windows" "{}"
+                                              'tester nil "task-a"))))
+        (remove-hook 'cmacs-brigade-before-tool-call-functions veto)))
+    ;; ...and the next caller, no task, is not taken for task-a.
+    (should (equal (cmacs-brigade-call-tool "stage_windows" "{}" "mcp")
+                   "[]"))))
+
+;;;; The general window tools and staged windows
+
+(require 'cmacs-gowl-tools)
+(require 'cmacs-redact nil t)
+
+(defmacro cmacs-gowl-stage-tests--with-tools (&rest body)
+  "Run BODY in the fake compositor with the gowl_* tools able to list it.
+The redaction rules show every window: what is under test is the stage
+ownership, not them."
+  (declare (indent 0))
+  `(cmacs-gowl-stage-tests--with-fake
+       (append (cmacs-gowl-stage-tests--two-agents)
+               (list (list :client 'win-t :id 3 :pid 400 :app "kitty"
+                           :title "T" :staged nil)))
+     (cmacs-gowl-stage-tests--own '((7 . "task-a") (8 . "task-b")))
+     (cl-letf (((symbol-function 'gowl-list-clients)
+                (lambda (&rest _)
+                  (mapcar (lambda (w) (plist-get w :client))
+                          cmacs-gowl-stage-tests--windows)))
+               ((symbol-function 'gowl-find-client) (lambda (&rest _) nil))
+               ((symbol-function 'gowl-focused-client) (lambda (&rest _) nil))
+               ((symbol-function 'gowl-focus-client)
+                (lambda (c &rest _)
+                  (push (list 'focus c) cmacs-gowl-stage-tests--log) t))
+               ((symbol-function 'gowl-client-set-geometry)
+                (lambda (c &rest _)
+                  (push (list 'geometry c) cmacs-gowl-stage-tests--log) t))
+               ((symbol-function 'cmacs-redact-window)
+                (lambda (app title &rest _) (cons app title))))
+       ,@body)))
+
+(ert-deftest cmacs-gowl-stage-test-window-tools-hide-others-staged ()
+  "gowl_list_clients and friends show a caller only its own staged windows.
+They listed, closed and moved any staged window by pattern, which was a
+way round the stage tools' ownership (bug-hunt #55)."
+  (cmacs-gowl-stage-tests--with-tools
+    (let ((ids (mapcar (lambda (w) (alist-get 'id w))
+                       (json-parse-string
+                        (cmacs-brigade-call-tool "gowl_list_clients" "{}"
+                                                 'tester nil "task-a")
+                        :object-type 'alist :array-type 'list))))
+      ;; Its own staged window and the ordinary one; not task-b's, not
+      ;; the person's.
+      (should (equal (sort ids #'<) '(3 7))))
+    (should (string-match-p
+             "\\`Error: no client matching"
+             (cmacs-brigade-call-tool "gowl_close_client"
+                                      "{\"pattern\":\"foot\"}"
+                                      'tester nil "task-a")))
+    (should (string-match-p
+             "\\`Error: no client matching"
+             (cmacs-brigade-call-tool "gowl_close_client"
+                                      "{\"pattern\":\"gimp\"}"
+                                      'tester nil "task-a")))
+    (should-not (assq 'close cmacs-gowl-stage-tests--log))
+    ;; Even its own staged window is not put on a screen by these.
+    (should (string-match-p
+             "staged"
+             (cmacs-brigade-call-tool "gowl_focus_client"
+                                      "{\"pattern\":\"librewolf\"}"
+                                      'tester nil "task-a")))
+    (should-not (assq 'focus cmacs-gowl-stage-tests--log))
+    ;; An ordinary window is as it was.
+    (cmacs-brigade-call-tool "gowl_focus_client" "{\"pattern\":\"kitty\"}"
+                             'tester nil "task-a")
+    (should (equal (assq 'focus cmacs-gowl-stage-tests--log) '(focus win-t)))))
 
 (ert-deftest cmacs-gowl-stage-test-ready-list ()
   "Ready puts a window at the head of the ready list; present or close clears it."

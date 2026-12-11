@@ -572,12 +572,16 @@ nothing when chosen."
 
 (ert-deftest cmacs-gowl-macro-test-bind ()
   "A macro keybind is an ipc-command bind running macro-run."
-  (let ((flag (list t)) (bound nil))
+  (let ((flag (list t)) (bound nil) (removed nil))
     (cmacs-gowl-macro-tests--with-module
         (cmacs-gowl-macro-tests--loaded-after flag)
       (cl-letf (((symbol-function 'gowl-add-keybind)
-                 (lambda (&rest args) (setq bound args) t)))
+                 (lambda (&rest args) (setq bound args) t))
+                ;; The key's old binds are removed first.
+                ((symbol-function 'gowl-remove-keybind)
+                 (lambda (key &rest _) (setq removed key) 0)))
         (cmacs-gowl-macro-bind "Super+s" "sort-windows" "reverse")
+        (should (equal removed "Super+s"))
         (should (equal (nth 0 bound) "Super+s"))
         (should (eq (nth 1 bound) 'ipc-command))
         (should (equal (split-string-shell-command (nth 2 bound))

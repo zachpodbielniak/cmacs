@@ -83,6 +83,7 @@
 (declare-function gowl-enable-module "cmacs-gowl")
 (declare-function gowl-configure-module "cmacs-gowl")
 (declare-function gowl-add-keybind "cmacs-gowl")
+(declare-function gowl-remove-keybind "cmacs-gowl")
 (declare-function gowl-gabbrev-register-type "cmacs-gowl.c" (type))
 (declare-function gowl-gabbrev-unregister-type "cmacs-gowl.c" (type))
 (declare-function cmacs-ai-make-session "cmacs-ai")
@@ -905,12 +906,30 @@ Idempotent.  `cmacs --gowl' calls it at every compositor start."
   (cmacs-gowl-gabbrev--listen t)
   (cmacs-gowl-gabbrev--bind-keys))
 
+(defvar cmacs-gowl-gabbrev--bound-key nil
+  "The gowl key `cmacs-gowl-gabbrev--bind-keys' last bound, or nil.")
+
+(defun cmacs-gowl-gabbrev--unbind-keys ()
+  "Remove the gowl key `cmacs-gowl-gabbrev--bind-keys' bound, if any."
+  (when (and cmacs-gowl-gabbrev--bound-key (fboundp 'gowl-remove-keybind))
+    (ignore-errors (gowl-remove-keybind cmacs-gowl-gabbrev--bound-key)))
+  (setq cmacs-gowl-gabbrev--bound-key nil))
+
 (defun cmacs-gowl-gabbrev--bind-keys ()
-  "Bind `cmacs-gowl-gabbrev-search-key' in gowl."
+  "Bind `cmacs-gowl-gabbrev-search-key' in gowl.
+Removes before it adds: the key this bound last time (it may have been
+changed since) and any existing bind on the new key -- gowl dispatches
+the first matching entry, so every restart otherwise stacked another
+duplicate and a changed key left the old one bound."
+  (cmacs-gowl-gabbrev--unbind-keys)
   (when (and cmacs-gowl-gabbrev-search-key (fboundp 'gowl-add-keybind))
     (condition-case err
-        (gowl-add-keybind cmacs-gowl-gabbrev-search-key 'ipc-command
-                          "gabbrev-search" "Expand what was typed (gabbrev)")
+        (progn
+          (when (fboundp 'gowl-remove-keybind)
+            (gowl-remove-keybind cmacs-gowl-gabbrev-search-key))
+          (gowl-add-keybind cmacs-gowl-gabbrev-search-key 'ipc-command
+                            "gabbrev-search" "Expand what was typed (gabbrev)")
+          (setq cmacs-gowl-gabbrev--bound-key cmacs-gowl-gabbrev-search-key))
       (error (message "cmacs-gowl-gabbrev: cannot bind %s: %s"
                       cmacs-gowl-gabbrev-search-key
                       (error-message-string err))))))
@@ -962,13 +981,29 @@ Idempotent.  `cmacs --gowl' calls it at every compositor start."
      (ctx (cmacs-gowl-gabbrev-answer ctx text))
      ((and marker (buffer-live-p (marker-buffer marker)))
       (with-current-buffer (marker-buffer marker)
-        (save-excursion
-          (goto-char marker)
-          (let ((inhibit-read-only nil))
-            (insert text)))
-        (when (= (point) marker)
-          (goto-char (+ marker (length text))))
-        (set-marker marker nil))))))
+        ;; Where the text goes, and whether point is there, both read
+        ;; BEFORE the insert.  Read after it, as this used to, the answer
+        ;; depended on the marker's insertion type: the default marker
+        ;; (`cmacs-gowl-gabbrev-render' makes it advancing) had already
+        ;; moved past the text, so point never compared equal and was
+        ;; left in front of the expansion.
+        (let* ((pos (marker-position marker))
+               (at-point (eql (point) pos)))
+          (set-marker marker nil)
+          (when pos
+            (condition-case err
+                (progn
+                  (save-excursion
+                    (goto-char pos)
+                    (let ((inhibit-read-only nil))
+                      (insert text)))
+                  (when at-point
+                    (goto-char (+ pos (length text)))))
+              ;; A buffer that became read-only meanwhile: say so rather
+              ;; than signal into `cmacs-gowl-module-event-functions'.
+              ((buffer-read-only text-read-only)
+               (message "gabbrev: cannot insert the expansion: %s"
+                        (error-message-string err)))))))))))
 
 (defun cmacs-gowl-gabbrev--render-failed (id why)
   "A render ID failed, WHY."

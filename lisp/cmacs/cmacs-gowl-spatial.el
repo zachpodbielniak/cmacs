@@ -52,11 +52,15 @@ focused screen means."
   "Handle tag change by switching to the associated Org file."
   (let* ((monitor (gowl-focused-monitor))
          (info (when monitor (gowl-monitor-info monitor)))
-         (active-tags (cdr (assq 'active-tags info)))
-         (new-tag (when active-tags
+         ;; `gowl-monitor-info' names the viewed-tags bitmask `tags'.
+         ;; (This read `active-tags', which no monitor ever carried, and
+         ;; tested it with `logbitp', which Emacs does not have: the mode
+         ;; did nothing, or signalled into the shared hook.)
+         (active-tags (cdr (assq 'tags info)))
+         (new-tag (when (natnump active-tags)
                     ;; Find the lowest set bit (primary tag)
                     (cl-loop for i from 0 below 9
-                             when (logbitp i active-tags)
+                             when (/= 0 (logand active-tags (ash 1 i)))
                              return (1+ i)))))
     (when (and new-tag (not (eql new-tag cmacs-gowl-spatial--current-tag)))
       ;; Save current window config for old tag
