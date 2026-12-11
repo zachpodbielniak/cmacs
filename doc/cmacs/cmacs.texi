@@ -2025,6 +2025,34 @@ for s in "$XDG_RUNTIME_DIR"/wayland-[0-9]; do
 done
 @end verbatim
 
+@subsection ``The Login Keyring Did Not Get Unlocked''
+
+@emph{Symptom.}  Under @code{cmacs --gowl} (or standalone gowl) a dialog
+asks for the password because the login keyring did not get unlocked
+when you logged in.  GNOME never asks.
+
+@emph{Cause.}  Fedora 45 replaced gnome-keyring with oo7.
+@code{pam_oo7} takes the login password, and
+@code{oo7-daemon.service} is @code{WantedBy=gnome-session-services.target},
+so only GNOME starts it.  Under gowl nothing did, and the first secret
+lookup D-Bus-activated @code{org.freedesktop.secrets} through
+gnome-keyring's service file: a daemon PAM never unlocked, holding the
+keyring as it was before oo7 migrated it.  Typing the password only gets
+the stale copy.
+
+@emph{Fix} (gowl, shipped): @file{gowl-session.target}
+@code{Wants=oo7-daemon.service} and @code{oo7-portal.service}, and
+@file{gowl-portals.conf} routes the Secret portal to
+@code{oo7-portal;gnome-keyring}.  On a host without oo7 both are no-ops.
+An old copy of either file in @file{~/.config/systemd/user} or
+@file{~/.config/xdg-desktop-portal} overrides the shipped one; remove or
+refresh it.  Check a running session with:
+
+@example
+busctl --user status org.freedesktop.secrets | grep '^Comm='  # oo7-daemon
+journalctl --user -b -u oo7-daemon | grep 'Unlocked keyring'
+@end example
+
 @subsection The Keyring, and Why @env{XDG_CURRENT_DESKTOP} Decides It
 
 @emph{Symptom.}  An Electron app --- Claude Desktop, VS Code, Slack ---
@@ -2032,10 +2060,12 @@ announces that it cannot save your session and you will have to log in
 again next time.  It worked under GNOME and stopped under
 @code{cmacs --gowl}.
 
-@emph{The keyring is not the problem.}  @command{gnome-keyring-daemon} is
-started by @code{pam_gnome_keyring} at login, owns
+@emph{The keyring is not the problem.}  The Secret Service
+(@command{oo7-daemon} on Fedora 45 and later, @command{gnome-keyring-daemon}
+before it) is unlocked by PAM at login, owns
 @code{org.freedesktop.secrets}, and the login collection is unlocked,
-exactly as under GNOME.  Confirm with:
+exactly as under GNOME (the next subsection covers the one way it is
+not).  Confirm with:
 
 @example
 busctl --user list | grep secrets

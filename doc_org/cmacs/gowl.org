@@ -237,6 +237,35 @@ for s in "$XDG_RUNTIME_DIR"/wayland-[0-9]; do
 done
 #+end_src
 
+** "The login keyring did not get unlocked"
+:PROPERTIES:
+:CUSTOM_ID: gowl-session-oo7
+:END:
+
+*Symptom.*  Under =cmacs --gowl= (or standalone gowl) a dialog asks for
+the password because /the login keyring did not get unlocked when you
+logged into your computer/.  GNOME never asks.
+
+*Cause.*  Fedora 45 replaced gnome-keyring with oo7.  =pam_oo7= takes
+the login password, and =oo7-daemon.service= is
+=WantedBy=gnome-session-services.target= --- only GNOME starts it.
+Under gowl nothing did, so the first secret lookup D-Bus-activated
+=org.freedesktop.secrets= through gnome-keyring's service file: a
+daemon PAM never unlocked, holding the keyring as it was before oo7
+migrated it.  Typing the password only gets the stale copy.
+
+*Fix* (gowl, shipped): =gowl-session.target= =Wants==oo7-daemon.service=
+and =oo7-portal.service=, and =gowl-portals.conf= routes the Secret
+portal to =oo7-portal;gnome-keyring=.  On a host without oo7 both are
+no-ops.  An old copy of either file in =~/.config/systemd/user= or
+=~/.config/xdg-desktop-portal= overrides the shipped one --- remove or
+refresh it.  Check a running session with:
+
+#+begin_example
+busctl --user status org.freedesktop.secrets | grep '^Comm='  # oo7-daemon
+journalctl --user -b -u oo7-daemon | grep 'Unlocked keyring'
+#+end_example
+
 ** The keyring, and why =XDG_CURRENT_DESKTOP= decides it
 :PROPERTIES:
 :CUSTOM_ID: gowl-session-keyring
@@ -247,9 +276,11 @@ done
 in again next time.  It worked under GNOME and stopped under
 =cmacs --gowl=.
 
-*The keyring is not the problem.*  =gnome-keyring-daemon= is started by
-=pam_gnome_keyring= at login, owns =org.freedesktop.secrets=, and the
-login collection is unlocked, all exactly as under GNOME.  Confirm with:
+*The keyring is not the problem.*  The Secret Service --- =oo7-daemon=
+on Fedora 45 and later, =gnome-keyring-daemon= before it --- is unlocked
+by PAM at login, owns =org.freedesktop.secrets=, and the login collection
+is unlocked, all exactly as under GNOME (see [[#gowl-session-oo7][the
+next section]] for the one way it is not).  Confirm with:
 
 #+begin_example
 busctl --user list | grep secrets
