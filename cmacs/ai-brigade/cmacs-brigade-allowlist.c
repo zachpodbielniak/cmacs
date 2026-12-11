@@ -92,6 +92,14 @@ static const gchar *const cmacs_brigade__privileged[] = {
   "gowl_clipboard_list",
   "gowl_clipboard_entry",
   "gowl_clipboard_copy",
+  /* The hotkey module's history is the last 64 keys it saw -- the
+   * real keyboard, passwords included, and loading the module to answer
+   * starts the logging.  Adding a hotkey binds a real key to {send:} or
+   * {shell:} actions that outlive the call: `gowl_hotkey_send' and
+   * `shell' with a delay.  `gowl_hotkey_fire' stays out: it runs a
+   * hotkey someone already defined, and defining one is privileged. */
+  "gowl_hotkey_history",
+  "gowl_hotkey_add",
   /* JavaScript in the user's logged-in browser sessions. */
   "gsurf_eval_js",
   NULL
