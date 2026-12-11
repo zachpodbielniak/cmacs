@@ -110,7 +110,12 @@ The same answer whether it is someone else's or does not exist."
       (unless (hash-table-p v) (error "params is a JSON object, as text"))
       (when (gethash "workflow" v)
         (error "A workflow is the user's to choose, not a parameter"))
-      (dolist (name '("operation" "prompt" "description" "action_description"))
+      ;; Each of these replaces what the user is shown: `operation' the
+      ;; model, the rest the prompt (`caption' is ACE-Step's, and wins
+      ;; over the prompt there).  The C gate checks the first four for
+      ;; services that charge; here every service is held to all of them.
+      (dolist (name '("operation" "prompt" "description" "action_description"
+                      "caption"))
         (when (gethash name v)
           (error "%s is said by model or prompt, not by a parameter" name)))
       text)))

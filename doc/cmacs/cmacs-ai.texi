@@ -242,8 +242,9 @@ wherever cmacs builds a CLI client: @code{nil} keeps ai-glib's
 other string is sent verbatim (start it with two newlines).
 @code{cmacs-ai-client-set-turn-suffix} changes one live client from the
 next turn (@code{nil} restores the default) and
-@code{cmacs-ai-client-turn-suffix} returns the text actually sent; both
-refuse an HTTP provider.
+@code{cmacs-ai-client-turn-suffix} returns the text actually sent.  An
+HTTP provider sends no such text: the setter signals an error for one,
+and the getter returns @code{nil}.
 
 @subsection Cancelling a CLI's whole process tree
 

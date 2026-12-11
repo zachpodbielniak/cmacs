@@ -186,7 +186,7 @@ default), i.e. they composite over what is already on the layer.
   SIGMA); =imgedit_filter= kind =gaussian= (optional =sigma=).
 
 *** High-quality resize
-- ~(cmacs-imgedit-resize HANDLE W H FILTER)~: the fourth argument, once
+- ~(cmacs-imgedit-resize HANDLE W H &optional FILTER)~: the fourth argument, once
   only NEAREST, now also takes a filter symbol (or its name as a string):
   =box=, =mitchell= or =lanczos3=.  Every layer is shrunk with
   =lrg_image_downsample= -- sRGB decoded to linear light, alpha
@@ -197,7 +197,7 @@ default), i.e. they composite over what is already on the layer.
   (sRGB ≈ 188), not 128.  nil is still bilinear, any other non-nil
   value nearest-neighbour.
 - ~M-x cmacs-imgedit-resize-image~ uses ~cmacs-imgedit-resize-filter~
-  (default =lanczos3=) -- documents of 128 px or less keep hard pixels
+  (default =lanczos3=) -- documents 128 px or less on both sides keep hard pixels
   (nearest), as before; a prefix argument asks for the filter.
   =imgedit_transform= kind =resize= with =width=, =height= and =filter=
   (lanczos3|mitchell|box|bilinear|nearest).

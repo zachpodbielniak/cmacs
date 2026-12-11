@@ -1312,11 +1312,12 @@ The choices are libclawt's, never a list written here."
     (cdr (assoc pick choices))))
 
 (defun cmacs-clawtilla-section-rehearse ()
-  "Rehearse the routine or trigger at point against throwaway copies.
+  "Rehearse the routine, trigger or task at point against throwaway copies.
 
 A routine sends the same prompt a real run would; a trigger is fired
-with an empty sample body.  Everything that would leave the fleet is
-recorded and stubbed, and the report opens on the Rehearsals page."
+with an empty sample body; a task (on Work's Tasks page) runs as its
+agent would run it.  Everything that would leave the fleet is recorded
+and stubbed, and the report opens on the Rehearsals page."
   (interactive)
   (pcase cmacs-clawtilla-section--page
     ("routines" (cmacs-clawtilla-rehearse
@@ -1398,8 +1399,9 @@ should have to write `0 9 * * 1-5' to get weekday mornings."
 
 SCHEDULE is the alist `cmacs-clawtilla-section--read-schedule' returns,
 or a bare preset name.  EXTRA is an alist of further fields.  With a
-prefix argument the model, the flags (read-only, proactive, locked) and
-how many failed starts turn it off are asked for too."
+prefix argument the model, the flags (read-only, proactive, locked),
+where its result is sent (`notify_result') and how many failed starts
+turn it off are asked for too."
   (interactive
    (let* ((id (read-string "Routine id: "))
           (schedule (cmacs-clawtilla-section--read-schedule))
@@ -1787,7 +1789,7 @@ Reads the conditions to test; nothing is delivered."
    [("o" "show settled too" cmacs-clawtilla-section-open)
     ("x" "delete for good" cmacs-clawtilla-section-delete-decision)]]
   ["Routines"
-   [("A" "add a routine (C-u: model, flags)"
+   [("A" "add a routine (C-u: model, flags, notify, failures)"
      cmacs-clawtilla-section-routine-add)
     ("B" "build one that runs on a condition"
      cmacs-clawtilla-section-new-conditional)

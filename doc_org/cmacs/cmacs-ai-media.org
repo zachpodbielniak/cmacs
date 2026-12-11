@@ -56,7 +56,7 @@ ai-glib 0.18's =AiAcestepClient= drives ace-server, a C++/GGML port of the ACE-S
 | =synth= | =/synth=  | Renders a plan -- or a caption and a duration, for an instrumental-only model -- to audio       | =audio= (=audio.mp3=)         |
 | =song=  | both      | An =lm= job; when it is done its plan is rendered by a =synth= job of its own                  | both rows                     |
 
-The prompt is the caption (a =caption= parameter wins); every other parameter is the JSON body, unchanged: =lyrics= (=""= lets the model write them, ="[Instrumental]"= makes none), =duration=, =vocal_language=, =bpm=, =keyscale=, =lm_model=, =synth_model= and whatever else ace-server takes. The model itself is not sent -- ace-server picks its models from the body.
+The prompt is the caption (a =caption= parameter would win, so the =media_submit= tool refuses one: an agent's caption is the prompt you were shown); every other parameter is the JSON body, unchanged: =lyrics= (=""= lets the model write them, ="[Instrumental]"= makes none), =duration=, =vocal_language=, =bpm=, =keyscale=, =lm_model=, =synth_model= and whatever else ace-server takes. The model itself is not sent -- ace-server picks its models from the body.
 
 #+begin_src emacs-lisp
 ;; Compose and render: two rows, both free.

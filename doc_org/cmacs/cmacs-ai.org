@@ -129,7 +129,8 @@ it a property, =AiCliClient:turn-suffix=, and
 For one live client, =(cmacs-ai-client-set-turn-suffix HANDLE SUFFIX)=
 (nil restores the default) takes effect from the next turn, and
 =(cmacs-ai-client-turn-suffix HANDLE)= returns the text actually sent.
-Both refuse an HTTP provider, which sends no such text.  The harness
+An HTTP provider sends no such text: the setter signals an error for
+one, and the getter returns nil.  The harness
 has its own override, =cmacs-ai-harness-turn-suffix=.
 
 ** Cancelling a CLI's whole process tree

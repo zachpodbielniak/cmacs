@@ -654,8 +654,9 @@ leaves the caller with no text at all.  nil keeps that instruction
 none; any other string replaces it verbatim -- start it with two
 newlines to keep it apart from what you wrote.
 
-Applied when a client is built (a chat, `cmacs-ai-call', the agent
-harness).  `cmacs-ai-client-set-turn-suffix' and
+Applied when a client is built (a chat, `cmacs-ai-call',
+`cmacs-ai-prompt-sync', the agent harness).
+`cmacs-ai-client-set-turn-suffix' and
 `cmacs-ai-harness-set-turn-suffix' change one live session."
   :type '(choice (const :tag "ai-glib's default instruction" nil)
                  (const :tag "None" "")

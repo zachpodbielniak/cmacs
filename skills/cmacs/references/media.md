@@ -27,7 +27,7 @@ Keys:
 
 Settings: `cmacs-imgedit-default-zoom`, `cmacs-imgedit-text-size`, `cmacs-imgedit-canvas-background`, `cmacs-imgedit-antialias` (nil), `cmacs-imgedit-resize-filter` (`lanczos3`).
 
-Unbound 0.14 commands: `cmacs-imgedit-toggle-antialias`, `-draw-rounded-rect-cmd`, `-gaussian-blur-layer` (`C-u` asks SIGMA), `-noise-layer`, `-resize-image` (the filter option, but nearest for documents 128 px wide or less; `C-u` asks).
+Unbound 0.14 commands: `cmacs-imgedit-toggle-antialias`, `-draw-rounded-rect-cmd`, `-gaussian-blur-layer` (`C-u` asks SIGMA), `-noise-layer`, `-resize-image` (the filter option, but nearest for documents 128 px or less on both sides; `C-u` asks).
 
 **Right-click menu.** It is built from a click context:
 - `:layer`, `:layer-hit`, `:x`, `:y`, `:selection`, `:source`, `:buffer`, `:handle`.

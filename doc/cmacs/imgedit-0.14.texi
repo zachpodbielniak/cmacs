@@ -57,7 +57,7 @@ argument asks for @var{sigma}).
 @subheading High-quality resize
 
 @code{(cmacs-imgedit-resize @var{handle} @var{w} @var{h}
-@var{filter})}: the fourth argument also takes the symbols @code{box},
+&optional @var{filter})}: the fourth argument also takes the symbols @code{box},
 @code{mitchell} or @code{lanczos3} (or those names as strings).  Each
 layer is shrunk by @code{lrg_image_downsample} --- in linear light, on
 premultiplied alpha, with the filter's ringing clamped --- by the
@@ -68,7 +68,7 @@ nearest-neighbour.
 
 @vindex cmacs-imgedit-resize-filter
 @kbd{M-x cmacs-imgedit-resize-image} uses @code{cmacs-imgedit-resize-filter}
-(default @code{lanczos3}); documents of 128 pixels or less are still
+(default @code{lanczos3}); documents 128 pixels or less on both sides are still
 resized nearest-neighbour, and a prefix argument asks for the filter.
 
 @subheading Procedural noise

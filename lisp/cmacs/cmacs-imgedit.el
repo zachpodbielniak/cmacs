@@ -115,9 +115,9 @@ default."
   "Filter `cmacs-imgedit-resize-image' shrinks with.
 `lanczos3' keeps line art and text sharpest, `mitchell' is softer with
 less ringing, `box' averages, `bilinear' is the old fast path and
-`nearest' keeps hard pixels.  Small images (128 px or less) are always
-resized nearest-neighbour unless the command is given a prefix
-argument, which asks."
+`nearest' keeps hard pixels.  Small images (128 px or less on both
+sides) are always resized nearest-neighbour unless the command is
+given a prefix argument, which asks."
   :type '(choice (const lanczos3) (const mitchell) (const box)
                  (const bilinear) (const nearest)))
 
@@ -1340,11 +1340,19 @@ for KIND, FREQUENCY and SEED."
     ('nearest t)
     (_ filter)))
 
+(defun cmacs-imgedit--small-document-p (handle)
+  "Non-nil when HANDLE's document is 128 px or less on BOTH sides.
+Such a document is pixel art, which resizes nearest-neighbour by
+default.  Width alone is not enough: a 64 x 1000 strip is not a
+sprite."
+  (and (<= (cmacs-imgedit-width handle) 128)
+       (<= (cmacs-imgedit-height handle) 128)))
+
 (defun cmacs-imgedit-resize-image (width height &optional filter)
   "Resize the whole document to WIDTH x HEIGHT with FILTER.
 FILTER is a symbol of `cmacs-imgedit-resize-filter' (that option when
-nil, except that a document of 128 px or less keeps hard pixels with
-`nearest').  Interactively a prefix argument asks for the filter."
+nil, except that a document 128 px or less on both sides keeps hard
+pixels with `nearest').  Interactively a prefix argument asks for the filter."
   (interactive
    (list (read-number "New width: " (cmacs-imgedit-width
                                      cmacs-imgedit--handle))
@@ -1357,7 +1365,7 @@ nil, except that a document of 128 px or less keeps hard pixels with
                        nil t nil nil
                        (symbol-name cmacs-imgedit-resize-filter))))))
   (let ((filter (or filter
-                    (if (<= (cmacs-imgedit-width cmacs-imgedit--handle) 128)
+                    (if (cmacs-imgedit--small-document-p cmacs-imgedit--handle)
                         'nearest
                       cmacs-imgedit-resize-filter))))
     (cmacs-imgedit--with-edit

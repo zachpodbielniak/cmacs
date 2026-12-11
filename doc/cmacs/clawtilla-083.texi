@@ -166,7 +166,7 @@ Every command this section adds, with its key where it has one.
 @item @code{cmacs-clawtilla-rehearsals-cancel} @tab @kbd{x} @tab Rehearsals @tab end a running rehearsal
 @item @code{cmacs-clawtilla-rehearsals-delete} @tab @kbd{D} @tab Rehearsals @tab remove a stopped rehearsal
 @item @code{cmacs-clawtilla-rehearse-form} @tab @kbd{i} @tab Rehearsals @tab rehearse a brief as an agent's throwaway copy
-@item @code{cmacs-clawtilla-section-rehearse} @tab @kbd{h} @tab section @tab rehearse the routine or trigger at point
+@item @code{cmacs-clawtilla-section-rehearse} @tab @kbd{h} @tab section @tab rehearse the routine, trigger or task at point
 @item @code{cmacs-clawtilla-tasks-rehearse} @tab @kbd{z} @tab task @tab rehearse this task's prompt
 @item @code{cmacs-clawtilla-rehearse} @tab  @tab  @tab start a rehearsal from a payload (from Lisp)
 @item @code{cmacs-clawtilla-tasks-why} @tab @kbd{y} @tab task @tab Why? for a changed line

@@ -860,6 +860,18 @@ can be probed and cancelled, and its submit needs no token."
     ;; It is the agent's job, not yours.
     (should (cmacs-ai-media-job-owner (car cmacs-ai-media--jobs)))))
 
+(cmacs-ai-media-tests--deftest acestep-tool-caption-is-the-prompt
+  "An agent cannot send ACE-Step a caption other than the prompt shown."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--acestep
+    (cmacs-ai-media-tests--as-agent "t1"
+      (ignore-errors
+        (cmacs-ai-media-tests--tool "media_submit" '(service . "acestep")
+                                    '(prompt . "a lullaby") '(model . "synth")
+                                    '(params . "{\"caption\":\"something else\"}"))))
+    (accept-process-output nil 0.1)
+    (should-not cmacs-ai-media--jobs)
+    (should (zerop (cmacs-ai-media-tests--posts)))))
+
 (provide 'cmacs-ai-media-tests)
 
 ;;; cmacs-ai-media-tests.el ends here

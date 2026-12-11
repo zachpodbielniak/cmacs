@@ -172,7 +172,7 @@ Every command this chapter adds, with its key where it has one.
 | ~cmacs-clawtilla-rehearsals-cancel~ | =x= | Rehearsals | end a running rehearsal |
 | ~cmacs-clawtilla-rehearsals-delete~ | =D= | Rehearsals | remove a stopped rehearsal |
 | ~cmacs-clawtilla-rehearse-form~ | =i= | Rehearsals | rehearse a brief as an agent's throwaway copy |
-| ~cmacs-clawtilla-section-rehearse~ | =h= | section | rehearse the routine or trigger at point |
+| ~cmacs-clawtilla-section-rehearse~ | =h= | section | rehearse the routine, trigger or task at point |
 | ~cmacs-clawtilla-tasks-rehearse~ | =z= | task | rehearse this task's prompt |
 | ~cmacs-clawtilla-rehearse~ |  |  | start a rehearsal from a payload (from Lisp) |
 | ~cmacs-clawtilla-tasks-why~ | =y= | task | Why? for a changed line |

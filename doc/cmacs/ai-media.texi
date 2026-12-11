@@ -45,7 +45,8 @@ song from the caption (lyrics, tempo, key and audio codes; result
 @file{plan.json}), @code{synth} renders a plan or a caption and duration
 to @file{audio.mp3}, and @code{song} is an @code{lm} job whose plan is
 rendered by a @code{synth} job when it is done.  The prompt is the
-caption; other parameters (@code{lyrics}, @code{duration},
+caption (the @code{media_submit} tool refuses a @code{caption}
+parameter, which would win over it); other parameters (@code{lyrics}, @code{duration},
 @code{vocal_language}, @dots{}) are the request body.  @kbd{M-x
 cmacs-ai-media-song} makes one from a caption, @kbd{M-x
 cmacs-ai-media-render-plan} renders a saved plan, and @kbd{M-x

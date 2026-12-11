@@ -35,6 +35,20 @@
     (should (= (cmacs-imgedit-n-layers h) 1))
     (should (= (cmacs-imgedit-active-layer h) 0))))
 
+;; Pixel art (both sides <= 128) resizes nearest by default; a long
+;; thin strip is not pixel art just because it is narrow.
+(ert-deftest cmacs-imgedit-small-document-checks-both-sides ()
+  (cmacs-imgedit-tests--skip-unless)
+  (require 'cmacs-imgedit)
+  (cmacs-imgedit-tests--with-doc h 64 48
+    (should (cmacs-imgedit--small-document-p h)))
+  (cmacs-imgedit-tests--with-doc h 128 128
+    (should (cmacs-imgedit--small-document-p h)))
+  (cmacs-imgedit-tests--with-doc h 64 1000
+    (should-not (cmacs-imgedit--small-document-p h)))
+  (cmacs-imgedit-tests--with-doc h 1000 64
+    (should-not (cmacs-imgedit--small-document-p h))))
+
 (ert-deftest cmacs-imgedit-layers ()
   (cmacs-imgedit-tests--skip-unless)
   (cmacs-imgedit-tests--with-doc h 8 8
