@@ -1397,14 +1397,23 @@ cmacs_dispatch_gowl_lock (GError **error)
   return g_strdup ("t");
 }
 
+/* Refused, always.  This is what the D-Bus `Unlock' method, the
+   emacsctl `compositor unlock' verb, bacon's `GowlUnlock' and
+   podomation's `unlock' action run, and every one of them is reachable
+   by any process of the user's -- a Flatpak app with the session bus, a
+   script -- without the password.  Opening a locked screen that way is
+   the hole gowl closed on its own socket (no `unlock' command there
+   either).  The session opens through the lock program's own
+   authentication, or through `gowl-unlock' run by the user in Emacs,
+   which refuses the RPC contexts too.  The function stays so the
+   callers get a clear error instead of an unknown method.  */
 gchar *
 cmacs_dispatch_gowl_unlock (GError **error)
 {
-  GOWL_DISPATCH_CHECK ();
-  cmacs_gowl_lock ();
-  gowl_compositor_set_locked (cmacs_gowl_compositor, FALSE);
-  cmacs_gowl_unlock ();
-  return g_strdup ("t");
+  g_set_error_literal (error, CMACS_DISPATCH_ERROR_DOMAIN, 1,
+                       "Unlocking is not available over RPC; unlock with "
+                       "your password at the lock screen");
+  return NULL;
 }
 
 gchar *

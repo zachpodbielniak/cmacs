@@ -6067,6 +6067,36 @@ administrative override.  */)
   return unbind_to (lock_count, Qt);
 }
 
+/* Whether this call comes from an RPC or an agent rather than from the
+   user: the same test the human-only commands make in Lisp
+   (`cmacs-gsurf-page--model-facing-p', `cmacs-journal-agent-context-p').
+   `inhibit-interaction' is bound by the D-Bus, MCP, emacsctl, bacon and
+   podomation dispatch (cmacs-eval-dispatch.c); the others are bound
+   around brigade tool calls and by `cmacs-redact-as-model'.  Variables
+   that are not defined (their package is not loaded) count as nil.  */
+static bool
+cmacs_gowl_rpc_or_agent_context_p (void)
+{
+  static const char *const vars[] = {
+    "cmacs-brigade-current-call",
+    "cmacs-redact--as-model",
+    "cmacs-redact--in-tool-call",
+    "cmacs-journal--in-tool-call",
+  };
+  size_t i;
+
+  if (inhibit_interaction)
+    return true;
+  for (i = 0; i < G_N_ELEMENTS (vars); i++)
+    {
+      Lisp_Object value = find_symbol_value (intern_c_string (vars[i]));
+
+      if (!BASE_EQ (value, Qunbound) && !NILP (value))
+        return true;
+    }
+  return false;
+}
+
 DEFUN ("gowl-unlock", Fgowl_unlock, Sgowl_unlock, 0, 0, "",
        doc: /* Unlock the session (administrative override; no password).
 
@@ -6074,20 +6104,29 @@ Takes down whatever holds the lock -- a lock client, the screenlock
 module, or nothing at all, which is the state a lock program that died
 leaves behind -- and opens the session.
 
-It bypasses PAM, so it is only reachable from inside the session that is
-already running: an Emacs command, `gowl-msg unlock', a keybind.  Never
-from the lock screen.
+It bypasses PAM, so only YOU may run it, from inside the session: an
+Emacs command or your own Lisp.  It signals `gowl-error' when called
+over any RPC -- D-Bus, MCP, emacsctl, cmacsctl, bacon, podomation --
+or on behalf of an agent: anything that can reach those could
+otherwise open a locked screen without the password.  gowl's own IPC
+socket has no unlock command either.
 
 This is the escape hatch for a lock program that is broken; the normal
 way out is your password.  */)
   (void)
 {
+  specpdl_ref count;
+
+  if (cmacs_gowl_rpc_or_agent_context_p ())
+    xsignal1 (Qgowl_error,
+              build_string ("gowl-unlock is refused over RPC and for agents; "
+                            "unlock with your password at the lock screen"));
+
   GOWL_CHECK_RUNNING ();
 
-  cmacs_gowl_lock ();
+  count = cmacs_gowl_lock_scoped ();
   gowl_compositor_unlock_session (cmacs_gowl_compositor);
-  cmacs_gowl_unlock ();
-  return Qt;
+  return unbind_to (count, Qt);
 }
 
 DEFUN ("gowl-lock-command", Fgowl_lock_command, Sgowl_lock_command, 0, 0, 0,

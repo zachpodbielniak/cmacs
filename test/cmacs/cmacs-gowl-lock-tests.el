@@ -689,7 +689,33 @@ headless test checks it on a live compositor."
     (should (string-match-p "specbind (Qinhibit_debugger, Qt)"
                             (plist-get arrange :body)))))
 
-;;; A real compositor: items 10, 39, 40 and A
+;;; Item B: no unlock without the password over RPC
+
+(ert-deftest cmacs-gowl-lock-test-unlock-is-refused-over-rpc ()
+  "Nothing reachable over RPC opens a locked session.
+The D-Bus `Unlock' method, the emacsctl and cmacsctl verbs, bacon's
+`GowlUnlock' and podomation's `unlock' all ran `cmacs_dispatch_gowl_unlock',
+which unlocked with no password -- the hole gowl closed on its own
+socket.  It now refuses outright and touches no compositor state.
+`gowl-unlock' refuses in an RPC or agent context before it unlocks."
+  (let ((dispatch (cmacs-gowl-lock-tests--function
+                   "cmacs/glib/cmacs-eval-dispatch.c"
+                   "cmacs_dispatch_gowl_unlock"))
+        (defun (cmacs-gowl-lock-tests--function "cmacs/gowl/cmacs-gowl.c"
+                                                "Fgowl_unlock")))
+    (should dispatch)
+    (should defun)
+    (let ((body (plist-get dispatch :body)) (case-fold-search nil))
+      (should-not (string-match-p "\\_<gowl_[a-z_]+ *(" body))
+      (should (string-match-p "return NULL" body)))
+    (let* ((body (plist-get defun :body))
+           (check (string-search "cmacs_gowl_rpc_or_agent_context_p" body))
+           (unlock (string-search "gowl_compositor_unlock_session" body)))
+      (should check)
+      (should unlock)
+      (should (< check unlock)))))
+
+;;; A real compositor: items 10, 39, 40, A and B
 
 (defun cmacs-gowl-lock-tests--runtime-parent ()
   "The runtime directory a child's private one is made in, or nil."
@@ -793,6 +819,15 @@ a wedged lock fails the test instead of hanging the suite."
        (condition-case nil (gowl-set-mfact 2.0) (error nil))
        (when entered
          (error "The debugger was entered with the gowl lock held")))
+     ;; Item B: no unlock from an RPC or agent context, which
+     ;; `inhibit-interaction' marks; the user's own call still works.
+     (condition-case nil
+         (let ((inhibit-interaction t))
+           (gowl-unlock)
+           (error "`gowl-unlock' ran with `inhibit-interaction' bound"))
+       (gowl-error nil))
+     (unless (eq (gowl-unlock) t)
+       (error "`gowl-unlock' refused the user's own call"))
      (gowl-stop)
      (when (gowl-running-p)
        (error "Still running after `gowl-stop'"))

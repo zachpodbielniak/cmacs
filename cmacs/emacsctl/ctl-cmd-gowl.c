@@ -73,7 +73,8 @@ static const CtlMethodSpec gowl_specs[] = {
     CTL_IFACE_COMPOSITOR, "ViewTags", "u:tagmask", CTL_REPLY_STRING },
   { "compositor lock", "Lock the session",
     CTL_IFACE_COMPOSITOR, "Lock", NULL, CTL_REPLY_STRING },
-  { "compositor unlock", "Unlock the session",
+  { "compositor unlock", "Refused: unlock with your password at the lock "
+    "screen (no RPC can open a locked session)",
     CTL_IFACE_COMPOSITOR, "Unlock", NULL, CTL_REPLY_STRING },
   CTL_ALIAS_ROW ("compositor screensaver"),
   CTL_ALIAS_ROW ("compositor screensaver-stop"),
