@@ -666,7 +666,30 @@ compositor that is gone."
         (should (< (string-search "GOWL_CHECK_RUNNING" body)
                    (string-search "gowl_resolve_client" body)))))))
 
-;;; A real compositor: items 10, 39, 40
+;;; Item A: no debugger under the gowl lock
+
+(ert-deftest cmacs-gowl-lock-test-scoped-lock-inhibits-the-debugger ()
+  "Every scoped gowl lock binds `inhibit-debugger' for its extent.
+Emacs enters the debugger at the signal, before unwinding, so with
+`debug-on-error' set an error inside a locked DEFUN opened a recursive
+edit with the lock held: the compositor waited on the lock, and the
+session froze under the debugger it could no longer draw.  The
+Elisp-layout call, which runs under the lock, binds it too.  The
+headless test checks it on a live compositor."
+  (dolist (relative cmacs-gowl-lock-tests--glue-files)
+    (let ((fn (cmacs-gowl-lock-tests--function relative
+                                               "cmacs_gowl_lock_scoped")))
+      (when fn
+        (ert-info (relative)
+          (should (string-match-p "specbind (Qinhibit_debugger, Qt)"
+                                  (plist-get fn :body)))))))
+  (let ((arrange (cmacs-gowl-lock-tests--function
+                  "cmacs/gowl/cmacs-gowl.c" "cmacs_gowl_lisp_layout_arrange")))
+    (should arrange)
+    (should (string-match-p "specbind (Qinhibit_debugger, Qt)"
+                            (plist-get arrange :body)))))
+
+;;; A real compositor: items 10, 39, 40 and A
 
 (defun cmacs-gowl-lock-tests--runtime-parent ()
   "The runtime directory a child's private one is made in, or nil."
@@ -750,6 +773,26 @@ a wedged lock fails the test instead of hanging the suite."
        (error "`gowl-stop' inside a layout stopped the compositor"))
      (gowl-set-layout "tile")
      (gowl-unregister-layout "cmacs-lock-test")
+     ;; Item A: no debugger while the gowl lock is held.  The debugger
+     ;; is replaced by one that records the call and returns, so the
+     ;; signal goes on to the `condition-case'.  The control first:
+     ;; outside the lock it IS entered, or the check below proves
+     ;; nothing.
+     (let* ((entered nil)
+            (debugger (lambda (&rest _) (setq entered t) nil))
+            (debug-on-error t)
+            (debug-on-signal t))
+       ;; Emacs enters the debugger once per input event; a batch run
+       ;; has none, so the marker is reset before each attempt.
+       (setq internal-when-entered-debugger -1)
+       (condition-case nil (error "control") (error nil))
+       (unless entered
+         (error "The test debugger was not entered outside the lock"))
+       (setq entered nil)
+       (setq internal-when-entered-debugger -1)
+       (condition-case nil (gowl-set-mfact 2.0) (error nil))
+       (when entered
+         (error "The debugger was entered with the gowl lock held")))
      (gowl-stop)
      (when (gowl-running-p)
        (error "Still running after `gowl-stop'"))

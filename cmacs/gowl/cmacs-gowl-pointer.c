@@ -178,6 +178,10 @@ cmacs_gowl_lock_scoped (void)
 
   cmacs_gowl_lock ();
   record_unwind_protect_void (cmacs_gowl_unlock);
+  /* No debugger while the lock is held: Emacs enters it BEFORE
+     unwinding, so `debug-on-error' would hold the lock through a
+     recursive edit and freeze the session (see cmacs-gowl.c).  */
+  specbind (Qinhibit_debugger, Qt);
   return count;
 }
 

@@ -1557,6 +1557,18 @@ cmacs_gowl_lock_scoped (void)
   cmacs_gowl_lock ();
   record_unwind_protect_void (cmacs_gowl_unlock);
 
+  /* And no debugger for the extent of the lock.  Emacs enters the
+     debugger at the signal, BEFORE unwinding: with `debug-on-error'
+     (or `debug-on-signal', or `debug-on-quit' and a C-g) set, an error
+     signalled in here -- a bad argument, no config -- opened a
+     recursive edit with the gowl lock still held, and the compositor,
+     waiting on that lock, could no longer draw the debugger or take a
+     key for it: a frozen session.  `inhibit-debugger' gates every one
+     of those (maybe_call_debugger in eval.c), so binding it is enough;
+     the error itself still reaches the caller.  The binding is
+     unwound before the lock, so the debugger works again the moment
+     the lock is released.  */
+  specbind (Qinhibit_debugger, Qt);
   return count;
 }
 
@@ -14001,9 +14013,16 @@ cmacs_gowl_lisp_layout_arrange (GowlCompositor *comp, GowlMonitor *mon)
     args[3] = clients_list;
     /* As cmacs-gclosure.c: an error while Emacs waits for input would
        otherwise abort rather than be caught. */
+    specpdl_ref dbg_count = SPECPDL_INDEX ();
+
     if (was_waiting)
       waiting_for_input = false;
+    /* The function runs with the gowl lock held, so no debugger in it
+       (see cmacs_gowl_lock_scoped): a recursive edit under the lock is
+       a frozen session.  An error is still reported in *Messages*.  */
+    specbind (Qinhibit_debugger, Qt);
     result = safe_funcall (4, args);
+    unbind_to (dbg_count, Qnil);
     if (was_waiting)
       waiting_for_input = true;
   }
