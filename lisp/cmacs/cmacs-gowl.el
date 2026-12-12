@@ -2217,6 +2217,7 @@ thread is running and applies configuration."
   (when (fboundp 'cmacs-gowl-power--on-stop)
     (cmacs-gowl-power--on-stop))
   (cmacs-gowl--remove-hook-bridges)
+  (cmacs-gowl-bar-sync-disable)
   (when (and (gowl-running-p)
              (fboundp 'gowl-uninstall-workspace-provider))
     (gowl-uninstall-workspace-provider))
@@ -3526,8 +3527,13 @@ It is already configured and in the layout when this runs.")
 
 (defvar cmacs-gowl-monitor-removed-functions nil
   "Functions run with a monitor that was unplugged.
-The monitor is still readable while the hook runs and is released
-immediately afterwards, so keep its name, not the object.")
+The output is already GONE when this runs: the signal fires on the
+compositor's thread and the hook is run later on Emacs's, after
+wlroots has freed the output.  The monitor object is still safe to
+pass to `gowl-monitor-info', which answers with `gone' t, the `name'
+the output had, and nothing else of the output; every function that
+acts on a monitor signals `gowl-error' for it.  Key things you track
+per output on its name, not on the object.")
 
 (defvar cmacs-gowl-monitor-hdr-changed-functions nil
   "Functions run with a monitor and t/nil when it switches HDR on or off.
@@ -3630,24 +3636,35 @@ the output goes."
                 cmacs-gowl--monitor-bridges)
         (error nil)))))
 
-(defun cmacs-gowl--unbridge-monitor (monitor)
-  "Drop the per-monitor connections of MONITOR, which was unplugged.
+(defun cmacs-gowl--monitor-gone-p (monitor)
+  "Return non-nil when MONITOR's output has been unplugged.
+Asks `gowl-monitor-info', which is safe on a gone monitor (gowl clears
+its output pointer); a monitor that cannot be asked at all counts as
+gone."
+  (condition-case nil
+      (cdr (assq 'gone (gowl-monitor-info monitor)))
+    (error t)))
+
+(defun cmacs-gowl--unbridge-monitor (_monitor)
+  "Drop the per-monitor connections of outputs that were unplugged.
 Runs from `cmacs-gowl-monitor-removed-functions'.  Without it every
 hotplug left two handles, and the wrapper holding a reference to the
 dead output, on `cmacs-gowl--monitor-bridges' until the mode stopped.
-An entry goes when its name is MONITOR's, or when no output of that
-name is still connected -- the latter covers a monitor that can no
-longer be read by the time this runs."
-  (let* ((gone (cmacs-gowl--monitor-name monitor))
-         (live (delq nil (mapcar #'cmacs-gowl--monitor-name
-                                 (and (fboundp 'gowl-list-monitors)
-                                      (ignore-errors (gowl-list-monitors))))))
-         (keep nil))
+Each entry is judged by its OWN monitor object, never by the name of
+the one that went: an output unplugged and plugged straight back in
+has the same name as the new, live entry, and this hook runs late --
+by the time it does, the new one may already be bridged.  An entry
+goes when its monitor is gone, or when no output of its name is still
+connected."
+  (let ((live (delq nil (mapcar #'cmacs-gowl--monitor-name
+                                (and (fboundp 'gowl-list-monitors)
+                                     (ignore-errors (gowl-list-monitors))))))
+        (keep nil))
     (dolist (b cmacs-gowl--monitor-bridges)
-      (let ((name (car b)))
-        (if (and name (not (equal name gone)) (member name live))
-            (push b keep)
-          (ignore-errors (gobject-disconnect (cadr b) (cddr b))))))
+      (if (and (car b) (member (car b) live)
+               (not (cmacs-gowl--monitor-gone-p (cadr b))))
+          (push b keep)
+        (ignore-errors (gobject-disconnect (cadr b) (cddr b)))))
     (setq cmacs-gowl--monitor-bridges (nreverse keep))))
 
 (defun cmacs-gowl--install-hook-bridges ()
@@ -3900,32 +3917,52 @@ reads the clipboard, which honours the password-manager hint."
 (defun cmacs-gowl-bar--update-title ()
   "Update the compositor bar title to reflect the current context.
 Shows the embedded client title if one is active, otherwise the
-current buffer name."
-  (when (and (bound-and-true-p IS-GOWL)
+current buffer name.  A no-op unless the compositor is running: this
+used to be gated on `IS-GOWL', a constant cmacs never defines (it came
+from one user's init), so the sync was dead everywhere else -- and
+where it was defined it stayed t after `gowl-stop', so every buffer
+switch then called into a compositor that was gone."
+  (when (and (fboundp 'gowl-running-p) (gowl-running-p)
              (fboundp 'gowl-bar-set-title))
     (let ((title (if (and (boundp 'gowl-embedded-client)
                           (buffer-local-value 'gowl-embedded-client
                                               (current-buffer)))
                      ;; Embedded client — show its title
-                     (let ((info (gowl-client-info
-                                  (buffer-local-value
-                                   'gowl-embedded-client
-                                   (current-buffer)))))
+                     (let ((info (ignore-errors
+                                   (gowl-client-info
+                                    (buffer-local-value
+                                     'gowl-embedded-client
+                                     (current-buffer))))))
                        (or (cdr (assq 'title info)) (buffer-name)))
                    ;; Normal buffer
                    (buffer-name))))
       (unless (equal title cmacs-gowl-bar--last-title)
         (setq cmacs-gowl-bar--last-title title)
-        (gowl-bar-set-title title)))))
+        (ignore-errors (gowl-bar-set-title title))))))
+
+(defun cmacs-gowl-bar--on-window-change (_frame)
+  "Window-change hook: refresh the bar title.
+Named, unlike the lambdas it replaces, so `cmacs-gowl-bar-sync-disable'
+can take it off again."
+  (cmacs-gowl-bar--update-title))
 
 (defun cmacs-gowl-bar-sync-enable ()
   "Enable automatic bar title sync with Emacs buffer changes."
   (add-hook 'window-buffer-change-functions
-            (lambda (_frame) (cmacs-gowl-bar--update-title)))
+            #'cmacs-gowl-bar--on-window-change)
   (add-hook 'window-selection-change-functions
-            (lambda (_frame) (cmacs-gowl-bar--update-title)))
+            #'cmacs-gowl-bar--on-window-change)
   ;; Initial update
+  (setq cmacs-gowl-bar--last-title nil)
   (cmacs-gowl-bar--update-title))
+
+(defun cmacs-gowl-bar-sync-disable ()
+  "Stop syncing the bar title; run when the compositor stops."
+  (remove-hook 'window-buffer-change-functions
+               #'cmacs-gowl-bar--on-window-change)
+  (remove-hook 'window-selection-change-functions
+               #'cmacs-gowl-bar--on-window-change)
+  (setq cmacs-gowl-bar--last-title nil))
 
 ;;; Multi-bar helpers — route a config alist to a specific slot.
 ;;; Both wrappers prepend a ("position" . "top"|"bottom") entry to

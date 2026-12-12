@@ -84,23 +84,75 @@ No-op when gowl isn't running."
     (gowl-set-prefix-key-policy nil))
   (setq cmacs-gowl-focus--installed nil))
 
+(defvar cmacs-gowl-focus--redirect-depth nil
+  "`recursion-depth' of the command a non-sticky redirect was made for.
+Recorded by `cmacs-gowl-focus--pre-command' the first time a command
+runs with the redirect active, nil when none is being tracked.  The
+redirect is popped only when a command finishes at this depth or
+shallower: `post-command-hook' also runs for every command inside the
+minibuffer the prefix command opened, and popping on the first of
+those (a `self-insert-command' after `M-x') sent the rest of the
+command name to the embed.")
+
+(defun cmacs-gowl-focus--depth ()
+  "The current command-loop depth, `recursion-depth'.
+A function of its own so the tests can stand in for a minibuffer:
+natively compiled code calls the primitive directly, past `cl-letf'."
+  (recursion-depth))
+
+(defun cmacs-gowl-focus--redirect-pending-p ()
+  "Return non-nil when a non-sticky focus redirect is active."
+  (and (fboundp 'gowl-focus-redirect-active-p)
+       (gowl-focus-redirect-active-p)
+       (not (and (fboundp 'gowl-focus-redirect-sticky-p)
+                 (gowl-focus-redirect-sticky-p)))))
+
+(defun cmacs-gowl-focus--pre-command ()
+  "Remember the depth of the command a prefix-key redirect belongs to.
+Called from `pre-command-hook'.  The first command after the push is
+the one the prefix key started (`execute-extended-command',
+`find-file', ...), at the depth the user was at; a minibuffer it then
+opens is one level deeper."
+  (if (cmacs-gowl-focus--redirect-pending-p)
+      (unless cmacs-gowl-focus--redirect-depth
+        (setq cmacs-gowl-focus--redirect-depth (cmacs-gowl-focus--depth)))
+    (setq cmacs-gowl-focus--redirect-depth nil)))
+
 (defun cmacs-gowl-focus--post-command ()
   "If a non-sticky focus redirect is active, restore the saved focus.
 Called from `post-command-hook' after every command.  Sticky
 redirects (plain ESC or explicit `gowl-grant-focus-to-emacs'
 calls) are deliberately left alone — the user wanted to stay in
 Emacs, not be bounced back to the embed after a single command.
+Commands run inside a minibuffer or recursive edit that the prefix
+command opened do not pop it: only the prefix command itself
+finishing does (see `cmacs-gowl-focus--redirect-depth').
 No-op when no redirect is active."
-  (when (and (fboundp 'gowl-focus-redirect-active-p)
-             (gowl-focus-redirect-active-p)
-             (not (and (fboundp 'gowl-focus-redirect-sticky-p)
-                       (gowl-focus-redirect-sticky-p))))
-    (gowl-return-focus-to-embed)))
+  (if (not (cmacs-gowl-focus--redirect-pending-p))
+      (setq cmacs-gowl-focus--redirect-depth nil)
+    (when (<= (cmacs-gowl-focus--depth)
+              (or cmacs-gowl-focus--redirect-depth (cmacs-gowl-focus--depth)))
+      (setq cmacs-gowl-focus--redirect-depth nil)
+      (gowl-return-focus-to-embed))))
+
+(defun cmacs-gowl-focus--minibuffer-exit ()
+  "Pop a prefix-key redirect once a minibuffer it opened is gone.
+Called from `minibuffer-exit-hook', which also runs when the prompt is
+aborted with \[keyboard-quit] -- and then the command that opened it
+never finishes, so `post-command-hook' would not pop the redirect
+until the next key reached Emacs instead of the embed.  The check runs
+from a timer, after the minibuffer has really been left; a nested
+minibuffer exiting into its parent fails the depth test there."
+  (when cmacs-gowl-focus--redirect-depth
+    (run-at-time 0 nil #'cmacs-gowl-focus--post-command)))
 
 ;; XKB hardware keycode for the Escape key on PC keyboards
 ;; (evdev KEY_ESC = 1; wlroots uses the +8 convention, giving 9).
 ;; Hardcoded because `gowl-send-key' takes a keycode, not a keysym,
-;; and ESC's position is stable across common keymaps.
+;; and ESC's position is stable across common keymaps.  It takes the
+;; XKB code and subtracts the 8 itself; until 2026-12 it did not, and
+;; this 9 reached the embed as evdev 9, the `8' key (Ctrl+8 with C-ESC
+;; still held).
 (defconst cmacs-gowl-focus--escape-keycode 9
   "XKB hardware keycode for the Escape key.")
 
@@ -131,7 +183,9 @@ Call after `setq'-ing the defcustom at runtime."
   "Install the prefix-key policy, post-command hook, and C-ESC bind.
 Idempotent: safe to call multiple times."
   (cmacs-gowl-focus--install-policy)
+  (add-hook 'pre-command-hook #'cmacs-gowl-focus--pre-command)
   (add-hook 'post-command-hook #'cmacs-gowl-focus--post-command)
+  (add-hook 'minibuffer-exit-hook #'cmacs-gowl-focus--minibuffer-exit)
   ;; Global binding so the command runs regardless of which
   ;; buffer is current when C-ESC arrives at Emacs.
   (global-set-key (kbd "C-<escape>")
@@ -139,7 +193,10 @@ Idempotent: safe to call multiple times."
 
 (defun cmacs-gowl-focus-teardown ()
   "Uninstall the prefix-key policy, post-command hook, and C-ESC bind."
+  (remove-hook 'pre-command-hook #'cmacs-gowl-focus--pre-command)
   (remove-hook 'post-command-hook #'cmacs-gowl-focus--post-command)
+  (remove-hook 'minibuffer-exit-hook #'cmacs-gowl-focus--minibuffer-exit)
+  (setq cmacs-gowl-focus--redirect-depth nil)
   (when (eq (global-key-binding (kbd "C-<escape>"))
             #'cmacs-gowl-focus-send-escape-to-embed)
     (global-unset-key (kbd "C-<escape>")))

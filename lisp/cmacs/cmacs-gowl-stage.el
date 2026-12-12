@@ -362,7 +362,14 @@ FILE defaults to stage-ID.png in `cmacs-gowl-stage-shot-directory'."
 ;;;; Peek: a live picture in a buffer
 
 (defvar-local cmacs-gowl-stage--peek-client nil)
-(defvar-local cmacs-gowl-stage--peek-timer nil)
+(defvar-local cmacs-gowl-stage--peek-timer nil
+  "The repeating timer redrawing this peek buffer.")
+;; Survives a major-mode switch: `cmacs-gowl-stage-peek' on a buffer
+;; that is already peeking re-enters the mode, whose
+;; `kill-all-local-variables' used to drop the only reference to the
+;; running timer -- it then ticked (a screenshot under the gowl lock
+;; every half second) for the rest of the session.
+(put 'cmacs-gowl-stage--peek-timer 'permanent-local t)
 
 (defvar cmacs-gowl-stage-peek-mode-map
   (let ((map (make-sparse-keymap)))
@@ -416,9 +423,11 @@ FILE defaults to stage-ID.png in `cmacs-gowl-stage-shot-directory'."
   (let ((buffer (get-buffer-create
                  (format "*stage: %s*" (cmacs-gowl-stage--describe client)))))
     (with-current-buffer buffer
+      ;; Stop a timer from an earlier peek BEFORE the mode switch, which
+      ;; resets buffer-local state.
+      (cmacs-gowl-stage--peek-stop)
       (cmacs-gowl-stage-peek-mode)
       (setq cmacs-gowl-stage--peek-client client)
-      (cmacs-gowl-stage--peek-stop)
       (setq cmacs-gowl-stage--peek-timer
             (run-at-time 0 cmacs-gowl-stage-peek-interval
                          #'cmacs-gowl-stage--peek-tick buffer)))
@@ -569,6 +578,17 @@ FILE defaults to stage-ID.png in `cmacs-gowl-stage-shot-directory'."
            (cmacs-gowl-stage--describe client)
            (if note (concat " -- " note) "")))
 
+(defun cmacs-gowl-stage--notify-refused (client note)
+  "Raise the toast for CLIENT that could not be staged, with NOTE."
+  (when (and cmacs-gowl-stage-notify (fboundp 'gowl-bar-notify))
+    (ignore-errors
+      (gowl-bar-notify (format "Not staged: %s"
+                               (cmacs-gowl-stage--describe client))
+                       (or note "No stage was free; it is minimized"))))
+  (message "Could not stage %s%s (it is minimized)"
+           (cmacs-gowl-stage--describe client)
+           (if note (concat " -- " note) "")))
+
 (defun cmacs-gowl-stage--on-changed (client what note)
   "Handle the compositor's stage-changed signal: CLIENT, WHAT, NOTE."
   (let ((id (cmacs-gowl-stage-client-id client)))
@@ -584,6 +604,11 @@ FILE defaults to stage-ID.png in `cmacs-gowl-stage-shot-directory'."
       ("ready"
        (setq cmacs-gowl-stage--ready (cons id (delq id cmacs-gowl-stage--ready)))
        (run-at-time 0 nil #'cmacs-gowl-stage--notify-ready client note))
+      ("refused"
+       ;; It was to map staged and no stage could be had: gowl mapped
+       ;; it minimized, never shown or focused.  Say so, since nothing
+       ;; else will -- the person restores it if they want it.
+       (run-at-time 0 nil #'cmacs-gowl-stage--notify-refused client note))
       ((or "presented" "closed")
        ;; Presenting a window presents its program: gowl has taken its
        ;; every-window entry back, so the records of it go too.

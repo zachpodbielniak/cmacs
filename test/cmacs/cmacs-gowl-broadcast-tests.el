@@ -268,19 +268,19 @@ Binds `enabled' (module loads), `configured' (settings pushed) and
         (cmacs-gowl-broadcast-changed-functions nil))
     (add-hook 'cmacs-gowl-broadcast-changed-functions
               (lambda (state detail) (push (list state detail) seen)))
-    (cmacs-gowl-broadcast--on-module-event "broadcast" "on eq")
+    (cmacs-gowl-broadcast--handle-event "broadcast" "on eq")
     (should cmacs-gowl-broadcast--on)
     (should (equal cmacs-gowl-broadcast--team "eq"))
     (should (cmacs-gowl-broadcast--lighter))
     ;; another module's news is not ours
-    (cmacs-gowl-broadcast--on-module-event "macro" "off panic")
+    (cmacs-gowl-broadcast--handle-event "macro" "off panic")
     (should cmacs-gowl-broadcast--on)
-    (cmacs-gowl-broadcast--on-module-event "broadcast" "off panic")
+    (cmacs-gowl-broadcast--handle-event "broadcast" "off panic")
     (should-not cmacs-gowl-broadcast--on)
     (should-not (cmacs-gowl-broadcast--lighter))
     (should (equal seen '((off "panic") (on "eq"))))
     ;; switched on from a window in no team
-    (cmacs-gowl-broadcast--on-module-event "broadcast" "on -")
+    (cmacs-gowl-broadcast--handle-event "broadcast" "on -")
     (should cmacs-gowl-broadcast--on)
     (should-not cmacs-gowl-broadcast--team)))
 

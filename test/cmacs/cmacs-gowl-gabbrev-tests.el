@@ -331,11 +331,11 @@ built-in ;today still renders a date."
   (let* ((got nil)
          (cmacs-gowl-gabbrev-suggestion-functions
           (list (lambda (trigger phrase) (push (list trigger phrase) got)))))
-    (cmacs-gowl-gabbrev--on-module-event
+    (cmacs-gowl-gabbrev--handle-event
      "gabbrev" "suggestion ;tyvm \"thank you very much\"")
-    (cmacs-gowl-gabbrev--on-module-event
+    (cmacs-gowl-gabbrev--handle-event
      "gabbrev" "suggestion - \"see \\\"you\\\" soon\"")
-    (cmacs-gowl-gabbrev--on-module-event "macro" "suggestion ;x \"no\"")
+    (cmacs-gowl-gabbrev--handle-event "macro" "suggestion ;x \"no\"")
     (should (equal (nreverse got)
                    '((";tyvm" "thank you very much")
                      (nil "see \"you\" soon"))))))

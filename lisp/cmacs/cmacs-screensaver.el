@@ -307,12 +307,10 @@ Keys: :running :pid :fps :paused :gave-up :targets :wallpaper :lock
 ;; gowl-lock integration
 ;; ---------------------------------------------------------------------------
 
-(defun cmacs-screensaver--maybe-start-lock-bg (&rest _)
+(defun cmacs-screensaver--maybe-start-lock-bg ()
   "Start the animated lock background if `cmacs-screensaver-lock-config' is set.
-Used as `:before' advice on `gowl-lock' so the lock frames exist before
-the lock engages (the password surface then renders transparently over
-them).  Failure is non-fatal: locking falls back to the static screen.
-The frame pump auto-stops this session when the compositor unlocks."
+The lock password surface renders transparently over the frames.
+Failure is non-fatal: the lock keeps its solid backdrop."
   (when (and cmacs-screensaver-lock-config
              (fboundp 'cmacs-screensaver-supported-p)
              (cmacs-screensaver-supported-p))
@@ -325,8 +323,26 @@ The frame pump auto-stops this session when the compositor unlocks."
        (message "cmacs-screensaver: lock background failed: %s"
                 (error-message-string err))))))
 
-(when (fboundp 'gowl-lock)
-  (advice-add 'gowl-lock :before #'cmacs-screensaver--maybe-start-lock-bg))
+(defun cmacs-screensaver--on-lock-changed (locked)
+  "Start or stop the animated lock background as the session LOCKED or not.
+Keyed off the compositor's own lock state, so every way of locking gets
+it -- `gowl-lock', Super+Shift+l, `gowl-msg lock', the idle timer, a
+suspend, an RPC -- and it never starts over an unlocked desktop.  (It
+was `:before' advice on `gowl-lock', which missed every path but that
+one, and whose frame pump stopped it on its first tick: the external
+lock program had not taken the session yet.)  The start is deferred to
+a timer because it waits, boundedly, for the renderer to load."
+  (if locked
+      (run-at-time 0 nil
+                   (lambda ()
+                     (when (and (fboundp 'gowl-locked-p) (gowl-locked-p))
+                       (cmacs-screensaver--maybe-start-lock-bg))))
+    (when (fboundp 'cmacs-screensaver--stop-lock-bg)
+      (ignore-errors (cmacs-screensaver--stop-lock-bg)))))
+
+(defvar cmacs-gowl-lock-changed-functions)
+(add-hook 'cmacs-gowl-lock-changed-functions
+          #'cmacs-screensaver--on-lock-changed)
 
 ;;;; Screensaver as a libregnum scene background ----------------------
 

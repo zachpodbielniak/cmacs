@@ -1103,6 +1103,27 @@ so a `client-removed' hook can tell which window went."
                   '("window is gone" t t))))
       (cmacs-rig-stop rig))))
 
+(ert-deftest cmacs-gowl-lock-test-rpc-lock-takes-the-real-path ()
+  "The RPC lock goes through `cmacs_gowl_lock_session', never the bare flag.
+`gowl_compositor_set_locked' is a lock handler's hook: called directly
+it started no lock program and told no handler, so D-Bus `Lock' (or
+`emacsctl compositor lock', bacon, podomation) sealed the screen with
+no password prompt and no way back in."
+  (let ((src (expand-file-name
+              "../../cmacs/glib/cmacs-eval-dispatch.c"
+              (file-name-directory (or load-file-name
+                                       (locate-library
+                                        "cmacs-gowl-lock-tests"))))))
+    (skip-unless (file-readable-p src))
+    (with-temp-buffer
+      (insert-file-contents src)
+      (should (re-search-forward "^cmacs_dispatch_gowl_lock (" nil t))
+      (let ((body (buffer-substring (point)
+                                    (save-excursion
+                                      (re-search-forward "^}" nil t)))))
+        (should (string-match-p "cmacs_gowl_lock_session" body))
+        (should-not (string-match-p "gowl_compositor_set_locked" body))))))
+
 (provide 'cmacs-gowl-lock-tests)
 
 ;;; cmacs-gowl-lock-tests.el ends here

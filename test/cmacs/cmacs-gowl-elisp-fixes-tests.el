@@ -161,8 +161,8 @@ newlines and broadcast the kill ring (bug-hunt #60)."
     (insert "hello ")
     (let ((m (copy-marker (point) t)))
       (puthash "emacs-t1" m cmacs-gowl-gabbrev--renders)
-      (cmacs-gowl-gabbrev--on-module-event cmacs-gowl-gabbrev--module
-                                           "rendered emacs-t1 \"WORLD\"")
+      (cmacs-gowl-gabbrev--handle-event cmacs-gowl-gabbrev--module
+                                        "rendered emacs-t1 \"WORLD\"")
       (should (equal (buffer-string) "hello WORLD"))
       (should (= (point) (point-max)))))
   ;; A non-advancing marker, as `cmacs-gowl-gabbrev-render' callers pass.
@@ -171,8 +171,8 @@ newlines and broadcast the kill ring (bug-hunt #60)."
     (goto-char 3)
     (let ((m (copy-marker (point))))
       (puthash "emacs-t2" m cmacs-gowl-gabbrev--renders)
-      (cmacs-gowl-gabbrev--on-module-event cmacs-gowl-gabbrev--module
-                                           "rendered emacs-t2 \"X\"")
+      (cmacs-gowl-gabbrev--handle-event cmacs-gowl-gabbrev--module
+                                        "rendered emacs-t2 \"X\"")
       (should (equal (buffer-string) "a X b"))
       (should (= (point) 4)))))
 
@@ -184,8 +184,8 @@ newlines and broadcast the kill ring (bug-hunt #60)."
           (inhibit-message t))
       (puthash "emacs-t3" m cmacs-gowl-gabbrev--renders)
       (setq buffer-read-only t)
-      (cmacs-gowl-gabbrev--on-module-event cmacs-gowl-gabbrev--module
-                                           "rendered emacs-t3 \"X\"")
+      (cmacs-gowl-gabbrev--handle-event cmacs-gowl-gabbrev--module
+                                        "rendered emacs-t3 \"X\"")
       (should (equal (buffer-string) "ro ")))))
 
 ;;;; #48: keybinds are removed before they are added

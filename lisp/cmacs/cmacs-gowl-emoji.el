@@ -226,15 +226,28 @@ hands a sequence to a module."
   (when (and (cmacs-gowl-emoji--running-p)
              (fboundp 'gowl-focused-client) (fboundp 'gowl-client-info))
     (let* ((c (ignore-errors (gowl-focused-client)))
-           (id (and c (plist-get (ignore-errors (gowl-client-info c)) 'app-id))))
+           ;; `gowl-client-info' answers an alist, not a plist.
+           (id (and c (alist-get 'app-id (ignore-errors (gowl-client-info c))))))
       (and (stringp id) (not (string-empty-p id)) id))))
 
+(defun cmacs-gowl-emoji--check-glob (glob)
+  "Return GLOB trimmed, or signal `user-error' when it is empty.
+An empty glob would be saved (with `customize-save-variable', so into
+custom.el) as a rule that matches nothing, and only be found by
+reading the variable."
+  (let ((g (and (stringp glob) (string-trim glob))))
+    (if (or (null g) (string-empty-p g))
+        (user-error "No app_id given")
+      g)))
+
 (defun cmacs-gowl-emoji--read-app (prompt)
-  "Read an app_id glob with PROMPT, defaulting to the focused window's."
+  "Read an app_id glob with PROMPT, defaulting to the focused window's.
+An empty answer with no focused window to default to is refused."
   (let ((here (cmacs-gowl-emoji--focused-app)))
-    (read-string (if here (format "%s (default %s): " prompt here)
-                   (concat prompt ": "))
-                 nil nil here)))
+    (cmacs-gowl-emoji--check-glob
+     (read-string (if here (format "%s (default %s): " prompt here)
+                    (concat prompt ": "))
+                  nil nil here))))
 
 (defun cmacs-gowl-emoji--save (sym value)
   "Set SYM to VALUE through its setter, saving it when asked to."
@@ -246,6 +259,7 @@ hands a sequence to a module."
 (defun cmacs-gowl-emoji-deny-app (glob)
   "Only copy emoji into GLOB (an app_id; the focused window's by default)."
   (interactive (list (cmacs-gowl-emoji--read-app "Only copy emoji into")))
+  (setq glob (cmacs-gowl-emoji--check-glob glob))
   (cmacs-gowl-emoji--save 'cmacs-gowl-emoji-copy-only-apps
                           (cl-adjoin glob cmacs-gowl-emoji-copy-only-apps
                                      :test #'string=))
@@ -255,6 +269,7 @@ hands a sequence to a module."
 (defun cmacs-gowl-emoji-allow-app (glob)
   "Type emoji into GLOB again (take it out of the copy-only list)."
   (interactive (list (cmacs-gowl-emoji--read-app "Type emoji into")))
+  (setq glob (cmacs-gowl-emoji--check-glob glob))
   (cmacs-gowl-emoji--save 'cmacs-gowl-emoji-copy-only-apps
                           (remove glob cmacs-gowl-emoji-copy-only-apps))
   (message "Emoji are typed into %s" glob))

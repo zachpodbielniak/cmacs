@@ -37,7 +37,7 @@ Drive, query and configure gowl (the wlroots compositor linked into cmacs) witho
 
 | Concept | Facts | Key DEFUNs |
 |---|---|---|
-| Tags | dwm tags; TAGS args are **bitmasks** (tag N = `(ash 1 (1- N))`, all 9 = 511) except `gowl-toggle-tag-view` / `gowl-toggle-client-tag`, which take a 0-based index | `gowl-view-tags`, `gowl-set-tags`, `gowl-tag-info`, `gowl-toggle-tag-view`, `gowl-toggle-client-tag` |
+| Tags | dwm tags; TAGS args are **bitmasks** (tag N = `(ash 1 (1- N))`, all 9 = 511; only tags up to the config's `tag-count` exist -- other bits are dropped, a mask with none is a no-op) except `gowl-toggle-tag-view` / `gowl-toggle-client-tag`, which take a 0-based index | `gowl-view-tags`, `gowl-set-tags`, `gowl-tag-info`, `gowl-toggle-tag-view`, `gowl-toggle-client-tag` |
 | Clients | opaque client objects | `gowl-list-clients`, `gowl-focused-client`, `gowl-find-client`, `gowl-client-info`, `gowl-client-destroyed-p`, `gowl-focus-client`, `gowl-close-client`, `gowl-client-set-geometry`, `gowl-zoom-client`, `gowl-move-client-to-monitor` |
 | Monitors | outputs | `gowl-list-monitors`, `gowl-focused-monitor`, `gowl-monitor-info`, `gowl-set-monitor-scale`, `gowl-set-monitor-transform` |
 | Layouts | `tile`, `monocle`, `tabbed`, `float`, `scrolling`, plus module layouts | `gowl-set-layout`, `gowl-get-layout`, `gowl-cycle-layout`, `gowl-list-layouts`, `gowl-set-mfact`, `gowl-set-nmaster` |
@@ -47,7 +47,7 @@ Drive, query and configure gowl (the wlroots compositor linked into cmacs) witho
 | Keybinds | `"Super+Return"` notation; first match wins, so remove before add | `gowl-add-keybind`, `gowl-remove-keybind`, `gowl-list-keybinds`, `gowl-run-keybind` |
 | Config | YAML under `~/.config/gowl/` (gated by `cmacs-gowl-config-evaluation`) | `gowl-reload-config`, `gowl-reload-config-from-search-path`, `gowl-config-get`, `gowl-config-problems` |
 | Compositor commands | the IPC text-command line; while locked the socket refuses focus/view/dispatch/action/tray/`key.dispatch`/`action.run` and module commands (read-only queries excepted); batches capped at 256, event filters at 64 per connection, connections at 128, geometry clamped; no `unlock` | `gowl-run-command` |
-| Events | Elisp signal hooks | `cmacs-gowl-on-focus-changed`, `cmacs-gowl-on-client-added`, `cmacs-gowl-on-tag-changed`, `cmacs-gowl-signal-disconnect`; hooks `cmacs-gowl-*-functions` (each function runs isolated: one that signals is logged and the rest still run; monitor bridges are dropped on unplug) |
+| Events | Elisp signal hooks | `cmacs-gowl-on-focus-changed`, `cmacs-gowl-on-client-added`, `cmacs-gowl-on-tag-changed`, `cmacs-gowl-signal-disconnect`; hooks `cmacs-gowl-*-functions` (each function runs isolated: one that signals is logged and the rest still run; monitor bridges are dropped on unplug; a `cmacs-gowl-monitor-removed-functions` function gets a GONE monitor -- `gowl-monitor-info` answers `(gone . t)` and its `name`, acting on it signals `gowl-error`; hotkey/broadcast/gabbrev/floatdesk/stickers/emoji/bar-slot listeners handle module events from a timer, never inside the signal) |
 
 Useful defcustoms: `cmacs-gowl-autostart`, `cmacs-gowl-terminal-command`, `cmacs-gowl-default-keybindings`, `cmacs-gowl-default-layout`, `cmacs-gowl-border-width`, `cmacs-gowl-tag-transition`, `cmacs-gowl-backdrop`.
 
@@ -72,25 +72,34 @@ Redaction: windows excluded by `cmacs-redact` rules are absent from lists and an
 ## Clipboard
 
 - `gowl-clipboard-get` (NOT O(1): it waits for the owning client to answer, so avoid it in a live-session eval) / `gowl-clipboard-set`; `gowl-primary-selection-get` / `-set`; `gowl-clipboard-set-transient` (marked so history skips it). A selection this Emacs owns is read through `pgtk-get-selection-internal` with no Wayland round trip (only when Emacs's GDK display is gowl's own socket; a nested session still goes over Wayland). "Owns" is gowl's owner kind (`gowl_seat_get_clipboard_owner`): none -> nil, a client with Emacs's pid -> pgtk, anything else (another client, a clipboard manager, gowl's own source) -> over Wayland. nil means "no text".
+- `gowl-clipboard-get` / `gowl-primary-selection-get` give up (nil) on a source that offers more than 16 MiB or is still writing 5 s after the read began; gowl's own clipboard writer closes a paste whose reader stopped reading after 30 s. `gowl-primary-selection-set` is announced like `gowl-clipboard-set` (so `gowl-clipboard-watch` hears it).
 - `gowl-clipboard-transient-p` (no args): t when the current clipboard offers `x-kde-passwordManagerHint` (a password-manager copy or a gabbrev paste); nil with no clipboard or no gowl. Reads no data, so it is cheap.
+- RPC lock (D-Bus `Compositor.Lock`, `emacsctl compositor lock`, bacon `GowlLock`, podomation `lock`) goes through `cmacs_gowl_lock_session()`, the same path as `gowl-lock`: the lock program, else screenlock with a PAM service; it errors rather than seal the screen with no prompt.
 - `gowl-unlock` is the user's escape hatch only: refused in any RPC/agent context; D-Bus `Compositor.Unlock`, `emacsctl compositor unlock`, `cmacsctl gowl unlock`, bacon `GowlUnlock`, podomation `unlock` all return an error. gowl's socket has no `unlock`.
 - `gowl-clipboard-watch` pushes Wayland copies into the kill ring; `cmacs-gowl-clipboard-sync-mode` turns watch + `interprogram-cut/paste-function` on (and restores the previous functions when turned off). The paste side returns nil while `gowl-clipboard-transient-p` (a password-manager copy), so it never reaches the kill ring.
 - `cmacs-gowl-kill-ring-sync` puts the kill-ring top on the clipboard and sends IPC subscribers only `EVENT clipboard emacs LENGTH` -- never the text.
 - History: Super+Alt+v (menu), MCP `gowl_clipboard_list`.
 
+## Synthetic input to the focused window
+
+- `gowl-send-key KEYCODE PRESSED` takes the XKB keycode (evdev + 8; Escape is 9, below 8 ignored). `gowl-send-text TEXT` types each character with the modifiers and layout that produce it, Caps Lock off. `gowl-send-mouse-button`. All three signal an error while the session is locked or a launcher/popup holds the keyboard. To type into a window without focusing it use `gowl-client-type-text` / `gowl-client-send-key` (a chord string such as "Ctrl+c").
+- Virtual keyboards (wtype, on-screen keyboards) are read in their own keymap with their own modifiers; a KVM sender (input-capture inject object, portal EIS client) that disconnects has its held keys and buttons released for it.
+
 ## Screenshots and recording
 
-- `gowl-screenshot` (MODE `desktop`/`window`/`all`, PATH; default `cmacs-gowl-screenshot-directory`), `gowl-screenshot-client` -> `(WIDTH HEIGHT DATA)`, `gowl-screenshot-region`, `gowl-screenshot-monitor`, `gowl-screenshot-save-png`.
+- `gowl-screenshot` (MODE `desktop`/`window`/`all`, PATH; default `cmacs-gowl-screenshot-directory`), `gowl-screenshot-client` -> `(WIDTH HEIGHT DATA)` (it and `gowl-screenshot 'window`, so MCP `gowl_screenshot` with `client`, signal while the session is locked), `gowl-screenshot-region`, `gowl-screenshot-monitor`, `gowl-screenshot-save-png`.
 - Commands: `cmacs-gowl-screenshot-desktop`, `-window`, `-all`.
 - A client wrapper outlives its window: every DEFUN that acts on a client signals `gowl-error` "window is gone" for a destroyed one. `gowl-client-info` (key `destroyed`), `gowl-client-pid` and `gowl-client-destroyed-p` still answer -- check `gowl-client-destroyed-p` before acting on a wrapper kept across events.
-- Screen video: `gowl-record-start` / `gowl-record-stop`, `cmacs-gowl-record-toggle`, dir `cmacs-gowl-recording-directory`; `gowl-record-stop` returns the path at once while ffmpeg drains (up to ~13 s); the file is complete when `gowl-recording-finished-functions` runs with `(:path :success :status :frames-dropped)` (also for a recording that ended by itself); `cmacs-gowl-record-stop-and-wait` (TIMEOUT, default 20) waits for it. (`gowl-start-recording` is INPUT recording, a different thing.)
+- Screen video: `gowl-record-start` / `gowl-record-stop`, `cmacs-gowl-record-toggle`, dir `cmacs-gowl-recording-directory`; `gowl-record-stop` returns the path at once while ffmpeg drains (up to ~13 s); the file is complete when `gowl-recording-finished-functions` runs with `(:path :success :status :frames-dropped)` (also for a recording that ended by itself); `cmacs-gowl-record-stop-and-wait` (TIMEOUT, default 20) waits for it; each hook function runs isolated, so a failing one cannot starve that wait. (`gowl-start-recording` is INPUT recording, a different thing.)
 
 ## Staged windows (`deps/gowl/docs/stage.org`)
 
 - A staged window runs in the user's session but on a private headless output: not in the layout, not a monitor, never focused, on no tag.
 - Loop: `stage_spawn` -> `stage_screenshot` -> `stage_click`/`stage_type`/... -> `stage_ready` with a note. **No tool presents a window**; the user does (bar toast, `M-x cmacs-gowl-staged`, `cmacs-gowl-stage-present`).
 - Ownership: an agent sees only windows it owns (owner from the brigade caller -- `cmacs-brigade-current-call` via `cmacs-gowl-stage-caller` -- never arguments). The general `gowl_*` window tools apply the same rule.
+- A window that was to map staged when every stage is taken (16 by default) or whose stage output failed maps MINIMIZED, never shown or focused; `cmacs-gowl-stage-changed-functions` gets "refused" and a toast says so. A staged window's popups stay on its stage, its idle inhibitor does not count, and an X11 one cannot move itself onto the screen.
 - An agent's `stage_spawn` stages EVERY window the program maps (`cmacs-gowl-stage-spawn ... :every t` -> `gowl-stage-pid PID W H t`) until one is presented.
+- Embedding (`gowl-set-client-embedded`, `gowl-embed-client`, ...) takes a window off the taskbars, the screencast window list and the IPC client list, unembedding puts it back, and an embedded window refuses fullscreen.
 - `gowl-embed`'s no-pid-match fallback never takes a staged window; a pending embed expires after `gowl-embed-pending-timeout` (10 s).
 - Lisp: `gowl-stage-spawn`, `gowl-stage-pointer`, `gowl-stage-ready`, `gowl-present-client`, `gowl-staged-clients`, `cmacs-gowl-stage-spawn`, `cmacs-gowl-stage-peek`; hook `cmacs-gowl-stage-changed-functions`.
 

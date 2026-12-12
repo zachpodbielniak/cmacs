@@ -1387,14 +1387,23 @@ cmacs_dispatch_gowl_view_tags (guint32 tagmask, GError **error)
   return g_strdup ("t");
 }
 
+/* The D-Bus `Lock' method, `emacsctl compositor lock', bacon's
+   `GowlLock' and podomation's `lock' action.  Through the real lock
+   path, the one `gowl-lock' and the lock key take: setting the
+   compositor's `locked' flag directly started no lock program and told
+   no lock handler, so the screen sealed with no password prompt, every
+   key was swallowed, and the session could only be opened from another
+   VT.  */
 gchar *
 cmacs_dispatch_gowl_lock (GError **error)
 {
+  gboolean ok;
+
   GOWL_DISPATCH_CHECK ();
   cmacs_gowl_lock ();
-  gowl_compositor_set_locked (cmacs_gowl_compositor, TRUE);
+  ok = cmacs_gowl_lock_session (error);
   cmacs_gowl_unlock ();
-  return g_strdup ("t");
+  return ok ? g_strdup ("t") : NULL;
 }
 
 /* Refused, always.  This is what the D-Bus `Unlock' method, the

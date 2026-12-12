@@ -927,7 +927,48 @@ The first thing to look at when a hotkey does not fire."
   (run-hook-with-args 'cmacs-gowl-hotkey-changed-functions what
                       (if (eq what 'mode) (or value "default") value)))
 
+(defvar cmacs-gowl-hotkey--event-queue nil
+  "Module events waiting for `cmacs-gowl-hotkey--drain-events', oldest first.")
+
+(defvar cmacs-gowl-hotkey--event-timer nil
+  "The timer that will drain `cmacs-gowl-hotkey--event-queue', or nil.")
+
+(defun cmacs-gowl-hotkey--drain-events ()
+  "Handle every queued module event, in the order they arrived.
+Each is isolated: one that signals is reported and the rest still run."
+  (setq cmacs-gowl-hotkey--event-timer nil)
+  (let ((events cmacs-gowl-hotkey--event-queue))
+    (setq cmacs-gowl-hotkey--event-queue nil)
+    (dolist (e events)
+      ;; Not -unless-debug: with `debug-on-error' set, one bad event
+      ;; would still lose every event queued behind it.
+      (condition-case err
+          (apply #'cmacs-gowl-hotkey--handle-event e)
+        (error (message "cmacs-gowl-hotkey: event %S failed: %s"
+                        (cadr e) (error-message-string err)))))))
+
 (defun cmacs-gowl-hotkey--on-module-event (module text)
+  "Queue a gowl `module-event' from MODULE carrying TEXT for a timer.
+On `cmacs-gowl-module-event-functions', which can run INSIDE the
+compositor's dispatch with the gowl lock held: when a module answers a
+`gowl-run-command' by emitting on the same thread, the bridge runs
+inline. The user hooks this runs
+(`cmacs-gowl-hotkey-changed-functions', `-fired-functions',
+`-input-functions') would then run with the desktop frozen until they
+return, and `gowl-stop' from one signals. So nothing is done here but
+queue the event; a timer handles it
+(`cmacs-gowl-hotkey--handle-event'), as floatdesk, stickers, emoji and
+the bar slots already do. One queue and one timer rather than a timer
+per event, because timers due at the same instant run newest first and
+these events are a sequence (\"mode a\" then \"mode b\")."
+  (when (equal module cmacs-gowl-hotkey--module)
+    (setq cmacs-gowl-hotkey--event-queue
+          (nconc cmacs-gowl-hotkey--event-queue (list (list module text))))
+    (unless cmacs-gowl-hotkey--event-timer
+      (setq cmacs-gowl-hotkey--event-timer
+            (run-at-time 0 nil #'cmacs-gowl-hotkey--drain-events)))))
+
+(defun cmacs-gowl-hotkey--handle-event (module text)
   "Handle a gowl `module-event' from MODULE carrying TEXT.
 The hotkey module announces \"fired ID\", \"mode NAME\", \"suspended
 on|off WHY\", \"input NAME REASON TEXT\" and \"fault TEXT\"."

@@ -126,7 +126,7 @@ emacsctl gnuseye fly-to 51.5 -0.12        # legacy positional verb
 ## Screensavers (`--with-cmacs-screensaver`)
 
 The modules in `deps/screensavers` (blackhole, helios, ...) can be shown four ways:
-- the gowl wallpaper or the `gowl-lock` background, rendered by the out-of-process `cmacs-screensaver-render`;
+- the gowl wallpaper or the lock-screen background, rendered by the out-of-process `cmacs-screensaver-render` (the lock background follows `cmacs-gowl-lock-changed-functions`, so every lock path shows it, and is never pushed while unlocked);
 - in a buffer (`cmacs-screensaver-play`);
 - as a libregnum scene background (`cmacs-screensaver-attach-background BUFFER CONFIG W H`, `-background-resize`, `-detach-background`).
 

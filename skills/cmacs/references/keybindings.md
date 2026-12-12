@@ -113,7 +113,7 @@ Module keys (only while the opt-in module is loaded):
 | C-c 3 w / W | cockpit wall set / clear | lrg 3D | `lisp/cmacs/cmacs-lrg-3d.el` |
 | C-c 3 m / SPC / o / r / g | 3D workspaces mode / toggle / overview / rotate / refresh | lrg 3D | `lisp/cmacs/cmacs-lrg-3d.el` |
 
-Focus redirect: while an embedded Wayland client has focus, `cmacs-gowl-prefix-keys` (C-x, C-c, C-g, C-h, M-x, C-Escape by default) are redirected to Emacs (`cmacs-gowl-focus-apply-prefix-keys` after changing it).
+Focus redirect: while an embedded Wayland client has focus, `cmacs-gowl-prefix-keys` (C-x, C-c, C-g, C-h, M-x, C-Escape by default) are redirected to Emacs (`cmacs-gowl-focus-apply-prefix-keys` after changing it); the redirect is popped when the command the prefix started finishes -- keys typed into a minibuffer it opened stay in Emacs, and aborting that minibuffer pops it. The redirect (and sticky ESC) also works while the embed holds a keyboard-shortcuts inhibitor (a VM console, an RDP/VNC viewer, a browser using Keyboard Lock): the embedder's key intercept runs outside the inhibitor, only gowl's own binds are suppressed by it. C-Escape forwards a real Escape to the embed through `gowl-send-key`, which takes the XKB keycode (evdev + 8; Escape is 9).
 
 ## Examples
 

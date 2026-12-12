@@ -936,7 +936,48 @@ duplicate and a changed key left the old one bound."
 
 ;;;; Hearing the module
 
+(defvar cmacs-gowl-gabbrev--event-queue nil
+  "Module events waiting for `cmacs-gowl-gabbrev--drain-events', oldest first.")
+
+(defvar cmacs-gowl-gabbrev--event-timer nil
+  "The timer that will drain `cmacs-gowl-gabbrev--event-queue', or nil.")
+
+(defun cmacs-gowl-gabbrev--drain-events ()
+  "Handle every queued module event, in the order they arrived.
+Each is isolated: one that signals is reported and the rest still run."
+  (setq cmacs-gowl-gabbrev--event-timer nil)
+  (let ((events cmacs-gowl-gabbrev--event-queue))
+    (setq cmacs-gowl-gabbrev--event-queue nil)
+    (dolist (e events)
+      ;; Not -unless-debug: with `debug-on-error' set, one bad event
+      ;; would still lose every event queued behind it.
+      (condition-case err
+          (apply #'cmacs-gowl-gabbrev--handle-event e)
+        (error (message "cmacs-gowl-gabbrev: event %S failed: %s"
+                        (cadr e) (error-message-string err)))))))
+
 (defun cmacs-gowl-gabbrev--on-module-event (module text)
+  "Queue a gowl `module-event' from MODULE carrying TEXT for a timer.
+On `cmacs-gowl-module-event-functions', which can run INSIDE the
+compositor's dispatch with the gowl lock held: when a module answers a
+`gowl-run-command' by emitting on the same thread, the bridge runs
+inline. A render inserted into a buffer from here ran
+`after-change-functions', and the user hooks
+(`cmacs-gowl-gabbrev-expanded-functions', `-suggestion-functions')
+ran, with the desktop frozen until they returned. So nothing is done
+here but queue the event; a timer handles it
+(`cmacs-gowl-gabbrev--handle-event'), as floatdesk, stickers, emoji
+and the bar slots already do. One queue and one timer rather than a
+timer per event, because timers due at the same instant run newest
+first and these events are a sequence (\"mode a\" then \"mode b\")."
+  (when (equal module cmacs-gowl-gabbrev--module)
+    (setq cmacs-gowl-gabbrev--event-queue
+          (nconc cmacs-gowl-gabbrev--event-queue (list (list module text))))
+    (unless cmacs-gowl-gabbrev--event-timer
+      (setq cmacs-gowl-gabbrev--event-timer
+            (run-at-time 0 nil #'cmacs-gowl-gabbrev--drain-events)))))
+
+(defun cmacs-gowl-gabbrev--handle-event (module text)
   "Handle the gabbrev module's announcement TEXT (MODULE is its name)."
   (when (equal module cmacs-gowl-gabbrev--module)
     (cond

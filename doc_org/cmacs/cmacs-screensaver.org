@@ -160,6 +160,8 @@ its feedback.  Leave the variable =nil= to keep the plain static lock screen
 unchanged.  The animation stops automatically the moment the session unlocks
 (whether through PAM success or =gowl-unlock=).
 
+It follows the compositor's own lock state (=cmacs-gowl-lock-changed-functions=), not the =gowl-lock= command, so every way of locking shows it: =gowl-lock=, Super+Shift+l, =gowl-msg lock=, the idle timer, a suspend, an RPC lock.  It starts once the session is locked; until each monitor has its first frame the solid lock backdrop covers that monitor (gowl keeps the backdrop until every output has an animated frame), so nothing of the desktop shows through.  No lock frame is ever pushed while the session is unlocked.
+
 * As a libregnum scene background
 
 A third frame sink, =CMACS_SCREENSAVER_TEXTURE=, hands frames to an in-process consumer instead of the compositor. That is what puts a screensaver behind a libregnum scene — the second-brain graph, for instance:

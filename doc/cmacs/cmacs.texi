@@ -2690,7 +2690,9 @@ The @code{gowl} command group covers session lock and the animated
 libregnum screensaver wallpaper.  (Lock is exposed over cmacsgi, D-Bus,
 and @command{emacsctl}, but deliberately @emph{not} over MCP.  Unlock is
 refused on every one of them, and for agents: a passwordless unlock is
-only @kbd{M-x gowl-unlock}, typed in the session.)
+only @kbd{M-x gowl-unlock}, typed in the session.)  An RPC lock takes the
+same path as @code{gowl-lock}: the lock program, or the screenlock module
+with a PAM service, so it always comes with a password prompt.
 
 @example
 bacon> cmacsgi gowl lock
@@ -3137,7 +3139,12 @@ the cursor cannot reach it and nothing else draws on it, but it sends
 the window frame callbacks, so the program does not stall the way one
 on a hidden tag does, and a capture renders it whole.  A dialog of a
 staged window is staged too.  Fullscreen requests and client-initiated
-drags are refused.  See @file{deps/gowl/docs/stage.org}.
+drags are refused.  Its popups stay on its stage, its idle inhibitor does
+not keep the session awake, and an X11 staged window cannot move itself
+onto the screen.  A window that was to map staged when every stage is
+taken (or its output failed) maps minimized, never shown or focused, and
+@code{cmacs-gowl-stage-changed-functions} gets @code{"refused"} (a bar
+toast says so).  See @file{deps/gowl/docs/stage.org}.
 
 @table @kbd
 @item M-x cmacs-gowl-stage-spawn
@@ -3885,6 +3892,12 @@ Elisp functions as hotkeys, Elisp contexts, and Elisp functions the
 module's YAML and C scripts can call.  The module itself is documented
 in @file{deps/gowl/docs/hotkey.org}.
 
+Nothing the module types reaches a locked session: a Send or mouse
+action (a timer's, a @code{lock} hook's, @code{gowl_hotkey_send}) is
+skipped or refused while locked, and the lock, @code{hotkey-cancel} and
+switching the module off release whatever a Send was holding down
+(@samp{@{Ctrl down@}} waiting for its up).
+
 @strong{Nothing is loaded by default.}  The module is loaded at
 compositor start when @code{cmacs-gowl-hotkey-enable} is set or
 something is configured (@code{cmacs-gowl-hotkey-definitions},
@@ -4263,6 +4276,10 @@ Returns @code{nil}; focus unchanged.
 Returns @code{nil}, and deliberately @emph{keeps} the redirect token,
 so the restore happens on the first command after the launcher goes
 away (@code{post-command-hook} calls it after every command anyway).
+A prefix-key redirect (@code{cmacs-gowl-prefix-keys}) is popped only
+when the command the prefix started finishes: commands typed into a
+minibuffer it opened leave it alone, and aborting that minibuffer pops
+it from @code{minibuffer-exit-hook}.
 @item gowl-embed-focus
 Returns @code{nil}; focus unchanged.
 @end table
@@ -4357,9 +4374,10 @@ Move client to position.
 @item gowl-resize-client CLIENT W H
 Resize client.
 @item gowl-set-tags CLIENT MASK
-Set tag bitmask on client.
+Set tag bitmask on client.  Bits past the configured @code{tag-count}
+are dropped; a mask with no real tag does nothing.
 @item gowl-view-tags MASK
-Switch tag view.
+Switch tag view (only tags up to @code{tag-count}).
 @item gowl-set-layout NAME
 Set layout on current monitor.
 @item gowl-get-layout &optional MONITOR
@@ -5008,7 +5026,10 @@ Position an embedded client.
 @item gowl-set-client-visible CLIENT VISIBLE
 Show or hide a client's scene node.
 @item gowl-set-client-embedded CLIENT FLAG
-Mark client as embedded (arrange skips it).
+Mark client as embedded (arrange skips it).  It also takes the client
+off, or puts it back on, the taskbars (foreign-toplevel), the
+screencast window list and the IPC client list, and an embedded client
+cannot go fullscreen.
 @item gowl-set-client-border-width CLIENT WIDTH
 Set client border width (0 to hide borders).
 @item gowl-reparent-client CLIENT LAYER
@@ -5086,13 +5107,24 @@ Input injection:
 
 @table @code
 @item gowl-send-key KEYCODE PRESSED
-Inject a synthetic key event.  @var{PRESSED} is non-nil for key-down,
-nil for key-up.
+Inject a synthetic key event.  @var{KEYCODE} is the XKB keycode, the
+evdev code plus 8 (Escape is 9); a keycode below 8 is ignored.
+@var{PRESSED} is non-nil for key-down, nil for key-up.
+@item gowl-send-text TEXT
+Type @var{TEXT} on the focused surface, each character with the
+modifiers and the layout that produce it and with Caps Lock off.
 @item gowl-send-mouse-move X Y
 Move the cursor to absolute position (@var{X}, @var{Y}).
 @item gowl-send-mouse-button BUTTON PRESSED
 Inject a synthetic mouse button event.  @var{PRESSED} is non-nil for
 press, nil for release.
+@end table
+
+@code{gowl-send-key}, @code{gowl-send-text} and
+@code{gowl-send-mouse-button} signal an error while the session is
+locked or a launcher or popup holds the keyboard.
+
+@table @code
 @item gowl-send-scroll DX DY
 Inject a synthetic scroll event with deltas @var{DX} and @var{DY}.
 @end table
@@ -5303,7 +5335,9 @@ them to match your physical layout.
 @item gowl-list-monitors
 List all monitor GObjects.
 @item gowl-monitor-info @var{monitor}
-Get full info alist (name, current-mode, scale, etc.).
+Get full info alist (name, current-mode, scale, etc.).  For a monitor
+whose output was unplugged, @code{gone} is @code{t}, @code{name} is the
+name it had, and the output's own properties are empty.
 @item gowl-monitor-position @var{monitor}
 Get current position as @code{(x . y)}.
 @item gowl-set-monitor-position @var{x} @var{y} @var{monitor}
@@ -5577,8 +5611,11 @@ Force a full redraw of all bar surfaces (both slots).
 @item gowl-bar-set-title @var{title} &optional @var{position}
 Set the bar's displayed title.  Pass @code{nil} to revert to the
 default (focused client title).  @var{position} is @code{'top} or
-@code{'bottom} (default @code{'top}).  Use a polling timer to keep
-it in sync with the active Emacs buffer:
+@code{'bottom} (default @code{'top}).  @code{cmacs-gowl-mode} keeps it
+in sync with the active buffer itself (@code{cmacs-gowl-bar-sync-enable},
+on window changes, a no-op while the compositor is not running; the
+hooks come off when the mode stops).  By hand, a polling timer does the
+same, at the cost of waking Emacs:
 @end table
 
 @example
@@ -6581,6 +6618,19 @@ the others still run, because the hooks are shared by unrelated packages
 signals are connected when it is plugged in and disconnected when it is
 unplugged.
 
+A @code{cmacs-gowl-monitor-removed-functions} function runs after the
+output has been freed, so the monitor it gets is @emph{gone}: every
+accessor answers ``nothing'', @code{gowl-monitor-info} answers
+@code{(gone . t)} with the @code{name} the output had, and functions
+that act on a monitor signal @code{gowl-error}.  Key what you track per
+output on its name.
+
+The hotkey, broadcast, gabbrev, floatdesk, stickers, emoji and bar-slot
+listeners only queue a module's announcement and handle it from a
+timer, in order: an announcement can arrive inside the compositor's
+dispatch with the gowl lock held, and their hooks must not run with the
+desktop frozen.
+
 @noindent
 Signal connection helpers:
 
@@ -6717,7 +6767,8 @@ ended by itself.  Each function gets a plist @code{(:path PATH
 :success SUCCESS :status STATUS :frames-dropped N)}; @var{SUCCESS} is
 @code{t} when the encoder exited 0 at the end of its input.  By
 default @code{cmacs-gowl-recording-announce} reports it in the echo
-area.
+area.  Each function runs on its own: one that signals is reported in
+@file{*Messages*} and the rest still run.
 @end defvar
 
 @defun cmacs-gowl-record-stop-and-wait &optional timeout
@@ -12997,6 +13048,12 @@ Set @code{cmacs-screensaver-lock-config} to a config name and ordinary
 password box and the typing indicator composited on top while the animation
 keeps running.  Leave it @code{nil} for the unchanged static lock.  The
 animation stops automatically when the session unlocks.
+
+It follows the compositor's lock state
+(@code{cmacs-gowl-lock-changed-functions}), so every way of locking shows
+it: @code{gowl-lock}, Super+Shift+l, @code{gowl-msg lock}, the idle timer,
+a suspend, an RPC lock.  Until each monitor has its first frame the solid
+lock backdrop covers it, and no lock frame is pushed while unlocked.
 
 @section Module discovery and install
 

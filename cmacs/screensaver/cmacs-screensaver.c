@@ -123,6 +123,17 @@ static GHashTable  *targets;            /* "sink:mon" -> ScrTarget* */
 static ScrChild     child_proc;
 static ScrHandshake handshake;
 static guint        pump_source_id;
+/* The lock session against the compositor's lock state.  A lock program
+   (gowl-lock) takes the session some time after it is spawned, so the
+   first pump tick after a start usually sees "not locked yet": that is
+   not an unlock.  The session stops on a locked -> unlocked transition,
+   or when the lock has not come up by the deadline; until it is up, no
+   lock frame is pushed, so nothing is drawn over an open desktop. */
+#ifdef HAVE_CMACS_GOWL
+static gboolean     lock_seen;
+static gint64       lock_deadline;
+#define SCR_LOCK_WAIT_US (10 * G_USEC_PER_SEC)
+#endif
 static int          pump_fps = SCR_FPS_DEFAULT;
 static int          child_paused;       /* last pause state sent */
 static char        *scr_last_error;     /* latched, for `status' */
@@ -1003,20 +1014,27 @@ scr_pump_tick (gpointer data)
     GowlCompositor *comp = cmacs_gowl_get_compositor ();
     GHashTableIter it;
     gpointer key, val;
+    gboolean lock_hold = FALSE;
     int i;
 
     if (comp == NULL)
       goto done;
 
-    /* The lock background follows the compositor's lock state. */
+    /* The lock background follows the compositor's lock state: it
+       goes when the session unlocks, not before the lock is up (see
+       `lock_seen').  */
     if (sessions[CMACS_SCREENSAVER_LOCK].active)
       {
         gboolean locked;
         cmacs_gowl_lock ();
         locked = gowl_compositor_is_locked (comp);
         cmacs_gowl_unlock ();
-        if (!locked)
+        if (locked)
+          lock_seen = TRUE;
+        else if (lock_seen || g_get_monotonic_time () > lock_deadline)
           cmacs_screensaver_stop (CMACS_SCREENSAVER_LOCK);
+        else
+          lock_hold = TRUE;
       }
 
     for (i = 0; i < 2; i++)
@@ -1030,7 +1048,14 @@ scr_pump_tick (gpointer data)
       {
         g_hash_table_iter_init (&it, targets);
         while (g_hash_table_iter_next (&it, &key, &val))
-          scr_gowl_push_target (val, comp);
+          {
+            /* Lock frames sit in the BLOCK layer, above every window:
+               none goes out until the session is actually locked.  */
+            if (lock_hold
+                && ((ScrTarget *) val)->sink == CMACS_SCREENSAVER_LOCK)
+              continue;
+            scr_gowl_push_target (val, comp);
+          }
       }
   }
 done:
@@ -1314,6 +1339,11 @@ cmacs_screensaver_start (int sink, const char *so_path,
     s->pause_covered = pause_covered ? 1 : 0;
     s->so_path = g_strdup (so_path);
     s->argv = (argv != NULL) ? g_strdupv ((char **) argv) : NULL;
+    if (sink == CMACS_SCREENSAVER_LOCK)
+      {
+        lock_seen = FALSE;
+        lock_deadline = g_get_monotonic_time () + SCR_LOCK_WAIT_US;
+      }
 
     /* Tell the child which monitors to render. */
     scr_child_send_str (scr_proto_build_set_fps (pump_fps));

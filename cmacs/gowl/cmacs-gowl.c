@@ -1455,6 +1455,32 @@ gowl_resolve_monitor (Lisp_Object monitor)
       GObject *obj = cmacs_gobject_unwrap (monitor);
       if (obj == NULL || !GOWL_IS_MONITOR (obj))
         error ("Not a GowlMonitor");
+      /* An unplugged output: gowl cleared its wlr_output, and acting on
+         it (arrange, set a mode, a tag) would reach state that is gone.
+         Only `gowl-monitor-info' may still look at it; see
+         gowl_resolve_monitor_for_query.  */
+      if (gowl_monitor_get_wlr_output (GOWL_MONITOR (obj)) == NULL)
+        xsignal1 (Qgowl_error, build_string ("monitor is gone"));
+      return GOWL_MONITOR (obj);
+    }
+  return gowl_get_focused_monitor ();
+}
+
+/* Helper: unwrap a monitor arg for a pure question about it, unplugged
+   or not.  A `monitor-removed' hook runs on Emacs's thread after
+   wlroots has freed the output (the handler is deferred off the
+   dispatch thread, holding a ref on the GowlMonitor).  gowl clears the
+   monitor's wlr_output when the output goes, so its getters answer
+   "nothing" and `gowl_monitor_get_name' answers the name the output
+   had -- which is what such a hook needs to drop what it keyed on.  */
+static GowlMonitor *
+gowl_resolve_monitor_for_query (Lisp_Object monitor)
+{
+  if (!NILP (monitor))
+    {
+      GObject *obj = cmacs_gobject_unwrap (monitor);
+      if (obj == NULL || !GOWL_IS_MONITOR (obj))
+        error ("Not a GowlMonitor");
       return GOWL_MONITOR (obj);
     }
   return gowl_get_focused_monitor ();
@@ -3975,7 +4001,10 @@ DEFUN ("gowl-set-client-embedded", Fgowl_set_client_embedded,
        Sgowl_set_client_embedded, 2, 2, 0,
        doc: /* Mark CLIENT as embedded (non-nil) or unembedded (nil).
 Embedded clients are excluded from the tiling arrange pass.
-The embedder controls their position, visibility, and scene layer. */)
+The embedder controls their position, visibility, and scene layer.
+An embedded client is also off the taskbars (foreign-toplevel), the
+screencast window list and the IPC client list, and cannot go
+fullscreen; unembedding puts it back on those lists.  */)
   (Lisp_Object client, Lisp_Object embedded)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
@@ -4429,8 +4458,11 @@ DEFUN ("gowl-monitor-info", Fgowl_monitor_info, Sgowl_monitor_info,
        0, 1, 0,
        doc: /* Return an alist of MONITOR properties.
 Keys: name, geometry, mfact, nmaster, tags, layout-symbol,
-enabled, scale, transform, current-mode, modes.
-MONITOR defaults to the focused monitor. */)
+enabled, scale, transform, current-mode, modes, gone.
+MONITOR defaults to the focused monitor.
+A monitor object kept past its unplug (a `monitor-removed' handler
+runs after the output is gone) is answered safely: `gone' is t, `name'
+is the name it had, and the output's own properties are empty. */)
   (Lisp_Object monitor)
 {
   specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
@@ -4439,7 +4471,7 @@ MONITOR defaults to the focused monitor. */)
   Lisp_Object result, modes_list, cur_mode_val;
 
   GOWL_CHECK_RUNNING ();
-  mon = gowl_resolve_monitor (monitor);
+  mon = gowl_resolve_monitor_for_query (monitor);
   if (mon == NULL)
     return unbind_to (lock_count, Qnil);
 
@@ -4501,7 +4533,12 @@ MONITOR defaults to the focused monitor. */)
       Fcons (intern_c_string ("scale"), make_float (scale)),
       Fcons (intern_c_string ("transform"), make_fixnum (transform)),
       Fcons (intern_c_string ("current-mode"), cur_mode_val),
-      Fcons (intern_c_string ("modes"), modes_list));
+      Fcons (intern_c_string ("modes"), modes_list),
+      /* gowl clears the output pointer when the output is unplugged;
+         every accessor above then answers "nothing" (nil modes, not
+         enabled) instead of reading wlroots memory that is freed. */
+      Fcons (intern_c_string ("gone"),
+             gowl_monitor_get_wlr_output (mon) == NULL ? Qt : Qnil));
   }
 
   return unbind_to (lock_count, result);
@@ -5956,11 +5993,13 @@ cmacs_gowl_resolve_pam_service (void)
 }
 
 /* Ensure the `screenlock' lock-handler module is loaded and active.
-   Returns the module, or signals `gowl-error' -- so callers never
-   engage a lock with no handler to draw the prompt / take the password.
-   Startup is dispatched only on the first load. */
+   Returns the module, or NULL with ERROR set -- so callers never engage
+   a lock with no handler to draw the prompt / take the password.
+   Startup is dispatched only on the first load.  Signals nothing: the
+   RPC lock (cmacs-eval-dispatch.c) runs it too, where a longjmp would
+   leave the gowl lock held. */
 static GowlModule *
-cmacs_gowl_ensure_screenlock (GowlModuleManager *mgr)
+cmacs_gowl_ensure_screenlock (GowlModuleManager *mgr, GError **error)
 {
   GowlModule *mod;
 
@@ -5977,31 +6016,135 @@ cmacs_gowl_ensure_screenlock (GowlModuleManager *mgr)
     GError *err = NULL;
 
     if (so_path == NULL)
-      xsignal1 (Qgowl_error,
-                build_string ("Cannot lock: screenlock module not found"));
+      {
+        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                             "Cannot lock: screenlock module not found");
+        return NULL;
+      }
     if (!gowl_module_manager_load_module (mgr, so_path, &err))
       {
-        /* Copied out and freed before the signal: a longjmp runs no
-           g_auto cleanup.  */
-        Lisp_Object msg = build_string (err != NULL ? err->message
-                                        : "could not load screenlock");
+        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                             err != NULL ? err->message
+                             : "could not load screenlock");
         g_clear_error (&err);
         g_free (so_path);
-        xsignal1 (Qgowl_error, msg);
+        return NULL;
       }
     g_free (so_path);
   }
 
   mod = gowl_module_manager_find_module (mgr, "screenlock");
   if (mod == NULL || !GOWL_IS_LOCK_HANDLER (mod))
-    xsignal1 (Qgowl_error,
-              build_string ("Cannot lock: no lock handler available"));
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                           "Cannot lock: no lock handler available");
+      return NULL;
+    }
 
   gowl_module_activate (mod);
   if (GOWL_IS_STARTUP_HANDLER (mod))
     gowl_startup_handler_on_startup (GOWL_STARTUP_HANDLER (mod),
                                      cmacs_gowl_compositor);
   return mod;
+}
+
+/* Lock the session the one real way: the configured lock program
+   (gowl-lock) when there is one, else the screenlock module with a PAM
+   service that exists.  `gowl-lock' and every RPC lock (D-Bus `Lock',
+   `emacsctl compositor lock', bacon, podomation) come through here, so
+   none of them can produce a lock with no password prompt -- which is
+   what setting the compositor's `locked' flag directly did: an opaque
+   screen, every key swallowed, and no way back in short of another VT.
+
+   Takes the gowl lock itself (recursive, so a caller may already hold
+   it).  Signals nothing; returns FALSE with ERROR set when the session
+   could not be locked.  */
+gboolean
+cmacs_gowl_lock_session (GError **error)
+{
+  GowlModuleManager *mgr;
+  GowlConfig *config;
+  const gchar *cmd;
+  const char *pam_service;
+  GHashTable *inner, *outer;
+  gboolean ok = FALSE;
+
+  if (cmacs_gowl_compositor == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
+                           "Gowl compositor not running");
+      return FALSE;
+    }
+
+  /* Taken here too (it is recursive, so a caller already holding it
+     is fine): the locked state, the config (which the dispatch thread
+     REPLACES outright on a reload) and the module set are the dispatch
+     thread's.  Every exit below goes through `done'.  */
+  cmacs_gowl_lock ();
+  if (gowl_compositor_is_locked (cmacs_gowl_compositor))
+    {
+      ok = TRUE;
+      goto done;
+    }
+
+  /* The separate program, when there is one.  The compositor spawns it
+     and owns the locked state, so there is nothing to wait for here:
+     the lock is up when the client takes the session, and
+     `gowl-locked-p' (or `cmacs-gowl-lock-changed-functions') says so.  */
+  config = gowl_compositor_get_config (cmacs_gowl_compositor);
+  cmd = config != NULL ? gowl_config_get_lock_command (config) : NULL;
+  if (cmd != NULL && cmd[0] != '\0')
+    {
+      gowl_compositor_lock_session (cmacs_gowl_compositor);
+      ok = TRUE;
+      goto done;
+    }
+
+  mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
+  if (mgr == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "No module manager");
+      goto done;
+    }
+
+  /* A working PAM service is required, or the lock could never open. */
+  pam_service = cmacs_gowl_resolve_pam_service ();
+  if (pam_service == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                           "Refusing to lock: no PAM service in /etc/pam.d"
+                           " (install one: `sudo make install-cmacs-pam')");
+      goto done;
+    }
+
+  if (cmacs_gowl_ensure_screenlock (mgr, error) == NULL)
+    goto done;
+
+  /* Point the screenlock at the resolved service, then engage the lock
+     via the handler (draws the password UI; key input is routed to it
+     by the compositor's locked-key path). */
+  inner = g_hash_table_new (g_str_hash, g_str_equal);
+  g_hash_table_insert (inner, (gpointer) "pam-service",
+                       (gpointer) pam_service);
+  outer = g_hash_table_new (g_str_hash, g_str_equal);
+  g_hash_table_insert (outer, (gpointer) "screenlock", inner);
+
+  gowl_module_manager_configure_all (mgr, outer);
+  gowl_module_manager_dispatch_lock (mgr, (gpointer) cmacs_gowl_compositor);
+
+  g_hash_table_unref (outer);
+  g_hash_table_unref (inner);
+
+  /* Never report success on a half-locked state. */
+  ok = gowl_compositor_is_locked (cmacs_gowl_compositor);
+  if (!ok)
+    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                         "Lock handler failed to engage the session");
+
+ done:
+  cmacs_gowl_unlock ();
+  return ok;
 }
 
 DEFUN ("gowl-lock", Fgowl_lock, Sgowl_lock, 0, 0, "",
@@ -6029,70 +6172,24 @@ administrative override.  */)
   (void)
 {
   specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
-  GowlModuleManager *mgr;
-  GowlConfig *config;
-  const gchar *cmd;
-  gboolean external;
-  const char *pam_service;
-  GHashTable *inner, *outer;
+  GError *err = NULL;
 
   GOWL_CHECK_RUNNING ();
 
   /* All of it under the gowl lock, from the first question: the
      locked state, the config (which the dispatch thread REPLACES
      outright on a reload) and the module set are the dispatch
-     thread's.  Scoped, because the fallback below signals -- no PAM
-     service, no screenlock module -- and the specpdl releases the
-     lock on the way out.  */
-  if (gowl_compositor_is_locked (cmacs_gowl_compositor))
-    return unbind_to (lock_count, Qt);
-
-  /* The separate program, when there is one.  The compositor spawns it
-     and owns the locked state, so there is nothing to wait for here:
-     the lock is up when the client takes the session, and
-     `gowl-locked-p' (or `cmacs-gowl-lock-changed-functions') says so.  */
-  config = gowl_compositor_get_config (cmacs_gowl_compositor);
-  cmd = config != NULL ? gowl_config_get_lock_command (config) : NULL;
-  external = cmd != NULL && cmd[0] != '\0';
-  if (external)
+     thread's.  Scoped, because a failure signals and the specpdl
+     releases the lock on the way out.  */
+  if (!cmacs_gowl_lock_session (&err))
     {
-      gowl_compositor_lock_session (cmacs_gowl_compositor);
-      return unbind_to (lock_count, Qt);
+      /* Copied out and freed before the signal: a longjmp runs no
+         g_auto cleanup.  */
+      Lisp_Object msg = build_string (err != NULL ? err->message
+                                      : "Could not lock the session");
+      g_clear_error (&err);
+      xsignal1 (Qgowl_error, msg);
     }
-
-  mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
-  if (mgr == NULL)
-    error ("No module manager");
-
-  /* A working PAM service is required, or the lock could never open. */
-  pam_service = cmacs_gowl_resolve_pam_service ();
-  if (pam_service == NULL)
-    xsignal1 (Qgowl_error,
-              build_string ("Refusing to lock: no PAM service in /etc/pam.d"
-                            " (install one: `sudo make install-cmacs-pam')"));
-
-  cmacs_gowl_ensure_screenlock (mgr);
-
-  /* Point the screenlock at the resolved service, then engage the lock
-     via the handler (draws the password UI; key input is routed to it
-     by the compositor's locked-key path). */
-  inner = g_hash_table_new (g_str_hash, g_str_equal);
-  g_hash_table_insert (inner, (gpointer) "pam-service",
-                       (gpointer) pam_service);
-  outer = g_hash_table_new (g_str_hash, g_str_equal);
-  g_hash_table_insert (outer, (gpointer) "screenlock", inner);
-
-  gowl_module_manager_configure_all (mgr, outer);
-  gowl_module_manager_dispatch_lock (mgr, (gpointer) cmacs_gowl_compositor);
-
-  g_hash_table_unref (outer);
-  g_hash_table_unref (inner);
-
-  /* Never report success on a half-locked state. */
-  if (!gowl_compositor_is_locked (cmacs_gowl_compositor))
-    xsignal1 (Qgowl_error,
-              build_string ("Lock handler failed to engage the session"));
-
   return unbind_to (lock_count, Qt);
 }
 
@@ -11159,9 +11256,27 @@ The string is sent as-is on the IPC event channel. */)
  * Input injection
  * ══════════════════════════════════════════════════════════════════════ */
 
+/* Synthetic input is refused while the session is locked or something
+   (a launcher, an X11 popup) holds the keyboard -- the same gate
+   gowl_compositor_send_key_to_client() applies.  These DEFUNs went to
+   the seat with no check, so keys an agent typed while the screen was
+   locked landed in the lock surface.  Called under the scoped lock,
+   so the error unwinds through it. */
+static void
+cmacs_gowl_check_input_allowed (const char *what)
+{
+  if (gowl_compositor_is_locked (cmacs_gowl_compositor))
+    error ("%s: refused, the session is locked", what);
+  if (gowl_compositor_keyboard_is_grabbed (cmacs_gowl_compositor))
+    error ("%s: refused, a launcher or popup holds the keyboard", what);
+}
+
 DEFUN ("gowl-send-key", Fgowl_send_key, Sgowl_send_key, 2, 2, 0,
-       doc: /* Send a synthetic key event.
-KEYCODE is the XKB keycode.  PRESSED is non-nil for press, nil for release. */)
+       doc: /* Send a synthetic key event to the focused surface.
+KEYCODE is the XKB keycode, which is the evdev code plus 8 (Escape is
+9); a keycode below 8 is ignored.  PRESSED is non-nil for press, nil
+for release.  Signals an error while the session is locked or a
+launcher or popup holds the keyboard. */)
   (Lisp_Object keycode, Lisp_Object pressed)
 {
   specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
@@ -11169,6 +11284,7 @@ KEYCODE is the XKB keycode.  PRESSED is non-nil for press, nil for release. */)
 
   GOWL_CHECK_RUNNING ();
   CHECK_FIXNAT (keycode);
+  cmacs_gowl_check_input_allowed ("gowl-send-key");
   seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
   if (seat != NULL)
     gowl_seat_send_key (seat, (guint32) XFIXNAT (keycode), !NILP (pressed));
@@ -11195,7 +11311,9 @@ DEFUN ("gowl-send-mouse-move", Fgowl_send_mouse_move,
 DEFUN ("gowl-send-mouse-button", Fgowl_send_mouse_button,
        Sgowl_send_mouse_button, 2, 2, 0,
        doc: /* Send a synthetic mouse button event.
-BUTTON is the button code.  PRESSED is non-nil for press, nil for release. */)
+BUTTON is the button code.  PRESSED is non-nil for press, nil for release.
+Signals an error while the session is locked or a launcher or popup
+holds the keyboard. */)
   (Lisp_Object button, Lisp_Object pressed)
 {
   specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
@@ -11203,6 +11321,7 @@ BUTTON is the button code.  PRESSED is non-nil for press, nil for release. */)
 
   GOWL_CHECK_RUNNING ();
   CHECK_FIXNAT (button);
+  cmacs_gowl_check_input_allowed ("gowl-send-mouse-button");
   seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
   if (seat != NULL)
     gowl_seat_send_mouse_button (seat, (guint32) XFIXNAT (button),
@@ -11882,9 +12001,12 @@ configuration so a later show restores it. */)
 
 DEFUN ("gowl-send-text", Fgowl_send_text, Sgowl_send_text, 1, 1, 0,
        doc: /* Send synthetic key events to type TEXT on the focused surface.
-TEXT is a UTF-8 string.  Each character is mapped to an XKB keycode
-and injected as a press/release pair.
-Note: currently a stub that logs a warning; requires XKB keycode lookup. */)
+TEXT is a UTF-8 string.  Each character is mapped to a key of the
+keyboard layout and injected as a press/release pair, with the
+modifiers (Shift, AltGr) and the layout that produce it, and with
+Caps Lock off; characters no key produces are skipped.  Signals an
+error while the session is locked or a launcher or popup holds the
+keyboard. */)
   (Lisp_Object text)
 {
   specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
@@ -11892,6 +12014,7 @@ Note: currently a stub that logs a warning; requires XKB keycode lookup. */)
 
   GOWL_CHECK_RUNNING ();
   CHECK_STRING (text);
+  cmacs_gowl_check_input_allowed ("gowl-send-text");
   seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
   if (seat != NULL)
     gowl_seat_send_text (seat, SSDATA (text));
@@ -11907,7 +12030,9 @@ DEFUN ("gowl-screenshot-client", Fgowl_screenshot_client,
        Sgowl_screenshot_client, 1, 1, 0,
        doc: /* Capture a screenshot of CLIENT.
 Returns a list (WIDTH HEIGHT DATA) where DATA is a unibyte string
-of RGBA pixel data, or nil on failure. */)
+of RGBA pixel data, or nil on failure.  Signals `gowl-error' while
+the session is locked: the window's own buffer is read, not the
+screen, so the lock would not hide it. */)
   (Lisp_Object client)
 {
   specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
@@ -11918,6 +12043,14 @@ of RGBA pixel data, or nil on failure. */)
 
   GOWL_CHECK_RUNNING ();
   c = gowl_resolve_client (client);
+  /* A capture of one window copies its buffer straight out of the
+     surface, past the lock screen: while the person is away, an agent
+     (or any MCP or eval caller) could read their mail by app id.
+     gowl's own socket and its MCP module refuse the same. */
+  if (gowl_compositor_is_locked (cmacs_gowl_compositor))
+    xsignal1 (Qgowl_error,
+              build_string ("Window capture is refused while the session "
+                            "is locked"));
 
   bytes = gowl_compositor_screenshot_client (cmacs_gowl_compositor,
                                               c, &w, &h, &err);
@@ -12482,7 +12615,8 @@ DEFUN ("gowl-screenshot", Fgowl_screenshot, Sgowl_screenshot, 0, 3, 0,
 Optional MODE is a symbol: `desktop' (default), `window', or `all'.
 Optional PATH is the output file; nil uses ~/Pictures/Screenshots/.
 Optional NO-CLIPBOARD non-nil skips clipboard copy.
-Returns the saved file path as a string. */)
+Returns the saved file path as a string.  `window' signals while the
+session is locked (it reads the window, not the lock screen). */)
   (Lisp_Object mode, Lisp_Object path, Lisp_Object no_clipboard)
 {
   GBytes *data = NULL;
@@ -12511,12 +12645,22 @@ Returns the saved file path as a string. */)
     {
       GowlClient *focused;
 
+      gboolean locked;
+
       cmacs_gowl_lock ();
-      focused = gowl_compositor_get_focused_client (cmacs_gowl_compositor);
+      /* Not behind the lock screen: this reads the window's buffer,
+         not what the screen shows (see `gowl-screenshot-client').  */
+      locked = gowl_compositor_is_locked (cmacs_gowl_compositor);
+      focused = locked ? NULL
+        : gowl_compositor_get_focused_client (cmacs_gowl_compositor);
       if (focused != NULL)
         data = gowl_compositor_screenshot_client (cmacs_gowl_compositor,
                                                    focused, &w, &h, &err);
       cmacs_gowl_unlock ();
+      if (locked)
+        xsignal1 (Qgowl_error,
+                  build_string ("Window capture is refused while the "
+                                "session is locked"));
     }
   else if (EQ (mode, intern_c_string ("all")))
     {
@@ -12691,10 +12835,26 @@ cmacs_gowl_recording_done_free (gpointer data)
   g_free (done);
 }
 
-/* On Emacs's thread: run the hook with the plist.  safe_calln catches
-   an error in a hook function (reported, never fatal), and
-   `waiting_for_input' is cleared as for every Lisp call from a GLib
-   callback (an error while Emacs waits for input would abort).  */
+/* One hook function, isolated: safe_funcall reports an error (in
+   *Messages*) and swallows it, and the nil answer keeps
+   run_hook_with_args going to the next function.  The hook used to be
+   run with a single safe_calln of `run-hook-with-args', which stops at
+   the first error -- so a user function that signalled, added after
+   `cmacs-gowl-record-stop-and-wait' installed its catcher (add-hook
+   prepends), kept the catcher from ever running and the wait spun out
+   its whole timeout.  The same per-function isolation the signal
+   bridges get from `cmacs-gowl--run-hook-isolated'.  */
+static Lisp_Object
+cmacs_gowl_recording_hook_funcall (ptrdiff_t nargs, Lisp_Object *args)
+{
+  safe_funcall (nargs, args);
+  return Qnil;
+}
+
+/* On Emacs's thread: run the hook with the plist, each function on its
+   own (above), and `waiting_for_input' cleared as for every Lisp call
+   from a GLib callback (an error while Emacs waits for input would
+   abort).  */
 static gboolean
 cmacs_gowl_recording_done_idle (gpointer data)
 {
@@ -12711,8 +12871,13 @@ cmacs_gowl_recording_done_idle (gpointer data)
                          make_uint (done->frames_dropped)));
   if (was_waiting)
     waiting_for_input = false;
-  safe_calln (Qrun_hook_with_args, Qgowl_recording_finished_functions,
-              plist);
+  {
+    Lisp_Object hook_args[2];
+
+    hook_args[0] = Qgowl_recording_finished_functions;
+    hook_args[1] = plist;
+    run_hook_with_args (2, hook_args, cmacs_gowl_recording_hook_funcall);
+  }
   if (was_waiting)
     waiting_for_input = true;
   return G_SOURCE_REMOVE;

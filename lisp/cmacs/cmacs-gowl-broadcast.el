@@ -713,7 +713,47 @@ The config's teams and rules stay."
   (run-hook-with-args 'cmacs-gowl-broadcast-changed-functions
                       (if on 'on 'off) detail))
 
+(defvar cmacs-gowl-broadcast--event-queue nil
+  "Module events waiting for `cmacs-gowl-broadcast--drain-events', oldest first.")
+
+(defvar cmacs-gowl-broadcast--event-timer nil
+  "The timer that will drain `cmacs-gowl-broadcast--event-queue', or nil.")
+
+(defun cmacs-gowl-broadcast--drain-events ()
+  "Handle every queued module event, in the order they arrived.
+Each is isolated: one that signals is reported and the rest still run."
+  (setq cmacs-gowl-broadcast--event-timer nil)
+  (let ((events cmacs-gowl-broadcast--event-queue))
+    (setq cmacs-gowl-broadcast--event-queue nil)
+    (dolist (e events)
+      ;; Not -unless-debug: with `debug-on-error' set, one bad event
+      ;; would still lose every event queued behind it.
+      (condition-case err
+          (apply #'cmacs-gowl-broadcast--handle-event e)
+        (error (message "cmacs-gowl-broadcast: event %S failed: %s"
+                        (cadr e) (error-message-string err)))))))
+
 (defun cmacs-gowl-broadcast--on-module-event (module text)
+  "Queue a gowl `module-event' from MODULE carrying TEXT for a timer.
+On `cmacs-gowl-module-event-functions', which can run INSIDE the
+compositor's dispatch with the gowl lock held: when a module answers a
+`gowl-run-command' by emitting on the same thread, the bridge runs
+inline. The user hook this runs
+(`cmacs-gowl-broadcast-changed-functions') would then run with the
+desktop frozen until it returns. So nothing is done here but queue the
+event; a timer handles it (`cmacs-gowl-broadcast--handle-event'), as
+floatdesk, stickers, emoji and the bar slots already do. One queue and
+one timer rather than a timer per event, because timers due at the
+same instant run newest first and these events are a sequence (\"mode
+a\" then \"mode b\")."
+  (when (equal module cmacs-gowl-broadcast--module)
+    (setq cmacs-gowl-broadcast--event-queue
+          (nconc cmacs-gowl-broadcast--event-queue (list (list module text))))
+    (unless cmacs-gowl-broadcast--event-timer
+      (setq cmacs-gowl-broadcast--event-timer
+            (run-at-time 0 nil #'cmacs-gowl-broadcast--drain-events)))))
+
+(defun cmacs-gowl-broadcast--handle-event (module text)
   "Handle a gowl `module-event' from MODULE carrying TEXT.
 The broadcast module announces \"on TEAM\", \"off DETAIL\" and
 \"strict on|off\"."

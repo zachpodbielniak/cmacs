@@ -40,6 +40,7 @@ What each gowl module does under `cmacs --gowl`, how to turn it on and configure
 - Define: `cmacs-gowl-hotkey-define KEY FUNCTION &rest PLIST` (`:id`, `:do`, `:context`, `:when`, `:description`, ...), `cmacs-gowl-hotkey-define-context NAME PREDICATE`, `cmacs-gowl-hotkey-undefine`. Data form: `cmacs-gowl-hotkey-definitions`, `-remaps`, `-hotstrings`, `-scripts`.
 - Notation: AHK (`#` Super, `!` Alt, `^` Ctrl, `+` Shift; `"CapsLock & j"`, `"F13 UP"`) or gowl (`"Super+Alt+c"`).
 - Suspend: `cmacs-gowl-hotkey-suspend-key` (Super+Shift+Pause). Hooks: `cmacs-gowl-hotkey-fired-functions`, `-fault-functions`.
+- Locked session: nothing is typed -- `send:`/mouse actions from timers, `lock` hooks or `gowl_hotkey_send` are skipped/refused (`the session is locked`); the lock, `hotkey-cancel` and disabling the module release keys a Send still holds.
 - Cookbook (tested, must stay in sync with the manual): `etc/cmacs/examples/gowl-hotkey-examples.el`.
 - MCP: `gowl_hotkey_add`, `gowl_hotkey_remove`, `gowl_hotkey_set`, `gowl_hotkey_list`, `gowl_hotkey_status`, `gowl_hotkey_history`, `gowl_hotkey_fire`, `gowl_hotkey_send`. Privileged (named, never via `*`): `gowl_hotkey_send` (types into the focused window), `gowl_hotkey_history` (the last 64 real keys, passwords included), `gowl_hotkey_add` (a lasting bind to `send:`/`shell:`). `gowl_hotkey_fire` is not: it only runs a hotkey already defined.
 
@@ -115,6 +116,7 @@ What each gowl module does under `cmacs --gowl`, how to turn it on and configure
 - Crispy C macros and Elisp macros run by name from keys, `gowl-msg macro-run NAME`, D-Bus, MCP, the remapper. Record/replay: Super+Alt+r / Super+Alt+Shift+r; voice Super+Alt+m; stop `cmacs-gowl-macro-stop-key` (Super+Alt+Escape).
 - Elisp: `cmacs-gowl-macro-define NAME FUNCTION`, `cmacs-gowl-macro-run`, `cmacs-gowl-macro-bind KEY NAME &rest ARGS` (removes KEY's existing binds first), `cmacs-gowl-macro-definitions`, `cmacs-gowl-macro-directory`, hook `cmacs-gowl-macro-fault-functions`.
 - MCP: `gowl_macro_run`, `_list`, `_status`, `_stop`, `_record`, `_voice_match`, `_voice_status`. emacsctl: `compositor macro NAME ARGS`.
+- A run that ends however it ends (stop, fault, module off) releases buttons its `gowl_macro_button_state` down left held; a button-up still plays while locked (nothing new is pressed). Triggers come back when the module is re-enabled.
 
 ```elisp
 (cmacs-gowl-macro-define "browser"

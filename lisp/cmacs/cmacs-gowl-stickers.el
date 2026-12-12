@@ -250,15 +250,28 @@ hands a sequence to a module."
   (when (and (cmacs-gowl-stickers--running-p)
              (fboundp 'gowl-focused-client) (fboundp 'gowl-client-info))
     (let* ((c (ignore-errors (gowl-focused-client)))
-           (id (and c (plist-get (ignore-errors (gowl-client-info c)) 'app-id))))
+           ;; `gowl-client-info' answers an alist, not a plist.
+           (id (and c (alist-get 'app-id (ignore-errors (gowl-client-info c))))))
       (and (stringp id) (not (string-empty-p id)) id))))
 
+(defun cmacs-gowl-stickers--check-glob (glob)
+  "Return GLOB trimmed, or signal `user-error' when it is empty.
+An empty glob would be saved (with `customize-save-variable', so into
+custom.el) as a rule that matches nothing, and only be found by
+reading the variable."
+  (let ((g (and (stringp glob) (string-trim glob))))
+    (if (or (null g) (string-empty-p g))
+        (user-error "No app_id given")
+      g)))
+
 (defun cmacs-gowl-stickers--read-app (prompt)
-  "Read an app_id glob with PROMPT, defaulting to the focused window's."
+  "Read an app_id glob with PROMPT, defaulting to the focused window's.
+An empty answer with no focused window to default to is refused."
   (let ((here (cmacs-gowl-stickers--focused-app)))
-    (read-string (if here (format "%s (default %s): " prompt here)
-                   (concat prompt ": "))
-                 nil nil here)))
+    (cmacs-gowl-stickers--check-glob
+     (read-string (if here (format "%s (default %s): " prompt here)
+                    (concat prompt ": "))
+                  nil nil here))))
 
 (defun cmacs-gowl-stickers--save (sym value)
   "Set SYM to VALUE through its setter, saving it when asked to."
@@ -272,6 +285,7 @@ hands a sequence to a module."
 In `allow' mode this removes it from `cmacs-gowl-stickers-paste-apps';
 otherwise it adds it to `cmacs-gowl-stickers-copy-only-apps-extra'."
   (interactive (list (cmacs-gowl-stickers--read-app "Only copy stickers into")))
+  (setq glob (cmacs-gowl-stickers--check-glob glob))
   (if (eq cmacs-gowl-stickers-paste-mode 'allow)
       (cmacs-gowl-stickers--save 'cmacs-gowl-stickers-paste-apps
                                  (remove glob cmacs-gowl-stickers-paste-apps))
@@ -288,6 +302,7 @@ otherwise it takes it out of both copy-only lists (so to paste into a
 terminal, which is copy-only by default, this edits
 `cmacs-gowl-stickers-copy-only-apps')."
   (interactive (list (cmacs-gowl-stickers--read-app "Paste stickers into")))
+  (setq glob (cmacs-gowl-stickers--check-glob glob))
   (if (eq cmacs-gowl-stickers-paste-mode 'allow)
       (cmacs-gowl-stickers--save 'cmacs-gowl-stickers-paste-apps
                                  (cl-adjoin glob cmacs-gowl-stickers-paste-apps

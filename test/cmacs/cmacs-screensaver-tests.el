@@ -219,5 +219,42 @@ stale threshold, and the same child must still be there afterwards."
       (ignore-errors (cmacs-secondbrain-detach buf))
       (kill-buffer buf))))
 
+;;; The lock background follows the compositor's lock state
+
+(ert-deftest cmacs-screensaver-test-lock-bg-follows-lock-state ()
+  "The animated lock background hangs on the lock-changed hook.
+It was `:before' advice on `gowl-lock', which missed Super+Shift+l,
+`gowl-msg lock', the idle timer and every RPC lock, and whose frame
+pump stopped it before the lock program had taken the session."
+  (should (memq #'cmacs-screensaver--on-lock-changed
+                (default-value 'cmacs-gowl-lock-changed-functions)))
+  (should-not (and (fboundp 'gowl-lock)
+                   (advice-member-p #'cmacs-screensaver--maybe-start-lock-bg
+                                    'gowl-lock)))
+  ;; Unlocked: stops, never starts.
+  (let ((started nil) (stopped nil))
+    (cl-letf (((symbol-function 'cmacs-screensaver--maybe-start-lock-bg)
+               (lambda (&rest _) (setq started t)))
+              ((symbol-function 'cmacs-screensaver--stop-lock-bg)
+               (lambda (&rest _) (setq stopped t))))
+      (cmacs-screensaver--on-lock-changed nil)
+      (should stopped)
+      (should-not started))))
+
+(ert-deftest cmacs-screensaver-test-pump-waits-for-the-lock ()
+  "The C pump does not stop the lock session before the lock is up.
+It stopped on its first tick whenever the session was not locked yet,
+which with an external lock program was always."
+  (let ((src (expand-file-name
+              "../../cmacs/screensaver/cmacs-screensaver.c"
+              (file-name-directory (or load-file-name
+                                       (locate-library
+                                        "cmacs-screensaver-tests"))))))
+    (skip-unless (file-readable-p src))
+    (with-temp-buffer
+      (insert-file-contents src)
+      (should (search-forward "lock_seen || g_get_monotonic_time () > lock_deadline"
+                              nil t)))))
+
 (provide 'cmacs-screensaver-tests)
 ;;; cmacs-screensaver-tests.el ends here

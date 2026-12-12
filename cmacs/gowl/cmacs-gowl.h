@@ -67,6 +67,11 @@ extern const gchar *cmacs_gowl_action_to_name (gint action);
 extern void cmacs_gowl_lock (void);
 extern void cmacs_gowl_unlock (void);
 
+/* Lock the session as `gowl-lock' does: the configured lock program, or
+ * the screenlock module with a PAM service.  Takes the (recursive) gowl
+ * lock itself; signals nothing, FALSE with ERROR set on failure. */
+extern gboolean cmacs_gowl_lock_session (GError **error);
+
 /* Inhibit parent compositor keyboard shortcuts (nested mode). */
 extern void cmacs_gowl_inhibit_parent_shortcuts (GowlCompositor *comp);
 
