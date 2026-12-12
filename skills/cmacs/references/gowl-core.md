@@ -38,7 +38,7 @@ Drive, query and configure gowl (the wlroots compositor linked into cmacs) witho
 | Concept | Facts | Key DEFUNs |
 |---|---|---|
 | Tags | dwm tags; TAGS args are **bitmasks** (tag N = `(ash 1 (1- N))`, all 9 = 511) except `gowl-toggle-tag-view` / `gowl-toggle-client-tag`, which take a 0-based index | `gowl-view-tags`, `gowl-set-tags`, `gowl-tag-info`, `gowl-toggle-tag-view`, `gowl-toggle-client-tag` |
-| Clients | opaque client objects | `gowl-list-clients`, `gowl-focused-client`, `gowl-find-client`, `gowl-client-info`, `gowl-focus-client`, `gowl-close-client`, `gowl-client-set-geometry`, `gowl-zoom-client`, `gowl-move-client-to-monitor` |
+| Clients | opaque client objects | `gowl-list-clients`, `gowl-focused-client`, `gowl-find-client`, `gowl-client-info`, `gowl-client-destroyed-p`, `gowl-focus-client`, `gowl-close-client`, `gowl-client-set-geometry`, `gowl-zoom-client`, `gowl-move-client-to-monitor` |
 | Monitors | outputs | `gowl-list-monitors`, `gowl-focused-monitor`, `gowl-monitor-info`, `gowl-set-monitor-scale`, `gowl-set-monitor-transform` |
 | Layouts | `tile`, `monocle`, `tabbed`, `float`, `scrolling`, plus module layouts | `gowl-set-layout`, `gowl-get-layout`, `gowl-cycle-layout`, `gowl-list-layouts`, `gowl-set-mfact`, `gowl-set-nmaster` |
 | Focus | | `gowl-focus-direction` (`left`/`right`/`up`/`down`), `gowl-focus-last`, `gowl-focus-urgent` |
@@ -71,7 +71,7 @@ Redaction: windows excluded by `cmacs-redact` rules are absent from lists and an
 
 ## Clipboard
 
-- `gowl-clipboard-get` (NOT O(1): it waits for the owning client to answer, so avoid it in a live-session eval) / `gowl-clipboard-set`; `gowl-primary-selection-get` / `-set`; `gowl-clipboard-set-transient` (marked so history skips it). A selection this Emacs owns is read through `pgtk-get-selection-internal` with no Wayland round trip (only when Emacs's GDK display is gowl's own socket; a nested session still goes over Wayland). nil means "no text".
+- `gowl-clipboard-get` (NOT O(1): it waits for the owning client to answer, so avoid it in a live-session eval) / `gowl-clipboard-set`; `gowl-primary-selection-get` / `-set`; `gowl-clipboard-set-transient` (marked so history skips it). A selection this Emacs owns is read through `pgtk-get-selection-internal` with no Wayland round trip (only when Emacs's GDK display is gowl's own socket; a nested session still goes over Wayland). "Owns" is the compositor's owner pid first (`gowl_seat_get_clipboard_owner_pid`), GDK only when gowl names none. nil means "no text".
 - `gowl-clipboard-transient-p` (no args): t when the current clipboard offers `x-kde-passwordManagerHint` (a password-manager copy or a gabbrev paste); nil with no clipboard or no gowl. Reads no data, so it is cheap.
 - `gowl-unlock` is the user's escape hatch only: refused in any RPC/agent context; D-Bus `Compositor.Unlock`, `emacsctl compositor unlock`, `cmacsctl gowl unlock`, bacon `GowlUnlock`, podomation `unlock` all return an error. gowl's socket has no `unlock`.
 - `gowl-clipboard-watch` pushes Wayland copies into the kill ring; `cmacs-gowl-clipboard-sync-mode` turns watch + `interprogram-cut/paste-function` on (and restores the previous functions when turned off). The paste side returns nil while `gowl-clipboard-transient-p` (a password-manager copy), so it never reaches the kill ring.
@@ -82,7 +82,8 @@ Redaction: windows excluded by `cmacs-redact` rules are absent from lists and an
 
 - `gowl-screenshot` (MODE `desktop`/`window`/`all`, PATH; default `cmacs-gowl-screenshot-directory`), `gowl-screenshot-client` -> `(WIDTH HEIGHT DATA)`, `gowl-screenshot-region`, `gowl-screenshot-monitor`, `gowl-screenshot-save-png`.
 - Commands: `cmacs-gowl-screenshot-desktop`, `-window`, `-all`.
-- Screen video: `gowl-record-start` / `gowl-record-stop`, `cmacs-gowl-record-toggle`, dir `cmacs-gowl-recording-directory`. (`gowl-start-recording` is INPUT recording, a different thing.)
+- A client wrapper outlives its window: every DEFUN that acts on a client signals `gowl-error` "window is gone" for a destroyed one. `gowl-client-info` (key `destroyed`), `gowl-client-pid` and `gowl-client-destroyed-p` still answer -- check `gowl-client-destroyed-p` before acting on a wrapper kept across events.
+- Screen video: `gowl-record-start` / `gowl-record-stop`, `cmacs-gowl-record-toggle`, dir `cmacs-gowl-recording-directory`; `gowl-record-stop` waits (lock released) for ffmpeg to finish the file, up to ~13 s if it stalls. (`gowl-start-recording` is INPUT recording, a different thing.)
 
 ## Staged windows (`deps/gowl/docs/stage.org`)
 

@@ -527,24 +527,46 @@ focus-token watch."
 ;;; Item 11: the focus token never names a client that is gone
 
 (ert-deftest cmacs-gowl-lock-test-focus-token-follows-client-removal ()
-  "A removed client is dropped from the focus-redirect token.
-Item 11: the token keeps a raw pointer to the client that had the
+  "The focus-redirect restore never reaches a destroyed client.
+Item 11: the token kept a raw pointer to the client that had the
 keyboard.  ESC out of an embed, the embedded app exits, and
-`gowl-return-focus-to-embed' focused freed memory."
+`gowl-return-focus-to-embed' focused freed memory.  gowl's token now
+holds the client weakly; the restore takes a reference of its own
+with `gowl_focus_token_dup_saved_client' and skips a destroyed one."
   (skip-unless (cmacs-gowl-lock-tests--source-file "cmacs/gowl/cmacs-gowl.c"))
-  (let ((connect (plist-get (cmacs-gowl-lock-tests--function
-                             "cmacs/gowl/cmacs-gowl.c"
-                             "cmacs_gowl_connect_dbus_signals")
-                            :body))
-        (handler (plist-get (cmacs-gowl-lock-tests--function
-                             "cmacs/gowl/cmacs-gowl.c"
-                             "cmacs_gowl_focus_token_on_client_removed")
-                            :body)))
-    (should handler)
-    (should (string-match-p "cmacs_gowl_focus_token_on_client_removed"
-                            connect))
-    (should (string-match-p "gowl_focus_token_get_saved_client" handler))
-    (should (string-match-p "gowl_focus_token_new (NULL" handler))))
+  (let ((body (plist-get (cmacs-gowl-lock-tests--function
+                          "cmacs/gowl/cmacs-gowl.c"
+                          "Fgowl_return_focus_to_embed")
+                         :body)))
+    (should body)
+    (should (string-match-p "gowl_focus_token_dup_saved_client" body))
+    (should (string-match-p "gowl_client_is_destroyed (target)" body))
+    (should (string-match-p "g_object_unref (target)" body))))
+
+(ert-deftest cmacs-gowl-lock-test-destroyed-client-is-refused ()
+  "A client wrapper that outlived its window is refused.
+The wrapper keeps the GowlClient object; its wlroots state is gone.
+Every DEFUN taking a client goes through `gowl_resolve_client' (or the
+textfield copy), which signals `gowl-error' \"window is gone\".  Only
+the three that merely ask -- info, pid, destroyed-p -- take the
+non-refusing `gowl_resolve_client_for_query'."
+  (skip-unless (cmacs-gowl-lock-tests--source-file "cmacs/gowl/cmacs-gowl.c"))
+  (dolist (fn (cmacs-gowl-lock-tests--functions "cmacs/gowl/cmacs-gowl.c"))
+    (when (and (plist-get fn :defun)
+               (string-match-p "gowl_resolve_client_for_query"
+                               (plist-get fn :body)))
+      (ert-info ((plist-get fn :defun))
+        (should (member (plist-get fn :defun)
+                        '("gowl-client-info" "gowl-client-pid"
+                          "gowl-client-destroyed-p"))))))
+  (dolist (spec '(("cmacs/gowl/cmacs-gowl.c" "gowl_resolve_client")
+                  ("cmacs/gowl/cmacs-gowl-textfield.c" "textfield_client")))
+    (let ((body (plist-get (cmacs-gowl-lock-tests--function
+                            (car spec) (cadr spec))
+                           :body)))
+      (ert-info ((cadr spec))
+        (should body)
+        (should (string-match-p "gowl_client_is_destroyed" body))))))
 
 ;;; Items 7 and 35: embed views
 
@@ -578,7 +600,7 @@ closing it."
     (should (string-match-p "gowl_view = NULL" free))
     (should (string-match-p "gowl_view = NULL" idle))
     (when teardown
-      (should (string-match-p "cmacs_gowl_xwidget_client_destroyed" teardown))
+      (should (string-match-p "gowl_client_is_destroyed (c)" teardown))
       (should (string-match-p "g_object_unref (c)" teardown)))))
 
 (ert-deftest cmacs-gowl-lock-test-embed-event-locks-before-the-surface ()
@@ -618,6 +640,9 @@ and it reads through `pgtk-get-selection-internal'."
                            :body)))
     (should helper)
     (should (string-match-p "Fpgtk_get_selection_internal" helper))
+    ;; The compositor names the owner first; GDK is the fallback.
+    (should (< (string-search "gowl_seat_get_clipboard_owner_pid" helper)
+               (string-search "gdk_selection_owner_get_for_display" helper)))
     (dolist (name '("Fgowl_clipboard_get" "Fgowl_primary_selection_get"))
       (let ((body (plist-get (cmacs-gowl-lock-tests--function
                               "cmacs/gowl/cmacs-gowl.c" name)
@@ -881,6 +906,51 @@ nil.  Read locally it is the text, well under a second."
                      (list text (- (float-time) start)))))))
           (should (equal (car answer) "cmacs-own-clipboard"))
           (should (< (cadr answer) 1.0)))
+      (cmacs-rig-stop rig))))
+
+(declare-function cmacs-rig-spawn-field "cmacs-rig" (rig &rest keys))
+(declare-function cmacs-rig-close-client "cmacs-rig" (rig id))
+
+(ert-deftest cmacs-gowl-lock-test-rig-gone-window-is-refused ()
+  "A client wrapper kept past its window's end is refused, not used.
+In the rig: hold a wrapper of a real window, close the window, then
+hand the wrapper back.  `gowl-close-client' signals `gowl-error'
+\"window is gone\" (gowl_client_is_destroyed) instead of reaching the
+freed toplevel; the questions still answer, saying it is destroyed,
+so a `client-removed' hook can tell which window went."
+  (skip-unless (getenv "CMACS_RIG"))
+  (skip-unless (require 'cmacs-rig nil t))
+  (skip-unless (null (cmacs-rig-available-p)))
+  (let ((rig (cmacs-rig-start)))
+    (unwind-protect
+        (let* ((field (cmacs-rig-spawn-field rig :title "gone-window"))
+               (id (plist-get field :id)))
+          (should id)
+          (should
+           (cmacs-rig-eval
+            rig `(progn
+                   (defvar cmacs-gowl-lock-tests--held nil)
+                   (setq cmacs-gowl-lock-tests--held
+                         (cl-find-if
+                          (lambda (c)
+                            (eql ,id (alist-get 'id (gowl-client-info c))))
+                          (gowl-list-clients)))
+                   (and cmacs-gowl-lock-tests--held t))))
+          (cmacs-rig-close-client rig id)
+          (should
+           (equal (cmacs-rig-eval
+                   rig '(list
+                         (condition-case err
+                             (progn (gowl-close-client
+                                     cmacs-gowl-lock-tests--held)
+                                    'used)
+                           (gowl-error (cadr err)))
+                         (gowl-client-destroyed-p
+                          cmacs-gowl-lock-tests--held)
+                         (alist-get 'destroyed
+                                    (gowl-client-info
+                                     cmacs-gowl-lock-tests--held))))
+                  '("window is gone" t t))))
       (cmacs-rig-stop rig))))
 
 (provide 'cmacs-gowl-lock-tests)

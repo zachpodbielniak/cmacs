@@ -4334,7 +4334,16 @@ Launch a Wayland client, return PID.
 @item gowl-list-clients
 List managed client objects.
 @item gowl-client-info CLIENT
-Get client info alist (title, app-id, tags, floating, embedded, geometry).
+Get client info alist (title, app-id, tags, floating, embedded, geometry,
+destroyed).  It answers for a client whose window is gone too, with
+@code{destroyed} @code{t}, so a @code{client-removed} hook can still
+tell which window it was.
+@item gowl-client-destroyed-p CLIENT
+Return @code{t} if @var{CLIENT}'s window is gone.  A Lisp wrapper keeps
+its client object alive past the window; every primitive that acts on a
+client (close, focus, move, tags, @dots{}) refuses such a wrapper with
+@code{gowl-error} ``window is gone''.  @code{gowl-client-info},
+@code{gowl-client-pid} and this one still answer.
 @item gowl-usable-area
 Get the focused monitor's usable window area (x y width height).
 @item gowl-client-pid CLIENT
@@ -5108,7 +5117,10 @@ Return the current clipboard text as a string, or @code{nil} (no
 text).  A selection this Emacs owns is read through
 @code{pgtk-get-selection-internal} with no Wayland round trip, when
 Emacs's GDK display is gowl's own socket; a nested session still asks
-over Wayland.  @code{gowl-primary-selection-get} does the same.
+over Wayland.  ``Owns'' is the compositor's answer first (the pid of
+the client whose source is the selection); GDK's record of owning it
+decides only when gowl cannot name an owner (its own source, or a
+data-control one).  @code{gowl-primary-selection-get} does the same.
 @item gowl-clipboard-transient-p
 Return @code{t} when the current clipboard offers
 @code{x-kde-passwordManagerHint} (a password-manager copy, or a gabbrev
@@ -6692,9 +6704,11 @@ by an @command{ffmpeg} subprocess.  @var{path} defaults to
 @end defun
 
 @defun gowl-record-stop
-Stop the current recording.  Returns the output file path.
-Blocks briefly (up to ~1 second) waiting for @command{ffmpeg} to
-finalize the output file.
+Stop the current recording.  Returns the output file path.  Waits,
+without holding the compositor's lock, for @command{ffmpeg} to finish
+the file --- ordinarily a moment, up to about 13 seconds for an encoder
+that has stalled --- so the file is complete when it returns.  The
+desktop keeps running meanwhile.
 @end defun
 
 @defun gowl-recording-p

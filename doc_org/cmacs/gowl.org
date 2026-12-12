@@ -4261,6 +4261,21 @@ use the compositor's =wl_event_loop=, and
 =deps/gowl/tests/test-glib-context-guard.sh= refuses the GLib forms.  The exception is =gowl-stop=, which joins the
 thread.  =gowl-clipboard-get= locks the ask and not the wait:
 the owning client can only answer while the dispatch thread is free.
+A selection this Emacs owns never goes through that wait (this thread
+would be waiting on itself): the compositor names the owning pid
+(=gowl_seat_get_clipboard_owner_pid=), and when it is ours the text
+comes from =pgtk-get-selection-internal=.  GDK's own record of owning
+the selection decides only when gowl cannot name an owner.
+
+A client wrapper outlives its window: Lisp holds a reference to the
+=GowlClient=, and gowl clears the destroyed window's toplevel pointers.
+Every primitive that acts on a client refuses such a wrapper with
+=gowl-error= "window is gone" (=gowl_client_is_destroyed=);
+=gowl-client-info= (which then has =destroyed= t), =gowl-client-pid=
+and =gowl-client-destroyed-p= still answer, so a =client-removed= hook
+can tell which window went.  The focus-redirect token holds its client
+weakly, so =gowl-return-focus-to-embed= after the embed exited restores
+nobody.
 
 Without those checks the launcher loses the keyboard within
 milliseconds of mapping (=post-command-hook= restoring embed focus is
@@ -4293,6 +4308,7 @@ Core compositor control:
 | =gowl-spawn=               | Launch a Wayland client, return PID             |
 | =gowl-list-clients=        | List managed client objects                     |
 | =gowl-client-info=         | Get client info (title, app-id, geometry, etc.) |
+| =gowl-client-destroyed-p=  | Whether a client's window is gone               |
 | =gowl-client-pid=          | Get client PID                                  |
 | =gowl-usable-area=         | Get focused monitor's usable area (x y w h)     |
 | =gowl-focus-client=        | Focus a client window                           |

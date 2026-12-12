@@ -348,38 +348,6 @@ static gboolean        cmacs_gowl_redirect_is_sticky  = FALSE;
    function) so cmacs_gowl_forget_compositor_state can reset it.  */
 static gpointer cmacs_gowl_signals_connected_for = NULL;
 
-/* The token above records the client that held the keyboard as a raw
-   pointer (gowl_focus_token_new takes no reference).  When that
-   client goes -- the embedded app exits while Emacs holds the
-   redirect -- the token is replaced by one that saved nothing, so the
-   later `gowl-return-focus-to-embed' restores nobody instead of
-   focusing freed memory.  Runs on the dispatch thread, from the
-   compositor's `client-removed', which fires while the client is
-   still alive.  */
-static void
-cmacs_gowl_focus_token_on_client_removed (GowlCompositor *comp,
-                                          GowlClient *client,
-                                          gpointer data)
-{
-  GowlFocusToken *old;
-
-  (void) comp;
-  (void) data;
-
-  /* The dispatch thread already holds the lock; taken again (it is
-     recursive) so every access to the token is visibly under it.  */
-  cmacs_gowl_lock ();
-  old = cmacs_gowl_active_focus_token;
-  if (old != NULL
-      && gowl_focus_token_get_saved_client (old) == (gpointer) client)
-    {
-      cmacs_gowl_active_focus_token
-        = gowl_focus_token_new (NULL, gowl_focus_token_get_reason (old));
-      gowl_focus_token_free (old);
-    }
-  cmacs_gowl_unlock ();
-}
-
 /* ── Pending embed counter (for client-map callback) ─────────────────
  * Incremented by gowl-embed-expect-client, decremented by the
  * client-map callback.  When > 0, newly mapped clients that weren't
@@ -576,7 +544,7 @@ gowl_embed_view_destroy_idle (gpointer data)
          freed.  Clear that, or killing the xwidget later frees the
          view a second time (cmacs_gowl_xwidget_teardown).  The
          client the xwidget holds is its own reference, released
-         there; the `destroy' watch tells it not to close it.  */
+         there; gowl_client_is_destroyed tells it not to close it.  */
 #ifdef HAVE_XWIDGETS
       if (view->xw != NULL)
         {
@@ -1489,9 +1457,35 @@ gowl_resolve_monitor (Lisp_Object monitor)
   return gowl_get_focused_monitor ();
 }
 
-/* Helper: unwrap a client arg. */
+/* Helper: unwrap a client arg, refusing one whose window is gone.
+
+   A Lisp wrapper holds a reference to its GowlClient, so the object
+   outlives the window: after the window is destroyed every pointer in
+   it to wlroots state is dangling, and handing it to gowl (close it,
+   move it, focus it) reached freed memory.  gowl marks such an object
+   (gowl_client_is_destroyed, set by the destroy handler on the
+   dispatch thread under the gowl lock), and every DEFUN taking a
+   client comes through here, so the refusal is in one place.  */
 static GowlClient *
 gowl_resolve_client (Lisp_Object client)
+{
+  GObject *obj = cmacs_gobject_unwrap (client);
+  if (obj == NULL || !GOWL_IS_CLIENT (obj))
+    error ("Not a GowlClient");
+  if (gowl_client_is_destroyed (GOWL_CLIENT (obj)))
+    xsignal1 (Qgowl_error, build_string ("window is gone"));
+  return GOWL_CLIENT (obj);
+}
+
+/* Helper: unwrap a client arg for a pure question about it, destroyed
+   or not.  gowl clears a destroyed client's toplevel pointers, so its
+   getters answer as for an unmapped window and read nothing freed.
+   The few DEFUNs that only ASK (`gowl-client-info', `gowl-client-pid',
+   `gowl-client-destroyed-p') use this, because a hook on
+   `client-removed' runs on Emacs's thread after the window may already
+   be destroyed and still needs to know which window it was.  */
+static GowlClient *
+gowl_resolve_client_for_query (Lisp_Object client)
 {
   GObject *obj = cmacs_gobject_unwrap (client);
   if (obj == NULL || !GOWL_IS_CLIENT (obj))
@@ -2707,7 +2701,11 @@ Returns t if a token was popped, nil otherwise.  */)
     return unbind_to (lock_count, Qnil);
 
   seat_obj = gowl_compositor_get_seat (cmacs_gowl_compositor);
-  saved = gowl_focus_token_get_saved_client (
+  /* The token holds the client weakly: NULL here once its window is
+     destroyed, so an embed that exited while Emacs held the keyboard
+     restores nobody.  A reference of our own across the pop, which
+     calls into the seat.  */
+  saved = gowl_focus_token_dup_saved_client (
       cmacs_gowl_active_focus_token);
   target = (GowlClient *) saved;
 
@@ -2718,7 +2716,11 @@ Returns t if a token was popped, nil otherwise.  */)
   cmacs_gowl_redirect_is_sticky = FALSE;
 
   if (target != NULL)
-    cmacs_gowl_wlr_focus_client (cmacs_gowl_compositor, target);
+    {
+      if (!gowl_client_is_destroyed (target))
+        cmacs_gowl_wlr_focus_client (cmacs_gowl_compositor, target);
+      g_object_unref (target);
+    }
   wl_display_flush_clients (
     gowl_compositor_get_wl_display (cmacs_gowl_compositor));
 
@@ -3288,17 +3290,22 @@ DEFUN ("gowl-close-client", Fgowl_close_client, Sgowl_close_client,
 DEFUN ("gowl-client-info", Fgowl_client_info, Sgowl_client_info,
        1, 1, 0,
        doc: /* Return an alist of info about CLIENT.
-Keys: id, title, app-id, tags, floating, embedded, geometry.  ID is the
-client's unique number, the one gowl commands such as "scratchpad-add ID"
-take.  TAGS is 0 for a window on no tag: a hidden overlay, such as a
-window in the rolled-away scratchpad. */)
+Keys: id, title, app-id, tags, floating, embedded, geometry, destroyed.
+ID is the client's unique number, the one gowl commands such as
+"scratchpad-add ID" take.  TAGS is 0 for a window on no tag: a hidden
+overlay, such as a window in the rolled-away scratchpad.
+
+Unlike the DEFUNs that act on a client, this answers for a wrapper
+whose window is gone too, so a `client-removed' hook can still tell
+which window it was: DESTROYED is then t and the rest read as for an
+unmapped window. */)
   (Lisp_Object client)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
   GowlClient *c;
   gint x, y, w, h;
 
-  c = gowl_resolve_client (client);
+  c = gowl_resolve_client_for_query (client);
   gowl_client_get_geometry (c, &x, &y, &w, &h);
 
   return unbind_to (count, CALLN (Flist,
@@ -3318,7 +3325,24 @@ window in the rolled-away scratchpad. */)
            gowl_client_get_embedded (c) ? Qt : Qnil),
     Fcons (intern_c_string ("geometry"),
            list4 (make_fixnum (x), make_fixnum (y),
-                  make_fixnum (w), make_fixnum (h)))));
+                  make_fixnum (w), make_fixnum (h))),
+    Fcons (intern_c_string ("destroyed"),
+           gowl_client_is_destroyed (c) ? Qt : Qnil)));
+}
+
+DEFUN ("gowl-client-destroyed-p", Fgowl_client_destroyed_p,
+       Sgowl_client_destroyed_p, 1, 1, 0,
+       doc: /* Return t if CLIENT's window is gone.
+A Lisp wrapper keeps its client object alive after the window is
+destroyed; every DEFUN that acts on a client refuses such a wrapper
+with `gowl-error' "window is gone".  Ask this first to avoid the
+error.  */)
+  (Lisp_Object client)
+{
+  specpdl_ref count = cmacs_gowl_lock_scoped ();
+  GowlClient *c = gowl_resolve_client_for_query (client);
+
+  return unbind_to (count, gowl_client_is_destroyed (c) ? Qt : Qnil);
 }
 
 DEFUN ("gowl-move-client", Fgowl_move_client, Sgowl_move_client,
@@ -3667,8 +3691,10 @@ DEFUN ("gowl-client-pid", Fgowl_client_pid, Sgowl_client_pid, 1, 1, 0,
   (Lisp_Object client)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
+  /* A question, so a destroyed client answers (-1) instead of
+     signalling; see gowl_resolve_client_for_query.  */
   return unbind_to (count, make_fixnum ((EMACS_INT)gowl_client_get_pid (
-    gowl_resolve_client (client))));
+    gowl_resolve_client_for_query (client))));
 }
 
 DEFUN ("gowl-find-client", Fgowl_find_client, Sgowl_find_client,
@@ -10632,44 +10658,6 @@ DEFUN ("gowl-bar-dismiss", Fgowl_bar_dismiss, Sgowl_bar_dismiss, 0, 0, 0,
 
 #ifdef HAVE_XWIDGETS
 
-/* Object-data key set on a GowlClient once its `destroy' signal has
-   fired, and the key recording that the watch is connected.  */
-#define CMACS_GOWL_CLIENT_DESTROYED_KEY "cmacs-gowl-client-destroyed"
-#define CMACS_GOWL_CLIENT_WATCHED_KEY   "cmacs-gowl-client-watched"
-
-/* `destroy' handler: runs on the dispatch thread, under the gowl lock,
-   just before gowl drops its own reference.  The xwidget's reference
-   keeps the object, so the flag stays readable after it.  */
-static void
-cmacs_gowl_xwidget_on_client_destroy (GowlClient *client, gpointer data)
-{
-  (void) data;
-  g_object_set_data (G_OBJECT (client), CMACS_GOWL_CLIENT_DESTROYED_KEY,
-                     GINT_TO_POINTER (1));
-}
-
-/* Connect the destroy watch to CLIENT once.  Call under the gowl
-   lock.  */
-static void
-cmacs_gowl_xwidget_watch_client (GowlClient *client)
-{
-  if (g_object_get_data (G_OBJECT (client), CMACS_GOWL_CLIENT_WATCHED_KEY)
-      != NULL)
-    return;
-  g_signal_connect (client, "destroy",
-                    G_CALLBACK (cmacs_gowl_xwidget_on_client_destroy), NULL);
-  g_object_set_data (G_OBJECT (client), CMACS_GOWL_CLIENT_WATCHED_KEY,
-                     GINT_TO_POINTER (1));
-}
-
-/* Whether CLIENT's Wayland side is gone.  */
-static gboolean
-cmacs_gowl_xwidget_client_destroyed (GowlClient *client)
-{
-  return g_object_get_data (G_OBJECT (client),
-                            CMACS_GOWL_CLIENT_DESTROYED_KEY) != NULL;
-}
-
 void
 cmacs_gowl_xwidget_setup (struct xwidget *xw, GtkWidget *view_widget,
                           struct frame *frame)
@@ -10682,10 +10670,10 @@ cmacs_gowl_xwidget_setup (struct xwidget *xw, GtkWidget *view_widget,
     return;
 
   /* Asked under the lock, which the dispatch thread holds while it
-     emits the client's `destroy': a client that has gone gets no
+     marks the client destroyed: a client that has gone gets no
      view.  */
   cmacs_gowl_lock ();
-  if (cmacs_gowl_xwidget_client_destroyed (c))
+  if (gowl_client_is_destroyed (c))
     {
       cmacs_gowl_unlock ();
       return;
@@ -10792,13 +10780,13 @@ cmacs_gowl_xwidget_teardown (struct xwidget *xw)
   xw->gowl_client = NULL;
 
   /* Close the Wayland client -- unless it is already destroyed, which
-     the flag set from its `destroy' signal says.  The reference taken
+     gowl_client_is_destroyed says.  The reference taken
      in `gowl-make-xwidget' kept the object, not the surface: closing
      a destroyed client would reach its freed toplevel.  The reference
      goes under the lock as well, since it may be the last one.  */
   cmacs_gowl_lock ();
   if (cmacs_gowl_compositor != NULL
-      && !cmacs_gowl_xwidget_client_destroyed (c))
+      && !gowl_client_is_destroyed (c))
     gowl_client_close (c);
   g_object_unref (c);
   cmacs_gowl_unlock ();
@@ -10902,11 +10890,10 @@ Returns an xwidget object suitable for use in display properties. */)
   xw = XXWIDGET (val);
 
   /* A reference, so the pointer stays an object for as long as the
-     xwidget holds it, and a watch on the client's `destroy' signal,
-     so the teardown knows whether the Wayland side is still there.
-     Dropped in cmacs_gowl_xwidget_teardown.  */
+     xwidget holds it; gowl_client_is_destroyed tells the teardown
+     whether the Wayland side is still there.  Dropped in
+     cmacs_gowl_xwidget_teardown.  */
   count = cmacs_gowl_lock_scoped ();
-  cmacs_gowl_xwidget_watch_client (c);
   xw->gowl_client = g_object_ref (c);
   return unbind_to (count, val);
 }
@@ -11306,11 +11293,13 @@ of RGBA pixel data, or nil on failure. */)
    (`pgtk-get-selection-internal'), which answers its own selection
    locally.
 
-   "Ours" is asked of GDK, which records the owning window whenever
-   this process sets the selection, and of Emacs's own record of what
-   it owns.  Only when GDK talks to gowl's own socket, though: in a
-   nested session Emacs's display is the PARENT compositor, whose
-   clipboard is another one entirely.
+   "Ours" is asked of the compositor first: the pid of the client
+   whose source is the selection (gowl_seat_get_clipboard_owner_pid).
+   Another pid is an ordinary read.  When gowl cannot name an owner
+   (-1), GDK's record of owning the selection, and Emacs's own, decide.
+   Only when GDK talks to gowl's own socket, though: in a nested
+   session Emacs's display is the PARENT compositor, whose clipboard is
+   another one entirely, and pgtk cannot read gowl's.
 
    May signal (from the pgtk side); the caller holds no lock.  */
 static bool
@@ -11321,6 +11310,7 @@ cmacs_gowl_read_own_selection (bool clipboard, Lisp_Object *text)
   GdkDisplay *dpy = gdk_display_get_default ();
   const gchar *dpy_name;
   gchar *socket;
+  pid_t owner;
   bool same_display;
   bool ours;
   Lisp_Object value;
@@ -11329,9 +11319,28 @@ cmacs_gowl_read_own_selection (bool clipboard, Lisp_Object *text)
       || cmacs_gowl_compositor == NULL)
     return false;
 
+  /* Who owns it, asked of the compositor: the pid of the client whose
+     source is the selection, -1 when gowl cannot say (no selection,
+     gowl's own source, a data-control source).  */
   cmacs_gowl_lock ();
   socket = g_strdup (gowl_compositor_get_socket_name (cmacs_gowl_compositor));
+  {
+    GowlSeat *seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
+
+    owner = (seat == NULL ? -1
+             : clipboard ? gowl_seat_get_clipboard_owner_pid (seat)
+             : gowl_seat_get_primary_owner_pid (seat));
+  }
   cmacs_gowl_unlock ();
+
+  /* Another process owns it: an ordinary read, which cannot wait on
+     this thread.  */
+  if (owner >= 0 && owner != getpid ())
+    {
+      g_free (socket);
+      return false;
+    }
+
   dpy_name = gdk_display_get_name (dpy);
   same_display = (socket != NULL && dpy_name != NULL
                   && (strcmp (socket, dpy_name) == 0
@@ -11340,9 +11349,12 @@ cmacs_gowl_read_own_selection (bool clipboard, Lisp_Object *text)
   if (!same_display)
     return false;
 
-  ours = (gdk_selection_owner_get_for_display (
-            dpy, clipboard ? GDK_SELECTION_CLIPBOARD : GDK_SELECTION_PRIMARY)
-          != NULL)
+  /* Ours by the compositor's word, or -- when it has none to give --
+     by GDK's and Emacs's own record of owning it.  */
+  ours = owner == getpid ()
+         || (gdk_selection_owner_get_for_display (
+               dpy, clipboard ? GDK_SELECTION_CLIPBOARD
+                              : GDK_SELECTION_PRIMARY) != NULL)
          || !NILP (Fpgtk_selection_owner_p (selection, Qnil));
   if (!ours)
     return false;
@@ -12745,7 +12757,12 @@ Signals `gowl-error' if ffmpeg is not found or a recording is active. */)
 DEFUN ("gowl-record-stop", Fgowl_record_stop, Sgowl_record_stop,
        0, 0, 0,
        doc: /* Stop the current screen recording.
-Returns the output file path, or nil if not recording. */)
+Returns the output file path, or nil if not recording.
+
+Waits, without holding the compositor's lock, for the encoder to finish
+writing the file -- ordinarily a moment, up to about 13 seconds for an
+encoder that has stalled -- so the file is complete when this returns.
+The desktop keeps running meanwhile; only this call waits.  */)
   (void)
 {
   specpdl_ref lock_count;
@@ -14084,7 +14101,8 @@ cmacs_gowl_lisp_layout_arrange (GowlCompositor *comp, GowlMonitor *mon)
       if (!FIXNUMP (lx) || !FIXNUMP (ly) || !FIXNUMP (lw) || !FIXNUMP (lh))
         continue;
       obj = cmacs_gobject_unwrap (lc);
-      if (obj == NULL || !GOWL_IS_CLIENT (obj))
+      if (obj == NULL || !GOWL_IS_CLIENT (obj)
+          || gowl_client_is_destroyed (GOWL_CLIENT (obj)))
         continue;
       gowl_compositor_place_client (comp, GOWL_CLIENT (obj),
                                     (gint) XFIXNUM (lx), (gint) XFIXNUM (ly),
@@ -14319,18 +14337,13 @@ cmacs_gowl_on_module_event_dbus (GowlCompositor *comp, const gchar *module,
    cmacs_gowl_signals_connected_for, reset by
    cmacs_gowl_forget_compositor_state: a function-local static was
    never reset, so a compositor allocated at the address of the one
-   `gowl-stop' released got no D-Bus signals at all.  The focus-token
-   watch rides along, since it wants exactly the same once-per-
-   compositor connection.  */
+   `gowl-stop' released got no D-Bus signals at all.  */
 static void
 cmacs_gowl_connect_dbus_signals (GowlCompositor *comp)
 {
   if (comp == NULL || cmacs_gowl_signals_connected_for == comp)
     return;
   cmacs_gowl_signals_connected_for = comp;
-  g_signal_connect (comp, "client-removed",
-                    G_CALLBACK (cmacs_gowl_focus_token_on_client_removed),
-                    NULL);
   g_signal_connect (comp, "client-added",
                     G_CALLBACK (cmacs_gowl_on_client_added_dbus), NULL);
   g_signal_connect (comp, "client-removed",
@@ -14435,6 +14448,7 @@ The elisp layer uses this to auto-enable `cmacs-gowl-mode'. */);
   defsubr (&Sgowl_focus_client);
   defsubr (&Sgowl_close_client);
   defsubr (&Sgowl_client_info);
+  defsubr (&Sgowl_client_destroyed_p);
   defsubr (&Sgowl_move_client);
   defsubr (&Sgowl_resize_client);
   defsubr (&Sgowl_set_tags);

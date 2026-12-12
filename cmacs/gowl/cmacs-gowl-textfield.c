@@ -218,6 +218,10 @@ textfield_client (Lisp_Object client)
 
   if (obj == NULL || !GOWL_IS_CLIENT (obj))
     error ("Not a GowlClient");
+  /* As gowl_resolve_client in cmacs-gowl.c: a wrapper outlives its
+     window, and a destroyed one must not reach gowl.  */
+  if (gowl_client_is_destroyed (GOWL_CLIENT (obj)))
+    xsignal1 (Qgowl_error, build_string ("window is gone"));
   return GOWL_CLIENT (obj);
 }
 
