@@ -36,7 +36,19 @@ The mode lighter is =GowlClip= in the mode line.
 
 Turning the mode off puts back the =interprogram-cut-function= and =interprogram-paste-function= that were there when it was turned on (normally =gui-select-text= and =gui-selection-value=), and only if they are still the mode's own: something set after enabling wins.  It used to set both to nil, which left kill and yank with no clipboard at all.
 
-The watch belongs to one compositor.  =gowl-stop= takes it off that compositor's seat, and a later =gowl-start= does not put it back by itself: turn the mode off and on again (or call =gowl-clipboard-watch=) once the compositor is up.  Before =gowl-stop= reset it, =gowl-clipboard-watch= answered "already watching" after a restart and connected nothing, and turning the mode off first tried to disconnect handlers the old seat had taken with it.
+The watch is remembered, not tied to one compositor.  =gowl-stop= takes its handlers off that compositor's seat, and the next =gowl-start= connects them again; turning the mode on before gowl runs (in an init file read before =gowl-start=) is fine too --- the watch starts with the compositor.  Until 2026-12 a restart left the mode on with no watch behind it, and a mode enabled before gowl never armed at all: copies silently stopped reaching the kill ring.  =gowl-clipboard-unwatch= (the mode turned off) forgets the watch.
+
+*The primary selection is opt-in.*  The watch pushes the CLIPBOARD only.  The primary selection is "what is selected", not "what was copied": pushing it made every mouse selection in any window a kill (a password shown in a terminal included), and every region Emacs itself activated --- =select-active-regions= sets PRIMARY after each command while a region is active, so extending a region added one kill per command.  Set =cmacs-gowl-clipboard-sync-primary= to t (before turning the mode on) to push it anyway; Emacs's own selections are left out even then.
+
+*Secrets killed in Emacs go transient.*  A kill goes to the Wayland clipboard marked with =x-kde-passwordManagerHint= --- pasteable, but kept out of gowl's clipboard history on disk and out of every other history that honours the hint --- when any of these holds:
+
+- the kill was made with =cmacs-gowl-clipboard-transient= bound non-nil: =(let ((cmacs-gowl-clipboard-transient t)) (kill-new secret))=;
+- the killed text carries a non-nil =cmacs-gowl-transient= text property at its start;
+- the command making it is in =cmacs-gowl-clipboard-transient-commands= (default =password-store-copy= and =password-store-copy-field=).
+
+Every kill used to be an ordinary copy, so a password copied by =password-store-copy= ended up in =~/.local/state/gowl/clipboard/= and outlived password-store's own clear, which only replaces the kill.  =cmacs-gowl-kill-ring-sync= follows the same rule.
+
+*A clipboard whose owner went away.*  gowl announces the clear (=clipboard-changed= with no clipboard) and the sync forgets the text it last pushed, so copying the same text again is a kill again.
 
 * How It Works
 
@@ -57,8 +69,9 @@ The watch belongs to one compositor.  =gowl-stop= takes it off that compositor's
 8. The idle callback (on the Emacs main thread) evaluates
    =(kill-new TEXT)= to push the text onto the kill-ring
 
-Primary selection (mouse highlight) works the same way via the
-=primary-selection-changed= signal.
+The primary selection (mouse highlight) works the same way via the
+=primary-selection-changed= signal, but only with
+=cmacs-gowl-clipboard-sync-primary= (see above).
 
 This async path is required for *client-owned* sources.  A
 synchronous pipe read inside the signal handler would deadlock
@@ -106,11 +119,28 @@ These DEFUNs are available independently of the sync mode:
 |--------------------------------+------------------------------------|
 | =gowl-clipboard-get=          | Read Wayland clipboard text        |
 | =gowl-clipboard-transient-p=  | t when the clipboard is a password-manager (or gabbrev) copy; reads no data |
-| =gowl-clipboard-set TEXT=     | Set Wayland clipboard to TEXT      |
+| =gowl-clipboard-set TEXT=     | Set Wayland clipboard to TEXT (sent as UTF-8) |
+| =gowl-clipboard-mime-types=   | The MIME types the clipboard offers, without the transient hint |
+| =gowl-clipboard-get-data MIME= | One form of the clipboard as a unibyte string (=image/png=, ...); nil for Emacs's own clipboard |
+| =gowl-clipboard-snapshot=     | Every form of the clipboard plus its transient flag, to put back later; nil with no clipboard |
+| =gowl-clipboard-restore SNAP &optional TRANSIENT= | Put a snapshot back (nil clears; a snapshot with no forms leaves the clipboard alone) |
 | =gowl-primary-selection-get=  | Read Wayland primary selection     |
 | =gowl-primary-selection-set TEXT= | Set primary selection to TEXT |
-| =gowl-clipboard-watch=        | Start monitoring clipboard changes |
+| =gowl-clipboard-watch &optional PRIMARY= | Start monitoring clipboard changes (PRIMARY: the primary selection too); remembered across =gowl-stop= / =gowl-start= |
 | =gowl-clipboard-unwatch=      | Stop monitoring clipboard changes  |
+
+** Snapshots: borrowing the clipboard and putting it back
+
+Anything that puts its own text on the clipboard to paste it (the edit field's clipboard fallback, gabbrev's paste expansions) has to put the person's clipboard back afterwards.  Saving it with =gowl-clipboard-get= kept the text alone: a copied image or file has no text, so it was put back as an empty string, and a rich copy came back flattened.  =gowl-clipboard-snapshot= reads every type the clipboard offers as bytes (each read as =gowl-clipboard-get= reads: the ask under the gowl lock, the wait without it), and remembers whether it was transient:
+
+#+begin_src emacs-lisp
+(let ((saved (gowl-clipboard-snapshot)))   ; nil: there was none
+  (gowl-clipboard-set-transient "text to paste")
+  ;; ... paste ...
+  (gowl-clipboard-restore saved t))        ; nil clears it again
+#+end_src
+
+The value is =(gowl-clipboard-snapshot TRANSIENT ((MIME . BYTES) ...))=.  A transient snapshot always goes back transient.  A form that cannot be read is left out.  The whole snapshot has one time limit (=GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS=, five seconds), not one per form: the forms are read in the clipboard's order of preference, and the first read still unanswered at the limit ends the snapshot with the forms read so far.  The wait blocks Emacs's thread, and a slow or hung owner offering twenty forms (LibreOffice, a browser, an X11 program) used to freeze the editor for twenty limits before the edit field opened.  A snapshot with no forms at all is not put back (=gowl-clipboard-restore= answers nil), since an empty clipboard would only replace whatever is there.  gabbrev does the same in the compositor (=gowl_seat_snapshot_clipboard_start()=, asynchronous).
 
 * Shell Access (bacon)
 
@@ -131,8 +161,8 @@ The =GowlSeat= object emits these signals for clipboard monitoring:
 
 | Signal                          | Description                      |
 |---------------------------------+----------------------------------|
-| =clipboard-changed=            | Fired when a client sets the clipboard |
-| =primary-selection-changed=    | Fired when a client sets the primary selection |
+| =clipboard-changed=            | Fired when a client or gowl sets the clipboard, and when it is cleared (its owner exited) |
+| =primary-selection-changed=    | The same for the primary selection |
 
 These signals fire on the compositor dispatch thread.  The cmacs
 integration uses =g_idle_add()= to safely dispatch to the Emacs
@@ -150,11 +180,10 @@ main thread.
 
 * Architecture Notes
 
-- The =clipboard-changed= signal only fires for *client-initiated*
-  clipboard changes.  When Emacs sets the clipboard via
-  =gowl-clipboard-set=, it calls =wlr_seat_set_selection()=
-  directly, bypassing =request_set_selection= --- so no infinite
-  loop occurs.
+- =clipboard-changed= also fires for gowl's own sets
+  (=gowl-clipboard-set=); the sync does not loop because the pushed
+  text is deduplicated against =cmacs-gowl--clipboard-last=, which
+  the cut function sets first.
 - Two read paths exist:
   - =gowl_seat_get_clipboard= (sync): works for compositor-owned
     sources (text set via =gowl_seat_set_clipboard=).  Used by the

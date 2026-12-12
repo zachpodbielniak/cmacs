@@ -2,11 +2,23 @@
  *
  * Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * RETIRED -- compiled out, and must not be revived as it stands.
+ * Nothing references it (2026-12 hunt): the compositor runs on its own
+ * dispatch thread (cmacs_gowl_dispatch_thread in cmacs-gowl.c), and
+ * this source would dispatch the wl_event_loop on Emacs's thread
+ * WITHOUT the gowl lock, racing every DEFUN that holds it.  The object
+ * stays in configure.ac's CMACS_GOWL_OBJ only because removing it
+ * there means editing an upstream file; with
+ * CMACS_GOWL_LOOP_SOURCE_RETIRED undefined the unit is empty, so any
+ * new caller fails to link instead of running unlocked.  Delete both
+ * files and the configure.ac entry together when that file is next
+ * touched anyway.
  */
 
 #include <config.h>
 
-#ifdef HAVE_CMACS_GOWL
+#if defined HAVE_CMACS_GOWL && defined CMACS_GOWL_LOOP_SOURCE_RETIRED
 
 #include "cmacs-gowl-loop.h"
 #include "cmacs-glib-loop.h"
@@ -392,4 +404,4 @@ cmacs_gowl_loop_source_get_tick_count(CmacsGowlLoopSource *self)
 	return priv->tick_count;
 }
 
-#endif /* HAVE_CMACS_GOWL */
+#endif /* HAVE_CMACS_GOWL && CMACS_GOWL_LOOP_SOURCE_RETIRED */

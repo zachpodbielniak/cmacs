@@ -619,8 +619,8 @@ The rules, all enforced on the editor's side:
 @item
 @emph{The owner is the task, and the task is not something the model
 says.}  It is the brigade task the tool call arrived on behalf of,
-noted from @code{cmacs-brigade-before-tool-call-functions} exactly as
-the desktop tools do.  A call from no task (a chat buffer, an external
+read from @code{cmacs-brigade-current-call} (the request the dispatch
+binds around the handler) exactly as the desktop and stage tools do.  A call from no task (a chat buffer, an external
 MCP client, @command{emacsctl}) is refused: there would be nobody to
 tell and no run whose end removes the watch.
 @item

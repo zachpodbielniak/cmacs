@@ -4894,7 +4894,7 @@ Scroll the wheel at a pixel of one of your staged windows.
 @end multitable
 
 @item stage_spawn
-Start a GUI program on a stage: it runs in the person's session (their files, clipboard, logins) but on no screen, so you can work in it without taking their pointer or focus. Returns its pid; its window appears in stage_windows a moment later. When you are done, call stage_ready -- the person decides when to look.
+Start a GUI program on a stage: it runs in the person's session (their files, clipboard, logins) but on no screen, so you can work in it without taking their pointer or focus. Returns its pid; its window appears in stage_windows a moment later. When you are done, call stage_ready -- the person decides when to look. Only windows of the process you start (and its children) are staged. A single-instance program -- a browser already running with its default profile, xdg-open, gio open, emacsclient, a file manager, an editor -- hands the request to the copy the person is running and exits, and THAT window opens on the person's screen in their session. So start a separate instance: for Firefox/LibreWolf pass --new-instance --profile with a directory of your own; for Chromium-based browsers --user-data-dir. stage_windows says when a program you started exited without a staged window.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool stage spawn}
@@ -4905,7 +4905,7 @@ Start a GUI program on a stage: it runs in the person's session (their files, cl
 
 @multitable @columnfractions .2 .12 .1 .58
 @headitem Argument @tab Type @tab Required @tab Description
-@item @code{command} @tab string @tab yes @tab The command line to run, e.g. "librewolf https://example.org"
+@item @code{command} @tab string @tab yes @tab The command line to run (no shell), e.g. "librewolf --new-instance --profile /tmp/agent-browser https://example.org"
 @item @code{width} @tab integer @tab no @tab Stage width in pixels (64..4000, default 1280)
 @item @code{height} @tab integer @tab no @tab Stage height in pixels (64..4000, default 800)
 @end multitable

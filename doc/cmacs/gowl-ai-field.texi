@@ -160,15 +160,22 @@ Pressing @kbd{Super+Ctrl+a} while an action is running offers
 no menu.  A cancelled action stops the model request, lets go of the
 field and types nothing.  A model that has not answered after
 @code{cmacs-gowl-ai-field-timeout} seconds (120) is given up on the
-same way.
+same way.  Stopping the compositor (@code{gowl-stop}, which runs
+@code{gowl-stopped-hook}) ends an action that is reading, choosing or
+writing; one whose model is still working finishes, and its answer goes
+to the kill ring.
 
 @subheading Undo
 
 The text as it was read is kept.  @code{cmacs-gowl-ai-field-undo} puts
 it back, on two conditions: the window the edit was made in holds the
-keyboard, and its field still holds exactly the answer.  A field edited
-since is not overwritten---the old text goes to the kill ring and a
-toast says so.  The application's own undo works as well, since it saw
+keyboard, and its field still holds exactly the answer.  Both are
+checked again once the field has been read (through the clipboard that
+can take up to a second), so a window you have moved away from by then
+is not written to.  A field edited since, or a window that no longer
+has the keyboard, is not overwritten---the old text goes to the kill
+ring and a toast says so.  @code{cmacs-gowl-edit-field-write-async}
+itself refuses a window that does not hold the keyboard.  The application's own undo works as well, since it saw
 one edit.
 
 Only the last edit is kept, and only for this Emacs session.

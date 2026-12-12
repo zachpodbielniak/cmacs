@@ -87,7 +87,7 @@ With ~cmacs-gowl-edit-field-verify~ (the default) the field is read again just b
 
 If the application does not take the edit, or the window will not take the keyboard, the editor stays open with the reason in its header line, and the keyboard comes back to it. Nothing is lost; =C-c M-w= puts the text on the kill ring.
 
-If the window being edited disappears, the buffer is kept, the header line says the window is gone, and committing offers to copy the text to the kill ring.
+If the window being edited disappears, the buffer is kept, the header line says the window is gone, and committing offers to copy the text to the kill ring. If it disappears before its field has been read, there is nothing to keep and the edit simply ends. Stopping the compositor (~gowl-stop~, which runs ~gowl-stopped-hook~) counts every window as gone: an open editor keeps its text, a read or write in flight ends, and nothing is left listening to the compositor.
 
 * How much of the field you get
 
@@ -115,7 +115,7 @@ It is *best effort*, and the header line says =through the clipboard (best effor
 - An empty field cannot be told from "no text field": both copy nothing, and both are reported rather than guessed at.
 - Whether the paste happened cannot be confirmed.
 - Text put on the clipboard /from here/ is marked transient (the =x-kde-passwordManagerHint= MIME type, via ~gowl-clipboard-set-transient~), which gowl's clipboard history and the kill-ring sync both skip. The application's own =Ctrl+C= is an ordinary copy and does pass through them.
-- A clipboard that held something other than text (an image) cannot be put back.
+- The clipboard is saved whole (=gowl-clipboard-snapshot=: every type it offers) and put back whole, transient, so a copied image or file comes back too.  If it cannot be saved at all it is left as it is after the edit rather than replaced with an empty text; an empty clipboard is emptied again.
 
 It is *never* used on a terminal, where =Ctrl+C= interrupts the running program: ~cmacs-gowl-edit-field-fallback-deny~ lists terminal app-ids. Set ~cmacs-gowl-edit-field-fallback~ to =nil= to have no fallback at all.
 

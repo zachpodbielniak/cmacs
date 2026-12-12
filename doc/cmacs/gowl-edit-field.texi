@@ -220,7 +220,11 @@ the text on the kill ring.
 
 If the window being edited disappears, the buffer is kept, the header
 line says the window is gone, and committing offers to copy the text to
-the kill ring.
+the kill ring.  If it disappears before its field has been read, there
+is nothing to keep and the edit simply ends.  Stopping the compositor
+(@code{gowl-stop}, which runs @code{gowl-stopped-hook}) counts every
+window as gone: an open editor keeps its text, a read or write in
+flight ends, and nothing is left listening to the compositor.
 
 @section How much of the field you get
 

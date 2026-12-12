@@ -755,6 +755,100 @@ delivered: what happens to it is for the caller to look at."
     (should (cmacs-gowl-ai-field-tests--said-p "another window"))
     (should cmacs-gowl-ai-field--last)))
 
+(ert-deftest cmacs-gowl-ai-field-test-undo-checks-focus-after-the-read ()
+  "Undo writes nothing if the keyboard moved while the field was read.
+Hunt 3 (cmacs-elisp #3): the forward write checked focus, the undo did
+not, and the clipboard way forces select-all and paste into the window
+whether or not it has the keyboard."
+  (skip-unless (featurep 'cmacs-ai-textops))
+  (cmacs-gowl-ai-field-tests--with
+    (cmacs-gowl-ai-field-tests--committed-edit)
+    (cmacs-gowl-ai-field-undo)
+    (setq cmacs-gowl-ai-field-tests--focused 'other)
+    (cmacs-gowl-ai-field-tests--answer
+     'read (cmacs-gowl-ai-field-tests--ok "the cat" 7))
+    (should-not (cmacs-gowl-ai-field-tests--called 'replace))
+    (should-not (cmacs-gowl-ai-field-tests--called 'key))
+    (should (= 1 (length (cmacs-gowl-ai-field-tests--called 'read))))
+    (should (equal "teh cat" (car kill-ring)))
+    (should (cmacs-gowl-ai-field-tests--said-p "another window"))
+    (should-not cmacs-gowl-edit-field--sessions)
+    (should cmacs-gowl-ai-field--last)))
+
+(ert-deftest cmacs-gowl-ai-field-test-gowl-stop-ends-the-job ()
+  "Stopping the compositor mid-read ends the job.
+Hunt 3 (cmacs-elisp #7): the read was dropped unanswered and the job
+stayed `reading' for good, so every later key offered to cancel it."
+  (skip-unless (featurep 'cmacs-ai-textops))
+  (cmacs-gowl-ai-field-tests--with
+    (cmacs-gowl-ai-field-proofread)
+    (should cmacs-gowl-ai-field--job)
+    (should cmacs-gowl-edit-field--sessions)
+    (run-hooks 'gowl-stopped-hook)
+    (should-not cmacs-gowl-ai-field--job)
+    (should-not cmacs-gowl-edit-field--sessions)
+    (should-not (cmacs-gowl-ai-field-tests--called 'replace))))
+
+;; Review F5: both files put a function on `gowl-stopped-hook', and the
+;; order they run in is load order.  Whichever runs first, the person
+;; hears once, with the same reason, and an answer being written is
+;; kept: run first, the AI field's hook used to drop it as a failure.
+
+(defconst cmacs-gowl-ai-field-tests--stop-orders
+  '((cmacs-gowl-ai-field--on-gowl-stopped
+     cmacs-gowl-edit-field--on-gowl-stopped)
+    (cmacs-gowl-edit-field--on-gowl-stopped
+     cmacs-gowl-ai-field--on-gowl-stopped))
+  "The two orders `gowl-stopped-hook' can run the two stop hooks in.")
+
+(defun cmacs-gowl-ai-field-tests--count-said (regexp)
+  "Return how many AI-field reports match REGEXP.
+Counted in the echo area only: each report is a toast as well."
+  (cl-count-if (lambda (s) (and (string-prefix-p "ai-field: " s)
+                                (string-match-p regexp s)))
+               cmacs-gowl-ai-field-tests--said))
+
+(ert-deftest cmacs-gowl-ai-field-test-gowl-stop-reading-either-order ()
+  "A read cut off by `gowl-stop' is reported once, in either hook order."
+  (skip-unless (featurep 'cmacs-ai-textops))
+  (dolist (order cmacs-gowl-ai-field-tests--stop-orders)
+    (ert-info ((format "order %S" order))
+      (cmacs-gowl-ai-field-tests--with
+        (cmacs-gowl-ai-field-proofread)
+        (should cmacs-gowl-ai-field--job)
+        (mapc #'funcall order)
+        (should-not cmacs-gowl-ai-field--job)
+        (should-not cmacs-gowl-edit-field--sessions)
+        (should (= 1 (cmacs-gowl-ai-field-tests--count-said
+                      "compositor stopped")))
+        (should (= 0 (cmacs-gowl-ai-field-tests--count-said
+                      "window is gone")))))))
+
+(ert-deftest cmacs-gowl-ai-field-test-gowl-stop-writing-keeps-answer ()
+  "An answer being written when gowl stops goes to the kill ring, once.
+In either hook order: run first, the AI field's hook ended the job as a
+failure and the answer was lost; run second, it was kept."
+  (skip-unless (featurep 'cmacs-ai-textops))
+  (dolist (order cmacs-gowl-ai-field-tests--stop-orders)
+    (ert-info ((format "order %S" order))
+      (cmacs-gowl-ai-field-tests--with
+        (cmacs-gowl-ai-field-tests--proofread "teh cat sat" "The cat sat." 4)
+        ;; The field is read again before it is written; answering it
+        ;; sends the write, which is never answered.
+        (cmacs-gowl-ai-field-tests--answer
+         'read (cmacs-gowl-ai-field-tests--ok "teh cat sat" 4))
+        (should (cmacs-gowl-ai-field-tests--called 'replace))
+        (should (eq 'writing (cmacs-gowl-ai-field--job-state
+                              cmacs-gowl-ai-field--job)))
+        (mapc #'funcall order)
+        (should-not cmacs-gowl-ai-field--job)
+        (should-not cmacs-gowl-edit-field--sessions)
+        (should (equal "The cat sat." (car kill-ring)))
+        (should (= 1 (length kill-ring)))
+        (should (= 1 (cmacs-gowl-ai-field-tests--count-said "kill ring")))
+        (should (= 1 (cmacs-gowl-ai-field-tests--count-said
+                      "compositor stopped")))))))
+
 (ert-deftest cmacs-gowl-ai-field-test-chooser-offers-undo ()
   "The chooser lists the undo for the window the last edit was in."
   (skip-unless (featurep 'cmacs-ai-textops))

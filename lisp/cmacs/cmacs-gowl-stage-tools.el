@@ -83,6 +83,50 @@ dynamic binding belongs to its call and ends with it."
   (if ok (format "%s." what)
     (error "it could not be delivered: the session is locked, or a launcher or popup holds the keyboard")))
 
+;;;; Programs that handed off
+
+(defvar cmacs-gowl-stage-tools--spawns nil
+  "Programs `stage_spawn' started that have not yet shown a staged window.
+A list of plists (:pid :owner :command :time).  An entry goes when a
+window of its process tree is staged, or once `stage_windows' has told
+its owner that the process exited without one.")
+
+(defconst cmacs-gowl-stage-tools--spawn-max-age 3600
+  "Seconds after which an unreported spawn record is dropped unread.")
+
+(defun cmacs-gowl-stage-tools--pid-gone-p (pid)
+  "Return non-nil when process PID has exited (gone, or a zombie)."
+  (let ((attrs (ignore-errors (process-attributes pid))))
+    (or (null attrs) (equal (alist-get 'state attrs) "Z"))))
+
+(defun cmacs-gowl-stage-tools--on-changed (client what _note)
+  "Forget the spawn record of CLIENT's program once WHAT is \"staged\".
+On `cmacs-gowl-stage-changed-functions'; O(spawns), never signals."
+  (when (and (equal what "staged") cmacs-gowl-stage-tools--spawns)
+    (let* ((pid (ignore-errors (gowl-client-pid client)))
+           (tree (and (integerp pid) (cmacs-gowl-stage--ancestors pid))))
+      (when tree
+        (setq cmacs-gowl-stage-tools--spawns
+              (cl-remove-if (lambda (s) (memq (plist-get s :pid) tree))
+                            cmacs-gowl-stage-tools--spawns))))))
+
+(add-hook 'cmacs-gowl-stage-changed-functions
+          #'cmacs-gowl-stage-tools--on-changed)
+
+(defun cmacs-gowl-stage-tools--take-handoffs (owner)
+  "Return OWNER's spawns whose process exited without a staged window.
+They are removed: each is reported once.  Old records are pruned."
+  (let ((now (float-time)) (out nil) (keep nil))
+    (dolist (s cmacs-gowl-stage-tools--spawns)
+      (cond
+       ((> (- now (plist-get s :time)) cmacs-gowl-stage-tools--spawn-max-age))
+       ((and (equal (plist-get s :owner) owner)
+             (cmacs-gowl-stage-tools--pid-gone-p (plist-get s :pid)))
+        (push s out))
+       (t (push s keep))))
+    (setq cmacs-gowl-stage-tools--spawns (nreverse keep))
+    (nreverse out)))
+
 ;;;; Undo records
 
 (defun cmacs-gowl-stage-tools--capture-spawn (&rest _args)
@@ -128,8 +172,8 @@ dynamic binding belongs to its call and ends with it."
 ;;;; The tools
 
 (cmacs-brigade-deftool stage-spawn
-    "Start a GUI program on a stage: it runs in the person's session (their files, clipboard, logins) but on no screen, so you can work in it without taking their pointer or focus.  Returns its pid; its window appears in stage_windows a moment later.  When you are done, call stage_ready -- the person decides when to look."
-    ((command string "The command line to run, e.g. \"librewolf https://example.org\"")
+    "Start a GUI program on a stage: it runs in the person's session (their files, clipboard, logins) but on no screen, so you can work in it without taking their pointer or focus.  Returns its pid; its window appears in stage_windows a moment later.  When you are done, call stage_ready -- the person decides when to look.  Only windows of the process you start (and its children) are staged.  A single-instance program -- a browser already running with its default profile, xdg-open, gio open, emacsclient, a file manager, an editor -- hands the request to the copy the person is running and exits, and THAT window opens on the person's screen in their session.  So start a separate instance: for Firefox/LibreWolf pass --new-instance --profile with a directory of your own; for Chromium-based browsers --user-data-dir.  stage_windows says when a program you started exited without a staged window."
+    ((command string "The command line to run (no shell), e.g. \"librewolf --new-instance --profile /tmp/agent-browser https://example.org\"")
      (width integer "Stage width in pixels (64..4000, default 1280)" :optional t)
      (height integer "Stage height in pixels (64..4000, default 800)" :optional t))
   :group 'stage :destructive t
@@ -141,6 +185,11 @@ dynamic binding belongs to its call and ends with it."
     ;; mapped a real window on the person's screen and took their focus.
     (let ((pid (cmacs-gowl-stage-spawn command :width width :height height
                                        :owner owner :every t)))
+      ;; Remembered until a window of it is staged, so stage_windows can
+      ;; say when the program handed off to a copy already running.
+      (push (list :pid pid :owner owner :command command
+                  :time (float-time))
+            cmacs-gowl-stage-tools--spawns)
       (format "Started %s staged (pid %d).  It may take a moment to open its window; stage_windows shows it."
               command pid))))
 
@@ -150,24 +199,44 @@ dynamic binding belongs to its call and ends with it."
   :group 'stage
   (let ((owner (cmacs-gowl-stage-tools--owner)))
     (cmacs-gowl-stage-tools--available)
-    ;; A vector, so no windows is [] and not null.
-    (json-encode
-     (cl-map 'vector (lambda (c)
-               (let* ((info (cmacs-gowl-stage--info c))
-                      (stage (gowl-stage-info c))
-                      (shown (if (fboundp 'cmacs-redact-window)
-                                 (cmacs-redact-window (alist-get 'app-id info)
-                                                      (alist-get 'title info))
-                               (cons (alist-get 'app-id info)
-                                     (alist-get 'title info)))))
-                 `((id . ,(alist-get 'id info))
-                   (app_id . ,(car shown))
-                   (title . ,(cdr shown))
-                   (width . ,(plist-get stage :width))
-                   (height . ,(plist-get stage :height))
-                   (ready . ,(if (plist-get stage :ready) t :json-false))
-                   (note . ,(plist-get stage :note)))))
-             (cmacs-gowl-stage-windows owner)))))
+    (let* ((rows
+            (delq nil
+                  (mapcar
+                   (lambda (c)
+                     (let* ((info (cmacs-gowl-stage--info c))
+                            ;; With the pid, as stage_screenshot asks: a
+                            ;; rule on :pid applies to the listing too.
+                            (shown (if (fboundp 'cmacs-redact-window)
+                                       (cmacs-redact-window
+                                        (alist-get 'app-id info)
+                                        (alist-get 'title info)
+                                        (ignore-errors (gowl-client-pid c)))
+                                     (cons (alist-get 'app-id info)
+                                           (alist-get 'title info)))))
+                       ;; An excluded window is left out, not listed
+                       ;; with blank names, as the gowl_* tools do.
+                       (when shown
+                         (let ((stage (gowl-stage-info c)))
+                           `((id . ,(alist-get 'id info))
+                             (app_id . ,(car shown))
+                             (title . ,(cdr shown))
+                             (width . ,(plist-get stage :width))
+                             (height . ,(plist-get stage :height))
+                             (ready . ,(if (plist-get stage :ready) t :json-false))
+                             (note . ,(plist-get stage :note)))))))
+                   (cmacs-gowl-stage-windows owner))))
+           (handoffs (and (null rows)
+                          (cmacs-gowl-stage-tools--take-handoffs owner))))
+      (if (and (null rows) handoffs)
+          ;; Nothing to list, and the reason is known: say it rather
+          ;; than answer [] and leave the agent to retry the spawn.
+          (error "you have no staged windows.  %s exited without opening a staged window: a single-instance program hands the request to the copy the person is running, which shows it on THEIR screen.  Start a separate instance instead (Firefox/LibreWolf: --new-instance --profile DIR; Chromium: --user-data-dir=DIR)"
+                 (mapconcat (lambda (s)
+                              (format "Process %d (%s)" (plist-get s :pid)
+                                      (plist-get s :command)))
+                            handoffs ", "))
+        ;; A vector, so no windows is [] and not null.
+        (json-encode (vconcat rows))))))
 
 (cmacs-brigade-deftool stage-screenshot
     "Take a picture of one of your staged windows.  Returns the path of a PNG file and its size; the coordinates stage_click and the other stage tools take are pixels in that picture, 0,0 at its top-left."

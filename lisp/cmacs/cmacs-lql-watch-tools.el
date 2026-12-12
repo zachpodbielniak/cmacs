@@ -96,30 +96,17 @@
 
 ;;;; Who is calling
 
-(defvar cmacs-lql-watch-tools--caller nil
-  "(TASK . AGENT) of the watch tool call being dispatched, or nil.
-Set immediately before the handler runs and taken by the handler as its
-first act; see `cmacs-brigade-desktop--caller' for why it is done so.")
-
-(defconst cmacs-lql-watch-tools--wire-names
-  '("lql_watch" "lql_unwatch" "lql_watches")
-  "The wire names of this file's tools.")
-
-(defun cmacs-lql-watch-tools--note-caller (request)
-  "Remember who is making the watch tool call REQUEST.  Never vetoes."
-  (when (member (plist-get request :tool) cmacs-lql-watch-tools--wire-names)
-    (setq cmacs-lql-watch-tools--caller
-          (cons (plist-get request :task) (plist-get request :agent))))
-  t)
-
-(add-hook 'cmacs-brigade-before-tool-call-functions
-          #'cmacs-lql-watch-tools--note-caller)
+(defvar cmacs-brigade-current-call)     ; cmacs-brigade-tools.el
 
 (defun cmacs-lql-watch-tools--task ()
-  "The calling task's id, taken (and cleared) from the noted caller.
-Signals when the call came from no task."
-  (let ((task (car (prog1 cmacs-lql-watch-tools--caller
-                     (setq cmacs-lql-watch-tools--caller nil)))))
+  "The calling task's id, from `cmacs-brigade-current-call'.
+The request plist the brigade dispatch binds around every handler, so
+the caller belongs to this call and ends with it (see
+`cmacs-brigade-desktop--caller' for the hook-set global this replaced,
+which a vetoed call left set for the next).  Signals when the call came
+from no task."
+  (let ((task (plist-get (bound-and-true-p cmacs-brigade-current-call)
+                         :task)))
     (unless (and task (not (equal task "")))
       (error "This call came from no brigade task, so there is nobody to tell and no run whose end would remove the watch.  Use lql_query"))
     (format "%s" task)))

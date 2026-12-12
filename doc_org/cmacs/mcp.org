@@ -259,6 +259,8 @@ Available when CMacs is built with =--with-cmacs-gowl=.
 | =gowl_workspace_switch=       | Switch to a workspace by id                            |
 | =gowl_screenshot=             | Capture the desktop or a client as a PNG image          |
 
+=gowl_screenshot= with =client= never matches a staged window the caller does not own (=cmacs-gowl-stage-caller=; the stage tools keep an agent to its own).  The caller is the task of the scoped socket the session came in on, bound as =cmacs-brigade-current-call= exactly as =cmacs-brigade-call-tool= binds it, so a brigade agent can capture its own staged window here too; a session with no task is ="mcp"=, and a window whose staged state cannot be read is refused.  It writes its PNG to a private 0600 scratch file under the runtime directory (=cmacs_mcp_temp_path=), removed on every path, not to a guessable name in the shared tmp directory.
+
 Note: session *lock* / *unlock* are deliberately **not** exposed as MCP tools
 (an agent should not be able to lock you out or unlock your screen).  They
 remain available over D-Bus, =emacsctl=, and =cmacsgi=.

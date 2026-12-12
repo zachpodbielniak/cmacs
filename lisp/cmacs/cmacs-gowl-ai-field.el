@@ -1040,19 +1040,70 @@ overwritten, and the old text goes to the kill ring instead."
   "Take EVENT with ARGS from FIELD, the session undoing the edit LAST."
   (pcase event
     ('read
-     (if (string= (car args) (plist-get last :after))
-         (cmacs-gowl-edit-field-write-async field (plist-get last :before))
+     (cond
+      ((not (string= (car args) (plist-get last :after)))
        (cmacs-gowl-edit-field-release field)
        (kill-new (plist-get last :before))
        (cmacs-gowl-ai-field--say
         "the field has changed since"
-        "nothing was overwritten; the old text is on the kill ring")))
+        "nothing was overwritten; the old text is on the kill ring"))
+      ;; The read took a moment (the clipboard way, up to a second):
+      ;; the person may have moved on.  As for the forward write, never
+      ;; into a window that no longer has the keyboard -- the clipboard
+      ;; write is select-all and paste, delivered whether or not it has.
+      ((not (cmacs-gowl-ai-field--undo-focused-p last))
+       (cmacs-gowl-edit-field-release field)
+       (kill-new (plist-get last :before))
+       (cmacs-gowl-ai-field--say
+        "the keyboard moved to another window"
+        "nothing was overwritten; the old text is on the kill ring"))
+      (t
+       (cmacs-gowl-edit-field-write-async field (plist-get last :before)))))
     ((or 'committed 'unchanged)
      (when (eq last cmacs-gowl-ai-field--last)
        (setq cmacs-gowl-ai-field--last nil))
      (cmacs-gowl-ai-field--say "the old text is back"))
     ('failed
-     (cmacs-gowl-ai-field--say "could not undo" (car args)))))
+     (kill-new (plist-get last :before))
+     (cmacs-gowl-ai-field--say "could not undo"
+                               (format "%s; the old text is on the kill ring"
+                                       (car args))))))
+
+(defun cmacs-gowl-ai-field--undo-focused-p (last)
+  "Return non-nil if the window of the edit LAST holds the keyboard now."
+  (let ((now (ignore-errors (gowl-focused-client))))
+    (and now (plist-get last :id)
+         (eql (plist-get last :id)
+              (alist-get 'id (ignore-errors (gowl-client-info now)))))))
+
+;;;; The compositor stopping
+
+(defun cmacs-gowl-ai-field--on-gowl-stopped ()
+  "The compositor stopped: end the action that can no longer finish.
+On `gowl-stopped-hook'.  A read, a choice or a write in flight will
+never be answered, and the job stayed for good: every later key got
+\"is running -- Cancel?\".  A job whose model is still working is left
+to finish; its answer has nowhere to go but the kill ring.  One being
+written keeps its answer on the kill ring.
+
+The edit field's own stop hook ends the job's borrowed session and
+tells this file `failed' with the same reason, and the two hooks may
+run in either order (whichever file loaded last runs first): each
+branch here is what that `failed' does (`cmacs-gowl-ai-field--on-field'),
+and whichever comes second finds the job ended and says nothing."
+  (let ((job cmacs-gowl-ai-field--job)
+        (why "the compositor stopped"))
+    (when (cmacs-gowl-ai-field--live-p job)
+      (pcase (cmacs-gowl-ai-field--job-state job)
+        ('running
+         (unless (cmacs-gowl-ai-field--job-lost job)
+           (setf (cmacs-gowl-ai-field--job-lost job) why)))
+        ;; The answer exists: dropping it here, as a plain failure did,
+        ;; lost it whenever this hook ran before the edit field's.
+        ('writing (cmacs-gowl-ai-field--keep job why))
+        (_ (cmacs-gowl-ai-field--fail job why))))))
+
+(add-hook 'gowl-stopped-hook #'cmacs-gowl-ai-field--on-gowl-stopped)
 
 ;;;; Keys
 

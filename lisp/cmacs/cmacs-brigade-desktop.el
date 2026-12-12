@@ -1737,27 +1737,24 @@ served; `podman run' right after it blocks for longer."
 ;; agent that could name a desktop could name another agent's, and one
 ;; that could name a socket could name the session's.
 
-(defvar cmacs-brigade-desktop--caller nil
-  "(TASK . AGENT) of the desktop tool call being dispatched, or nil.
+(defvar cmacs-brigade-current-call)     ; cmacs-brigade-tools.el
 
-A tool's handler is called with its arguments and nothing about who is
-calling.  `cmacs-brigade-before-tool-call-functions' is told, and runs
-immediately before the handler, so the caller is noted there and taken
-by the handler as its first act.
+(defun cmacs-brigade-desktop--caller ()
+  "Return (TASK . AGENT) of the desktop tool call being dispatched.
+Read from `cmacs-brigade-current-call', the request plist the brigade
+dispatch binds around every handler.  TASK is what
+`cmacs-brigade-call-tool' was given: the executor's own task for an
+in-process agent, and for a CLI agent the task its scoped MCP socket
+was opened for.  Neither is anything the model wrote.
 
-TASK is what `cmacs-brigade-call-tool' was given: the executor's own
-task for an in-process agent, and for a CLI agent the task its scoped
-MCP socket was opened for.  Neither is anything the model wrote.")
-
-(defun cmacs-brigade-desktop--note-caller (request)
-  "Remember who is making the desktop tool call REQUEST.  Never vetoes."
-  (when (string-prefix-p "desktop_" (or (plist-get request :tool) ""))
-    (setq cmacs-brigade-desktop--caller
-          (cons (plist-get request :task) (plist-get request :agent))))
-  t)
-
-(add-hook 'cmacs-brigade-before-tool-call-functions
-          #'cmacs-brigade-desktop--note-caller)
+This used to be a global set by a `cmacs-brigade-before-tool-call-functions'
+hook and taken by the handler, the pattern the stage tools dropped
+\(`cmacs-gowl-stage-tools--owner'): a later hook that vetoed the call,
+or a confirmation the person declined, left it set, and the next
+desktop call -- from another task -- ran on the vetoed task's desktop.
+A dynamic binding belongs to its call and ends with it."
+  (let ((req (bound-and-true-p cmacs-brigade-current-call)))
+    (cons (plist-get req :task) (plist-get req :agent))))
 
 (defun cmacs-brigade-desktop--tool (tool done function)
   "Run FUNCTION for the desktop tool TOOL on the calling task's own desktop.
@@ -1767,8 +1764,7 @@ DONE receives the string the model reads.  The call is refused, in a
 sentence, when it comes from no task, when the task has no desktop, when
 the agent's grants do not admit TOOL, and for an acting tool while a
 person holds the desktop."
-  (let* ((caller (prog1 cmacs-brigade-desktop--caller
-                   (setq cmacs-brigade-desktop--caller nil)))
+  (let* ((caller (cmacs-brigade-desktop--caller))
          (task (car caller))
          (desktop (cmacs-brigade-desktop--get task))
          (refusal

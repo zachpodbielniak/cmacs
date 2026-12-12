@@ -26,6 +26,7 @@
 
 #if defined(HAVE_CMACS_MCP) && defined(HAVE_CMACS_GOWL)
 
+#include <glib/gstdio.h>
 #include "lisp.h"
 #include "cmacs-mcp-tools.h"
 #include "cmacs-eval-dispatch.h"
@@ -78,12 +79,23 @@ handle_gowl_screenshot (McpServer *s, const gchar *n,
 {
   g_autoptr (GError) error = NULL;
   g_autofree gchar *path = NULL, *expr = NULL, *str = NULL;
+  g_autofree gchar *epath = NULL;
   const gchar *pattern, *mode;
   McpToolResult *result;
-  (void) s; (void) n; (void) u;
+  (void) n; (void) u;
 
-  path = g_strdup_printf ("%s/cmacs-mcp-shot-%u.png",
-                          g_get_tmp_dir (), g_random_int ());
+  /* A private 0600 file under the runtime directory, as the
+     screenshot://frame resource uses: the shared tmp directory under a
+     guessable name let another local user read every agent screenshot,
+     and the file stayed behind on any failure after the write.  */
+  path = cmacs_mcp_temp_path ("cmacs-mcp-shot-XXXXXX.png");
+  if (path == NULL)
+    {
+      McpToolResult *r = mcp_tool_result_new (TRUE);
+      mcp_tool_result_add_text (r, "Cannot create a scratch file");
+      return r;
+    }
+  epath = cmacs_dispatch_lisp_escape (path);
   pattern = json_object_get_string_member_with_default (a, "client", NULL);
   mode = json_object_get_string_member_with_default (a, "mode", NULL);
   if (mode == NULL
@@ -100,17 +112,43 @@ handle_gowl_screenshot (McpServer *s, const gchar *n,
          capture refused whole (cmacs-redact-capture-guard signals).
          A single window is its own picture, so only that window is
          asked about; an excluded one is reported exactly like one that
-         matched nothing, so the pattern cannot be used to probe.  */
+         matched nothing, so the pattern cannot be used to probe.
+         A staged window the caller does not own is answered the same
+         way: the stage tools keep an agent to its own staged windows
+         (`cmacs-gowl-stage-caller'), and gowl-find-client sees every
+         client, staged ones included.
+
+         The caller is decided exactly as for a brigade tool: from the
+         task of the scoped socket this session was accepted on
+         (CMACS_BRIGADE_SCOPE_TASK_KEY, set only by the scope), never
+         from the arguments, bound as `cmacs-brigade-current-call' the
+         way `cmacs-brigade-call-tool' binds it around a stage tool.
+         Without that binding this C tool always ran as "mcp", so a
+         brigade agent was refused its own staged window.  A session
+         with no task is "mcp", as there.  The staged test is not
+         wrapped in ignore-errors (as `cmacs-gowl-stage-owner' wraps
+         it): a failure to tell refuses the capture.  */
+      const gchar *task
+        = g_object_get_data (G_OBJECT (s), CMACS_BRIGADE_SCOPE_TASK_KEY);
+      g_autofree gchar *etask
+        = cmacs_dispatch_lisp_escape (task != NULL ? task : "");
+
       expr = g_strdup_printf (
-        "(progn (require 'cmacs-redact)"
-        " (let ((c (gowl-find-client \"%s\" '%s)))"
+        "(progn (require 'cmacs-redact) (require 'cmacs-gowl-stage)"
+        " (defvar cmacs-brigade-current-call nil)"
+        " (let* ((cmacs-brigade-current-call (list :task \"%s\"))"
+        "        (c (gowl-find-client \"%s\" '%s)))"
+        "  (when (and c (gowl-client-staged-p c)"
+        "             (not (equal (cmacs-gowl-stage-owner c)"
+        "                         (cmacs-gowl-stage-caller))))"
+        "    (setq c nil))"
         "  (if (and c (not (cmacs-redact-capture-refused-p 'client c)))"
         "      (let ((shot (gowl-screenshot-client c)))"
         "          (when shot"
         "            (apply #'gowl-screenshot-save-png"
         "                   (append shot (list \"%s\"))) t))"
         "    (error \"no client matching pattern\"))))",
-        ep, gowl_by_field (a), path);
+        etask, ep, gowl_by_field (a), epath);
     }
   else
     /* MODE is one of three literals checked above: `window' is the
@@ -118,19 +156,21 @@ handle_gowl_screenshot (McpServer *s, const gchar *n,
     expr = g_strdup_printf (
       "(progn (require 'cmacs-redact)"
       " (cmacs-redact-capture-guard '%s)"
-      " (gowl-screenshot '%s \"%s\" t))", mode, mode, path);
+      " (gowl-screenshot '%s \"%s\" t))", mode, mode, epath);
 
   str = cmacs_dispatch_eval (expr, &error);
   if (str == NULL)
     {
       McpToolResult *r = mcp_tool_result_new (TRUE);
       mcp_tool_result_add_text (r, error->message);
+      g_unlink (path);
       return r;
     }
 
   result = mcp_tool_result_new (FALSE);
   if (!cmacs_mcp_result_add_png_file (result, path))
     {
+      g_unlink (path);
       mcp_tool_result_unref (result);
       result = mcp_tool_result_new (TRUE);
       mcp_tool_result_add_text (result, "Screenshot capture produced no image");

@@ -424,10 +424,13 @@ one that could name a socket could name the session's.  A call from no
 task (a chat buffer, an external MCP client) and a task with no desktop
 are both refused in a sentence.
 
-A tool's handler is not told who is calling.
-@code{cmacs-brigade-before-tool-call-functions} is, and runs
-immediately before the handler, so the caller is noted there and taken
-by the handler as its first act.
+The caller is read from @code{cmacs-brigade-current-call}, the request
+the brigade dispatch binds around every handler, so it belongs to that
+call and ends with it.  It used to be noted from
+@code{cmacs-brigade-before-tool-call-functions} into a global the
+handler took; a later hook that vetoed the call, or a confirmation
+declined, left that global set for the next desktop call, which then
+ran as the vetoed task.
 
 Tool results are text, so @code{desktop_screenshot} writes the picture
 to @file{shots/screen.png} in the desktop's own directory (one file,

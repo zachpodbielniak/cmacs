@@ -209,8 +209,10 @@ LISP-NAME is the DEFUN's Lisp name."
   "A call that releases a plain gowl lock.")
 
 (defconst cmacs-gowl-lock-tests--exempt
-  '(;; Unwraps a Lisp object; touches no compositor state.
-    "gowl_resolve_client"
+  '(;; NOT `gowl_resolve_client': it asks whether the window is
+    ;; destroyed, which the dispatch thread sets under the lock, so a
+    ;; DEFUN that resolved first could pass the refusal, lose the window
+    ;; and then hand gowl a destroyed client (hunt 3, F7).
     ;; Takes the gowl lock itself, around the only shared part.
     "gowl_embed_view_free"
     ;; A static list of names compiled into gowl.

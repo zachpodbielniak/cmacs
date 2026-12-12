@@ -111,6 +111,8 @@ It set them to nil, leaving kill and yank with no clipboard at all
         (cmacs-gowl--saved-interprogram-paste nil)
         (cmacs-gowl-clipboard-sync-mode nil))
     (cl-letf (((symbol-function 'gowl-running-p) (lambda (&rest _) nil))
+              ((symbol-function 'gowl-clipboard-watch)
+               (lambda (&rest _) nil))
               ((symbol-function 'gowl-clipboard-unwatch)
                (lambda (&rest _) nil)))
       (cmacs-gowl-clipboard-sync-mode 1)
@@ -120,6 +122,86 @@ It set them to nil, leaving kill and yank with no clipboard at all
       (cmacs-gowl-clipboard-sync-mode -1)
       (should (eq interprogram-cut-function #'ignore))
       (should (eq interprogram-paste-function #'always)))))
+
+;;;; hunt 3 clipboard: primary is opt-in, the watch outlives gowl
+
+(ert-deftest cmacs-gowl-elisp-test-clipboard-sync-primary-opt-in ()
+  "The mode asks for the clipboard alone unless primary is wanted.
+The watch pushed every PRIMARY selection -- every region Emacs itself
+activated, one per command -- into the kill ring.  It is also asked
+for when gowl is not running yet: the C side remembers it and
+`gowl-start' connects it."
+  (let ((interprogram-cut-function #'ignore)
+        (interprogram-paste-function #'always)
+        (cmacs-gowl--saved-interprogram-cut nil)
+        (cmacs-gowl--saved-interprogram-paste nil)
+        (cmacs-gowl-clipboard-sync-mode nil)
+        (asked nil))
+    (cl-letf (((symbol-function 'gowl-running-p) (lambda (&rest _) nil))
+              ((symbol-function 'gowl-clipboard-watch)
+               (lambda (&rest args) (push args asked) nil))
+              ((symbol-function 'gowl-clipboard-unwatch)
+               (lambda (&rest _) nil)))
+      (let ((cmacs-gowl-clipboard-sync-primary nil))
+        (cmacs-gowl-clipboard-sync-mode 1)
+        (should (equal asked '((nil))))
+        (cmacs-gowl-clipboard-sync-mode -1))
+      (setq asked nil)
+      (let ((cmacs-gowl-clipboard-sync-primary t))
+        (cmacs-gowl-clipboard-sync-mode 1)
+        (should (equal asked '((t))))
+        (cmacs-gowl-clipboard-sync-mode -1)))))
+
+;;;; review F4: a kill does not re-ask for the watch
+
+(ert-deftest cmacs-gowl-elisp-test-kill-leaves-the-watch-alone ()
+  "A kill does not call `gowl-clipboard-watch'.
+Every kill re-armed the watch with `cmacs-gowl-clipboard-sync-primary',
+so a change of the option took effect at the next kill (its docstring
+says at the next enable), and a `gowl-clipboard-watch' or
+`gowl-clipboard-unwatch' called by hand was undone by the next kill.
+The C side keeps the watch across `gowl-stop' and `gowl-start' itself."
+  (let ((asked nil)
+        (cmacs-gowl-clipboard-sync-mode t)
+        (cmacs-gowl-clipboard-sync-primary t))
+    (cl-letf (((symbol-function 'gowl-running-p) (lambda (&rest _) t))
+              ((symbol-function 'gowl-clipboard-watch)
+               (lambda (&rest args) (push args asked) nil))
+              ((symbol-function 'gowl-clipboard-set) (lambda (&rest _) t))
+              ((symbol-function 'gowl-clipboard-set-transient)
+               (lambda (&rest _) t)))
+      (let ((this-command 'kill-region) (real-this-command 'kill-region))
+        (cmacs-gowl--interprogram-cut "text"))
+      (should-not asked))))
+
+;;;; hunt 3 clipboard #4: a secret killed in Emacs goes transient
+
+(ert-deftest cmacs-gowl-elisp-test-interprogram-cut-transient ()
+  "A secret's kill reaches the Wayland clipboard marked transient.
+Every kill was an ordinary copy, so a password copied with
+`password-store-copy' was written to gowl's clipboard history on disk."
+  (let ((sent nil)
+        (cmacs-gowl-clipboard-sync-mode nil))
+    (cl-letf (((symbol-function 'gowl-running-p) (lambda (&rest _) t))
+              ((symbol-function 'gowl-clipboard-set)
+               (lambda (text &rest _) (push (list 'plain text) sent)))
+              ((symbol-function 'gowl-clipboard-set-transient)
+               (lambda (text &rest _) (push (list 'transient text) sent))))
+      (let ((this-command 'kill-region) (real-this-command 'kill-region))
+        (cmacs-gowl--interprogram-cut "ordinary")
+        ;; Bound by the caller.
+        (let ((cmacs-gowl-clipboard-transient t))
+          (cmacs-gowl--interprogram-cut "bound"))
+        ;; Marked on the text.
+        (cmacs-gowl--interprogram-cut
+         (propertize "marked" 'cmacs-gowl-transient t)))
+      ;; Copied by a command on the list.
+      (let ((this-command 'password-store-copy)
+            (real-this-command 'password-store-copy))
+        (cmacs-gowl--interprogram-cut "hunter2"))
+      (should (equal (nreverse sent)
+                     '((plain "ordinary") (transient "bound")
+                       (transient "marked") (transient "hunter2")))))))
 
 ;;;; #56: a transient (password-manager) clip never reaches the kill ring
 

@@ -191,8 +191,12 @@ renderer is one whose context it cannot borrow, this is an ordinary
 completing-read over the window list."
   (interactive)
   (let* ((opened (and cmacs-gowl-switcher-preview
+                      ;; `preview': the strip claims no keys, so they
+                      ;; reach this minibuffer.  Opened plainly it
+                      ;; swallowed every key, and RET committed the strip
+                      ;; while `completing-read' was still waiting.
                       (cmacs-gowl-switcher--ok
-                       (cmacs-gowl-switcher--command "switcher"))))
+                       (cmacs-gowl-switcher--command "switcher preview"))))
          (cmacs-gowl-switcher--candidates (cmacs-gowl-switcher--collect))
          (cmacs-gowl-switcher--previewing opened)
          (cmacs-gowl-switcher--last nil)

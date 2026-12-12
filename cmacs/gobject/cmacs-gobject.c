@@ -38,11 +38,20 @@
 /* GObject ↔ user-ptr                                                  */
 /* ──────────────────────────────────────────────────────────────────── */
 
+/* Set by a subsystem whose objects must be released under its own
+   lock; see cmacs-gobject.h.  NULL means a plain g_object_unref.  */
+void (*cmacs_gobject_release_hook) (GObject *obj) = NULL;
+
 static void
 cmacs_gobject_finalizer (void *ptr)
 {
   if (ptr != NULL && G_IS_OBJECT (ptr))
-    g_object_unref (G_OBJECT (ptr));
+    {
+      if (cmacs_gobject_release_hook != NULL)
+        cmacs_gobject_release_hook (G_OBJECT (ptr));
+      else
+        g_object_unref (G_OBJECT (ptr));
+    }
 }
 
 Lisp_Object

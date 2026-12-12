@@ -3309,7 +3309,16 @@ with the window and hides/shows with buffer switching."
          (pid (gowl-spawn command))
          (win (selected-window)))
     (gowl-prefloat-pid pid)
-    (gowl-embed-expect-client)
+    ;; Used up by whichever path catches the window (the PID match
+    ;; for a direct program, the expectation for a sandboxed one), and
+    ;; expires with the pending entry, so it never claims a stranger.
+    ;; Armed for PID, so another program's prefloat'd window mapping
+    ;; first does not use it up.
+    (gowl-embed-expect-client
+     (and (numberp gowl-embed-pending-timeout)
+          (> gowl-embed-pending-timeout 0)
+          (min gowl-embed-pending-timeout 3600))
+     (and (natnump pid) (> pid 0) pid))
     (push (list pid win command
                 (+ (float-time) gowl-embed-pending-timeout))
           gowl-embed--pending)
@@ -3904,7 +3913,12 @@ reads the clipboard, which honours the password-manager hint."
     (when (stringp text)
       (when (fboundp 'gowl-clipboard-set)
         (setq cmacs-gowl--clipboard-last text)
-        (gowl-clipboard-set (substring-no-properties text)))
+        ;; A secret goes transient, as `cmacs-gowl--interprogram-cut'
+        ;; sends it, so the history does not write it to disk.
+        (if (and (cmacs-gowl--kill-transient-p text)
+                 (fboundp 'gowl-clipboard-set-transient))
+            (gowl-clipboard-set-transient (substring-no-properties text))
+          (gowl-clipboard-set (substring-no-properties text))))
       (gowl-ipc-push-event
        (format "EVENT clipboard emacs %d" (length text))))))
 
@@ -4056,6 +4070,51 @@ Restored when the mode is turned off.")
   "`interprogram-paste-function' before `cmacs-gowl-clipboard-sync-mode'.
 Restored when the mode is turned off.")
 
+(defcustom cmacs-gowl-clipboard-sync-primary nil
+  "Non-nil: `cmacs-gowl-clipboard-sync-mode' also pushes the PRIMARY selection.
+That is every mouse selection in any window -- not what was copied but
+what was selected, a password shown in a terminal included -- so it is
+off by default.  Emacs's own selections (`select-active-regions') are
+never pushed.  Takes effect the next time the mode is turned on (a
+kill does not re-apply it), so a `gowl-clipboard-watch' called by hand
+in between stands until then."
+  :type 'boolean
+  :group 'cmacs-gowl)
+
+(defcustom cmacs-gowl-clipboard-transient-commands
+  '(password-store-copy password-store-copy-field)
+  "Commands whose kills go to the Wayland clipboard marked transient.
+A transient clipboard offers the password-manager hint
+\(x-kde-passwordManagerHint), which gowl's clipboard history and the
+kill-ring sync leave out -- so a secret such a command copies is
+pasteable, but not written to the history on disk.  See
+`cmacs-gowl--interprogram-cut' for the other ways to mark a kill."
+  :type '(repeat symbol)
+  :group 'cmacs-gowl)
+
+(defvar cmacs-gowl-clipboard-transient nil
+  "Non-nil while binding it: kills go to the Wayland clipboard as transient.
+For code that copies a secret: (let ((cmacs-gowl-clipboard-transient t))
+\(kill-new secret)).")
+
+(defun cmacs-gowl--kill-transient-p (text)
+  "Non-nil when TEXT, about to go to the clipboard, should be transient.
+When `cmacs-gowl-clipboard-transient' is bound non-nil, when TEXT carries
+a non-nil `cmacs-gowl-transient' text property at its start, or when the
+command running is in `cmacs-gowl-clipboard-transient-commands'."
+  (or cmacs-gowl-clipboard-transient
+      (and (stringp text) (> (length text) 0)
+           (get-text-property 0 'cmacs-gowl-transient text))
+      (and (symbolp this-command)
+           (memq this-command cmacs-gowl-clipboard-transient-commands))
+      (and (symbolp real-this-command)
+           (memq real-this-command cmacs-gowl-clipboard-transient-commands))))
+
+(defun cmacs-gowl--on-clipboard-cleared ()
+  "Called from C when the Wayland clipboard went empty (its owner exited).
+Forgets the text last pushed, so copying the same text again is a kill."
+  (setq cmacs-gowl--clipboard-last nil))
+
 (defun cmacs-gowl--on-clipboard-changed (text)
   "Called from C when a Wayland client changes the clipboard.
 Pushes TEXT to the kill-ring if it differs from the last known value."
@@ -4067,10 +4126,23 @@ Pushes TEXT to the kill-ring if it differs from the last known value."
 
 (defun cmacs-gowl--interprogram-cut (text)
   "Cut function for `interprogram-cut-function'.
-Sends TEXT to the Wayland clipboard."
+Sends TEXT to the Wayland clipboard.  As a transient clipboard -- one
+gowl's clipboard history does not write to disk -- when
+`cmacs-gowl--kill-transient-p' says so: a kill made with
+`cmacs-gowl-clipboard-transient' bound, a kill whose text carries the
+`cmacs-gowl-transient' property, or one made by a command in
+`cmacs-gowl-clipboard-transient-commands' (password-store's copies)."
   (when (and (fboundp 'gowl-clipboard-set) (gowl-running-p))
+    ;; No re-arming of the watch here: the C side remembers it across
+    ;; `gowl-stop' and `gowl-start'.  Re-asking on every kill applied
+    ;; `cmacs-gowl-clipboard-sync-primary' at the next kill (its
+    ;; docstring says the next enable), and silently undid a
+    ;; `gowl-clipboard-watch' or `gowl-clipboard-unwatch' called by hand.
     (setq cmacs-gowl--clipboard-last text)
-    (gowl-clipboard-set text)))
+    (if (and (cmacs-gowl--kill-transient-p text)
+             (fboundp 'gowl-clipboard-set-transient))
+        (gowl-clipboard-set-transient text)
+      (gowl-clipboard-set text))))
 
 (defun cmacs-gowl--interprogram-paste ()
   "Paste function for `interprogram-paste-function'.
@@ -4094,17 +4166,25 @@ kill ring, the same rule `gowl-clipboard-watch' applies."
   "Bidirectional clipboard sync between Wayland and Emacs kill-ring.
 
 When enabled:
-- Text copied by Wayland clients is pushed to the kill-ring.
-- Text killed in Emacs is placed on the Wayland clipboard.
+- Text copied by Wayland clients is pushed to the kill-ring (not a
+  clipboard marked transient, and not the PRIMARY selection unless
+  `cmacs-gowl-clipboard-sync-primary').
+- Text killed in Emacs is placed on the Wayland clipboard (transient
+  for secrets: see `cmacs-gowl--interprogram-cut').
 - `interprogram-cut-function' and `interprogram-paste-function'
-  are set to route through the gowl compositor."
+  are set to route through the gowl compositor.
+
+The watch is kept across `gowl-stop' and `gowl-start', and starts with
+gowl when the mode is turned on before it runs."
   :global t
   :lighter " GowlClip"
   :group 'cmacs-gowl
   (if cmacs-gowl-clipboard-sync-mode
       (progn
-        (when (and (fboundp 'gowl-clipboard-watch) (gowl-running-p))
-          (gowl-clipboard-watch))
+        ;; Not only when gowl runs: the watch is remembered and
+        ;; connected by the next `gowl-start'.
+        (when (fboundp 'gowl-clipboard-watch)
+          (gowl-clipboard-watch cmacs-gowl-clipboard-sync-primary))
         ;; Remember what was there (normally `gui-select-text' and
         ;; `gui-selection-value'), unless it is already ours -- a second
         ;; enable must not save our own functions as the "previous" ones.

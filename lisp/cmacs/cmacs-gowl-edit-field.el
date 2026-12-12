@@ -77,6 +77,8 @@
 (declare-function gowl-add-keybind "cmacs-gowl")
 (declare-function gowl-remove-keybind "cmacs-gowl")
 (declare-function gowl-clipboard-get "cmacs-gowl")
+(declare-function gowl-clipboard-snapshot "cmacs-gowl")
+(declare-function gowl-clipboard-restore "cmacs-gowl")
 (declare-function gowl-text-field-read "cmacs-gowl-textfield")
 (declare-function gowl-text-field-replace "cmacs-gowl-textfield")
 (declare-function gowl-text-field-send-key "cmacs-gowl-textfield")
@@ -410,7 +412,9 @@ otherwise put the editor half off the screen."
   buffer
   frame
   frame-id        ; the gowl id of the editor frame's window
-  clipboard       ; the user's clipboard, to put back (clipboard method)
+  clipboard       ; the user's clipboard, to put back (clipboard method):
+                  ; a `gowl-clipboard-snapshot', `empty', or nil for
+                  ; nothing to put back
   state           ; `reading', `editing', `committing' or `closing'
   gone            ; non-nil once the window has disappeared
   conflict        ; a fresh read that differed from `text', or nil
@@ -555,12 +559,54 @@ Call ELSE instead if it does not within
     (if (cmacs-gowl-edit-field--session-handler session)
         ;; No buffer holds the text: whoever borrowed the session does.
         (cmacs-gowl-edit-field--failed session "the window is gone")
-      (setf (cmacs-gowl-edit-field--session-note session)
-            "the window is gone -- C-c M-w copies this text")
-      (cmacs-gowl-edit-field--refresh session)
-      (cmacs-gowl-edit-field--say
-       "the window being edited is gone; the text is still in %s"
-       (buffer-name (cmacs-gowl-edit-field--session-buffer session))))))
+      (if (not (buffer-live-p (cmacs-gowl-edit-field--session-buffer session)))
+          ;; Still reading: there is no editor and no text to keep, so
+          ;; the session ends.  (`buffer-name' of no buffer named
+          ;; whatever buffer was current.)
+          (progn
+            (cmacs-gowl-edit-field--close session)
+            (cmacs-gowl-edit-field--say
+             "the window was gone before its field could be read"))
+        (setf (cmacs-gowl-edit-field--session-note session)
+              "the window is gone -- C-c M-w copies this text")
+        (cmacs-gowl-edit-field--refresh session)
+        (cmacs-gowl-edit-field--say
+         "the window being edited is gone; the text is still in %s"
+         (buffer-name (cmacs-gowl-edit-field--session-buffer session)))))))
+
+(defvar cmacs-gowl-edit-field--stop-reason nil
+  "Non-nil while `gowl-stopped-hook' ends the sessions: the reason given.
+Every failure reported meanwhile says this, not the incidental cause
+\(\"the window is gone\", \"did not take the keyboard\"), so a headless
+borrower is told the same thing whether its own stop hook ran before or
+after this one.")
+
+(defun cmacs-gowl-edit-field--on-gowl-stopped ()
+  "The compositor stopped: what was waiting on it will never be answered.
+On `gowl-stopped-hook'.  `gowl-stop' drops the pending text-field
+reads without calling them, so without this a session stayed open for
+good -- its compositor hooks installed, and a headless borrower (the
+AI field) holding its job in `reading' or `writing'.  Focus waiters
+give up, every session counts its window as gone (a headless one fails,
+an editor keeps its text), and the hooks follow the sessions.
+A headless session's handler hears `failed' once, with the reason
+\"the compositor stopped\" (`cmacs-gowl-edit-field--stop-reason')."
+  (let ((cmacs-gowl-edit-field--stop-reason "the compositor stopped"))
+    (dolist (waiter (copy-sequence cmacs-gowl-edit-field--waiters))
+      (ignore-errors (cmacs-gowl-edit-field--resolve-waiter waiter nil)))
+    (dolist (session (copy-sequence cmacs-gowl-edit-field--sessions))
+      (when (memq session cmacs-gowl-edit-field--sessions)
+        (ignore-errors
+          (cmacs-gowl-edit-field--mark-gone session)
+          ;; Marked gone before (its window unmapped earlier): a headless
+          ;; session is still to be closed.
+          (when (and (memq session cmacs-gowl-edit-field--sessions)
+                     (cmacs-gowl-edit-field--session-handler session))
+            (cmacs-gowl-edit-field--failed session
+                                           "the compositor stopped"))))))
+  (cmacs-gowl-edit-field--sync-hooks))
+
+(add-hook 'gowl-stopped-hook #'cmacs-gowl-edit-field--on-gowl-stopped)
 
 (defun cmacs-gowl-edit-field--sync-hooks ()
   "Listen to the compositor while there is a session, and only then."
@@ -839,7 +885,10 @@ edits in it is kept, so a slip of the hand loses nothing."
 (defun cmacs-gowl-edit-field--failed (session why)
   "SESSION's commit did not happen, for the reason WHY: keep editing.
 A headless session has no editor to keep: it is closed, and its handler
-is told WHY."
+is told WHY.  While the compositor stops, WHY is
+`cmacs-gowl-edit-field--stop-reason' whatever the caller said."
+  (when cmacs-gowl-edit-field--stop-reason
+    (setq why cmacs-gowl-edit-field--stop-reason))
   (if (cmacs-gowl-edit-field--session-handler session)
       (progn
         (cmacs-gowl-edit-field--close session)
@@ -954,12 +1003,31 @@ overwrites what is there now"))))))
        (cmacs-gowl-edit-field--session-client session) key '(control))
     (error nil)))
 
+(defun cmacs-gowl-edit-field--save-clipboard ()
+  "The user's clipboard, to put back with `--restore-clipboard'.
+A `gowl-clipboard-snapshot' -- every form, so a copied image or file
+comes back too, not as an empty text -- or `empty' when there was no
+clipboard, or nil when it could not be saved (then nothing is put
+back).  Without the snapshot primitive, its text, or nil."
+  (condition-case nil
+      (if (fboundp 'gowl-clipboard-snapshot)
+          (or (gowl-clipboard-snapshot) 'empty)
+        (gowl-clipboard-get))
+    (error nil)))
+
 (defun cmacs-gowl-edit-field--restore-clipboard (session)
-  "Put the user's clipboard back as SESSION found it."
-  (ignore-errors
-    (gowl-clipboard-set-transient
-     (or (cmacs-gowl-edit-field--session-clipboard session) "")))
-  (setf (cmacs-gowl-edit-field--session-clipboard session) nil))
+  "Put the user's clipboard back as SESSION found it.
+Transient, so the history and the kill ring do not take it a second
+time.  A clipboard that could not be saved is left as it is: putting
+back an empty text replaced a copied image (which has no text) with
+nothing."
+  (let ((saved (cmacs-gowl-edit-field--session-clipboard session)))
+    (setf (cmacs-gowl-edit-field--session-clipboard session) nil)
+    (ignore-errors
+      (cond
+       ((stringp saved) (gowl-clipboard-set-transient saved))
+       ((eq saved 'empty) (gowl-clipboard-restore nil t))
+       ((consp saved) (gowl-clipboard-restore saved t))))))
 
 (defun cmacs-gowl-edit-field--clipboard-read (session)
   "Fetch SESSION's whole field through the clipboard.  Its window has focus.
@@ -968,7 +1036,7 @@ application was asked to copy, the application copied nothing."
   (let ((marker (format "cmacs-edit-field-%d-%d" (emacs-pid)
                         (random most-positive-fixnum))))
     (setf (cmacs-gowl-edit-field--session-clipboard session)
-          (ignore-errors (gowl-clipboard-get)))
+          (cmacs-gowl-edit-field--save-clipboard))
     (if (not (and (ignore-errors (gowl-clipboard-set-transient marker) t)
                   (cmacs-gowl-edit-field--chord session "a")
                   (cmacs-gowl-edit-field--chord session "c")))
@@ -983,6 +1051,11 @@ application was asked to copy, the application copied nothing."
 (defun cmacs-gowl-edit-field--clipboard-collect (session marker tries)
   "Read what SESSION's application copied; MARKER means nothing yet.
 Looks TRIES more times before deciding it copied nothing."
+  (unless (memq session cmacs-gowl-edit-field--sessions)
+    ;; Closed while the copy was in flight (its window went): the
+    ;; clipboard still holds the marker, so put the user's back.
+    (when (cmacs-gowl-edit-field--session-clipboard session)
+      (cmacs-gowl-edit-field--restore-clipboard session)))
   (when (memq session cmacs-gowl-edit-field--sessions)
     (let ((text (ignore-errors (gowl-clipboard-get))))
       (cond
@@ -1010,7 +1083,7 @@ no text field has its focus)"))))))
 (defun cmacs-gowl-edit-field--commit-clipboard (session new)
   "Put NEW in SESSION's field by pasting over it.  The window has focus."
   (setf (cmacs-gowl-edit-field--session-clipboard session)
-        (ignore-errors (gowl-clipboard-get)))
+        (cmacs-gowl-edit-field--save-clipboard))
   (if (not (and (ignore-errors (gowl-clipboard-set-transient new) t)
                 (cmacs-gowl-edit-field--chord session "a")
                 (cmacs-gowl-edit-field--chord session "v")))
@@ -1233,6 +1306,15 @@ or `failed'; the session is closed by then."
    ((not (memq session cmacs-gowl-edit-field--sessions))
     (cmacs-gowl-edit-field--notify session 'failed
                                    "the field is no longer held"))
+   ;; The caller should have checked, and every caller in cmacs does;
+   ;; checked again here so none can skip it.  The clipboard write is
+   ;; Ctrl+A, Ctrl+V delivered to the window whether or not it has the
+   ;; keyboard, so a window the person has left would be overwritten.
+   ((and (cmacs-gowl-edit-field--session-handler session)
+         (not (eql (cmacs-gowl-edit-field--focused-id)
+                   (cmacs-gowl-edit-field--session-id session))))
+    (cmacs-gowl-edit-field--failed
+     session "the keyboard moved to another window"))
    ((or (cmacs-gowl-edit-field--session-gone session)
         (not (cmacs-gowl-edit-field--client-live-p
               (cmacs-gowl-edit-field--session-id session))))

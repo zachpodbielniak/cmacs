@@ -729,8 +729,9 @@ Every message it is sent is pushed onto the list in the car of SEEN."
                "\\`Error: this task has no desktop"
                (cmacs-brigade-call-tool "desktop_windows" "{}"
                                         'tester nil "task-9")))
-      ;; The caller noted for one call is not left for the next.
-      (should-not cmacs-brigade-desktop--caller)
+      ;; The caller is the dispatch's binding, not a global that could
+      ;; outlive its call.
+      (should-not (boundp 'cmacs-brigade-desktop--caller))
       ;; A picture reaches the model as a file of the desktop's own.
       (let ((answer (cmacs-brigade-call-tool "desktop_screenshot" "{}"
                                              'tester nil "task-1")))
@@ -758,6 +759,46 @@ Every message it is sent is pushed onto the list in the car of SEEN."
 
 
 ;;;; The isolation providers
+
+;; Hunt 3 (cmacs-elisp #5): the caller used to be a global set by a
+;; before-tool-call hook and taken by the handler.  A later hook that
+;; vetoed the call left it set, so a handler run without the hook saw
+;; the vetoed task.  It is now read from the dispatch's binding.
+(ert-deftest cmacs-brigade-desktop-test-caller-is-the-dispatch-binding ()
+  "The desktop caller comes from `cmacs-brigade-current-call', per call."
+  (should (equal (let ((cmacs-brigade-current-call
+                        '(:tool "desktop_windows" :task "task-1" :agent coder)))
+                   (cmacs-brigade-desktop--caller))
+                 '("task-1" . coder)))
+  (should (equal (let ((cmacs-brigade-current-call nil))
+                   (cmacs-brigade-desktop--caller))
+                 '(nil)))
+  (cmacs-brigade-desktop-tests--sandbox dir
+    (let ((mine (expand-file-name "mine.sock" dir))
+          (seen-mine (list nil))
+          (veto (lambda (req) (not (equal (plist-get req :task) "task-1")))))
+      (cmacs-brigade-desktop-tests--fake-gowl mine seen-mine)
+      (cmacs-brigade-desktop-tests--desktop "task-1" dir mine)
+      (unwind-protect
+          (progn
+            (add-hook 'cmacs-brigade-before-tool-call-functions veto 90)
+            (should (string-match-p
+                     "vetoed"
+                     (cmacs-brigade-call-tool "desktop_click"
+                                              "{\"x\":1,\"y\":1}"
+                                              'tester nil "task-1"))))
+        (remove-hook 'cmacs-brigade-before-tool-call-functions veto))
+      ;; The vetoed task-1 is nobody's caller now: a handler run for
+      ;; another task sees that task, and task-1's desktop is untouched.
+      (should (equal (let ((cmacs-brigade-current-call
+                            '(:tool "desktop_windows" :task "task-9")))
+                       (car (cmacs-brigade-desktop--caller)))
+                     "task-9"))
+      (should (string-match-p
+               "\\`Error: this call came from no brigade task"
+               (cmacs-brigade-call-tool "desktop_click"
+                                        "{\"x\":1,\"y\":1}" "mcp")))
+      (should-not (car seen-mine)))))
 
 (ert-deftest cmacs-brigade-desktop-test-providers-are-registered ()
   (dolist (kind '(desktop desktop-worktree desktop-podman))
@@ -1075,7 +1116,7 @@ and what it volunteers is not believed."
             (should-not cmacs-brigade-desktop-tests--injected)
             (should-not (car seen-mine))
             (should-not (car seen-theirs))
-            (should-not cmacs-brigade-desktop--caller))
+            (should-not (boundp 'cmacs-brigade-desktop--caller)))
         (dolist (scope scopes)
           (ignore-errors (cmacs-brigade-scope-close scope)))))))
 

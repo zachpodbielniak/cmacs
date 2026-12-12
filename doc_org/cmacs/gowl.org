@@ -28,7 +28,7 @@ M-x cmacs-gowl-mode           ;; toggle (usually auto-enabled by --gowl)
 
 ** Stopping the compositor
 
-=gowl-stop= (which turning =cmacs-gowl-mode= off calls) tears the compositor down in the order standalone gowl's =main()= does: every module's shutdown hook runs while the compositor is still alive, then the compositor is released and takes its module manager (whose dispose deactivates every module) and its config with it.  gowl's compositor only borrows those two, so cmacs hands its references to the compositor as object data when it makes them, on both launch paths; GObject releases object data at the very end of the compositor's finalization, after its own teardown, which still uses both.  Until this, =gowl-stop= released neither, and the next =gowl-start= made a second set of modules beside the first.
+=gowl-stop= (which turning =cmacs-gowl-mode= off calls) tears the compositor down in the order standalone gowl's =main()= does: every module's shutdown hook runs while the compositor is still alive, then the compositor is released and takes its module manager (whose dispose deactivates every module) and its config with it.  gowl's compositor only borrows those two, so cmacs hands its references to the compositor as object data when it makes them, on both launch paths; GObject releases object data at the very end of the compositor's finalization, after its own teardown, which still uses both.  Until this, =gowl-stop= released neither, and the next =gowl-start= made a second set of modules beside the first.  Last, with the compositor gone and no lock held, =gowl-stop= runs =gowl-stopped-hook=: whatever Lisp was waiting on the compositor for --- a text-field read it dropped unanswered, a focus change --- is given up there (the edit-field and AI-field commands do), whoever called =gowl-stop=.
 
 What =gowl-compositor= returns holds a strong reference, so a wrapper that has not been garbage-collected yet keeps the compositor alive past =gowl-stop= -- and its module manager and config with it -- until it is.  That is why =gowl-stop= does not release those two itself: a compositor finalized later would reach them after they were freed.
 
@@ -431,6 +431,14 @@ clients at gowl's XWayland by setting =DISPLAY= to
 also set so GTK/Qt/SDL/Electron prefer Wayland.  X11 windows are managed
 like native ones (tiled, tagged, focusable, and closable with
 =Super+Shift+c=).
+
+It also hands the child an xdg-activation token gowl minted
+(=XDG_ACTIVATION_TOKEN= and =DESKTOP_STARTUP_ID=, replacing any Emacs
+inherited), as gowl's own spawn binds, menu and IPC =spawn= do.  gowl
+honours only a token with a seat, or one it minted, for focus -- an
+unseated token any program can make only marks its window urgent -- so
+without it =(gowl-spawn "librewolf")= with a browser already running
+left the browser's window urgent on its tag instead of bringing it up.
 
 X11 clients differ from Wayland ones in one way that matters
 throughout the compositor: they carry a =wlr_xwayland_surface= and a
@@ -1858,10 +1866,10 @@ The =stage_*= tools (=lisp/cmacs/cmacs-gowl-stage-tools.el=) reach in-process br
 | =stage_ready= | "this is done", with a sentence for you; nothing moves |
 | =stage_close= | ask it to close |
 
-*Ownership is the invariant.*  Every staged window has an owner: the brigade task that opened it, "mcp" for an MCP client that is no brigade task, or "user" for one you staged.  An agent sees and drives only its own; an id it does not own is answered exactly as one that does not exist, and the owner is taken from who the brigade says is calling, never from the arguments --- read from =cmacs-brigade-current-call=, the request the dispatch binds around the handler (=cmacs-gowl-stage-caller=).  It used to be handed over through a global set by a before-tool-call hook, which a later hook's veto left set for the next stage call.  The general window tools follow the same rule: =gowl_list_clients=, =gowl_find_client=, =gowl_focused_client=, =gowl_close_client=, =gowl_focus_client= and =gowl_set_client_geometry= do not show a caller a staged window it does not own (answered as no window), and =gowl_focus_client= / =gowl_set_client_geometry= refuse even its own: a staged window is put on a screen only by you.  An agent's =stage_spawn= stages every window the program maps (=gowl-stage-pid= EVERY, as =cmacs-gowl-stage-expect= does) until one is presented --- staged only the first, Ctrl+N in a staged browser opened a real window on your screen with the focus.  =cmacs-gowl-stage-spawn= takes =:every= for the same from Lisp; yours stages the first window only, as before.  *No tool presents a window* -- only you do.  Screenshots respect =cmacs-redact= (a window your rules exclude is refused), and every acting tool declares an undo decision (=stage_spawn= closes what it opened, =stage_resize= restores the size, input is irreversible).
+*Ownership is the invariant.*  Every staged window has an owner: the brigade task that opened it, "mcp" for an MCP client that is no brigade task, or "user" for one you staged.  An agent sees and drives only its own; an id it does not own is answered exactly as one that does not exist, and the owner is taken from who the brigade says is calling, never from the arguments --- read from =cmacs-brigade-current-call=, the request the dispatch binds around the handler (=cmacs-gowl-stage-caller=).  It used to be handed over through a global set by a before-tool-call hook, which a later hook's veto left set for the next stage call.  The general window tools follow the same rule: =gowl_list_clients=, =gowl_find_client=, =gowl_focused_client=, =gowl_close_client=, =gowl_focus_client= and =gowl_set_client_geometry= do not show a caller a staged window it does not own (answered as no window), and =gowl_focus_client= / =gowl_set_client_geometry= refuse even its own: a staged window is put on a screen only by you.  An agent's =stage_spawn= stages every window the program maps (=gowl-stage-pid= EVERY, as =cmacs-gowl-stage-expect= does) until one is presented --- staged only the first, Ctrl+N in a staged browser opened a real window on your screen with the focus.  =cmacs-gowl-stage-spawn= takes =:every= for the same from Lisp; yours stages the first window only, as before.  The entry lasts as long as the process: gowl watches it with a pidfd, and its last staged window unmapping does not end it (a splash giving way to the main window, a toplevel hidden and shown again, put the next window on your screen with the focus when it did).  Only the process =stage_spawn= starts and its children are staged, so a single-instance program --- a browser already running with its default profile, =xdg-open=, =gio open=, =emacsclient= --- hands the request to the copy you are running and its window opens on your screen; the tool's description tells an agent to start a separate instance (=--new-instance --profile DIR=, =--user-data-dir=DIR=), and =stage_windows= answers with an error naming the program when one it started exited without a staged window.  *No tool presents a window* -- only you do.  Screenshots and =stage_windows= respect =cmacs-redact=, with the window's pid (a window your rules exclude is refused, and left out of the list), and every acting tool declares an undo decision (=stage_spawn= closes what it opened, =stage_resize= restores the size, input is irreversible).
 
 *** From Lisp and C
-DEFUNs: =gowl-stage-available-p=, =gowl-stage-spawn=, =gowl-stage-pid= (with EVERY, every window the pid maps, until one is presented), =gowl-stage-forget-pid=, =gowl-stage-client=, =gowl-present-client=, =gowl-staged-clients=, =gowl-client-staged-p=, =gowl-stage-info=, =gowl-stage-resize=, =gowl-stage-ready=, =gowl-stage-pointer= (a list of =(:type click :x X :y Y)= steps), and =gowl-client-type-text= / =gowl-client-send-key=, which work on any window without moving focus.  =gowl-screenshot-client= renders a staged window's own output.  The hook =cmacs-gowl-stage-changed-functions= runs with =(CLIENT WHAT NOTE)= for "staged", "presented", "ready", "closed" and "refused" -- the last when a window was to map staged and no stage could be had (every one taken, or its output failed): gowl maps it minimized, never shown or focused, and a bar toast says so.  A staged window's popups are constrained to its stage, its idle inhibitor does not keep the session awake, and an X11 staged window cannot move itself onto the screen.  The IPC socket has =stage.list=, =window.stage=, =window.present=, =window.stage_ready=, =window.stage_resize=, =window.pointer= and =spawn {stage: true}=.
+DEFUNs: =gowl-stage-available-p=, =gowl-stage-spawn=, =gowl-stage-pid= (with EVERY, every window the pid maps, until one is presented or the process exits), =gowl-stage-forget-pid=, =gowl-stage-client=, =gowl-present-client=, =gowl-staged-clients=, =gowl-client-staged-p=, =gowl-stage-info=, =gowl-stage-resize=, =gowl-stage-ready=, =gowl-stage-pointer= (a list of =(:type click :x X :y Y)= steps), and =gowl-client-type-text= / =gowl-client-send-key=, which work on any window without moving focus.  =gowl-screenshot-client= renders a staged window's own output.  The hook =cmacs-gowl-stage-changed-functions= runs with =(CLIENT WHAT NOTE)= for "staged", "presented", "ready", "closed" and "refused" -- the last when a window was to map staged and no stage could be had (every one taken, or its output failed): gowl maps it minimized, never shown or focused, and a bar toast says so.  A staged window's popups are constrained to its stage, its idle inhibitor does not keep the session awake, and an X11 staged window cannot move itself onto the screen.  The IPC socket has =stage.list=, =window.stage=, =window.present=, =window.stage_ready=, =window.stage_resize=, =window.pointer= and =spawn {stage: true}=.
 
 *** From an agent's desktop
 A program an agent ran on its own desktop (=cmacs-brigade-desktop.org=) reaches you through the same toast.  Programs there run under gowl-hop, and =desktop_present= moves one into this session as staged windows that are already ready: =cmacs-gowl-stage-expect= tells gowl, before the move, to stage every window gowl-hop's pid maps, owned by the agent's task and marked ready with its note.  Presenting one of them presents the program.  The program is marked moving for the whole call, and a second =desktop_present= of it meanwhile is refused.  A failed move only takes the stage entry back (=cmacs-gowl-stage-forget=) when gowl-hop, asked again, says the program is attached and not in this session: a lost or late =hop.migrate= answer is not proof nothing moved, and forgetting the entry while gowl-hop was still rebuilding the windows let them arrive unstaged, focused, on your screen.  If it is in the session the move counts as done; if it is still migrating or cannot be asked, the entry stays, so whatever lands is staged and the agent's.  =M-x cmacs-brigade-desktop-hand-back= sends it back to the desktop.
@@ -2186,11 +2194,11 @@ Some module announcements can arrive /inside/ the compositor's dispatch, with th
 (gowl-set-layout "columns")
 #+end_src
 
-The function receives the monitor, the window area as =(X Y WIDTH HEIGHT)= and the tiled clients in stack order, and returns =(CLIENT X Y WIDTH HEIGHT)= placements in layout coordinates, borders included; a client it leaves out keeps its place.  It runs every time the monitor is arranged, *with the gowl lock held and with no debugger* (=inhibit-debugger= is bound), so it should be arithmetic over its arguments and nothing else: no prompts, no =sleep-for=, no waiting on processes, no real I/O --- anything that blocks freezes the whole session.  =gowl-stop= inside one is refused.  An error leaves the windows where they were and is reported in =*Messages*=.  =gowl-unregister-layout= removes it.
+The function receives the monitor, the window area as =(X Y WIDTH HEIGHT)= and the tiled clients in stack order, and returns =(CLIENT X Y WIDTH HEIGHT)= placements in layout coordinates, borders included; a client it leaves out keeps its place, and a placement for a window that was not in the list (floating, embedded, staged, on another output) is ignored.  It runs every time the monitor is arranged, *with the gowl lock held, with no debugger and with no interaction* (=inhibit-debugger= and =inhibit-interaction= are bound, so a prompt signals =inhibited-interaction= instead of freezing the session), so it should be arithmetic over its arguments and nothing else: no prompts, no =sleep-for=, no waiting on processes, no real I/O --- anything that blocks freezes the whole session.  =gowl-stop= inside one is refused.  An error leaves the windows where they were and is reported in =*Messages*=.  =gowl-unregister-layout= removes it.
 
 ** D-Bus signals and =emacsctl=
 
-=org.cmacs.Editor1.Compositor= gained signals, so a script outside the process no longer polls: =ClientAdded=, =ClientRemoved= and =FocusChanged= (app-id, title), =ModeChanged= (mode), =KeyboardLayoutChanged= (name, index) and =OutputPowerChanged= (output, on).  New methods, and their =emacsctl= spellings: =SetKeyMode= / =KeyMode= (=compositor mode= / =mode-get=), =SwitchKeyboardLayout= / =KeyboardLayout= (=compositor keyboard-layout= / =keyboard-layout-get=), =FocusDirection=, =FocusUrgent=, =FocusLast= (=compositor focus-dir= / =focus-urgent= / =focus-last=) and =OutputPower= (=compositor power on|off|toggle=).  =PointerConfine= (=compositor confine on|off|toggle|state=) keeps the pointer in the focused window, and =PointerConfineChanged= (active, app-id, reason) says when that starts or stops --- see [[#pointer-confine][Confining the pointer yourself]].
+=org.cmacs.Editor1.Compositor= gained signals, so a script outside the process no longer polls: =ClientAdded=, =ClientRemoved= and =FocusChanged= (app-id, title; a title or app id that is not valid UTF-8 -- an X11 Latin-1 =WM_NAME= -- is repaired, never dropped), =ModeChanged= (mode), =KeyboardLayoutChanged= (name, index) and =OutputPowerChanged= (output, on).  New methods, and their =emacsctl= spellings: =SetKeyMode= / =KeyMode= (=compositor mode= / =mode-get=), =SwitchKeyboardLayout= / =KeyboardLayout= (=compositor keyboard-layout= / =keyboard-layout-get=), =FocusDirection=, =FocusUrgent=, =FocusLast= (=compositor focus-dir= / =focus-urgent= / =focus-last=) and =OutputPower= (=compositor power on|off|toggle=).  =PointerConfine= (=compositor confine on|off|toggle|state=) keeps the pointer in the focused window, and =PointerConfineChanged= (active, app-id, reason) says when that starts or stops --- see [[#pointer-confine][Confining the pointer yourself]].
 
 ** The keybind cheatsheet
 :PROPERTIES:
@@ -2562,7 +2570,21 @@ still selects the window you chose. Set
 
 The strip is driven by commands --- =switcher-next=, =switcher-select N=,
 =switcher-list= --- so anything that can call =gowl-run-command= can
-drive it.
+drive it. The command opens it with =switcher preview=, in which the
+strip claims no keys: what you type goes to the minibuffer, and only
+=switcher-select= moves it. (A plain =switcher= is modal and takes every
+key; opened that way, typing a filter did nothing and RET committed the
+strip behind the minibuffer's back.) =switcher-list= answers one
+=INDEX TAB APP-ID TAB TITLE= line per card; it used to send a literal
+backslash-t, so the command never found a candidate and always said "No
+windows to switch to" --- =test/cmacs/cmacs-gowl-switcher-tests.el=
+parses the reply as gowl formats it.
+
+Staged (agent) windows, swallowed terminals and hidden scratchpad or
+dropdown windows never get a card, not even with =switcher-all-tags=,
+and the Super+space menu's window list leaves them out too; choosing a
+window there goes to it (its tag viewed) rather than only marking it
+urgent.
 
 *** Magnifier
 
@@ -4224,6 +4246,20 @@ seat keyboard focus does nothing:
 | Focus-follows-mouse on an xwidget | no focus move                             |
 | Click on an embedded area     | no keyboard focus move (pointer still works)  |
 
+The same table holds while the *session is locked* (=gowl-lock=, or
+any ext-session-lock client): gowl hands every key to whatever surface
+the seat has focused, so a cmacs path that moved the keyboard then
+would send the password to an application.  The embed event forwarder
+passes nothing at all to an embedded client while locked -- no
+pointer, no click, no key -- and the xwidget leave handler leaves the
+lock surface its keyboard.
+
+"Emacs" here is Emacs's own frame, found by PID like
+=gowl-emacs-client= (the frame the compositor last focused, if there
+are several); nested, Emacs is no client of the compositor and a grant
+returns =nil=.  When the pointer leaves an xwidget embed under
+=--gowl=, the keyboard goes back to that frame; nested, it is cleared.
+
 =gowl-return-focus-to-embed= deliberately keeps its token rather than
 popping it, so the restore simply happens on the first command after
 the launcher goes away -- =post-command-hook= calls it after every
@@ -4267,7 +4303,14 @@ DEFUN that calls a =gowl_= function without the lock.  The exceptions
 are the tray and gabbrev families, which have their own locks, plus
 the short list in =cmacs-gowl-tests--lock-free-gowl-calls=.
 =cmacs-gowl-test-locked-defuns-headless= runs them against a rendering
-headless compositor.  The other direction is gowl's own deferred work: it never goes on
+headless compositor.  The garbage collector is a caller too: once an
+output is unplugged, Lisp wrappers (a =gowl-list-monitors= result, the
+monitor hook bridges) hold the last references to its monitor, and its
+dispose and finalize used to run inside GC on Emacs's thread with no
+lock, while the dispatch thread could be reading it through a weak
+pointer.  A wrapped gowl object (type name =Gowl...=) is now released
+under the lock while a compositor runs (=cmacs_gowl_release_gobject=,
+installed as =cmacs_gobject_release_hook=).  The other direction is gowl's own deferred work: it never goes on
 GLib's default context, which under cmacs is pgtk's loop on Emacs's
 thread, where a callback runs without the lock.  The output frame
 backoff and the clipboard history read did, until 2026-10; both now
@@ -4284,6 +4327,8 @@ Emacs's display is gowl's own socket); another client, a clipboard
 manager (data-control) and gowl's own source are read over Wayland,
 which waits on someone else.  GDK's record of owning a selection is
 not consulted: it went stale when gowl replaced the selection.
+
+=gowl-record-start= takes a MODE: =desktop= records the output focused when the recording starts (it no longer follows focus from frame to frame, which jumped between screens), =window= the focused window (refused while the session is locked; it used to pass no window and could only signal), =all= every output stitched.  A frame whose size changes mid-recording is cropped or padded to the first frame's size, and unplugging the recorded output ends the recording with a toast.
 
 A screen recording finishes in the background.  =gowl-record-stop=
 stops the capture, hands the encoder to the recording module to reap
@@ -4361,12 +4406,12 @@ Core compositor control:
 | =gowl-list-monitors=       | List connected monitors                         |
 | =gowl-find-monitor=        | Find monitor by name, return object or nil      |
 | =gowl-monitor-modes=       | List advertised modes for a monitor             |
-| =gowl-set-monitor-mode=    | Set monitor mode (width, height, refresh)       |
+| =gowl-set-monitor-mode=    | Set monitor mode (width, height, refresh); on a monitor that is off, kept for when it comes back, without switching it on |
 | =gowl-set-monitor-position= | Set monitor position in layout                 |
 | =gowl-monitor-enabled-p=   | Check if a monitor is enabled                   |
-| =gowl-set-monitor-enabled= | Enable or disable a monitor                     |
+| =gowl-set-monitor-enabled= | Enable or disable a monitor; off hands its windows and the selection to a lit one, on joins the layout again |
 | =gowl-monitor-scale=       | Get the current scale factor                    |
-| =gowl-set-monitor-scale=   | Set the scale factor                            |
+| =gowl-set-monitor-scale=   | Set the scale factor (0.25 to 8, anything else refused) |
 | =gowl-monitor-transform=   | Get the current transform value                 |
 | =gowl-set-monitor-transform= | Set transform (rotation/flip 0--7)            |
 | =gowl-arrange=             | Recalculate tiling layout                       |
@@ -4409,14 +4454,15 @@ Embedding primitives:
 | =gowl-reparent-client=        | Reparent client to a scene layer               |
 | =gowl-prefloat-pid=           | Pre-register PID for float-on-map              |
 | =gowl-embed-focus=            | Give keyboard focus to an embedded client      |
-| =gowl-embed-expect-client=    | Mark next mapped client for embedding           |
+| =gowl-embed-expect-client=    | Mark next mapped client for embedding (optional TIMEOUT, default 10 s, and PID; a window the prefloat PID catches uses up its own program's expectation, or one armed with no PID -- never another program's) |
+| =gowl-embed-pending-count=    | Unmet, unexpired =gowl-embed-expect-client= calls |
 
 Sub-object accessors:
 
 | Primitive                      | Description                                    |
 |--------------------------------+------------------------------------------------|
 | =gowl-seat=                   | Return the compositor's =wlr_seat= object      |
-| =gowl-cursor=                 | Return the compositor's =wlr_cursor= object    |
+| =gowl-cursor=                 | Return the =GowlCursor= object: signals =motion= (x y), =button= (code state) and =axis= (orientation delta), emitted by the compositor's input paths (handlers run on the Lisp thread); read-only property =mode= |
 | =gowl-keyboard-group=         | Return the compositor's keyboard group         |
 | =gowl-idle-manager=           | Return the idle inhibit manager                |
 | =gowl-bar=                    | Return the embedded bar object (or nil)        |
@@ -4432,8 +4478,8 @@ Cursor and keyboard configuration:
 
 | Primitive                      | Description                                    |
 |--------------------------------+------------------------------------------------|
-| =gowl-cursor-mode=            | Return current cursor mode (string)            |
-| =gowl-set-cursor-mode=        | Set cursor mode (=move=, =resize=, =normal=)  |
+| =gowl-cursor-mode=            | Return the pointer interaction mode: 0 normal, 1 button held over a window, 2 moving a window, 3 resizing one |
+| =gowl-set-cursor-mode=        | Only 0 is accepted: it ends a move or resize in progress where the window is (the compositor acts on it at the next pointer event, before that event moves the window; =gowl-cursor-mode= reads 0 at once); any other mode signals an error |
 | =gowl-keyboard-repeat-rate=   | Return keyboard repeat rate (keys/sec)         |
 | =gowl-set-keyboard-repeat-rate= | Set keyboard repeat rate                     |
 | =gowl-keyboard-repeat-delay=  | Return keyboard repeat delay (ms)              |
@@ -4451,11 +4497,11 @@ Input injection:
 |--------------------------------+------------------------------------------------|
 | =gowl-send-key=               | Inject a key press/release event (XKB keycode: evdev + 8, Escape is 9) |
 | =gowl-send-text=              | Type a string: each character with the modifiers and layout that produce it, Caps Lock off |
-| =gowl-send-mouse-move=        | Inject a pointer motion event (x, y)           |
-| =gowl-send-mouse-button=      | Inject a mouse button press/release            |
-| =gowl-send-scroll=            | Inject a scroll event (dx, dy)                 |
+| =gowl-send-mouse-move=        | Move the pointer to x, y in output-layout pixels, as real motion: pointer focus, sloppy focus and pointer constraints apply |
+| =gowl-send-mouse-button=      | Inject a mouse button press/release (evdev code, 272 = left) through the compositor's button handling: focus on click, the bar, mouse binds, the end of a drag |
+| =gowl-send-scroll=            | Scroll by dx, dy wheel notches (fractions allowed) |
 
-=gowl-send-key=, =gowl-send-text= and =gowl-send-mouse-button= signal an error while the session is locked or a launcher or popup holds the keyboard, the same gate targeted delivery applies; before December 2026 they sent the input anyway, so keys an agent typed under a locked screen reached the lock surface.  =gowl-send-key= takes the XKB code and subtracts 8 itself (it used to pass the code through, so cmacs's ESC to an embed arrived as the =8= key), and =gowl-send-text= sends Shift as a =wl_keyboard.modifiers= event rather than a raw Shift key, which clients ignore (=Hello!= used to arrive as =hello1=).
+=gowl-send-key=, =gowl-send-text=, =gowl-send-mouse-button= and =gowl-send-scroll= signal an error while the session is locked or a launcher or popup holds the keyboard (=gowl-send-mouse-move= only while locked), the same gate targeted delivery applies; before December 2026 they sent the input anyway, so keys an agent typed under a locked screen reached the lock surface.  =gowl-send-key= takes the XKB code and subtracts 8 itself (it used to pass the code through, so cmacs's ESC to an embed arrived as the =8= key), and =gowl-send-text= sends Shift as a =wl_keyboard.modifiers= event rather than a raw Shift key, which clients ignore (=Hello!= used to arrive as =hello1=).  Before December 2026 =gowl-send-mouse-move= used =wlr_cursor_warp_absolute=, which takes 0..1 device coordinates, so every point past (1, 1) parked the cursor in the bottom-right corner, and no focus was resolved; the button and scroll went straight to the seat, past the compositor's held-button record, its grabs and every binding.  All three now go through the compositor's inject API (=gowl_compositor_inject_pointer_warp=, =_inject_button=, =_inject_axis=).  The =GowlCursor= object's signals had no emitter and its mode was never written until then.
 
 Screenshot:
 
@@ -4533,7 +4579,7 @@ the whole config and not just the field being read.
 
 ** Sandboxed clients
 
-A Wayland client running in a security context (=wp_security_context_v1=, which Flatpak sets up) does not see gowl's privileged globals: input capture, virtual keyboard and pointer, data-control, screencopy and image-copy-capture, output management and power, gamma, session lock, foreign-toplevel management, workspaces and DRM leasing.  Before, any Flatpak could bind input capture and read every key typed.  A sandboxed program that needs one of these goes through the portal.
+A Wayland client running in a security context (=wp_security_context_v1=, which Flatpak sets up) does not see gowl's privileged globals: input capture, virtual keyboard and pointer, data-control, screencopy and image-copy-capture, output management and power, gamma, session lock, layer-shell, foreign-toplevel management, workspaces and DRM leasing.  Before, any Flatpak could bind input capture and read every key typed -- and, through layer-shell, map a keyboard-interactive overlay that takes every key until it goes away, or draws a copy of the lock screen.  A sandboxed panel that genuinely needs layer-shell gets it back by =app_id= through =security-context: allow:= in the gowl config.  A sandboxed program that needs one of these goes through the portal.
 
 * Compositor Signals
 
@@ -5345,7 +5391,13 @@ wedge suspend).
 
 The same integration honours =loginctl lock-session= and
 =unlock-session=, and reports the state back so =loginctl show-session=
-agrees with the screen.
+agrees with the screen.  When the two arrive together the last one asked
+for wins (an =unlock-session= followed by a suspend's lock ends locked).
+
+On a seat session Ctrl+Alt+F1..F12 switches to that virtual terminal,
+also while the screen is locked (the lock is still up when you come
+back) --- the keyboard way out of a lock screen that cannot be typed
+into.  Nested and headless sessions pass the key on to the window.
 
 *** Watching the state
 
@@ -5356,7 +5408,8 @@ agrees with the screen.
 
 ;; The setters behind the two defcustoms, if you would rather not go
 ;; through customize.  `gowl-set-lock-on-suspend' takes effect at once:
-;; it takes or releases the logind inhibitor there and then.
+;; gowl's logind thread takes or releases the inhibitor (the call itself
+;; never waits on the system bus, and an unchanged value does nothing).
 (gowl-set-lock-command "swaylock -f")
 (gowl-set-lock-on-suspend nil)
 

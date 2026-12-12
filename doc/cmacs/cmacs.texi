@@ -2211,6 +2211,15 @@ hints so GTK/Qt/SDL/Electron prefer Wayland.  X11 windows are managed
 like native ones (tiled, tagged, focusable, and closable with
 @kbd{Super-Shift-c}).
 
+It also hands the child an xdg-activation token gowl minted
+(@env{XDG_ACTIVATION_TOKEN} and @env{DESKTOP_STARTUP_ID}, replacing
+any Emacs inherited), as gowl's own spawn binds, menu and IPC
+@code{spawn} do.  gowl honours only a token with a seat, or one it
+minted, for focus---an unseated token any program can make only marks
+its window urgent---so without it @code{(gowl-spawn "librewolf")} with
+a browser already running left the browser's window urgent on its tag
+instead of bringing it up.
+
 X11 clients differ from Wayland ones in one way that matters
 throughout the compositor: they carry a @code{wlr_xwayland_surface}
 and a @code{NULL} @code{xdg_toplevel}.  Anything that talks to a
@@ -2831,7 +2840,16 @@ A Wayland client in a security context (@code{wp_security_context_v1},
 as Flatpak sets up) does not see gowl's privileged globals: input
 capture, virtual keyboard and pointer, data-control, screencopy and
 image-copy-capture, output management and power, gamma, session lock,
-foreign-toplevel management, workspaces and DRM leasing.
+layer-shell (a keyboard-interactive overlay takes every key typed),
+foreign-toplevel management, workspaces and DRM leasing.  A sandboxed
+panel that needs layer-shell gets it back by app id through
+@code{security-context: allow:} in the gowl config.
+
+The socket is never taken from another server: a second gowl in the
+same runtime directory (a nested one started from a terminal) finds the
+live socket, does not start its IPC, and so cannot delete it on exit;
+a server removes the path on stop only while it is still its own file.
+Its descriptors are close-on-exec, so Emacs subprocesses inherit none.
 
 @subsubheading The wire protocol
 
@@ -3016,7 +3034,11 @@ as @code{gowl-set-tags}, @code{gowl-set-client-alpha} and
 and that crashed the session with a SIGSEGV in
 @code{wlr_scene_output_build_state}.  The guard test
 @code{cmacs-gowl-test-gowl-object-defuns-take-the-lock} refuses a new
-primitive that skips the lock.
+primitive that skips the lock.  The garbage collector releases wrapped
+gowl objects under the same lock while a compositor runs: after an
+unplug, Lisp wrappers can hold a monitor's last reference, and its
+finalization used to run in GC with no lock while the dispatch thread
+could still read it.
 
 @section Per-device Input Remapping
 @cindex input remapping
@@ -3179,8 +3201,19 @@ window tools (@code{gowl_list_clients}, @code{gowl_find_client},
 does not own, and @code{gowl_focus_client} and
 @code{gowl_set_client_geometry} refuse every staged window.  An agent's
 @code{stage_spawn} stages @emph{every} window the program maps, not only
-the first, so a second window it opens cannot reach your screen.  No
-tool presents a window.  Screenshots respect @code{cmacs-redact}.
+the first, so a second window it opens cannot reach your screen; the
+entry lasts as long as the process (gowl watches it), so a splash that
+gives way to the main window, or a toplevel hidden and shown again, does
+not end it.  Only the process it starts and its children are staged: a
+single-instance program (a browser already running with its default
+profile, @command{xdg-open}, @command{emacsclient}) hands the request
+to the copy you are running, whose window opens on your screen, so an
+agent starts a separate instance (@option{--new-instance --profile
+@var{dir}}, @option{--user-data-dir=@var{dir}}), and
+@code{stage_windows} says when a program it started exited without a
+staged window.  No tool presents a window.  Screenshots and
+@code{stage_windows} respect @code{cmacs-redact}, by pid too: a window
+your rules exclude is refused, and left out of the list.
 
 From Lisp: @code{gowl-stage-spawn}, @code{gowl-stage-client},
 @code{gowl-present-client}, @code{gowl-staged-clients},
@@ -3189,8 +3222,8 @@ From Lisp: @code{gowl-stage-spawn}, @code{gowl-stage-client},
 @code{gowl-client-send-key}; the hook
 @code{cmacs-gowl-stage-changed-functions} runs with @var{client},
 @var{what} and @var{note}.  @code{gowl-stage-pid} with @var{every}
-stages every window a pid maps until one is presented;
-@code{gowl-stage-forget-pid} takes it back.
+stages every window a pid maps until one is presented or the process
+exits; @code{gowl-stage-forget-pid} takes it back.
 
 A program an agent ran on its own desktop reaches you through the same
 toast (@pxref{Agent Desktop Present}): it runs under gowl-hop, and
@@ -4284,6 +4317,15 @@ it from @code{minibuffer-exit-hook}.
 Returns @code{nil}; focus unchanged.
 @end table
 
+The same holds while the session is locked: gowl gives every key to
+whatever surface the seat has focused, so moving the keyboard then
+would send the password to an application.  The embed event forwarder
+passes nothing to an embedded client while locked.  ``Emacs'' is
+Emacs's own frame, found by PID as @code{gowl-emacs-client} does;
+nested, a grant returns @code{nil}.  When the pointer leaves an
+xwidget embed under @option{--gowl} the keyboard returns to that
+frame; nested, it is cleared.
+
 The prefix-key redirect, focus-follows-mouse over an xwidget, and
 clicking an embedded area likewise move no keyboard focus (the pointer
 still works).
@@ -4336,9 +4378,13 @@ another synchronous compositor callback) it signals instead of
 deadlocking: stop from a timer or a command.
 @item gowl-register-layout NAME SYMBOL FUNCTION
 Add an Elisp layout.  @var{function} runs at every arrange with the
-gowl lock held and with no debugger, so it must not block (no prompts,
+gowl lock held, with no debugger and with @code{inhibit-interaction}
+bound (a prompt signals instead of freezing the session), so it must
+not block (no prompts,
 @code{sleep-for}, waiting on processes, real I/O); @code{gowl-stop}
-inside it is refused and errors go to @file{*Messages*}.  More
+inside it is refused and errors go to @file{*Messages*}.  Only the
+windows it was handed are placed: a placement for any other window is
+ignored.  More
 generally, inside any gowl-locked DEFUN @code{inhibit-debugger} is
 bound: @code{debug-on-error}, @code{debug-on-signal} and
 @code{debug-on-quit} do not enter the debugger, because a recursive
@@ -4403,17 +4449,19 @@ Find monitor by name, return object or nil.
 @item gowl-monitor-modes MONITOR
 List advertised modes for a monitor.
 @item gowl-set-monitor-mode WIDTH HEIGHT REFRESH &optional MONITOR
-Set monitor output mode.
+Set monitor output mode.  On a monitor that is off, the mode is kept
+for when it comes back; the monitor is not switched on.
 @item gowl-set-monitor-position X Y &optional MONITOR
 Set monitor position in layout.
 @item gowl-monitor-enabled-p &optional MONITOR
 Check if monitor is enabled.
 @item gowl-set-monitor-enabled ENABLED &optional MONITOR
-Enable or disable a monitor.
+Enable or disable a monitor.  Off hands the monitor's windows and the
+selection to one still lit; on joins the output layout again.
 @item gowl-monitor-scale &optional MONITOR
 Get current scale factor.
 @item gowl-set-monitor-scale SCALE &optional MONITOR
-Set scale factor.
+Set scale factor, 0.25 to 8; anything else is refused.
 @item gowl-monitor-transform &optional MONITOR
 Get current transform value (0--7).
 @item gowl-set-monitor-transform TRANSFORM &optional MONITOR
@@ -4645,13 +4693,19 @@ actions and cannot show you what a window looks like; the compositor can
 do nothing else. The preview is read through whichever completion front
 end is installed and is skipped when none is recognised --- losing it
 costs a picture, never the command. Set
-@code{cmacs-gowl-switcher-preview} to nil to skip the strip.
+@code{cmacs-gowl-switcher-preview} to nil to skip the strip. The command
+opens the strip with @code{switcher preview}, which claims no keys, so
+typing reaches the minibuffer; @code{switcher-list} answers one
+@samp{INDEX TAB APP-ID TAB TITLE} line per card. Staged (agent) windows,
+swallowed terminals and hidden overlays never get a card, and the
+@kbd{Super+@key{SPC}} menu's window list leaves them out too.
 
 @item Magnifier (@file{magnifier.so})
 Hold @key{Super} and scroll to magnify the whole output around the
 pointer; @kbd{Super++}, @kbd{Super+-} and @kbd{Super+0} do the same from
 the keyboard when those keys are not bound. It zooms towards the pointer
-rather than the screen's middle, sits above the bar, and puts everything
+rather than the screen's middle, keeps what is drawn under the pointer
+the thing a click there hits, sits above the bar, and puts everything
 away at 1:1. @code{magnifier-smooth: false} shows the actual pixels,
 which is what somebody magnifying to inspect them wants. A scroll it
 claims never reaches the client, so @code{magnifier-modifier} must name a
@@ -5038,8 +5092,15 @@ Reparent client to a scene layer.
 Pre-register PID for float-on-map.
 @item gowl-embed-focus CLIENT
 Give keyboard focus to an embedded client.
-@item gowl-embed-expect-client
-Mark the next mapped client for embedding.
+@item gowl-embed-expect-client &optional TIMEOUT PID
+Mark the next mapped client for embedding.  A window the prefloat PID
+catches uses the expectation up as well, and an unmet one expires
+after @var{timeout} seconds (default 10), so it never claims an
+unrelated window later.  With @var{pid} the expectation is that
+program's: a window prefloat-embedded for another program does not
+use it up.
+@item gowl-embed-pending-count
+Return the number of unmet, unexpired expectations.
 @end table
 
 @noindent
@@ -5051,7 +5112,10 @@ Return the @code{GowlSeat} GObject for the compositor's seat.
 Signals: @code{focus-changed}.
 @item gowl-cursor
 Return the @code{GowlCursor} GObject.
-Signals: @code{motion}, @code{button}, @code{axis}.
+Signals: @code{motion} (X Y, layout pixels, when the cursor moves),
+@code{button} (code, 1 pressed / 0 released), @code{axis} (orientation,
+delta), emitted by the compositor's input paths; handlers run on the
+Lisp thread.  Read-only property: @code{mode}.
 @item gowl-keyboard-group
 Return the @code{GowlKeyboardGroup} GObject.
 Signals: @code{key}, @code{modifiers}.
@@ -5081,9 +5145,12 @@ Cursor and keyboard:
 
 @table @code
 @item gowl-cursor-mode
-Return the current cursor mode: 0 = normal, 1 = move, 2 = resize.
+Return the pointer interaction mode: 0 = normal, 1 = a button held
+over a window, 2 = moving a window, 3 = resizing one.
 @item gowl-set-cursor-mode MODE
-Set cursor mode to @var{MODE} (0, 1, or 2).
+Only 0 is accepted: it ends a move or resize in progress where the
+window is.  Any other @var{MODE} signals an error, since a move or
+resize needs a window and a button to follow.
 @item gowl-keyboard-repeat-rate
 Return the keyboard repeat rate in keys per second.
 @item gowl-set-keyboard-repeat-rate RATE
@@ -5114,20 +5181,23 @@ evdev code plus 8 (Escape is 9); a keycode below 8 is ignored.
 Type @var{TEXT} on the focused surface, each character with the
 modifiers and the layout that produce it and with Caps Lock off.
 @item gowl-send-mouse-move X Y
-Move the cursor to absolute position (@var{X}, @var{Y}).
+Move the pointer to (@var{X}, @var{Y}) in output-layout pixels, as
+real motion: pointer focus, sloppy focus and pointer constraints
+apply.  Signals an error while the session is locked.
 @item gowl-send-mouse-button BUTTON PRESSED
-Inject a synthetic mouse button event.  @var{PRESSED} is non-nil for
-press, nil for release.
-@end table
-
-@code{gowl-send-key}, @code{gowl-send-text} and
-@code{gowl-send-mouse-button} signal an error while the session is
-locked or a launcher or popup holds the keyboard.
-
-@table @code
+Inject a synthetic mouse button event (an evdev code; 272 is the left
+button).  @var{PRESSED} is non-nil for press, nil for release.  It goes
+through the compositor's button handling, as a real click does.
 @item gowl-send-scroll DX DY
-Inject a synthetic scroll event with deltas @var{DX} and @var{DY}.
+Scroll by @var{DX}, @var{DY} wheel notches (fractions allowed).
 @end table
+
+@code{gowl-send-key}, @code{gowl-send-text},
+@code{gowl-send-mouse-button} and @code{gowl-send-scroll} signal an
+error while the session is locked or a launcher or popup holds the
+keyboard.  Before December 2026 @code{gowl-send-mouse-move} sent every
+point past (1, 1) to the bottom-right corner (it passed pixels to a
+call that takes 0..1 device coordinates) and resolved no focus.
 
 @noindent
 Screenshots:
@@ -5159,16 +5229,40 @@ Return @code{t} when the current clipboard offers
 paste); @code{nil} with no clipboard or no gowl.  Reads no data.  The
 interprogram paste function uses it.
 @item gowl-clipboard-set TEXT
-Set the clipboard contents to @var{TEXT}.
+Set the clipboard contents to @var{TEXT}, sent as UTF-8.
+@item gowl-clipboard-mime-types
+Return the MIME types the clipboard offers, without the
+password-manager hint, or @code{nil}.
+@item gowl-clipboard-get-data MIME
+Return the clipboard's @var{MIME} form (for example
+@code{"image/png"}) as a unibyte string, or @code{nil}.  A clipboard
+this Emacs owns gives @code{nil}.
+@item gowl-clipboard-snapshot
+Save every form of the clipboard, and whether it was transient, as
+@code{(gowl-clipboard-snapshot TRANSIENT ((MIME . BYTES) @dots{}))};
+@code{nil} when there is no clipboard.  For putting a borrowed
+clipboard back: saving the text alone lost a copied image or file.
+The whole snapshot gets one time limit (five seconds), not one per
+form: forms are read in the clipboard's order of preference, and the
+first read still unanswered at the limit ends the snapshot with what
+was read so far, so a slow owner cannot hold Emacs for a limit per
+form.
+@item gowl-clipboard-restore SNAPSHOT &optional TRANSIENT
+Put a snapshot back, transient when it was or when @var{TRANSIENT}.
+@code{nil} clears the clipboard; a snapshot with no forms leaves it
+alone.
 @item gowl-primary-selection-get
 Return the current primary selection text, or @code{nil}.
 @item gowl-primary-selection-set TEXT
 Set the primary selection to @var{TEXT}.
-@item gowl-clipboard-watch
+@item gowl-clipboard-watch &optional PRIMARY
 Start monitoring Wayland clipboard changes.  When a client copies
-text, it is pushed to the Emacs kill-ring.
+text, it is pushed to the Emacs kill-ring (not a transient copy).
+With @var{PRIMARY}, the primary selection too, except Emacs's own.
+The watch is remembered: it starts with the next @code{gowl-start}
+when asked for before gowl runs, and comes back after a restart.
 @item gowl-clipboard-unwatch
-Stop monitoring Wayland clipboard changes.
+Stop monitoring Wayland clipboard changes, and forget the watch.
 @end table
 
 @noindent
@@ -5230,6 +5324,17 @@ Turning the mode off restores the @code{interprogram-cut-function} and
 @code{interprogram-paste-function} it replaced (normally
 @code{gui-select-text} and @code{gui-selection-value}), rather than
 setting them to @code{nil}.
+
+The watch is remembered across @code{gowl-stop} and @code{gowl-start},
+and a mode turned on before gowl runs starts watching with it.  The
+primary selection is pushed only when
+@code{cmacs-gowl-clipboard-sync-primary} is non-nil (it is every mouse
+selection, and every region Emacs activates).  A kill goes to the
+clipboard transient --- kept out of gowl's clipboard history --- when
+@code{cmacs-gowl-clipboard-transient} is bound non-nil, when its text
+has a non-nil @code{cmacs-gowl-transient} property, or when the command
+is in @code{cmacs-gowl-clipboard-transient-commands} (by default
+@code{password-store-copy} and @code{password-store-copy-field}).
 @end defun
 
 @defun cmacs-gowl-kill-ring-sync
@@ -5254,15 +5359,15 @@ monitoring:
 
 @table @code
 @item clipboard-changed
-Fired when a Wayland client sets the clipboard.
+Fired when a Wayland client or gowl sets the clipboard, and when it is
+cleared because its owner went away.
 @item primary-selection-changed
-Fired when a Wayland client sets the primary selection.
+The same for the primary selection.
 @end table
 
 @noindent
-These signals only fire for client-initiated changes, not when
-Emacs sets the clipboard via @code{gowl-clipboard-set}, so no
-infinite loop occurs.
+A set by @code{gowl-clipboard-set} is announced too; the sync does not
+loop because it deduplicates against the text it last sent.
 
 @subsubsection Implementation notes
 
@@ -6734,7 +6839,19 @@ saved file path.
 
 @defun gowl-screenshot-save-png width height data path
 Save raw RGBA pixel @var{data} (a unibyte string) as a PNG file at
-@var{path}.  Returns @code{t} on success.
+@var{path}.  Returns @code{t} on success.  Signals
+@code{args-out-of-range} unless @var{width} and @var{height} are
+positive and @var{data} holds @code{@var{width} * @var{height} * 4}
+bytes.  Every capture primitive returns data of exactly that shape
+(packed ARGB8888, upright on a rotated output).
+
+The MCP tool @code{gowl_screenshot} with a @code{client} pattern never
+matches a staged window the caller does not own, and writes its PNG to
+a private scratch file under the runtime directory.  The caller is the
+task of the scoped socket the session came in on, bound as
+@code{cmacs-brigade-current-call} the way a brigade tool call binds
+it, so an agent can capture its own staged window; a session with no
+task is @code{"mcp"}.
 @end defun
 
 @defun gowl-screenshot-all
@@ -6751,6 +6868,11 @@ Start continuous screen recording in @var{mode} (@code{desktop}
 (default), @code{window}, or @code{all}).  The recording is encoded
 by an @command{ffmpeg} subprocess.  @var{path} defaults to
 @file{~/Videos/Recordings/}.  Returns the output file path.
+@code{desktop} records the output focused when the recording starts;
+@code{window} records the focused window and is refused while the
+session is locked.  A frame whose size changes mid-recording is
+cropped or padded to the first frame's size, and unplugging the
+recorded output ends the recording.
 @end defun
 
 @defun gowl-record-stop

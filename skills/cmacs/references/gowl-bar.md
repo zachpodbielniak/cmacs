@@ -20,7 +20,7 @@ Prefer slots over plugins: they cannot crash the compositor and survive restarts
 - `(cmacs-gowl-bar-toast SUMMARY &optional BODY PANEL)` -- interactive wrapper; signals if no gowl/bar.
 - `gowl-bar-dismiss` clears all toasts. `gowl-bar-panel WIDGET` opens a dropdown (nil closes).
 - `cmacs-gowl-bar-toast-mode` mirrors `cmacs-notify` notifications onto the bar; filters `cmacs-gowl-bar-toast-urgencies` (default `(normal critical)`), routing `cmacs-gowl-bar-toast-panel-rules` (app regexp -> widget). While on, it registers `cmacs-gowl-bar--toast-shows-p` on `cmacs-notify-daemon-displayed-elsewhere-functions`, so a toasted notification no longer also pops `*notifications*` into the selected window (`cmacs-notify-daemon-pop-to-buffer-urgencies`); with gowl down the pop returns.
-- IPC form: `gowl bar-notify 'Summary|Body|network'` (see skill **gowl-msg**).
+- IPC form: `gowl bar-notify 'Summary|Body|network'` (see skill **gowl-msg**). For another program's notifications use `gowl bar-toast '{"key":K,"summary":..,"body":..,"urgency":0-2,"timeout":ms}'` (same key replaces; filtered by `notify-discard`/`notify-dnd`), `gowl bar-toast-close K`, `gowl bar-toasts` (id, urgency, timeout, public key -- never the text). Keys under `private:` are reserved: only the bar's secret per-instance prefix (object data `gowl-bar-private-key-prefix`, never on the socket) is accepted there, which is how notifyd keys its toasts so a socket client cannot close or replace them. A bar plugin that faults is quarantined, dropped and deliberately leaked (its `destroy` never runs); with nested guarded calls the innermost plugin is blamed.
 
 ## Bar slots (`lisp/cmacs/cmacs-gowl-bar-slots.el`)
 
@@ -111,7 +111,7 @@ hello_poll(GowlBarPlugin *plugin, gpointer data)
 ## Loading and containment
 
 - Elisp: `cmacs-gowl-bar-plugin-load PATH`, `cmacs-gowl-bar-plugin-reload NAME`, `cmacs-gowl-bar-plugin-unload NAME`, `cmacs-gowl-bar-plugin-clear NAME`. DEFUNs: `gowl-bar-plugin-load`, `-reload`, `-unload`, `-clear`, `gowl-bar-quarantined`.
-- Every plugin entry point runs under `gowl_bar_guard_call`: SIGSEGV/BUS/FPE/ILL/ABRT unwind, quarantine the plugin, raise a critical toast.
+- Every plugin entry point (poll, async poll/work, measure, draw, signature, interval, configure, activate, deactivate, click, scroll, every panel call) runs under `gowl_bar_guard_call`: SIGSEGV/BUS/FPE/ILL/ABRT unwind, quarantine the plugin, raise a critical toast. The faulted instance is never called again (not even `deactivate`/`panel_closed`) and every instance of that plugin is taken off the bar at the next tick.
 - A load that kills the session anyway is caught by `$XDG_STATE_HOME/gowl/bar-plugins.journal`: next start quarantines it. Clear with `gowl bar-plugin-clear NAME` after fixing.
 - Unload leaves the `.so` mapped (pending callbacks may point into it).
 - Heap corruption that crashes later is NOT recoverable -- test plugins in a headless child (`just test-rig`), never by loading into the user's live session.

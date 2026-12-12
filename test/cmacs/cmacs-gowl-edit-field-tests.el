@@ -39,6 +39,8 @@
 (declare-function gowl-text-field-replace "cmacs-gowl-textfield")
 (declare-function gowl-text-field-send-key "cmacs-gowl-textfield")
 (declare-function gowl-clipboard-set-transient "cmacs-gowl-textfield")
+(declare-function gowl-clipboard-snapshot "cmacs-gowl")
+(declare-function gowl-clipboard-restore "cmacs-gowl")
 
 ;; Special, so `let' binds them dynamically and `add-hook' lands in the
 ;; binding (cmacs-gowl.el, which defines them, is not loaded here).
@@ -60,7 +62,30 @@
   "The fake compositor's windows, an alist of (CLIENT . INFO).")
 
 (defvar cmacs-gowl-edit-field-tests--clipboard nil
-  "The fake clipboard.")
+  "The fake clipboard: a string (text), `image' (a copied image, which
+has no text form), or nil (empty).")
+
+(defconst cmacs-gowl-edit-field-tests--png "\211PNG\r\n\032\n\0\0"
+  "The fake image's bytes.")
+
+(defun cmacs-gowl-edit-field-tests--snapshot (&rest _)
+  "`gowl-clipboard-snapshot' of the fake clipboard."
+  (pcase cmacs-gowl-edit-field-tests--clipboard
+    ('nil nil)
+    ('image `(gowl-clipboard-snapshot
+              nil (("image/png" . ,cmacs-gowl-edit-field-tests--png))))
+    (text `(gowl-clipboard-snapshot
+            nil (("text/plain;charset=utf-8" . ,text))))))
+
+(defun cmacs-gowl-edit-field-tests--restore (snapshot &optional transient)
+  "`gowl-clipboard-restore' onto the fake clipboard."
+  (push (list 'restore snapshot transient) cmacs-gowl-edit-field-tests--calls)
+  (setq cmacs-gowl-edit-field-tests--clipboard
+        (pcase (car (nth 2 snapshot))
+          ('nil nil)
+          (`("image/png" . ,_) 'image)
+          (`(,_ . ,text) text)))
+  t)
 
 (defvar cmacs-gowl-edit-field-tests--messages nil
   "What was said to the user, newest first.")
@@ -117,7 +142,13 @@
                          cmacs-gowl-edit-field-tests--calls)
                    t))
                 ((symbol-function 'gowl-clipboard-get)
-                 (lambda (&rest _) cmacs-gowl-edit-field-tests--clipboard))
+                 (lambda (&rest _)
+                   (and (stringp cmacs-gowl-edit-field-tests--clipboard)
+                        cmacs-gowl-edit-field-tests--clipboard)))
+                ((symbol-function 'gowl-clipboard-snapshot)
+                 #'cmacs-gowl-edit-field-tests--snapshot)
+                ((symbol-function 'gowl-clipboard-restore)
+                 #'cmacs-gowl-edit-field-tests--restore)
                 ((symbol-function 'gowl-clipboard-set-transient)
                  (lambda (&rest args)
                    (push (cons 'clipboard args)
@@ -710,6 +741,59 @@ the property the commit depends on."
                      cmacs-gowl-edit-field-tests--clipboard))
       (should-not cmacs-gowl-edit-field--sessions))))
 
+;; cmacs-elisp finding 4 / clipboard finding 6.
+(ert-deftest cmacs-gowl-edit-field-test-clipboard-image-survives ()
+  "A copied image goes back as the image, not as an empty text.
+`gowl-clipboard-get' is nil for a clipboard with no text form, and the
+restore put that back as \"\" -- the person's copied image replaced
+by nothing after editing a field through the clipboard."
+  (cmacs-gowl-edit-field-tests--with-gowl
+    (setq cmacs-gowl-edit-field-tests--clipboard 'image)
+    (let ((session (cmacs-gowl-edit-field--session-create
+                    :client 'origin :id 7 :app-id "librewolf" :title "Reply"
+                    :method 'clipboard :text "old" :state 'committing)))
+      (push session cmacs-gowl-edit-field--sessions)
+      (cmacs-gowl-edit-field--commit-clipboard session "new text")
+      (should (equal "new text" cmacs-gowl-edit-field-tests--clipboard))
+      (let ((timer (car (cmacs-gowl-edit-field-tests--called 'timer))))
+        (apply (car timer) (cdr timer)))
+      (should (eq 'image cmacs-gowl-edit-field-tests--clipboard))
+      ;; Put back marked transient, as the text was.
+      (should (equal t (nth 1 (car (cmacs-gowl-edit-field-tests--called
+                                    'restore))))))))
+
+(ert-deftest cmacs-gowl-edit-field-test-clipboard-unsaved-is-left-alone ()
+  "A clipboard that could not be saved is not overwritten with nothing."
+  (cmacs-gowl-edit-field-tests--with-gowl
+    (cl-letf (((symbol-function 'gowl-clipboard-snapshot)
+               (lambda (&rest _) (error "Read failed"))))
+      (let ((session (cmacs-gowl-edit-field--session-create
+                      :client 'origin :id 7 :app-id "librewolf"
+                      :title "Reply" :method 'clipboard :text "old"
+                      :state 'committing)))
+        (push session cmacs-gowl-edit-field--sessions)
+        (cmacs-gowl-edit-field--commit-clipboard session "new text")
+        (let ((timer (car (cmacs-gowl-edit-field-tests--called 'timer))))
+          (apply (car timer) (cdr timer)))
+        (should-not (cmacs-gowl-edit-field-tests--called 'restore))
+        ;; Only the paste's own text was ever set.
+        (should (equal '(("new text"))
+                       (cmacs-gowl-edit-field-tests--called 'clipboard)))))))
+
+(ert-deftest cmacs-gowl-edit-field-test-clipboard-empty-stays-empty ()
+  "An empty clipboard is cleared again, not left holding the paste."
+  (cmacs-gowl-edit-field-tests--with-gowl
+    (setq cmacs-gowl-edit-field-tests--clipboard nil)
+    (let ((session (cmacs-gowl-edit-field--session-create
+                    :client 'origin :id 7 :app-id "librewolf" :title "Reply"
+                    :method 'clipboard :text "old" :state 'committing)))
+      (push session cmacs-gowl-edit-field--sessions)
+      (cmacs-gowl-edit-field--commit-clipboard session "new text")
+      (let ((timer (car (cmacs-gowl-edit-field-tests--called 'timer))))
+        (apply (car timer) (cdr timer)))
+      (should (equal '((nil t)) (cmacs-gowl-edit-field-tests--called 'restore)))
+      (should-not cmacs-gowl-edit-field-tests--clipboard))))
+
 ;;;; Committing through text-input
 
 (defun cmacs-gowl-edit-field-tests--editing (text cursor)
@@ -951,6 +1035,76 @@ the property the commit depends on."
       (should (cmacs-gowl-edit-field--session-gone session))
       (should (buffer-live-p (cmacs-gowl-edit-field--session-buffer session)))
       (should-not (cmacs-gowl-edit-field-tests--called 'replace)))))
+
+(ert-deftest cmacs-gowl-edit-field-test-window-gone-while-reading ()
+  "A window that goes before its field is read ends the session.
+Hunt 3 (cmacs-elisp #7): the message named `(buffer-name nil)' --
+whatever buffer was current -- as the one holding the text."
+  (cmacs-gowl-edit-field-tests--with-gowl
+    (cmacs-gowl-edit-field)
+    (let ((session (car cmacs-gowl-edit-field--sessions)))
+      (should session)
+      (cmacs-gowl-edit-field--on-client-removed 'origin)
+      (should-not cmacs-gowl-edit-field--sessions)
+      (should-not cmacs-gowl-client-removed-functions)
+      (should-not (cl-some (lambda (m) (string-match-p "still in" m))
+                           cmacs-gowl-edit-field-tests--messages))
+      ;; The read, if it is answered after all, opens nothing.
+      (cmacs-gowl-edit-field-tests--answer
+       'read (cmacs-gowl-edit-field-tests--ok "late" 0))
+      (should-not (cmacs-gowl-edit-field-tests--called 'show)))))
+
+(ert-deftest cmacs-gowl-edit-field-test-gowl-stop-ends-sessions ()
+  "`gowl-stopped-hook' ends what the stopped compositor will never answer.
+Hunt 3 (cmacs-elisp #7): `gowl-stop' drops pending reads without
+calling them, and the session -- and its compositor hooks -- stayed."
+  (cmacs-gowl-edit-field-tests--with-gowl
+    (let* ((events nil)
+           (headless (cmacs-gowl-edit-field-read-async
+                      (lambda (event _session &rest args)
+                        (push (cons event args) events))))
+           (editor (progn
+                     (push '(other . ((id . 9) (title . "Notes")
+                                      (app-id . "gedit") (floating . nil)
+                                      (embedded . nil)
+                                      (geometry . (0 0 400 300))))
+                           cmacs-gowl-edit-field-tests--clients)
+                     (setq cmacs-gowl-edit-field-tests--focused 'other)
+                     (cmacs-gowl-edit-field-tests--editing "kept" 4)))
+           (buffer (cmacs-gowl-edit-field--session-buffer editor)))
+      (should headless)
+      (should (memq headless cmacs-gowl-edit-field--sessions))
+      (run-hooks 'gowl-stopped-hook)
+      ;; The headless borrower is told, once, and its session is gone.
+      ;; The reason is the compositor stopping, not the incidental
+      ;; "window is gone": the AI field's own stop hook says the same,
+      ;; so the person hears one thing whichever hook runs first
+      ;; (review F5).
+      (should (equal '((failed "the compositor stopped")) events))
+      (should-not (memq headless cmacs-gowl-edit-field--sessions))
+      ;; An editor keeps its text, marked as having lost its window.
+      (should (cmacs-gowl-edit-field--session-gone editor))
+      (should (buffer-live-p buffer)))))
+
+(ert-deftest cmacs-gowl-edit-field-test-write-needs-the-keyboard ()
+  "A headless write is refused when its window lost the keyboard.
+Hunt 3 (cmacs-elisp #3): the clipboard write is Ctrl+A, Ctrl+V
+delivered to the window whether or not it has focus."
+  (cmacs-gowl-edit-field-tests--with-gowl
+    (let* ((events nil)
+           (session (cmacs-gowl-edit-field-read-async
+                     (lambda (event _session &rest args)
+                       (push (cons event args) events)))))
+      (cmacs-gowl-edit-field-tests--answer
+       'read (cmacs-gowl-edit-field-tests--ok "old" 3))
+      (should (eq 'read (caar events)))
+      (setq cmacs-gowl-edit-field-tests--focused 'other)
+      (cmacs-gowl-edit-field-write-async session "new")
+      (should (equal '(failed "the keyboard moved to another window")
+                     (car events)))
+      (should-not (cmacs-gowl-edit-field-tests--called 'replace))
+      (should-not (cmacs-gowl-edit-field-tests--called 'key))
+      (should-not cmacs-gowl-edit-field--sessions))))
 
 (ert-deftest cmacs-gowl-edit-field-test-killing-the-buffer-ends-the-session ()
   "Killing the editor buffer by hand leaves no session behind."

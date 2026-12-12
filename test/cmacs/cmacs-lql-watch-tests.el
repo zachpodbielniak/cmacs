@@ -74,7 +74,6 @@
          (cmacs-lql-watch-tests--idle t)
          (cmacs-lql-watch-tests--run-error nil)
          (cmacs-lql-watch-tools--pending (make-hash-table :test #'equal))
-         (cmacs-lql-watch-tools--caller nil)
          (cmacs-lql-watch-min-interval 5)
          (cmacs-lql-watch-max 32)
          (cmacs-lql-watch-max-per-owner 4)
@@ -602,13 +601,15 @@
 
 ;;;; The agent tools
 
+(defvar cmacs-brigade-current-call)
+
 (defmacro cmacs-lql-watch-tests--as-task (task &rest body)
-  "Run BODY as though a watch tool call from TASK were being dispatched."
+  "Run BODY as though a watch tool call from TASK were being dispatched.
+The brigade dispatch binds `cmacs-brigade-current-call' around every
+handler; that binding is where the tools read their caller."
   (declare (indent 1))
-  `(progn
-     (run-hook-with-args-until-failure
-      'cmacs-brigade-before-tool-call-functions
-      (list :tool "lql_watch" :args nil :agent "tester" :task ,task))
+  `(let ((cmacs-brigade-current-call
+          (list :tool "lql_watch" :args nil :agent "tester" :task ,task)))
      ,@body))
 
 (ert-deftest cmacs-lql-watch-test-tools-are-registered ()
@@ -624,17 +625,24 @@
                      '("name" "query" "every" "key"))))))
 
 (ert-deftest cmacs-lql-watch-test-tool-needs-a-task ()
-  "A call from no task is refused, and the caller note is used once."
+  "A call from no task is refused; the caller is the dispatch's binding.
+Hunt 3 (cmacs-elisp #5): it used to be a global a before-tool-call hook
+set and the handler took, which a vetoed call left set for the next."
   (cmacs-lql-watch-tests--with
     (should-error (cmacs-lql-watch-tools--task))
     (cmacs-lql-watch-tests--as-task "t1"
       (should (equal (cmacs-lql-watch-tools--task) "t1"))
-      (should-error (cmacs-lql-watch-tools--task)))
-    ;; Another tool's call does not leave a caller behind.
+      ;; Read, not taken: the same call may ask twice.
+      (should (equal (cmacs-lql-watch-tools--task) "t1")))
+    ;; Out of the call, no caller is left behind.
+    (should-error (cmacs-lql-watch-tools--task))
+    ;; A before-tool-call hook run for a call that is then vetoed names
+    ;; nobody: only the binding counts.
     (run-hook-with-args-until-failure
      'cmacs-brigade-before-tool-call-functions
-     (list :tool "lql_query" :agent "tester" :task "t9"))
-    (should-error (cmacs-lql-watch-tools--task))))
+     (list :tool "lql_watch" :agent "tester" :task "t9"))
+    (should-error (cmacs-lql-watch-tools--task))
+    (should-not (boundp 'cmacs-lql-watch-tools--caller))))
 
 (ert-deftest cmacs-lql-watch-test-tool-watch-is-owned-and-bounded ()
   "An agent's watch is namespaced, owned, slowed down and capped."

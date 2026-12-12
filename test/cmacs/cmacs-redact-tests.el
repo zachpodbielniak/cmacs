@@ -650,6 +650,31 @@ below ends up skipped in every run without anyone noticing.")
         (should (string-match-p "(require 'cmacs-redact)" body))
         (should (string-match-p "cmacs-redact-capture-guard" body))))))
 
+;; The gowl_screenshot handler: a staged window the caller does not own
+;; is no match (gowl-find-client sees staged windows too), and the PNG is
+;; written to a private 0600 file under the runtime directory, never to
+;; a guessable name in the shared tmp directory.
+(ert-deftest cmacs-redact-test-gowl-screenshot-private-and-owned ()
+  "gowl_screenshot keeps to the caller's staged windows and a private file."
+  (let ((body (cmacs-redact-tests--c-function "cmacs-mcp-tools-gowl.c"
+                                              "handle_gowl_screenshot")))
+    (skip-unless body)
+    (should (string-match-p "cmacs_mcp_temp_path (" body))
+    (should-not (string-match-p "g_get_tmp_dir" body))
+    (should (string-match-p "cmacs-gowl-stage-owner" body))
+    (should (string-match-p "cmacs-gowl-stage-caller" body))
+    ;; Review F6: the caller is the scoped socket's task, bound the way
+    ;; `cmacs-brigade-call-tool' binds it; without it every caller was
+    ;; "mcp" and an agent was refused its own staged window.  And the
+    ;; staged test is not swallowed by ignore-errors (fail closed).
+    (should (string-match-p "CMACS_BRIGADE_SCOPE_TASK_KEY" body))
+    (should (string-match-p "(cmacs-brigade-current-call (list :task" body))
+    (should (string-match-p "(gowl-client-staged-p c)" body))
+    ;; The scratch file goes on every failure path too.
+    (should (>= (cl-count-if (lambda (_) t)
+                             (split-string body "g_unlink (path)" t))
+                3))))
+
 (ert-deftest cmacs-redact-test-resource-handlers-ask-before-reading ()
   "Every MCP resource that reads a buffer, a file or a value asks first."
   (pcase-dolist (`(,function ,kind)

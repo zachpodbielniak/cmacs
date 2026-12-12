@@ -1842,7 +1842,11 @@ cmacs_dispatch_gowl_set_monitor_enabled (const gchar *name, gboolean en,
       return NULL;
     }
 
-  ok = gowl_monitor_set_enabled (m, en);
+  /* With the layout bookkeeping, not the raw commit: off has to leave
+     the layout and hand the output's windows and the selection to a
+     lit one, on has to join it again.  The raw gowl_monitor_set_enabled
+     alone left windows and focus on a dark screen.  */
+  ok = gowl_compositor_set_output_enabled (cmacs_gowl_compositor, m, en);
   cmacs_gowl_unlock ();
   if (!ok)
     {
@@ -1877,8 +1881,9 @@ cmacs_dispatch_gowl_set_monitor_scale (const gchar *name, gdouble scale,
   if (!ok)
     {
       g_set_error (error, CMACS_DISPATCH_ERROR_DOMAIN, 1,
-                   "Failed to set scale %.2f on \"%s\"",
-                   scale, name);
+                   "Failed to set scale %.2f on \"%s\" (%g to %g)",
+                   scale, name, GOWL_MONITOR_SCALE_MIN,
+                   GOWL_MONITOR_SCALE_MAX);
       return NULL;
     }
 

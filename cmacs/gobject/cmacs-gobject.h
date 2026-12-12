@@ -29,6 +29,15 @@ extern GObject *cmacs_gobject_unwrap (Lisp_Object obj);
 /* Check if an elisp value is a wrapped GObject. */
 extern bool cmacs_gobject_p (Lisp_Object obj);
 
+/* Called by the GC finalizer of a wrapped GObject in place of
+   g_object_unref when non-NULL; it must drop exactly one reference.
+   The wrapper may hold the LAST reference, and the object's dispose
+   and finalize then run on Emacs's thread inside GC -- for an object
+   another thread reads (a gowl monitor, read by the compositor's
+   dispatch thread through weak pointers) that has to happen under
+   that thread's lock.  gowl sets it (cmacs-gowl.c).  */
+extern void (*cmacs_gobject_release_hook) (GObject *obj);
+
 /* ── Boxed type wrapper ─────────────────────────────────────────────── */
 
 /* A boxed value carries its GType so GI can look up methods. */

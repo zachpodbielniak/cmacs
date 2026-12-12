@@ -59,11 +59,11 @@ When there is an edit to undo in the focused window, the list ends with an =Undo
 
 ** Progress and cancelling
 
-One action runs at a time. A toast is shown when the model is asked, every ~cmacs-gowl-ai-field-progress-interval~ seconds while it answers (with how many characters have arrived), and at the end. Pressing =Super+Ctrl+a= while an action is running offers =Cancel: ...= and =Let it finish= instead of the actions; ~cmacs-gowl-ai-field-cancel~ (and ~cmacs-gowl-ai-field-cancel-key~, unset by default) cancels with no menu. A cancelled action stops the model request, lets go of the field and types nothing. A model that has not answered after ~cmacs-gowl-ai-field-timeout~ seconds (120) is given up on the same way.
+One action runs at a time. A toast is shown when the model is asked, every ~cmacs-gowl-ai-field-progress-interval~ seconds while it answers (with how many characters have arrived), and at the end. Pressing =Super+Ctrl+a= while an action is running offers =Cancel: ...= and =Let it finish= instead of the actions; ~cmacs-gowl-ai-field-cancel~ (and ~cmacs-gowl-ai-field-cancel-key~, unset by default) cancels with no menu. A cancelled action stops the model request, lets go of the field and types nothing. A model that has not answered after ~cmacs-gowl-ai-field-timeout~ seconds (120) is given up on the same way. Stopping the compositor (~gowl-stop~, toggling ~cmacs-gowl-mode~) ends an action that is reading, choosing or writing (~gowl-stopped-hook~); one whose model is still working finishes, and its answer goes to the kill ring.
 
 ** Undo
 
-The text as it was read is kept. ~cmacs-gowl-ai-field-undo~ puts it back, on two conditions: the window the edit was made in holds the keyboard, and its field still holds exactly the answer. A field edited since is not overwritten --- the old text goes to the kill ring and a toast says so. The application's own undo works as well, since it saw one edit.
+The text as it was read is kept. ~cmacs-gowl-ai-field-undo~ puts it back, on two conditions: the window the edit was made in holds the keyboard, and its field still holds exactly the answer. Both are checked again once the field has been read --- the read can take up to a second through the clipboard --- so if you have moved to another window by then nothing is written there. A field edited since, or a window that no longer has the keyboard, is not overwritten --- the old text goes to the kill ring and a toast says so. (~cmacs-gowl-edit-field-write-async~ itself refuses a window that does not hold the keyboard, for every caller.) The application's own undo works as well, since it saw one edit.
 
 Only the last edit is kept, and only for this Emacs session.
 

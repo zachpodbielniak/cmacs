@@ -112,12 +112,23 @@ would outlive the test, and nothing would fail on a critical."
 
 (defconst cmacs-gowl-tests--start-stop-form
   '(let ((runtime (getenv "XDG_RUNTIME_DIR")))
+     ;; Asked for before gowl runs: remembered, connected by the start
+     ;; (the kill-ring sync never armed when enabled in init first).
+     (when (gowl-clipboard-watch)
+       (error "`gowl-clipboard-watch' connected with no compositor"))
      (dotimes (cycle 2)
        (gowl-start)
        (unless (gowl-running-p)
          (error "Cycle %d: not running after `gowl-start'" cycle))
        (unless (directory-files runtime nil "\\`wayland-[0-9]+\\'")
          (error "Cycle %d: the compositor has no socket" cycle))
+       ;; Already connected by `gowl-start' -- in cycle 1 that is the
+       ;; watch the previous compositor had: it went quiet after a
+       ;; restart, with the sync mode still on.
+       (when (gowl-clipboard-watch)
+         (error "Cycle %d: `gowl-start' did not re-arm the watch" cycle))
+       (unless (gowl-clipboard-unwatch)
+         (error "Cycle %d: no watch to take off" cycle))
        (unless (gowl-clipboard-watch)
          (error "Cycle %d: `gowl-clipboard-watch' connected nothing" cycle))
        (gowl-stop)
@@ -214,6 +225,132 @@ leaked the lock, the dispatch thread would block on it and the join in
       (should (eql status 0))
       (should (string-search "cmacs-gowl-locked-defuns: ok" output)))))
 
+;;; Pointer injection from Lisp, and the cursor object
+
+(defconst cmacs-gowl-tests--pointer-inject-form
+  '(progn
+     (unless (gowl-start)
+       (error "`gowl-start' failed"))
+     ;; Layout pixels.  The seat function this used to call warped with
+     ;; `wlr_cursor_warp_absolute' (0..1 device coordinates), so any
+     ;; point past (1, 1) parked the cursor in the bottom-right corner.
+     (gowl-send-mouse-move 100 80)
+     (let ((pos (gowl-pointer-position)))
+       (unless (and pos (< (abs (- (car pos) 100)) 1)
+                    (< (abs (- (cdr pos) 80)) 1))
+         (error "`gowl-send-mouse-move' 100 80 put the pointer at %S" pos)))
+     (gowl-send-mouse-move 37.5 21)
+     (let ((pos (gowl-pointer-position)))
+       (unless (and pos (< (abs (- (car pos) 37.5)) 1))
+         (error "`gowl-send-mouse-move' 37.5 21 put the pointer at %S" pos)))
+     ;; A click goes through the compositor's button path and comes
+     ;; back up: nothing left held, the mode is normal again.
+     (gowl-send-mouse-button 272 t)
+     (gowl-send-mouse-button 272 nil)
+     (gowl-send-scroll 0 1)
+     (unless (eql (gowl-cursor-mode) 0)
+       (error "`gowl-cursor-mode' after a click: %S" (gowl-cursor-mode)))
+     (when (fboundp 'gobject-get)
+       (unless (eql (gobject-get (gowl-cursor) "mode") 0)
+         (error "The cursor object's mode property: %S"
+                (gobject-get (gowl-cursor) "mode"))))
+     ;; Only 0 can be set; a move needs a window and a button.
+     (unless (condition-case nil
+                 (progn (gowl-set-cursor-mode 2) nil)
+               (error t))
+       (error "`gowl-set-cursor-mode' 2 did not signal"))
+     (gowl-set-cursor-mode 0)
+     (gowl-stop)
+     (princ "cmacs-gowl-pointer-inject: ok\n")))
+
+(ert-deftest cmacs-gowl-test-pointer-inject-headless ()
+  "`gowl-send-mouse-move' moves the pointer to layout pixels.
+It used to send every point past (1, 1) to the bottom-right corner and
+resolve no focus.  The button and scroll go through the compositor,
+and the cursor mode is read from the compositor and settable only to 0."
+  (skip-unless (fboundp 'gowl-start))
+  (skip-unless (fboundp 'gowl-pointer-position))
+  (skip-unless (cmacs-gowl-tests--runtime-parent))
+  (let* ((result (cmacs-gowl-tests--run-headless
+                  cmacs-gowl-tests--pointer-inject-form))
+         (status (car result))
+         (output (cdr result)))
+    (ert-info (output :prefix "child output: ")
+      (should (eql status 0))
+      (should (string-search "cmacs-gowl-pointer-inject: ok" output)))))
+
+;;; Monitors: switched off from Lisp, the selection follows
+
+(defconst cmacs-gowl-tests--monitor-enabled-form
+  '(progn
+     (unless (gowl-start)
+       (error "`gowl-start' failed"))
+     (let* ((name (lambda (m) (alist-get 'name (gowl-monitor-info m))))
+            (mons (gowl-list-monitors))
+            (a (car mons))
+            (b (cadr mons)))
+       (unless (= (length mons) 2)
+         (error "Wanted two outputs, got %d" (length mons)))
+       ;; A scale of 0 reached the output and aborted in wlroots.
+       (when (gowl-set-monitor-scale 0 a)
+         (error "Scale 0 was accepted"))
+       (when (gowl-set-monitor-scale -1.5 a)
+         (error "Scale -1.5 was accepted"))
+       (unless (gowl-set-monitor-scale 1.5 a)
+         (error "Scale 1.5 was refused"))
+       ;; Off through the layout bookkeeping: the selection leaves it,
+       ;; and so does the nil-MONITOR default.
+       (unless (gowl-set-monitor-enabled nil a)
+         (error "Could not switch the first output off"))
+       (when (gowl-monitor-enabled-p a)
+         (error "The first output is still on"))
+       (unless (equal (funcall name (gowl-focused-monitor))
+                      (funcall name b))
+         (error "The focused monitor is %S, not the lit %S"
+                (funcall name (gowl-focused-monitor)) (funcall name b)))
+       ;; A mode set while it is off does not switch it on.
+       (gowl-set-monitor-mode 800 600 0 a)
+       (when (gowl-monitor-enabled-p a)
+         (error "A mode set switched the off output on"))
+       (unless (gowl-set-monitor-enabled t a)
+         (error "Could not switch the first output on"))
+       (unless (gowl-monitor-enabled-p a)
+         (error "The first output did not come back")))
+     (gowl-stop)
+     (princ "cmacs-gowl-monitor-enabled: ok\n"))
+  "What `cmacs-gowl-test-monitor-enabled-headless' runs in the second cmacs.")
+
+(ert-deftest cmacs-gowl-test-monitor-enabled-headless ()
+  "Monitor DEFUNs keep the layout right on a live two-output compositor.
+`gowl-set-monitor-enabled' went through the raw commit, so an output it
+switched off kept the selection (and took every new window); the nil
+MONITOR default answered the first output in the list rather than the
+selected one; a scale of 0 reached wlroots and aborted the session;
+and a mode set on an output that was off switched it on outside the
+layout."
+  (skip-unless (fboundp 'gowl-start))
+  (skip-unless (cmacs-gowl-tests--runtime-parent))
+  (let* ((result (cmacs-gowl-tests--run-headless
+                  cmacs-gowl-tests--monitor-enabled-form
+                  '("WLR_HEADLESS_OUTPUTS=2")))
+         (status (car result))
+         (output (cdr result)))
+    (ert-info (output :prefix "child output: ")
+      (should (eql status 0))
+      (should (string-search "cmacs-gowl-monitor-enabled: ok" output)))))
+
+(ert-deftest cmacs-gowl-test-monitor-mutators-use-the-compositor-api ()
+  "Lisp and D-Bus switch outputs and move windows through the compositor.
+The raw setters (`gowl_monitor_set_enabled', `gowl_client_set_monitor')
+skip the layout bookkeeping; the second also left an unmapped window
+pointing at a monitor an unplug then freed."
+  (dolist (file '("cmacs/gowl/cmacs-gowl.c"
+                  "cmacs/glib/cmacs-eval-dispatch.c"))
+    (let ((src (cmacs-gowl-tests--source file)))
+      (skip-unless src)
+      (should-not (string-match-p "\\_<gowl_monitor_set_enabled *(" src))
+      (should-not (string-match-p "\\_<gowl_client_set_monitor *(" src)))))
+
 (defun cmacs-gowl-tests--wayland-client ()
   "A program that maps a Wayland window, or nil.
 The off-thread signal test needs something to map and set a title; any
@@ -280,6 +417,254 @@ end to end."
         (should (eql status 0))
         (should (string-match-p "added=[1-9]" output))
         (should (string-match-p "titles=[1-9]" output))))))
+
+;;; Hunt 3 (2026-12-12): the embed counter and the Emacs client
+
+(defconst cmacs-gowl-tests--embed-counter-form
+  '(progn
+     (require 'cl-lib)
+     (require 'seq)
+     (require 'cmacs-gowl)
+     (if (not (gowl-start))
+         (progn (princ "cmacs-gowl-embed-counter: no compositor\n")
+                (kill-emacs 77))
+       (let ((cmd (getenv "CMACS_GOWL_TEST_CLIENT"))
+             (pids nil))
+         (cl-labels
+             ((wait-for (n)
+                (let ((tries 0))
+                  (while (and (< (length (gowl-list-clients)) n)
+                              (< tries 100))
+                    (sit-for 0.1)
+                    (setq tries (1+ tries)))
+                  (>= (length (gowl-list-clients)) n)))
+              (by-pid (pid)
+                (seq-find (lambda (c) (= (gowl-client-pid c) pid))
+                          (gowl-list-clients)))
+              (embedded-p (c)
+                (alist-get 'embedded (gowl-client-info c)))
+              (finish (code fmt &rest args)
+                (princ (concat (apply #'format fmt args) "\n"))
+                (dolist (pid pids)
+                  (ignore-errors (signal-process pid 'SIGKILL)))
+                (ignore-errors (gowl-stop))
+                (kill-emacs code)))
+           ;; What `gowl-embed' does: a prefloat PID AND an expectation.
+           (let ((pid (gowl-spawn cmd)))
+             (push pid pids)
+             (gowl-prefloat-pid pid)
+             (gowl-embed-expect-client nil pid)
+             (unless (wait-for 1)
+               (finish 77 "cmacs-gowl-embed-counter: client never mapped"))
+             (let ((c (by-pid pid)))
+               ;; A program that forks its window off another process
+               ;; is not caught by the PID: nothing to test with it.
+               (unless (and c (embedded-p c))
+                 (finish 77 "cmacs-gowl-embed-counter: no PID match"))
+               ;; The PID match used the expectation up: nothing is
+               ;; left armed for the next window (review F7).
+               (unless (eql (gowl-embed-pending-count) 0)
+                 (finish 6 "cmacs-gowl-embed-counter: %d left armed"
+                         (gowl-embed-pending-count)))
+               ;; An embed's place is Emacs's: moving it to a monitor
+               ;; (setmon, re-tile) would pull it into the tiling.
+               (when (condition-case nil
+                         (progn (gowl-move-client-to-monitor
+                                 c (car (gowl-list-monitors)))
+                                t)
+                       (error nil))
+                 (finish 7 "cmacs-gowl-embed-counter: embed moved"))))
+           ;; An expectation armed for one program is not used up by
+           ;; another program's prefloat embed (review F2): only the
+           ;; next window no PID caught takes it.
+           (gowl-embed-expect-client nil 999999)
+           (let ((pid (gowl-spawn cmd)))
+             (push pid pids)
+             (gowl-prefloat-pid pid)
+             (unless (wait-for 2)
+               (finish 3 "cmacs-gowl-embed-counter: client never mapped"))
+             (unless (embedded-p (by-pid pid))
+               (finish 77 "cmacs-gowl-embed-counter: no PID match"))
+             (unless (eql (gowl-embed-pending-count) 1)
+               (finish 8 "cmacs-gowl-embed-counter: another program's \
+embed used the expectation (%d left)" (gowl-embed-pending-count))))
+           (let ((pid (gowl-spawn cmd)))
+             (push pid pids)
+             (unless (wait-for 3)
+               (finish 3 "cmacs-gowl-embed-counter: client never mapped"))
+             (unless (embedded-p (by-pid pid))
+               (finish 9 "cmacs-gowl-embed-counter: expectation unmet"))
+             (unless (eql (gowl-embed-pending-count) 0)
+               (finish 9 "cmacs-gowl-embed-counter: still armed")))
+           ;; The next window, nobody asked to embed.
+           (let ((pid (gowl-spawn cmd)))
+             (push pid pids)
+             (unless (wait-for 4)
+               (finish 3 "cmacs-gowl-embed-counter: 4th client never mapped"))
+             (when (embedded-p (by-pid pid))
+               (finish 1 "cmacs-gowl-embed-counter: stranger claimed"))
+             ;; A window that is not this Emacs's is never "the Emacs
+             ;; client": the newest non-embedded one was, before.
+             (when (gowl-grant-focus-to-emacs)
+               (finish 2 "cmacs-gowl-embed-counter: grant went to %S"
+                       (gowl-client-info (by-pid pid)))))
+           ;; An expectation nobody meets expires.
+           (gowl-embed-expect-client 0.3)
+           (sit-for 0.6)
+           (unless (eql (gowl-embed-pending-count) 0)
+             (finish 4 "cmacs-gowl-embed-counter: expectation never expired"))
+           (let ((pid (gowl-spawn cmd)))
+             (push pid pids)
+             (unless (wait-for 5)
+               (finish 3 "cmacs-gowl-embed-counter: 5th client never mapped"))
+             (when (embedded-p (by-pid pid))
+               (finish 5 "cmacs-gowl-embed-counter: expired claim")))
+           (finish 0 "cmacs-gowl-embed-counter: ok")))))
+  "What `cmacs-gowl-test-embed-counter-headless' runs in a child.")
+
+(ert-deftest cmacs-gowl-test-embed-counter-headless ()
+  "`gowl-embed' leaves no armed expectation behind (hunt 3, F1 and F2).
+
+`gowl-embed' asks for a prefloat PID and an expectation for every
+program.  The PID match caught the window and the expectation stayed
+armed, so the NEXT window to map anywhere -- a dialog, a browser --
+was claimed, hidden and never shown.  An expectation also never
+expired.  And `gowl-grant-focus-to-emacs' (the ESC and prefix-key
+redirect) took the newest non-embedded window for Emacs's frame: here
+that is the second program, and the keyboard went to it.
+
+Review follow-up: the count is asserted 0 right after the prefloat
+embed (F7); an expectation armed for one PID survives another
+program's prefloat embed and is met by the next uncaught window (F2);
+and an embedded window cannot be moved to a monitor (F3)."
+  (skip-unless (fboundp 'gowl-start))
+  (skip-unless (cmacs-gowl-tests--runtime-parent))
+  (let ((client (cmacs-gowl-tests--wayland-client)))
+    (skip-unless client)
+    (let* ((result (cmacs-gowl-tests--run-headless
+                    cmacs-gowl-tests--embed-counter-form
+                    (list (concat "CMACS_GOWL_TEST_CLIENT=" client))))
+           (status (car result))
+           (output (cdr result)))
+      (when (eql status 77)
+        (ert-skip (format "no headless client test here: %s" output)))
+      (ert-info (output :prefix "child output: ")
+        (should (eql status 0))
+        (should (string-search "cmacs-gowl-embed-counter: ok" output))))))
+
+;; Review follow-up (hunt 3 fixes): source guards for the C halves a
+;; headless child cannot drive -- a clipboard owner that never answers,
+;; a staged window moved to a monitor.
+
+(defun cmacs-gowl-tests--defun-text (name)
+  "Return the C text of the DEFUN whose Lisp name is NAME, comments stripped.
+From the DEFUN line to the next `}' in column 0; nil without sources."
+  (let ((file (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c")))
+    (when file
+      (with-temp-buffer
+        (insert-file-contents file)
+        (cmacs-gowl-tests--strip-c-comments)
+        (goto-char (point-min))
+        (when (search-forward (format "DEFUN (\"%s\"," name) nil t)
+          (let ((start (line-beginning-position)))
+            (when (re-search-forward "^}" nil t)
+              (buffer-substring-no-properties start (point)))))))))
+
+(ert-deftest cmacs-gowl-test-clipboard-snapshot-one-deadline ()
+  "`gowl-clipboard-snapshot' waits once, not once per form (review F1).
+It read every form with gowl's reader, which gives each read five
+seconds of its own: a slow owner offering N forms froze Emacs's thread
+for N x 5 s before the edit field or the AI field opened.  One deadline
+is taken before the loop, the reads share it, the first timeout ends
+the loop, and the forms are read in the owner's order of preference."
+  (let ((body (cmacs-gowl-tests--defun-text "gowl-clipboard-snapshot")))
+    (skip-unless body)
+    (should-not (string-search "gowl_seat_read_selection_fd_bytes" body))
+    (should (string-match-p
+             "deadline = g_get_monotonic_time ()[^;]*;[^}]*for (i = 0;"
+             body))
+    (should (string-match-p
+             "cmacs_gowl_read_selection_until (fd, deadline" body))
+    (should (string-match-p "if (timed_out)[[:space:]]*break;" body))
+    (should (string-search "Fnreverse (forms)" body))))
+
+(ert-deftest cmacs-gowl-test-move-to-monitor-refuses-embedded-and-staged ()
+  "`gowl-move-client-to-monitor' leaves embedded and staged windows alone.
+Review F3: it calls `gowl_compositor_move_client' (setmon: the window
+takes the output's tags and is re-tiled), which pulled an embed out of
+its Emacs window and put a staged window on the person's screen
+without it being presented.  Both are refused before the move."
+  (let ((body (cmacs-gowl-tests--defun-text "gowl-move-client-to-monitor")))
+    (skip-unless body)
+    (let ((move (string-search "gowl_compositor_move_client" body))
+          (staged (string-search "gowl_compositor_client_is_staged" body))
+          (embedded (string-search "gowl_client_get_embedded" body)))
+      (should move)
+      (should (and staged (< staged move)))
+      (should (and embedded (< embedded move))))))
+
+;; Clipboard finding 6 / cmacs-elisp finding 4: the whole clipboard
+;; is saved and put back, not its text alone.
+(defconst cmacs-gowl-tests--clipboard-snapshot-form
+  '(progn
+     (gowl-start)
+     (unwind-protect
+         (let (snap)
+           ;; Text, through the snapshot and back.
+           (gowl-clipboard-set "hello w\u00f6rld")
+           (setq snap (gowl-clipboard-snapshot))
+           (unless (and (eq (car snap) 'gowl-clipboard-snapshot)
+                        (null (nth 1 snap))
+                        (assoc "text/plain;charset=utf-8" (nth 2 snap)))
+             (error "Snapshot of text: %S" snap))
+           ;; Empty: nil, and restoring nil empties it.
+           (gowl-clipboard-restore nil)
+           (when (gowl-clipboard-mime-types)
+             (error "Not cleared: %S" (gowl-clipboard-mime-types)))
+           (when (gowl-clipboard-snapshot)
+             (error "Snapshot of an empty clipboard"))
+           (gowl-clipboard-restore snap t)
+           (unless (equal (gowl-clipboard-get) "hello w\u00f6rld")
+             (error "Text back: %S" (gowl-clipboard-get)))
+           (unless (gowl-clipboard-transient-p)
+             (error "Restored with TRANSIENT, not transient"))
+           ;; An image -- no text form: `gowl-clipboard-get' is nil for
+           ;; it, so a text save put back nothing.  Bytes with a NUL.
+           ;; Built in the child: a NUL cannot cross argv.
+           (let ((png (unibyte-string 137 80 78 71 13 10 26 10 0 0 0 13
+                                      73 72 68 82)))
+             (gowl-clipboard-restore
+              `(gowl-clipboard-snapshot nil (("image/png" . ,png))))
+             (when (gowl-clipboard-get)
+               (error "An image has text?"))
+             (setq snap (gowl-clipboard-snapshot))
+             (gowl-clipboard-set "something else")
+             (gowl-clipboard-restore snap)
+             (unless (equal (gowl-clipboard-mime-types) '("image/png"))
+               (error "Types back: %S" (gowl-clipboard-mime-types)))
+             (unless (equal (gowl-clipboard-get-data "image/png") png)
+               (error "Image back: %S" (gowl-clipboard-get-data "image/png")))
+             (when (gowl-clipboard-transient-p)
+               (error "An ordinary copy came back transient")))
+           ;; A form left out (nothing read): the clipboard is left alone.
+           (when (gowl-clipboard-restore '(gowl-clipboard-snapshot nil nil))
+             (error "An empty snapshot changed the clipboard"))
+           (princ "cmacs-gowl-clipboard-snapshot: ok\n"))
+       (gowl-stop))))
+
+(ert-deftest cmacs-gowl-test-clipboard-snapshot-headless ()
+  "`gowl-clipboard-snapshot' / `-restore' keep every form of the clipboard.
+The edit field saved the clipboard with `gowl-clipboard-get', which is
+nil for a copied image, and put that back as an empty text."
+  (skip-unless (fboundp 'gowl-clipboard-snapshot))
+  (skip-unless (cmacs-gowl-tests--runtime-parent))
+  (let* ((result (cmacs-gowl-tests--run-headless
+                  cmacs-gowl-tests--clipboard-snapshot-form))
+         (status (car result))
+         (output (cdr result)))
+    (ert-info (output :prefix "child output: ")
+      (should (eql status 0))
+      (should (string-search "cmacs-gowl-clipboard-snapshot: ok" output)))))
 
 (ert-deftest cmacs-gowl-test-start-stop-headless ()
   "`gowl-start' and `gowl-stop' really bring a compositor up and down.
@@ -1545,6 +1930,165 @@ panel on the next command, and Qt read the FocusOut as a dismissal."
                    "gowl_compositor_has_exclusive_keyboard_layer"
                    (buffer-string))))))
 
+(ert-deftest cmacs-gowl-test-seat-focus-clears-check-the-grab ()
+  "Every path that CLEARS seat keyboard focus consults the grab first.
+
+Clearing is as bad as taking: with a launcher or the lock screen
+holding the keyboard, a clear leaves it deaf.  The xwidget leave
+handler cleared unconditionally, so the pointer leaving an org-ex
+widget as the session locked left the lock screen unable to take the
+password (hunt 3, F3)."
+  (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c")))
+    (skip-unless source)
+    (let ((bodies (cmacs-gowl-tests--defun-bodies
+                   source "wlr_seat_keyboard_notify_clear_focus")))
+      (should (>= (length bodies) 2))
+      (dolist (body bodies)
+        (should (string-match-p "cmacs_gowl_keyboard_is_grabbed" body))))))
+
+(ert-deftest cmacs-gowl-test-focus-guard-covers-the-session-lock ()
+  "`cmacs_gowl_keyboard_is_grabbed' refuses while the session is locked.
+
+gowl's own focus gate is `locked || keyboard_is_grabbed', and with a
+lock client up gowl hands every key to whatever the seat has focused.
+cmacs's guard asked about the two grabs only, so `gowl-embed-focus',
+`gowl-return-focus-to-embed' or a hover over an xwidget could move the
+keyboard from the lock surface to an application, and the password
+typed next went there (hunt 3, F3).  The embed event forwarder also
+stops at the lock before handing an application anything."
+  (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c")))
+    (skip-unless source)
+    (let ((helper (cdr (assoc "cmacs_gowl_keyboard_is_grabbed"
+                              (cmacs-gowl-tests--whole-functions
+                               source "gowl_compositor_keyboard_is_grabbed"))))
+          (event (cdr (assoc "gowl_embed_view_event"
+                             (cmacs-gowl-tests--whole-functions
+                              source "wlr_seat_pointer_notify_enter")))))
+      (should helper)
+      (should (string-match-p "gowl_compositor_is_locked" helper))
+      (should event)
+      ;; Before the first thing handed to the application.
+      (should (< (string-search "gowl_compositor_is_locked" event)
+                 (string-search "wlr_seat_pointer_notify_enter" event))))))
+
+(ert-deftest cmacs-gowl-test-emacs-client-is-found-by-pid ()
+  "The focus redirect's target is Emacs's own frame, found by PID.
+
+The client list is newest-first, so \"the first non-embedded client\"
+was whichever window mapped or was zoomed last: ESC or C-x in an embed
+sent the keys to a browser or a terminal (hunt 3, F2).  The headless
+half is `cmacs-gowl-test-embed-counter-headless'."
+  (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c")))
+    (skip-unless source)
+    (with-temp-buffer
+      (insert-file-contents source)
+      (cmacs-gowl-tests--strip-c-comments)
+      (goto-char (point-min))
+      (should (re-search-forward
+               "^cmacs_gowl_find_emacs_client (GowlCompositor \\*comp)\n{"
+               nil t))
+      (let ((body (buffer-substring (point)
+                                    (progn (re-search-forward "^}" nil t)
+                                           (point)))))
+        (should (string-match-p "getpid ()" body))
+        (should (string-match-p "gowl_client_get_pid" body))))))
+
+(defun cmacs-gowl-tests--whole-functions (source symbol)
+  "Return (NAME . BODY) of each top-level C function in SOURCE using SYMBOL.
+Comments are stripped first.  NAME is the identifier on the line
+before the opening brace's parameter list; BODY runs from the `{' in
+column 0 to the `}' in column 0 that closes it."
+  (let ((result nil))
+    (with-temp-buffer
+      (insert-file-contents source)
+      (cmacs-gowl-tests--strip-c-comments)
+      (goto-char (point-min))
+      (while (re-search-forward "^{" nil t)
+        (let* ((open (match-beginning 0))
+               (close (save-excursion
+                        (and (re-search-forward "^}" nil t) (point))))
+               (name (save-excursion
+                       (goto-char open)
+                       (and (re-search-backward
+                             "^\\([A-Za-z_][A-Za-z0-9_]*\\) *(" nil t)
+                            (match-string 1)))))
+          (when close
+            (let ((body (buffer-substring-no-properties open close)))
+              (when (string-match-p (concat "\\_<" (regexp-quote symbol)
+                                            "\\_>")
+                                    body)
+                (push (cons name body) result)))
+            (goto-char close)))))
+    (nreverse result)))
+
+(ert-deftest cmacs-gowl-test-forget-drops-parent-shortcut-inhibitors ()
+  "`gowl-stop' destroys the nested shortcut inhibitors with the compositor.
+
+They live on one compositor's connection to the parent compositor.
+Kept past `gowl-stop', the next `gowl-start' answered \"already
+inhibited\" (the parent kept Super and Alt-Tab), or passed a seat proxy
+of a dead display to the new request (hunt 3, F5)."
+  (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c")))
+    (skip-unless source)
+    (let ((forget (cdr (assoc "cmacs_gowl_forget_compositor_state"
+                              (cmacs-gowl-tests--whole-functions
+                               source "cmacs_gowl_forget_parent_shortcuts"))))
+          (drop (cdr (assoc "cmacs_gowl_forget_parent_shortcuts"
+                            (cmacs-gowl-tests--whole-functions
+                             source "n_shortcuts_inhibitors")))))
+      (should forget)
+      (should drop)
+      (should (string-match-p "zwp_keyboard_shortcuts_inhibitor_v1_destroy"
+                              drop))
+      (should (string-match-p "n_shortcuts_inhibitors = 0" drop))
+      (should (string-match-p "parent_seat = NULL" drop)))))
+
+(ert-deftest cmacs-gowl-test-lisp-layout-inhibits-interaction ()
+  "An Elisp layout runs with `inhibit-interaction' bound (hunt 3, F8).
+It runs under the gowl lock.  A prompt in it is a recursive edit
+waiting for a key only the dispatch thread can deliver, while the
+dispatch thread waits for the lock: a frozen session."
+  (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c")))
+    (skip-unless source)
+    (let ((body (cdr (assoc "cmacs_gowl_lisp_layout_arrange"
+                            (cmacs-gowl-tests--whole-functions
+                             source "safe_funcall")))))
+      (should body)
+      (should (string-match-p
+               (concat "specbind (intern (\"inhibit-interaction\"), Qt);"
+                       "[[:space:]]*result = safe_funcall")
+               body)))))
+
+(ert-deftest cmacs-gowl-test-dbus-client-strings-are-utf8 ()
+  "Client strings go through `cmacs_gowl_dbus_utf8' before a GVariant.
+A Latin-1 X11 title made `g_variant_new' critical, leak and send a
+signal with no body on every title change (hunt 3, F9)."
+  (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c"))
+        (checked 0))
+    (skip-unless source)
+    (dolist (fn (cmacs-gowl-tests--whole-functions
+                 source "cmacs_dbus_emit_signal"))
+      (when (string-match-p "gowl_client_get_\\(title\\|app_id\\)"
+                            (cdr fn))
+        (setq checked (1+ checked))
+        (ert-info ((car fn) :prefix "function: ")
+          (should (string-match-p "cmacs_gowl_dbus_utf8" (cdr fn))))))
+    (should (>= checked 2))))
+
+(ert-deftest cmacs-gowl-test-add-mirror-reads-under-the-lock ()
+  "`gowl-client-add-mirror' reads the new mirror's id before unlocking.
+The mirror is the client's (transfer none); a window destroyed the
+moment the lock is released frees it, and the read after the unlock
+was of freed memory (hunt 3, F6)."
+  (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c")))
+    (skip-unless source)
+    (let ((body (cdr (car (cmacs-gowl-tests--whole-functions
+                           source "gowl_client_add_mirror")))))
+      (should body)
+      (should-not (string-match-p "cmacs_gowl_unlock" body))
+      (should (< (string-search "gowl_mirror_get_view_id" body)
+                 (string-search "unbind_to (lock_count, make_uint" body))))))
+
 (ert-deftest cmacs-gowl-test-grant-focus-requires-running ()
   "`gowl-grant-focus-to-emacs' errors when the compositor is not running."
   (skip-unless (cmacs-feature-p 'gowl))
@@ -2128,8 +2672,9 @@ attach path, for a compositor already running, locks in
       (should (> checked 100)))))
 
 (defconst cmacs-gowl-tests--lock-free-gowl-calls
-  '(;; Unwraps a Lisp object; touches no compositor state.
-    "gowl_resolve_client"
+  '(;; NOT `gowl_resolve_client': it reads the destroyed flag the
+    ;; dispatch thread sets under the lock (see
+    ;; `cmacs-gowl-lock-tests--exempt').
     ;; Takes the gowl lock itself, around the only shared part.
     "gowl_embed_view_free"
     ;; A static list of names compiled into gowl.

@@ -25,7 +25,7 @@ What each gowl module does under `cmacs --gowl`, how to turn it on and configure
 
 ## floatdesk -- floating desktops per tag
 
-- A workspace becomes a floating desktop (title bars, minimize, edge snap, dock) only when switched: Super+w, or the layout cycle's `desktop`. State persists in `$XDG_STATE_HOME/gowl/floatdesk.yaml`.
+- A workspace becomes a floating desktop (title bars, minimize, edge snap, dock) only when switched: Super+w, or the layout cycle's `desktop`. State persists in `$XDG_STATE_HOME/gowl/floatdesk.yaml`; one that is present but unparsable is moved aside to `floatdesk.yaml.bad-<time>`; one from a newer gowl or one that cannot be read right now stays in place and nothing is saved that session -- never saved over either way.
 - Options: `cmacs-gowl-floatdesk-default-floating` (`saved`/t/nil), `-width-pct`, `-height-pct`, `-cascade`, `-titlebars`, `-snap-threshold`, `-dock`, `-dock-position`, `-dock-autohide`, `-dock-pins`, `-terminal`.
 - Commands: `cmacs-gowl-floatdesk-toggle`, `-on`, `-off`, `-minimize`, `-restore`, `-maximize`, `-snap` (`left`/`right`/`max`), `-dock-pin`, `-dock-apps`, `-status`. emacsctl: `compositor floatdesk ARGS`.
 
@@ -142,6 +142,15 @@ What each gowl module does under `cmacs --gowl`, how to turn it on and configure
 ## Scratchpad
 
 - Bottom slide-up panel of windows. Super+s toggle, Super+Alt+s add focused, Super+Ctrl+s remove. Elisp: `cmacs-gowl-scratchpad-toggle`, `-add`, `-remove`; size `cmacs-gowl-scratchpad-width-pct`, `-height-pct`, `-gap`. DEFUN `gowl-scratchpad-toggle`.
+
+## Switcher, hints, menu card, magnifier
+
+- `M-x cmacs-gowl-switch-window` (`lisp/cmacs/cmacs-gowl-switcher.el`): `completing-read` over the windows with the switcher strip as preview. It opens the strip with the command `switcher preview`, which claims no keys (they reach the minibuffer); a plain `switcher` is modal. `switcher-list` answers one `INDEX TAB APP-ID TAB TITLE` line per card; `switcher-select N`, `switcher-close [cancel]`.
+- A swallowed terminal stays on no tag until its program exits: `show_client` (dock, switcher, hints) goes to the program instead, IPC `window.focus` refuses it, and tag setters only change the tags it returns to. A pin (sticky floating) shows a window on every tag only while it is not minimized, swallowed or fullscreen.
+- Window rules are edge-triggered after the map: a title change acts only when it changes which rule matches (the old rule's flags come off, the new rule applies once); the same rule matching again re-applies nothing.
+- Staged (agent), swallowed and hidden-overlay windows never get a switcher card (even with `switcher-all-tags`) and are not in the Super+space menu's window list; a menu window row runs `focus-client id:N` (views its tag). Window, tray and clipboard rows are never kept in the menu's Recent.
+- While the menu card, hints, switcher (not a preview) or expo is up it holds the keyboard over a shortcuts-inhibiting window (`gowl_compositor_set_keyboard_modal()`). They swallow only the key releases whose press they took.
+- Hints: `q` cancels only when no label uses it. Magnifier: the point under the pointer shows itself, so clicks land on what is drawn.
 
 ## Wallpaper, backdrops, screensaver
 

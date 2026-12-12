@@ -883,14 +883,20 @@ uses this to reload a sprite/tilemap texture after \"Edit sprite image…\".")
 (defun cmacs-imgedit-copy-to-clipboard ()
   "Copy the flattened image to the system clipboard as PNG.
 
-Backend order: gowl's native image clipboard when present, else Emacs's
+Backend order: gowl's own clipboard when gowl runs, else Emacs's
 own in-process GTK clipboard (works identically under gowl, GNOME/Mutter,
 KDE or X11 — no external tools), else `wl-copy'."
   (interactive)
   (let ((png (cmacs-imgedit-export-png-bytes cmacs-imgedit--handle)))
     (cond
-     ((fboundp 'gowl-clipboard-set-image)
-      (gowl-clipboard-set-image png)
+     ;; gowl's own clipboard, offered as image/png (a one-form
+     ;; `gowl-clipboard-snapshot' put on the clipboard).
+     ((and (fboundp 'gowl-clipboard-restore)
+           (fboundp 'gowl-running-p)
+           (ignore-errors (gowl-running-p))
+           (stringp png) (> (length png) 0))
+      (gowl-clipboard-restore
+       (list 'gowl-clipboard-snapshot nil (list (cons "image/png" png))))
       (message "Copied image to clipboard (gowl)"))
      ((cmacs-imgedit--gtk-clipboard-p)
       (cmacs-imgedit-clipboard-set-png png)
@@ -921,10 +927,13 @@ KDE or X11 — no external tools), else `wl-copy'."
 Tries each backend in turn: gowl's native image clipboard, Emacs's own
 GTK clipboard (any compositor / X11), then `wl-paste'."
   (or
-   ;; gowl native (when the compositor-side DEFUN exists).
-   (and (fboundp 'gowl-clipboard-get-image)
+   ;; gowl native: the clipboard's image/png form, read from the
+   ;; compositor (nil when it offers none, or Emacs owns it).
+   (and (fboundp 'gowl-clipboard-get-data)
+        (fboundp 'gowl-running-p)
+        (ignore-errors (gowl-running-p))
         (cmacs-imgedit--write-png-bytes
-         (ignore-errors (gowl-clipboard-get-image)) dest))
+         (ignore-errors (gowl-clipboard-get-data "image/png")) dest))
    ;; In-process GTK clipboard: portable across compositors.
    (and (cmacs-imgedit--gtk-clipboard-p)
         (cmacs-imgedit--write-png-bytes

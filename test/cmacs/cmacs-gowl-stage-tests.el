@@ -70,6 +70,7 @@ when the test is byte-compiled."
           (cmacs-gowl-stage--expected (make-hash-table :test 'eql))
           (cmacs-gowl-stage--ready-notes (make-hash-table :test 'eql))
           (cmacs-gowl-stage--ready nil)
+          (cmacs-gowl-stage-tools--spawns nil)
           (cmacs-gowl-stage-bar-slot nil)
           (cmacs-gowl-stage-notify nil)
           (shots (make-temp-file "cmacs-stage-test-" t))
@@ -405,6 +406,79 @@ way round the stage tools' ownership (bug-hunt #55)."
                             :object-type 'alist :array-type 'list))
                    '(9)))))
 
+;;;; Hunt 3 (cmacs-elisp #2, #6)
+
+(ert-deftest cmacs-gowl-stage-test-windows-redacted-by-pid ()
+  "stage_windows asks the redaction rules with the pid, and leaves out
+an excluded window instead of listing it with blank names."
+  (cmacs-gowl-stage-tests--with-fake
+      (list (list :client 'win-a :id 7 :pid 100 :app "librewolf" :title "A"
+                  :staged t)
+            (list :client 'win-s :id 8 :pid 666 :app "keepassxc"
+                  :title "Vault" :staged t))
+    (cmacs-gowl-stage-tests--own '((7 . "task-a") (8 . "task-a")))
+    (let ((asked nil))
+      (cl-letf (((symbol-function 'cmacs-redact-window)
+                 (lambda (app title &optional pid &rest _)
+                   (push pid asked)
+                   (unless (eql pid 666) (cons app title)))))
+        (let ((rows (json-parse-string
+                     (cmacs-brigade-call-tool "stage_windows" "{}"
+                                              'tester nil "task-a")
+                     :object-type 'alist :array-type 'list)))
+          (should (equal (mapcar (lambda (w) (alist-get 'id w)) rows) '(7)))
+          (should (equal (sort asked #'<) '(100 666))))))))
+
+(ert-deftest cmacs-gowl-stage-test-spawn-handed-off ()
+  "A spawned program that exits without a staged window is reported once.
+A single-instance program hands its request to the copy the person
+runs, whose window opens on their screen; stage_windows said [] and
+the agent retried."
+  (cmacs-gowl-stage-tests--with-fake nil
+    (cl-letf (((symbol-function 'cmacs-gowl-stage-tools--pid-gone-p)
+               (lambda (&rest _) t)))
+      (cmacs-brigade-call-tool "stage_spawn"
+                               "{\"command\":\"librewolf https://x.org\"}"
+                               'tester nil "task-a")
+      ;; Not another task's business.
+      (should (equal (cmacs-brigade-call-tool "stage_windows" "{}"
+                                              'tester nil "task-b")
+                     "[]"))
+      (let ((answer (cmacs-brigade-call-tool "stage_windows" "{}"
+                                             'tester nil "task-a")))
+        (should (string-match-p "\\`Error: you have no staged windows" answer))
+        (should (string-match-p "Process 4242 (librewolf https://x.org)"
+                                answer))
+        (should (string-match-p "--new-instance" answer)))
+      ;; Said once.
+      (should (equal (cmacs-brigade-call-tool "stage_windows" "{}"
+                                              'tester nil "task-a")
+                     "[]")))))
+
+(ert-deftest cmacs-gowl-stage-test-spawn-with-a-window-is-no-handoff ()
+  "A spawn whose window was staged is not reported when it exits."
+  (cmacs-gowl-stage-tests--with-fake
+      (list (list :client 'win-new :id 12 :pid 4242 :app "foot" :title "t"
+                  :staged t))
+    (cmacs-brigade-call-tool "stage_spawn" "{\"command\":\"foot\"}"
+                             'tester nil "task-a")
+    (run-hook-with-args 'cmacs-gowl-stage-changed-functions
+                        'win-new "staged" nil)
+    (should-not cmacs-gowl-stage-tools--spawns)))
+
+(ert-deftest cmacs-gowl-stage-test-spawn-example-is-a-private-instance ()
+  "stage_spawn's own example does not open the person's browser.
+\"librewolf URL\" hands the page to the browser already running."
+  (let* ((tool (cmacs-brigade-registry-get 'tool 'stage-spawn))
+         (command (cl-find "command" (cmacs-brigade-tool-params tool)
+                           :key (lambda (p) (format "%s" (plist-get p :name)))
+                           :test #'equal))
+         (text (format "%s" (plist-get command :doc))))
+    (should (string-match-p "--new-instance --profile" text))
+    (should (string-match-p "single-instance"
+                            (cmacs-brigade-tool-description tool)))))
+
+;;;; Pictures
 ;;;; Pictures
 
 (ert-deftest cmacs-gowl-stage-test-screenshot-is-private ()

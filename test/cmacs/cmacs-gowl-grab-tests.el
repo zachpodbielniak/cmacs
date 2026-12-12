@@ -40,6 +40,31 @@ Inside BODY, `sent' lists the command lines, `clipboard' what was set."
                 (lambda (text &rest _) (setq clipboard text) t)))
        ,@body)))
 
+(ert-deftest cmacs-gowl-grab-test-save-png-refuses-bad-sizes ()
+  "`gowl-screenshot-save-png' refuses sizes its DATA does not hold.
+A zero HEIGHT divided by zero in the PNG writer (SIGFPE: Emacs, and
+under --gowl the session, gone) and dimensions bigger than DATA read
+past the string.  Both signal now, before anything is written."
+  (skip-unless (fboundp 'gowl-screenshot-save-png))
+  (let* ((dir (make-temp-file "cmacs-save-png-" t))
+         (path (expand-file-name "x.png" dir)))
+    (unwind-protect
+        (progn
+          (should-error (gowl-screenshot-save-png 1 0 "" path)
+                        :type 'args-out-of-range)
+          (should-error (gowl-screenshot-save-png 0 1 "" path)
+                        :type 'args-out-of-range)
+          (should-error (gowl-screenshot-save-png 4096 4096 "x" path)
+                        :type 'args-out-of-range)
+          (should-error (gowl-screenshot-save-png 2 2 (make-string 15 ?a) path)
+                        :type 'args-out-of-range)
+          (should-not (file-exists-p path))
+          ;; A size the data really holds is written.
+          (should (eq t (gowl-screenshot-save-png
+                         2 2 (make-string 16 ?a) path)))
+          (should (file-regular-p path)))
+      (delete-directory dir t))))
+
 (ert-deftest cmacs-gowl-grab-test-command ()
   "OK is stripped, ERROR and silence are errors."
   (cmacs-gowl-grab-tests--with-gowl

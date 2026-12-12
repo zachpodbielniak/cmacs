@@ -334,7 +334,7 @@ Three brigade tools, in =cmacs-lql-watch-tools.el=:
 
 The rules, all enforced on the editor's side:
 
-- *The owner is the task, and the task is not something the model says.* It is the brigade task the tool call arrived on behalf of, noted from ~cmacs-brigade-before-tool-call-functions~ exactly as the desktop tools do. A call from no task (a chat buffer, an external MCP client, =emacsctl=) is refused: there would be nobody to tell and no run whose end removes the watch.
+- *The owner is the task, and the task is not something the model says.* It is the brigade task the tool call arrived on behalf of, read from ~cmacs-brigade-current-call~ (the request the dispatch binds around the handler) exactly as the desktop and stage tools do. A call from no task (a chat buffer, an external MCP client, =emacsctl=) is refused: there would be nobody to tell and no run whose end removes the watch.
 - *A watch's real name is =TASK/NAME=.* An agent can neither replace nor remove a watch that is not its own, whatever it calls it; and core refuses to let any owner replace another owner's watch by name.
 - *Bounded.* At most ~cmacs-lql-watch-max-per-owner~ watches per task, never faster than ~cmacs-lql-watch-tools-min-interval~ seconds (30; default 120).
 - *Removed when the run ends* (~cmacs-brigade-run-finished-functions~).

@@ -70,12 +70,6 @@
 #include <string.h>
 #include <unistd.h>
 
-/* The key a scope's task id is stored under on each of its sessions'
- * McpServer.  See scope_session_created.  Only a scoped socket ever
- * sets it, so in a build without the brigade no session has one and
- * every call belongs to no task.  */
-#define CMACS_BRIGADE_SCOPE_TASK_KEY "cmacs-brigade-scope-task"
-
 /* One handler for every brigade tool.  The tool name arrives as MCP's
  * `name' argument, so a single handler can serve the whole registry
  * instead of generating a closure per tool. */

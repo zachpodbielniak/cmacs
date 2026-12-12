@@ -218,7 +218,7 @@ Defined with =cmacs-brigade-deftool=, group =desktop=, all asynchronous. The act
 
 *None of them takes a desktop.* The desktop is the calling task's, and the task is what the brigade says it is, not what the model writes. An agent that could name a desktop could name another agent's; one that could name a socket could name the session's. A call from no task (a chat buffer, an external MCP client) and a task with no desktop are both refused in a sentence.
 
-A tool's handler is not told who is calling. =cmacs-brigade-before-tool-call-functions= is, and runs immediately before the handler, so the caller is noted there and taken by the handler as its first act.
+The caller is read from =cmacs-brigade-current-call=, the request the brigade dispatch binds around every handler, so it belongs to that call and ends with it. It used to be noted from =cmacs-brigade-before-tool-call-functions= into a global the handler took; a later hook that vetoed the call, or a confirmation declined, left that global set for the next desktop call, which then ran as the vetoed task.
 
 Tool results are text, so =desktop_screenshot= writes the picture to =shots/screen.png= in the desktop's own directory (one file, replaced each time, removed with the desktop) and returns its path. An agent whose MCP client shows images gets real ones from gowl's own =screenshot_monitor= through the relay.
 

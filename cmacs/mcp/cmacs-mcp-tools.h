@@ -15,6 +15,14 @@
 #include <mcp.h>
 #include <json-glib/json-glib.h>
 
+/* The key a scope's task id is stored under on each of its sessions'
+ * McpServer.  See scope_session_created in cmacs-mcp-tools-brigade.c,
+ * its only writer.  Only a scoped socket ever sets it, so in a build
+ * without the brigade no session has one and every call belongs to no
+ * task.  A C tool that must know whose call it is (gowl_screenshot, for
+ * staged windows) reads it here, as the brigade dispatch does.  */
+#define CMACS_BRIGADE_SCOPE_TASK_KEY "cmacs-brigade-scope-task"
+
 /* Master registration: the hand-written C tools, then the registry. */
 void cmacs_mcp_register_all_tools (McpServer *server);
 
