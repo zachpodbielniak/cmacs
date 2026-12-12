@@ -936,7 +936,8 @@ primary alike:
   this Emacs     read through pgtk -- over Wayland it waits on this
                  very thread: three seconds, then nil;
   gowl itself    (`gowl-clipboard-set') read over Wayland: gowl's own
-                 source answers on the compositor side;
+                 source answers on the compositor side, whole even
+                 when longer than a pipe holds;
   another client (wl-copy) read over Wayland.
 
 Each read must return the text in well under a second."
@@ -967,6 +968,24 @@ Each read must return the text in well under a second."
             (let ((r (cmacs-gowl-lock-tests--timed-get rig getter)))
               (should (equal (car r) "gowl-text"))
               (should (< (cadr r) 1.0)))
+            ;; gowl's own source, longer than a pipe holds: it came
+            ;; back cut at 8192 characters while gowl's text source
+            ;; wrote the whole string inside its send callback.  The
+            ;; text is built and compared inside the rig, so only its
+            ;; length and hash cross the wire.
+            (should
+             (equal
+              (cmacs-rig-eval
+               rig
+               `(let* ((text (mapconcat
+                              (lambda (i) (format "%05d|" i))
+                              (number-sequence 0 16665) ""))
+                       (_ (,gowl-setter text))
+                       (got (,getter)))
+                  (list (length text) (length got)
+                        (equal (secure-hash 'sha1 text)
+                               (and got (secure-hash 'sha1 got))))))
+              '(99996 99996 t)))
             ;; Another client.  wl-copy forks and serves until the
             ;; selection is replaced; the rig stops it with the rest.
             (when (executable-find "wl-copy")
