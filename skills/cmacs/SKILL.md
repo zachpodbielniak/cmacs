@@ -186,6 +186,6 @@ It is now `my_word_count` over MCP, `emacsctl tool my word-count --buffer notes.
 This skill was checked against the cmacs source at the commit below. Anything committed after it may be missing here or described wrongly. To bring the skill up to date, run `admin/cmacs-skill-drift.sh` (`make skill-drift`), which lists every change since that commit outside `skills/`. Update the skill for each one, then run `admin/cmacs-skill-drift.sh --stamp` to move this commit forward.
 
 ```text
-synced-to: ba0997cad90a421e2a8aa2b6d789eea5d59ff842
+synced-to: 573d58f70a43086c0287c7f43c408b13de01157d
 synced-on: 2026-12-11
 ```
