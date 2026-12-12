@@ -640,9 +640,11 @@ and it reads through `pgtk-get-selection-internal'."
                            :body)))
     (should helper)
     (should (string-match-p "Fpgtk_get_selection_internal" helper))
-    ;; The compositor names the owner first; GDK is the fallback.
-    (should (< (string-search "gowl_seat_get_clipboard_owner_pid" helper)
-               (string-search "gdk_selection_owner_get_for_display" helper)))
+    ;; The compositor names the owner, by kind; GDK's own record of
+    ;; ownership (stale when gowl replaced the selection) is not asked.
+    (should (string-match-p "gowl_seat_get_clipboard_owner (" helper))
+    (should (string-match-p "gowl_seat_get_primary_owner (" helper))
+    (should-not (string-match-p "gdk_selection_owner_get_for_display" helper))
     (dolist (name '("Fgowl_clipboard_get" "Fgowl_primary_selection_get"))
       (let ((body (plist-get (cmacs-gowl-lock-tests--function
                               "cmacs/gowl/cmacs-gowl.c" name)
@@ -658,6 +660,34 @@ The interprogram paste function calls it on every yank."
   (skip-unless (fboundp 'gowl-clipboard-transient-p))
   (skip-unless (not (gowl-running-p)))
   (should-not (gowl-clipboard-transient-p)))
+
+;;; Recording: no wait in `gowl-record-stop'
+
+(ert-deftest cmacs-gowl-lock-test-record-stop-finalizes-later ()
+  "`gowl-record-stop' hands the encoder to the provider and returns.
+The blocking finalize waited for ffmpeg to drain, up to ~13 s, with
+Emacs frozen; `finalize_later' reaps it on the compositor's event loop
+and the provider's `recording-finished' -- marshalled to Emacs's thread
+as C data, never Lisp on the dispatch thread -- runs
+`gowl-recording-finished-functions'."
+  (skip-unless (cmacs-gowl-lock-tests--source-file "cmacs/gowl/cmacs-gowl.c"))
+  (let ((stop (plist-get (cmacs-gowl-lock-tests--function
+                          "cmacs/gowl/cmacs-gowl.c" "Fgowl_record_stop")
+                         :body))
+        (handler (plist-get (cmacs-gowl-lock-tests--function
+                             "cmacs/gowl/cmacs-gowl.c"
+                             "cmacs_gowl_on_recording_finished")
+                            :body)))
+    (should stop)
+    (should (string-match-p "gowl_recording_provider_finalize_later" stop))
+    (should-not (string-match-p "gowl_recording_provider_finalize (" stop))
+    (should (string-match-p "cmacs_gowl_recording_watch" stop))
+    (should handler)
+    (should (string-match-p "cmacs_glib_invoke_on_main" handler))
+    ;; Nothing Lisp on the compositor thread.
+    (should-not (string-match-p
+                 "\\_<\\(build_string\\|Fcons\\|list[0-9]\\|safe_call\\|intern\\)"
+                 handler))))
 
 ;;; Items 41 and 42
 
@@ -883,29 +913,130 @@ the child until its timeout."
 (declare-function cmacs-rig-stop "cmacs-rig" (rig))
 (declare-function cmacs-rig-eval "cmacs-rig" (rig form &optional timeout))
 
-(ert-deftest cmacs-gowl-lock-test-rig-own-clipboard-is-read-locally ()
-  "A clipboard this Emacs owns is read through Emacs, at once.
+(declare-function cmacs-rig-client-environment "cmacs-rig" (rig))
+(declare-function cmacs-rig-base "cmacs-rig" (rig))
+(declare-function cmacs-rig-wait-for "cmacs-rig" (rig form &optional seconds))
+(declare-function cmacs-rig-do "cmacs-rig" (rig form &optional seconds))
+
+(defun cmacs-gowl-lock-tests--timed-get (rig getter)
+  "Call GETTER (a symbol) in RIG; return (VALUE SECONDS)."
+  (cmacs-rig-eval rig `(let* ((start (float-time))
+                              (value (,getter)))
+                         (list value (- (float-time) start)))))
+
+(ert-deftest cmacs-gowl-lock-test-rig-selection-owners ()
+  "Every kind of selection owner is read correctly and without a stall.
 Item 37 needs a real pgtk frame on gowl's own socket, which only the
 rig has (a private headless `cmacs --gowl'; see test/cmacs/cmacs-rig.el,
-run with CMACS_RIG=1 like `just test-rig').  The child sets its own
-clipboard through pgtk, then reads it with `gowl-clipboard-get'.  Over
-Wayland that read waits on the child's own thread: three seconds, then
-nil.  Read locally it is the text, well under a second."
+run with CMACS_RIG=1 like `just test-rig').  gowl names the owner
+\(gowl_seat_get_clipboard_owner), and for each kind, clipboard and
+primary alike:
+
+  none           nil, nothing read;
+  this Emacs     read through pgtk -- over Wayland it waits on this
+                 very thread: three seconds, then nil;
+  gowl itself    (`gowl-clipboard-set') read over Wayland: gowl's own
+                 source answers on the compositor side;
+  another client (wl-copy) read over Wayland.
+
+Each read must return the text in well under a second."
   (skip-unless (getenv "CMACS_RIG"))
   (skip-unless (require 'cmacs-rig nil t))
   (skip-unless (null (cmacs-rig-available-p)))
   (let ((rig (cmacs-rig-start)))
     (unwind-protect
-        (let ((answer
-               (cmacs-rig-eval
-                rig
-                '(progn
-                   (gui-set-selection 'CLIPBOARD "cmacs-own-clipboard")
-                   (let* ((start (float-time))
-                          (text (gowl-clipboard-get)))
-                     (list text (- (float-time) start)))))))
-          (should (equal (car answer) "cmacs-own-clipboard"))
-          (should (< (cadr answer) 1.0)))
+        (pcase-dolist (`(,getter ,setter ,gowl-setter ,wl-flags)
+                       '((gowl-clipboard-get CLIPBOARD gowl-clipboard-set ())
+                         (gowl-primary-selection-get PRIMARY
+                          gowl-primary-selection-set ("--primary"))))
+          (ert-info ((symbol-name getter))
+            ;; None: a fresh session has no primary selection; the
+            ;; clipboard may have one from startup, so only primary
+            ;; is checked for nil.
+            (when (eq setter 'PRIMARY)
+              (let ((r (cmacs-gowl-lock-tests--timed-get rig getter)))
+                (should (null (car r)))
+                (should (< (cadr r) 1.0))))
+            ;; This Emacs.
+            (cmacs-rig-eval rig `(gui-set-selection ',setter "own-text"))
+            (let ((r (cmacs-gowl-lock-tests--timed-get rig getter)))
+              (should (equal (car r) "own-text"))
+              (should (< (cadr r) 1.0)))
+            ;; gowl's own source.
+            (cmacs-rig-eval rig `(,gowl-setter "gowl-text"))
+            (let ((r (cmacs-gowl-lock-tests--timed-get rig getter)))
+              (should (equal (car r) "gowl-text"))
+              (should (< (cadr r) 1.0)))
+            ;; Another client.  wl-copy forks and serves until the
+            ;; selection is replaced; the rig stops it with the rest.
+            (when (executable-find "wl-copy")
+              (let ((process-environment (cmacs-rig-client-environment rig))
+                    ;; The rig's HOME is its own; a `~' directory here
+                    ;; would not exist under it.
+                    (default-directory (cmacs-rig-base rig)))
+                (apply #'call-process "wl-copy" nil nil nil
+                       (append wl-flags '("other-text"))))
+              (cmacs-rig-wait-for
+               rig `(equal (,getter) "other-text") 10)
+              (let ((r (cmacs-gowl-lock-tests--timed-get rig getter)))
+                (should (equal (car r) "other-text"))
+                (should (< (cadr r) 1.0))))))
+      (cmacs-rig-stop rig))))
+
+(ert-deftest cmacs-gowl-lock-test-rig-record-stop-does-not-wait ()
+  "`gowl-record-stop' returns at once; the hook reports the finished file.
+With an encoder that takes two seconds to finish after its input ends
+\(a script standing in for ffmpeg, as gowl's own recording tests do),
+the stop returns in well under that, and
+`gowl-recording-finished-functions' then runs with the plist.
+`cmacs-gowl-record-stop-and-wait' returns that plist itself."
+  (skip-unless (getenv "CMACS_RIG"))
+  (skip-unless (require 'cmacs-rig nil t))
+  (skip-unless (null (cmacs-rig-available-p)))
+  (let ((rig (cmacs-rig-start)))
+    (unwind-protect
+        (let* ((base (cmacs-rig-base rig))
+               (ffmpeg (expand-file-name "fake-ffmpeg" base))
+               (out1 (expand-file-name "rec1.mp4" base))
+               (out2 (expand-file-name "rec2.mp4" base)))
+          (with-temp-file ffmpeg
+            (insert "#!/bin/sh\ncat >/dev/null\nsleep 2\nexit 0\n"))
+          (set-file-modes ffmpeg #o755)
+          (cmacs-rig-eval
+           rig `(progn
+                  (gowl-enable-module "recording")
+                  (gowl-configure-module "recording"
+                                         '(("ffmpeg-path" . ,ffmpeg)))
+                  (defvar cmacs-gowl-lock-tests--done nil)
+                  (setq cmacs-gowl-lock-tests--done nil)
+                  (add-hook 'gowl-recording-finished-functions
+                            (lambda (info)
+                              (push info cmacs-gowl-lock-tests--done)))
+                  t))
+          ;; Stop returns before the encoder is done.
+          (should (equal (cmacs-rig-eval
+                          rig `(gowl-record-start 'desktop ,out1))
+                         out1))
+          (sleep-for 1)
+          (let ((r (cmacs-rig-eval
+                    rig '(let* ((start (float-time))
+                                (path (gowl-record-stop)))
+                           (list path (- (float-time) start))))))
+            (should (equal (car r) out1))
+            (should (< (cadr r) 1.0)))
+          (let ((info (car (cmacs-rig-wait-for
+                            rig 'cmacs-gowl-lock-tests--done 20))))
+            (should (equal (plist-get info :path) out1))
+            (should (eq (plist-get info :success) t))
+            (should (eql (plist-get info :status) 0))
+            (should (integerp (plist-get info :frames-dropped))))
+          ;; And the waiting helper, run as a command would be.
+          (cmacs-rig-eval rig `(gowl-record-start 'desktop ,out2))
+          (sleep-for 1)
+          (let ((info (cmacs-rig-do
+                       rig '(cmacs-gowl-record-stop-and-wait 20) 30)))
+            (should (equal (plist-get info :path) out2))
+            (should (eq (plist-get info :success) t))))
       (cmacs-rig-stop rig))))
 
 (declare-function cmacs-rig-spawn-field "cmacs-rig" (rig &rest keys))

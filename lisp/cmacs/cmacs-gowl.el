@@ -4133,11 +4133,13 @@ Each function receives the saved file path as its argument.")
     path))
 
 (defun cmacs-gowl-record-toggle ()
-  "Start or stop screen recording."
+  "Start or stop screen recording.
+Stopping returns at once; the encoder finishes the file in the
+background and `cmacs-gowl-recording-announce' says when it is saved."
   (interactive)
   (if (and (fboundp 'gowl-recording-p) (gowl-recording-p))
       (let ((path (gowl-record-stop)))
-        (message "Recording saved: %s" path))
+        (message "Recording stopped; finishing %s" path))
     (let ((path (gowl-record-start 'desktop)))
       (message "Recording started: %s" path))))
 
@@ -4151,13 +4153,54 @@ Each function receives the saved file path as its argument.")
     result))
 
 (defun cmacs-gowl-record-stop ()
-  "Stop the current recording."
+  "Stop the current recording and return its file's path.
+Returns at once: the encoder is still finishing the file, and
+`gowl-recording-finished-functions' runs when it has (by default
+`cmacs-gowl-recording-announce' says so).  For the finished file, use
+`cmacs-gowl-record-stop-and-wait'."
   (interactive)
   (let ((path (gowl-record-stop)))
     (if path
-        (message "Recording saved: %s" path)
+        (message "Recording stopped; finishing %s" path)
       (message "No recording in progress"))
     path))
+
+(defun cmacs-gowl-recording-announce (info)
+  "Say in the echo area that a screen recording is finished.
+INFO is the plist `gowl-recording-finished-functions' passes."
+  (let ((path (plist-get info :path)))
+    (if (plist-get info :success)
+        (message "Recording saved: %s" path)
+      (message "Recording %s ended abnormally (status %s)"
+               path (plist-get info :status)))))
+
+(add-hook 'gowl-recording-finished-functions #'cmacs-gowl-recording-announce)
+
+(defun cmacs-gowl-record-stop-and-wait (&optional timeout)
+  "Stop the current recording and wait until its file is finished.
+Return the plist `gowl-recording-finished-functions' gets
+\(:path :success :status :frames-dropped), or nil when nothing was
+recording or the file was not finished within TIMEOUT seconds
+\(default 20; the encoder may take up to about 13 to drain).
+
+Waits by turning the event loop (`accept-process-output'), so the
+compositor and Emacs keep running; never call it where Emacs must not
+wait, such as from a compositor callback."
+  (let* ((done nil)
+         (path nil)
+         (catcher (lambda (info)
+                    (when (equal (plist-get info :path) path)
+                      (setq done info)))))
+    (add-hook 'gowl-recording-finished-functions catcher)
+    (unwind-protect
+        (progn
+          (setq path (gowl-record-stop))
+          (when path
+            (let ((deadline (+ (float-time) (or timeout 20))))
+              (while (and (not done) (< (float-time) deadline))
+                (accept-process-output nil 0.05))))
+          done)
+      (remove-hook 'gowl-recording-finished-functions catcher))))
 
 ;;; Interactive commands for window rules and dropdowns
 

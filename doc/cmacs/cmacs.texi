@@ -5117,10 +5117,10 @@ Return the current clipboard text as a string, or @code{nil} (no
 text).  A selection this Emacs owns is read through
 @code{pgtk-get-selection-internal} with no Wayland round trip, when
 Emacs's GDK display is gowl's own socket; a nested session still asks
-over Wayland.  ``Owns'' is the compositor's answer first (the pid of
-the client whose source is the selection); GDK's record of owning it
-decides only when gowl cannot name an owner (its own source, or a
-data-control one).  @code{gowl-primary-selection-get} does the same.
+over Wayland.  ``Owns'' is the compositor's answer: gowl names the
+owner by kind; no selection reads as @code{nil}, a client with this
+process's pid is read through pgtk, and another client, a clipboard
+manager or gowl's own source are read over Wayland.  @code{gowl-primary-selection-get} does the same.
 @item gowl-clipboard-transient-p
 Return @code{t} when the current clipboard offers
 @code{x-kde-passwordManagerHint} (a password-manager copy, or a gabbrev
@@ -6704,11 +6704,27 @@ by an @command{ffmpeg} subprocess.  @var{path} defaults to
 @end defun
 
 @defun gowl-record-stop
-Stop the current recording.  Returns the output file path.  Waits,
-without holding the compositor's lock, for @command{ffmpeg} to finish
-the file --- ordinarily a moment, up to about 13 seconds for an encoder
-that has stalled --- so the file is complete when it returns.  The
-desktop keeps running meanwhile.
+Stop the current recording.  Returns the output file path at once:
+the encoder is still draining (a moment, up to about 13 seconds for
+one that has stalled), and the file is complete when
+@code{gowl-recording-finished-functions} runs.
+@end defun
+
+@defvar gowl-recording-finished-functions
+Abnormal hook run on Emacs's thread when a recording's file is
+finished --- after @code{gowl-record-stop}, and after a recording that
+ended by itself.  Each function gets a plist @code{(:path PATH
+:success SUCCESS :status STATUS :frames-dropped N)}; @var{SUCCESS} is
+@code{t} when the encoder exited 0 at the end of its input.  By
+default @code{cmacs-gowl-recording-announce} reports it in the echo
+area.
+@end defvar
+
+@defun cmacs-gowl-record-stop-and-wait &optional timeout
+Stop the current recording and wait (turning the event loop, never
+blocking the compositor) until its file is finished.  Returns the
+hook's plist, or @code{nil} when nothing was recording or
+@var{timeout} seconds (default 20) passed.
 @end defun
 
 @defun gowl-recording-p

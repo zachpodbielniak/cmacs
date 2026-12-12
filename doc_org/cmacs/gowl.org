@@ -4262,10 +4262,26 @@ use the compositor's =wl_event_loop=, and
 thread.  =gowl-clipboard-get= locks the ask and not the wait:
 the owning client can only answer while the dispatch thread is free.
 A selection this Emacs owns never goes through that wait (this thread
-would be waiting on itself): the compositor names the owning pid
-(=gowl_seat_get_clipboard_owner_pid=), and when it is ours the text
-comes from =pgtk-get-selection-internal=.  GDK's own record of owning
-the selection decides only when gowl cannot name an owner.
+would be waiting on itself).  gowl names the owner by kind
+(=gowl_seat_get_clipboard_owner=, =gowl_seat_get_primary_owner=): no
+selection reads as nil with nothing asked; a client with this
+process's pid is read through =pgtk-get-selection-internal= (when
+Emacs's display is gowl's own socket); another client, a clipboard
+manager (data-control) and gowl's own source are read over Wayland,
+which waits on someone else.  GDK's record of owning a selection is
+not consulted: it went stale when gowl replaced the selection.
+
+A screen recording finishes in the background.  =gowl-record-stop=
+stops the capture, hands the encoder to the recording module to reap
+on the compositor's event loop (=finalize_later=), and returns the
+path at once; the file is complete when
+=gowl-recording-finished-functions= runs, on Emacs's thread, with
+=(:path PATH :success SUCCESS :status STATUS :frames-dropped N)=.  It
+runs too for a recording that ended by itself.  By default
+=cmacs-gowl-recording-announce= says "Recording saved".
+=cmacs-gowl-record-stop-and-wait= (optional TIMEOUT, default 20 s)
+stops and waits for that plist by turning the event loop, for a caller
+that needs the finished file.
 
 A client wrapper outlives its window: Lisp holds a reference to the
 =GowlClient=, and gowl clears the destroyed window's toplevel pointers.
@@ -5633,7 +5649,7 @@ What gowl puts on the clipboard itself --- OCR text, a picked colour, a screensh
 | copyhighlight   | Sync primary selection to clipboard            | off     |
 | scratchpad      | Slide-up panel of windows (Super+s)            | on      |
 | screenlock      | PAM-based screen locking                       | off     |
-| swallow         | Terminal window swallowing                     | off     |
+| swallow         | Terminal swallowing (opt-in, not loaded)       | off     |
 | autostart       | Run commands on startup                        | off     |
 | centeredmaster  | Centered master layout                         | off     |
 | fibonacci       | Fibonacci spiral layout                        | off     |

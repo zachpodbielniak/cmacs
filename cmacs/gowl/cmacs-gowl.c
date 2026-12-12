@@ -1264,6 +1264,9 @@ static gboolean cmacs_gowl_key_intercept (GowlCompositor *comp,
                                            guint keycode, gboolean pressed,
                                            gpointer data);
 static void cmacs_gowl_connect_dbus_signals (GowlCompositor *comp);
+/* Connects `recording-finished' on a recording module once; defined
+   with the screen-recording DEFUNs.  */
+static void cmacs_gowl_recording_watch (GowlModule *mod);
 
 /* Client-map callback: force-embed clients when embeds are pending.
    Runs on the dispatch thread (mutex held). */
@@ -9274,6 +9277,10 @@ found or fails to load. */)
                                          cmacs_gowl_compositor);
     }
   gowl_layout_adopt_providers (cmacs_gowl_compositor);
+  /* A recording that ends by itself reports too, not only one stopped
+     by `gowl-record-stop'.  */
+  if (mod != NULL && GOWL_IS_RECORDING_PROVIDER (mod))
+    cmacs_gowl_recording_watch (mod);
   if (mod != NULL && GOWL_IS_LAYOUT_PROVIDER (mod))
     {
       GList *monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
@@ -11276,10 +11283,10 @@ of RGBA pixel data, or nil on failure. */)
  * Clipboard
  * ══════════════════════════════════════════════════════════════════════ */
 
-/* When this Emacs process itself owns the clipboard (CLIPBOARD true)
-   or the primary selection on gowl's seat, read
-   it through Emacs and store it in *TEXT, returning true; otherwise
-   return false and leave *TEXT alone.
+/* Answer a read of the clipboard (CLIPBOARD true) or the primary
+   selection on gowl's seat locally when that is the right thing to do,
+   storing the answer in *TEXT and returning true; otherwise return
+   false and leave *TEXT alone, for the caller to read over Wayland.
 
    Reading a selection over Wayland means asking the owning client to
    write it into a pipe, and waiting.  When the owner is this process
@@ -11288,83 +11295,83 @@ of RGBA pixel data, or nil on failure. */)
    blocked in the wait.  It could only answer once the wait gave up:
    a three-second stall, then nil, which callers read as "the
    clipboard is empty" -- the edit field then restored that empty
-   clipboard over the user's copy.  So that case never goes through
-   the pipe: the text comes from Emacs's own selection machinery
-   (`pgtk-get-selection-internal'), which answers its own selection
-   locally.
+   clipboard over the user's copy.
 
-   "Ours" is asked of the compositor first: the pid of the client
-   whose source is the selection (gowl_seat_get_clipboard_owner_pid).
-   Another pid is an ordinary read.  When gowl cannot name an owner
-   (-1), GDK's record of owning the selection, and Emacs's own, decide.
-   Only when GDK talks to gowl's own socket, though: in a nested
-   session Emacs's display is the PARENT compositor, whose clipboard is
-   another one entirely, and pgtk cannot read gowl's.
+   gowl says who owns it (gowl_seat_get_clipboard_owner), under the
+   gowl lock:
+
+     NONE          no selection: *TEXT is nil, nothing to read.
+     CLIENT, us    read through pgtk (`pgtk-get-selection-internal'),
+                   which answers its own selection without Wayland --
+                   when Emacs's GDK display is gowl's own socket.  In
+                   a nested session Emacs's frames are on the PARENT
+                   compositor and pgtk cannot read gowl's clipboard,
+                   so that case goes over Wayland as before.
+     anything else another client, a clipboard manager (data-control),
+                   or gowl's own source: an ordinary read, which waits
+                   on another thread or process, never on this one.
+
+   GDK's record of owning a selection is no longer consulted: it was
+   the fallback for "gowl cannot name an owner", which was gowl's own
+   source, and it could be stale.
 
    May signal (from the pgtk side); the caller holds no lock.  */
 static bool
 cmacs_gowl_read_own_selection (bool clipboard, Lisp_Object *text)
 {
-#if defined (HAVE_PGTK) && defined (GDK_WINDOWING_WAYLAND)
-  Lisp_Object selection = clipboard ? QCLIPBOARD : QPRIMARY;
-  GdkDisplay *dpy = gdk_display_get_default ();
-  const gchar *dpy_name;
-  gchar *socket;
-  pid_t owner;
-  bool same_display;
-  bool ours;
-  Lisp_Object value;
+  GowlSelectionOwnerKind kind = GOWL_SELECTION_OWNER_NONE;
+  pid_t owner = -1;
 
-  if (dpy == NULL || !GDK_IS_WAYLAND_DISPLAY (dpy)
-      || cmacs_gowl_compositor == NULL)
+  if (cmacs_gowl_compositor == NULL)
     return false;
 
-  /* Who owns it, asked of the compositor: the pid of the client whose
-     source is the selection, -1 when gowl cannot say (no selection,
-     gowl's own source, a data-control source).  */
   cmacs_gowl_lock ();
-  socket = g_strdup (gowl_compositor_get_socket_name (cmacs_gowl_compositor));
   {
     GowlSeat *seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
 
-    owner = (seat == NULL ? -1
-             : clipboard ? gowl_seat_get_clipboard_owner_pid (seat)
-             : gowl_seat_get_primary_owner_pid (seat));
+    if (seat != NULL)
+      kind = (clipboard ? gowl_seat_get_clipboard_owner (seat, &owner)
+              : gowl_seat_get_primary_owner (seat, &owner));
   }
   cmacs_gowl_unlock ();
 
-  /* Another process owns it: an ordinary read, which cannot wait on
-     this thread.  */
-  if (owner >= 0 && owner != getpid ())
+  if (kind == GOWL_SELECTION_OWNER_NONE)
     {
-      g_free (socket);
-      return false;
+      *text = Qnil;
+      return true;
     }
-
-  dpy_name = gdk_display_get_name (dpy);
-  same_display = (socket != NULL && dpy_name != NULL
-                  && (strcmp (socket, dpy_name) == 0
-                      || g_str_has_suffix (dpy_name, socket)));
-  g_free (socket);
-  if (!same_display)
+  if (kind != GOWL_SELECTION_OWNER_CLIENT || owner != getpid ())
     return false;
 
-  /* Ours by the compositor's word, or -- when it has none to give --
-     by GDK's and Emacs's own record of owning it.  */
-  ours = owner == getpid ()
-         || (gdk_selection_owner_get_for_display (
-               dpy, clipboard ? GDK_SELECTION_CLIPBOARD
-                              : GDK_SELECTION_PRIMARY) != NULL)
-         || !NILP (Fpgtk_selection_owner_p (selection, Qnil));
-  if (!ours)
-    return false;
+#if defined (HAVE_PGTK) && defined (GDK_WINDOWING_WAYLAND)
+  {
+    Lisp_Object selection = clipboard ? QCLIPBOARD : QPRIMARY;
+    GdkDisplay *dpy = gdk_display_get_default ();
+    const gchar *dpy_name;
+    gchar *socket;
+    bool same_display;
+    Lisp_Object value;
 
-  value = Fpgtk_get_selection_internal (selection, QUTF8_STRING, Qnil, Qnil);
-  *text = STRINGP (value) ? value : Qnil;
-  return true;
+    if (dpy == NULL || !GDK_IS_WAYLAND_DISPLAY (dpy))
+      return false;
+
+    cmacs_gowl_lock ();
+    socket = g_strdup (gowl_compositor_get_socket_name (cmacs_gowl_compositor));
+    cmacs_gowl_unlock ();
+    dpy_name = gdk_display_get_name (dpy);
+    same_display = (socket != NULL && dpy_name != NULL
+                    && (strcmp (socket, dpy_name) == 0
+                        || g_str_has_suffix (dpy_name, socket)));
+    g_free (socket);
+    if (!same_display)
+      return false;
+
+    value = Fpgtk_get_selection_internal (selection, QUTF8_STRING,
+                                          Qnil, Qnil);
+    *text = STRINGP (value) ? value : Qnil;
+    return true;
+  }
 #else
-  (void) clipboard;
-  (void) text;
   return false;
 #endif
 }
@@ -12656,6 +12663,100 @@ of RGBA pixel data, or nil on failure. */)
   }
 }
 
+/* ── Screen recording finished ───────────────────────────────────────
+ *
+ * The recording provider emits `recording-finished' on the COMPOSITOR
+ * thread once the encoder is reaped: after `gowl-record-stop' (which
+ * finalizes later, without waiting) and after a recording that ended
+ * by itself.  No Lisp may run there.  The handler copies the four
+ * values into C memory and queues them to Emacs's thread, where
+ * `gowl-recording-finished-functions' runs with a plist.  */
+
+struct cmacs_gowl_recording_done
+{
+  gchar *path;
+  gboolean success;
+  gint status;
+  guint64 frames_dropped;
+};
+
+#define CMACS_GOWL_RECORDING_WATCHED_KEY "cmacs-gowl-recording-watched"
+
+static void
+cmacs_gowl_recording_done_free (gpointer data)
+{
+  struct cmacs_gowl_recording_done *done = data;
+
+  g_free (done->path);
+  g_free (done);
+}
+
+/* On Emacs's thread: run the hook with the plist.  safe_calln catches
+   an error in a hook function (reported, never fatal), and
+   `waiting_for_input' is cleared as for every Lisp call from a GLib
+   callback (an error while Emacs waits for input would abort).  */
+static gboolean
+cmacs_gowl_recording_done_idle (gpointer data)
+{
+  struct cmacs_gowl_recording_done *done = data;
+  bool was_waiting = waiting_for_input;
+  Lisp_Object plist;
+
+  plist = list4 (intern_c_string (":path"),
+                 done->path != NULL ? build_string (done->path) : Qnil,
+                 intern_c_string (":success"), done->success ? Qt : Qnil);
+  plist = nconc2 (plist,
+                  list4 (intern_c_string (":status"), make_fixnum (done->status),
+                         intern_c_string (":frames-dropped"),
+                         make_uint (done->frames_dropped)));
+  if (was_waiting)
+    waiting_for_input = false;
+  safe_calln (Qrun_hook_with_args, Qgowl_recording_finished_functions,
+              plist);
+  if (was_waiting)
+    waiting_for_input = true;
+  return G_SOURCE_REMOVE;
+}
+
+/* `recording-finished', on the compositor thread: copy, queue,
+   return.  */
+static void
+cmacs_gowl_on_recording_finished (GObject *provider, const gchar *path,
+                                  gboolean success, gint status,
+                                  guint64 frames_dropped, gpointer data)
+{
+  struct cmacs_gowl_recording_done *done;
+
+  (void) provider;
+  (void) data;
+
+  done = g_new0 (struct cmacs_gowl_recording_done, 1);
+  done->path = g_strdup (path);
+  done->success = success;
+  done->status = status;
+  done->frames_dropped = frames_dropped;
+  cmacs_glib_invoke_on_main (cmacs_gowl_recording_done_idle, done,
+                             cmacs_gowl_recording_done_free);
+}
+
+/* Connect the handler to the recording module MOD once.  The record is
+   object data on MOD itself, so it lives and dies with that module
+   instance: a module reloaded, or the next compositor's, is a new
+   object and gets its own connection, and no stale pointer can make it
+   skip one.  Call under the gowl lock.  */
+static void
+cmacs_gowl_recording_watch (GowlModule *mod)
+{
+  if (mod == NULL || !GOWL_IS_RECORDING_PROVIDER (mod)
+      || g_object_get_data (G_OBJECT (mod),
+                            CMACS_GOWL_RECORDING_WATCHED_KEY) != NULL)
+    return;
+  g_signal_connect (mod, "recording-finished",
+                    G_CALLBACK (cmacs_gowl_on_recording_finished), NULL);
+  g_object_set_data (G_OBJECT (mod), CMACS_GOWL_RECORDING_WATCHED_KEY,
+                     GINT_TO_POINTER (1));
+}
+
 DEFUN ("gowl-record-start", Fgowl_record_start, Sgowl_record_start,
        0, 2, 0,
        doc: /* Start screen recording.
@@ -12705,6 +12806,7 @@ Signals `gowl-error' if ffmpeg is not found or a recording is active. */)
   if (mod == NULL || !GOWL_IS_RECORDING_PROVIDER (mod))
     xsignal1 (Qgowl_error,
               build_string ("Recording module not loaded"));
+  cmacs_gowl_recording_watch (mod);
   unbind_to (lock_count, Qnil);
 
   /* Determine save path -- with the lock released, since making the
@@ -12757,12 +12859,15 @@ Signals `gowl-error' if ffmpeg is not found or a recording is active. */)
 DEFUN ("gowl-record-stop", Fgowl_record_stop, Sgowl_record_stop,
        0, 0, 0,
        doc: /* Stop the current screen recording.
-Returns the output file path, or nil if not recording.
+Returns the output file path at once, or nil if not recording.
 
-Waits, without holding the compositor's lock, for the encoder to finish
-writing the file -- ordinarily a moment, up to about 13 seconds for an
-encoder that has stalled -- so the file is complete when this returns.
-The desktop keeps running meanwhile; only this call waits.  */)
+The file is NOT necessarily complete yet: the encoder is still
+draining (ordinarily a moment, up to about 13 seconds for one that has
+stalled), and nothing here waits for it.  When it has finished,
+`gowl-recording-finished-functions' runs with a plist
+\(:path PATH :success SUCCESS :status STATUS :frames-dropped N).
+`cmacs-gowl-record-stop-and-wait' waits for that, for a caller that
+needs the finished file.  */)
   (void)
 {
   specpdl_ref lock_count;
@@ -12782,16 +12887,18 @@ The desktop keeps running meanwhile; only this call waits.  */)
   if (mod == NULL || !GOWL_IS_RECORDING_PROVIDER (mod))
     return unbind_to (lock_count, Qnil);
 
+  /* Stop (disconnect, close the pipe), then hand the encoder to the
+     provider to reap on the compositor's event loop: nothing here
+     waits for ffmpeg, which can take up to ~13 s to drain.  When it
+     has been reaped the provider emits `recording-finished', and
+     `gowl-recording-finished-functions' runs on this thread with the
+     finished file (cmacs_gowl_recording_watch).  Watched before the
+     stop, so a recording started from a key or the bar is covered.  */
+  cmacs_gowl_recording_watch (mod);
   gowl_recording_provider_stop (GOWL_RECORDING_PROVIDER (mod),
                                  &out_path, &err);
+  gowl_recording_provider_finalize_later (GOWL_RECORDING_PROVIDER (mod));
   unbind_to (lock_count, Qnil);
-
-  /* Wait for ffmpeg to finalize the file OUTSIDE the mutex.
-   * waitpid can block for hundreds of milliseconds; holding the
-   * compositor mutex during that time deadlocks the dispatch
-   * thread which needs the mutex to run the Wayland event loop.
-   * The module cannot go meanwhile: only this thread unloads one. */
-  gowl_recording_provider_finalize (GOWL_RECORDING_PROVIDER (mod));
 
   /* Strings copied and freed before any signal: a longjmp runs no
      g_auto cleanup.  */
@@ -14378,6 +14485,27 @@ syms_of_cmacs_gowl (void)
   syms_of_cmacs_gowl_textfield ();
   syms_of_cmacs_gowl_bar_slots ();
   DEFSYM (Qgowl_error, "gowl-error");
+
+  /* The hook's plist keys are interned where they are used, not
+     DEFSYM'd: other files DEFSYM :path and :success already, and a
+     duplicate DEFSYM splits the symbol.  */
+  DEFSYM (Qgowl_recording_finished_functions,
+          "gowl-recording-finished-functions");
+  DEFVAR_LISP ("gowl-recording-finished-functions",
+               Vgowl_recording_finished_functions,
+               doc: /* Abnormal hook run when a screen recording's file is finished.
+Each function gets one argument, a plist
+\(:path PATH :success SUCCESS :status STATUS :frames-dropped N):
+PATH is the file; SUCCESS is t when the encoder ended on the end of its
+input and exited 0 (the file is complete); STATUS is its exit code, or
+minus the signal that ended it, or -1 when it could not be read;
+N counts frames the encoder did not keep up with.
+
+Runs on Emacs's thread once the encoder has been reaped -- after
+`gowl-record-stop', which returns before that, and after a recording
+that ended by itself (its window closed, its encoder died).  An error
+in a function is reported and does not stop the others.  */);
+  Vgowl_recording_finished_functions = Qnil;
   DEFSYM (Qnormal, "normal");
   DEFSYM (Q90, "90");
   DEFSYM (Q180, "180");
