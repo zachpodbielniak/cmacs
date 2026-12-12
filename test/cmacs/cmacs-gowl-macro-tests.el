@@ -698,7 +698,14 @@ cache is never written, and no GOWL_MACRO_DIR from the environment."
         (with-temp-buffer
           (let ((status (apply #'call-process (or timeout emacs) nil t nil
                                (append (and timeout (list "180" emacs))
-                                       (list "--batch" "-Q" "--eval"
+                                       (list "--batch" "-Q"
+                                             ;; Kept out of ~/.emacs.d: with XDG_CONFIG_HOME moved
+                                             ;; and HOME not, that is where the child would make
+                                             ;; its eln-cache, and the directory then hides the
+                                             ;; person's ~/.config/emacs from every later Emacs.
+                                             (concat "--init-directory="
+                                                     (expand-file-name "emacs.d" runtime))
+                                             "--eval"
                                              "(setq backtrace-on-error-noninteractive nil)"
                                              "--eval" (prin1-to-string form))))))
             (cons status (buffer-string))))

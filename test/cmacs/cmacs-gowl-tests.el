@@ -104,7 +104,14 @@ would outlive the test, and nothing would fail on a critical."
                                (append (and timeout (list "120" emacs))
                                        ;; The error, not the whole form
                                        ;; printed again at every frame.
-                                       (list "--batch" "-Q" "--eval"
+                                       (list "--batch" "-Q"
+                                             ;; Kept out of ~/.emacs.d: with XDG_CONFIG_HOME moved
+                                             ;; and HOME not, that is where the child would make
+                                             ;; its eln-cache, and the directory then hides the
+                                             ;; person's ~/.config/emacs from every later Emacs.
+                                             (concat "--init-directory="
+                                                     (expand-file-name "emacs.d" runtime))
+                                             "--eval"
                                              "(setq backtrace-on-error-noninteractive nil)"
                                              "--eval" (prin1-to-string form))))))
             (cons status (buffer-string))))
@@ -3519,3 +3526,29 @@ the control surface must not simply vanish there."
       (should-not (cmacs-gowl-menu--compositor-p)))
     (let ((cmacs-gowl-menu-prefer-compositor t))
       (should (cmacs-gowl-menu--compositor-p)))))
+
+;; A child Emacs started with XDG_CONFIG_HOME moved and HOME left alone
+;; cannot see ~/.config/emacs, so its `user-emacs-directory' falls back
+;; to ~/.emacs.d -- and the first trampoline it native-compiles creates
+;; ~/.emacs.d/eln-cache there.  From then on every real cmacs prefers
+;; ~/.emacs.d over ~/.config/emacs, and a Doom profile silently stops
+;; loading (2026-12-12: `just run' came up as a bare Emacs).  A launcher
+;; that moves XDG_CONFIG_HOME must also move HOME or pass
+;; --init-directory into its own temporary directory.
+
+(ert-deftest cmacs-gowl-test-child-emacs-never-uses-home-emacs-d ()
+  "No test launches a child Emacs that could create ~/.emacs.d."
+  (let ((dir (and cmacs-gowl-tests--source-root
+                  (expand-file-name "test/cmacs" cmacs-gowl-tests--source-root)))
+        (bad nil))
+    (skip-unless (and dir (file-directory-p dir)))
+    (dolist (f (directory-files dir t "\\.el\\'"))
+      (with-temp-buffer
+        (insert-file-contents f)
+        (let ((text (buffer-string)))
+          (when (and (string-match-p "\"XDG_CONFIG_HOME=\"" text)
+                     (string-match-p "\"-Q\"" text)
+                     (not (string-match-p "\"HOME=\"" text))
+                     (not (string-match-p "--init-directory=" text)))
+            (push (file-name-nondirectory f) bad)))))
+    (should-not bad)))

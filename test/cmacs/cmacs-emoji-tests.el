@@ -191,6 +191,13 @@ Return what FORM returned, read back from its printed form."
                 ;; stdout only, after a marker: a load notice on stderr
                 ;; must not be read as the answer.
                 (let ((rc (call-process emacs nil (list t nil) nil "-Q" "--batch"
+                                        ;; With XDG_CONFIG_HOME moved and
+                                        ;; HOME not, the child's emacs
+                                        ;; dir would be ~/.emacs.d, and
+                                        ;; making it there hides the
+                                        ;; person's ~/.config/emacs.
+                                        (concat "--init-directory="
+                                                (expand-file-name "emacs.d" dir))
                                         "-L" (expand-file-name "lisp/cmacs"
                                                                cmacs-emoji-tests--root)
                                         "--eval"
