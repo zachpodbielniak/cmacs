@@ -1700,6 +1700,80 @@ A rig of its own: the shared one is long past its startup."
           (should (< worst cmacs-rig-tests--stall-limit)))
       (ignore-errors (cmacs-rig-stop rig)))))
 
+;;; window.set_above on the gowl socket
+
+(defun cmacs-rig-tests--rpc (rig method params)
+  "Call METHOD with PARAMS (an alist, or nil) on RIG's gowl socket.
+From a process outside Emacs, as clawtilla does; returns the reply as
+an alist with `result' or `error'."
+  (let* ((socket (cmacs-rig-eval rig '(gowl-start-ipc)))
+         (reply "")
+         (proc (make-network-process
+                :name "rig-rpc" :family 'local :service socket
+                :coding 'utf-8-unix
+                :filter (lambda (_p out) (setq reply (concat reply out)))))
+         (deadline (+ (float-time) 8)))
+    (unwind-protect
+        (progn
+          (process-send-string
+           proc (concat (json-serialize
+                         `((jsonrpc . "2.0") (id . 1) (method . ,method)
+                           ,@(when params `((params . ,params)))))
+                        "\n"))
+          (while (and (not (string-search "\n" reply))
+                      (< (float-time) deadline))
+            (accept-process-output proc 0.1))
+          (should (string-search "\n" reply))
+          (json-parse-string (car (split-string reply "\n"))
+                             :object-type 'alist :null-object nil
+                             :false-object :false))
+      (delete-process proc))))
+
+(defun cmacs-rig-tests--window-at (rig x y)
+  "The id of the window gowl draws on top at X,Y in RIG, or nil."
+  (alist-get 'id (alist-get 'result
+                            (cmacs-rig-tests--rpc
+                             rig "window.at" `((x . ,x) (y . ,y))))))
+
+(cmacs-rig-deftest above-stays-over-a-focused-window ()
+  "`window.set_above' keeps a floating window over the others under cmacs.
+clawtilla's Point and Chat bubble asks for it so that clicking back
+into the window it is about cannot cover it.  Two overlapping floating
+windows: the one kept above still answers `window.at' in the overlap
+after the other is focused (focus raises it), and once let go the
+focused one does -- so the assertion is about the state, not about
+which window happened to map last."
+  (skip-unless (cmacs-rig-field-client))
+  (let* ((a (plist-get (cmacs-rig-spawn-field rig :title "rig-above-a"
+                                              :text "kept above")
+                       :id))
+         (b (plist-get (cmacs-rig-spawn-field rig :title "rig-above-b"
+                                              :text "focused")
+                       :id))
+         reply)
+    (cmacs-rig-tests--rpc rig "window.set_geometry"
+                          `((id . ,b) (x . 100) (y . 100)
+                            (width . 400) (height . 300)
+                            (relative_to . "layout")))
+    (setq reply (cmacs-rig-tests--rpc rig "window.set_above"
+                                      `((id . ,a) (value . t))))
+    (should-not (alist-get 'error reply))
+    (should (eq t (alist-get 'above (alist-get 'result reply))))
+    (should (eq t (alist-get 'floating (alist-get 'result reply))))
+    (cmacs-rig-tests--rpc rig "window.set_geometry"
+                          `((id . ,a) (x . 200) (y . 150)
+                            (width . 400) (height . 300)
+                            (relative_to . "layout")))
+    (cmacs-rig-focus rig b)
+    (cmacs-rig-shot rig "above-over-focused")
+    (should (eql a (cmacs-rig-tests--window-at rig 300 250)))
+    ;; Let go, and focus the other again: now it is on top.
+    (cmacs-rig-tests--rpc rig "window.set_above"
+                          `((id . ,a) (value . :false)))
+    (cmacs-rig-focus rig a)
+    (cmacs-rig-focus rig b)
+    (should (eql b (cmacs-rig-tests--window-at rig 300 250)))))
+
 (provide 'cmacs-rig-tests)
 
 ;;; cmacs-rig-tests.el ends here
