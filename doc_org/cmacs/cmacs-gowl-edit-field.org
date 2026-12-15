@@ -125,6 +125,8 @@ It is *never* used on a terminal, where =Ctrl+C= interrupts the running program:
 - Fields the application itself marks as secret: content purpose =password= or =pin=, or the =hidden_text= / =sensitive_data= hint. This is checked on what the application reports, whatever the deny list says, and such a field is not passed to the clipboard fallback either.
 - Emacs's own frames. There is nothing to pop out of Emacs into Emacs.
 
+The same rules guard =window.selection= on the gowl socket, the way a program outside Emacs reads what is selected in a field: ~cmacs-gowl-selection-authorize~ (=lisp/cmacs/cmacs-gowl-selection.el=) refuses on this list, on Emacs's own frames, on a window with an edit-field session open, and on ~cmacs-redact-window~; the field's own secret marking is refused in C. ~cmacs-gowl-selection-enabled~ =nil= refuses every request. See /window.selection under cmacs/ in [[file:gowl.org][gowl]].
+
 gowl cannot recognise a password field that does not declare itself; a window with no text-input-v3 says nothing about its fields. For those the deny list is the only guard, which is why it errs wide.
 
 * Options
@@ -141,6 +143,7 @@ gowl cannot recognise a password field that does not declare itself; a window wi
 | ~cmacs-gowl-edit-field-verify~         | =t=            | Read the field again before writing it                                         |
 | ~cmacs-gowl-edit-field-focus-timeout~  | 1.0            | Seconds to wait for a window to take the keyboard                              |
 | ~cmacs-gowl-edit-field-key-delay~      | 0.15           | Seconds the fallback gives the application to act on a key                     |
+| ~cmacs-gowl-selection-enabled~         | =t=            | Let programs on the gowl socket read the selected text (=window.selection=)    |
 
 * Primitives
 
@@ -151,6 +154,8 @@ Defined in =cmacs/gowl/cmacs-gowl-textfield.c=. Each takes the gowl lock for the
 - ~(gowl-text-field-replace CLIENT DELETE-BEFORE DELETE-AFTER TEXT &optional CALLBACK)~ :: Delete that many bytes before and after the cursor and insert TEXT, as one edit. Returns =nil=, =sent= or =pending= the same way; CALLBACK gets =t= when the edit was delivered and =nil= when the application did not take it. Long TEXT is sent in pieces.
 - ~(gowl-text-field-send-key CLIENT KEY &optional MODIFIERS)~ :: Press and release the key that produces the keysym KEY in the current layout, with MODIFIERS (=control=, =shift=, =alt=, =super=) held. Synthetic: no keybind sees it.
 - ~(gowl-clipboard-set-transient TEXT)~ :: ~gowl-clipboard-set~, marked "paste me, do not keep me".
+- ~(gowl-ipc-selection-read ID)~ :: Read the field for the =window.selection= request ID and answer it on the socket. The window must still hold the keyboard. =t= when the request was waiting, =nil= when it had been answered already (timed out or refused).
+- ~(gowl-ipc-selection-refuse ID WHY)~ :: Refuse that request with the sentence WHY. Same return value. Both are what ~cmacs-gowl-selection-authorize~ calls; nothing else should.
 
 ** Threads and callbacks
 

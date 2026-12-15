@@ -1239,13 +1239,14 @@ text-input-unstable-v3.xml"))))
 
 (cl-defun cmacs-rig-spawn-field (rig &key (title "rig-field")
                                      (app-id "rig-field") (text "") password
-                                     idle)
+                                     idle select)
   "Open a window that is one text field in RIG; return a plist for it.
 :id is the window's gowl id and :dump a file the program rewrites with
 the field's text whenever it changes -- what the APPLICATION holds, as
 opposed to what the compositor believes it holds.  TEXT is what the
-field starts with, the cursor after it; PASSWORD declares it a
-password field.
+field starts with, the cursor after it; SELECT, a number of bytes,
+starts with that much of the end of TEXT selected; PASSWORD declares
+it a password field.
 
 The program pings the compositor every 20 ms, as a desktop with
 anything alive on it does, unless IDLE: then it is silent between
@@ -1261,6 +1262,7 @@ cmacs-rig-field.c for what that difference shows."
               rig (append (list program "--title" title "--app-id" app-id
                                 "--text" text "--dump" dump)
                           (and password '("--password"))
+                          (and select (list "--select" (number-to-string select)))
                           (and (not idle) '("--heartbeat" "20"))))))
     (list :id id :dump dump :title title :app-id app-id)))
 

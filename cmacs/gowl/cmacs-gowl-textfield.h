@@ -27,6 +27,17 @@
    is discarded.  Main thread only; touches no compositor state.  */
 extern void cmacs_gowl_textfield_forget (void);
 
+/* Replace gowl's `window.selection' on IPC with cmacs's, which asks
+   `cmacs-gowl-selection-authorize' (the edit-field deny list and the
+   redaction rules) before the field is read.  Call with the gowl lock
+   held, after gowl_compositor_set_ipc.  */
+extern void cmacs_gowl_selection_install (struct _GowlIpc *ipc);
+
+/* Answer every `window.selection' request still waiting, with an
+   error, and forget them.  For cmacs_gowl_forget_compositor_state,
+   while the compositor's event loop still exists.  */
+extern void cmacs_gowl_selection_forget (void);
+
 extern void syms_of_cmacs_gowl_textfield (void);
 
 #endif /* HAVE_CMACS_GOWL */
