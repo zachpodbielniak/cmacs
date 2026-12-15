@@ -478,6 +478,392 @@ and for putting the user's own clipboard back afterwards.  */)
   return unbind_to (lock_count, Qnil);
 }
 
+/* ------------------------------------------------ window.selection -- */
+
+/* gowl answers `window.selection' on its socket by reading the focused
+   field over text-input-v3.  Under cmacs that answer has to pass the
+   same rules as every other way text leaves another application:
+   `cmacs-gowl-edit-field-deny' (password managers and prompts by name)
+   and `cmacs-redact-window'.  Those are Lisp, and the method runs on
+   the dispatch thread, so cmacs replaces the method with one that
+   defers its answer (gowl_ipc_defer), asks Lisp on Emacs's thread
+   (`cmacs-gowl-selection-authorize'), and only then reads -- through
+   the same gowl_compositor_read_text_field gowl itself would use.
+
+   Locking.  Every touch of the pending table is under the gowl lock:
+   the method and the timeout run on the dispatch thread, which holds
+   it across a dispatch; the two DEFUNs take it; the read's callback
+   runs either on the dispatch thread or inside the read DEFUN, under
+   it both ways.  Only `selection_ask_on_main' runs without it, and it
+   carries two integers and touches nothing else.  */
+
+/* How long Lisp has to decide and the read to finish, in ms.  A busy
+   Emacs that never gets to the request must not leave the caller
+   waiting for ever: past this the request is answered with an error.  */
+#define CMACS_GOWL_SELECTION_TIMEOUT_MS (5000)
+
+/* The content purposes and hints of a field whose text never leaves
+   it: zwp_text_input_v3's password (8) and PIN (9), and the hidden
+   (0x40) and sensitive (0x80) hints.  The same test as
+   `cmacs-gowl-edit-field--sensitive-p'.  */
+#define CMACS_GOWL_SELECTION_PURPOSE_PASSWORD (8)
+#define CMACS_GOWL_SELECTION_PURPOSE_PIN      (9)
+#define CMACS_GOWL_SELECTION_HINT_SECRET      (0x40 | 0x80)
+
+/* One request waiting for Lisp's decision or the field's answer.  */
+typedef struct
+{
+  guint                    id;
+  GowlIpcReply            *reply;
+  guint                    window;   /* gowl id of the window to read */
+  struct wl_event_source  *timer;
+} SelectionPending;
+
+/* id -> SelectionPending.  Under the gowl lock.  */
+static GHashTable *selection_pending = NULL;
+
+/* The next id.  Never reused, never 0.  Under the gowl lock.  */
+static guint selection_next_id = 1;
+
+/* Take request ID out of the table, with its timeout disarmed.  NULL
+   when it was answered already (timed out, refused, read).  */
+static SelectionPending *
+selection_take (guint id)
+{
+  SelectionPending *p;
+
+  if (selection_pending == NULL)
+    return NULL;
+  p = g_hash_table_lookup (selection_pending, GUINT_TO_POINTER (id));
+  if (p == NULL)
+    return NULL;
+  g_hash_table_steal (selection_pending, GUINT_TO_POINTER (id));
+  /* Removing a timer from inside its own callback is allowed: the
+     event loop frees removed sources after the dispatch.  */
+  if (p->timer != NULL)
+    wl_event_source_remove (p->timer);
+  p->timer = NULL;
+  return p;
+}
+
+static void
+selection_answer_error (SelectionPending *p, gint code, const gchar *why)
+{
+  gowl_ipc_reply_return_error (p->reply, code, why);
+  g_free (p);
+}
+
+/* gowl's answer to the read: the selected span only, as gowl's own
+   method sends it (deps/gowl/src/ipc/gowl-ipc-methods.c,
+   selection_on_read), so a client cannot tell which one answered.  No
+   Lisp: this runs on the dispatch thread or inside a DEFUN with the
+   lock held.  */
+static void
+selection_on_read (const GowlTextFieldInfo *info, gpointer user_data)
+{
+  SelectionPending *p = selection_take (GPOINTER_TO_UINT (user_data));
+  g_autoptr (JsonBuilder) b = NULL;
+  const gchar *status;
+  guint start;
+  guint end;
+
+  if (p == NULL)
+    return;
+
+  if (info->content_purpose == CMACS_GOWL_SELECTION_PURPOSE_PASSWORD
+      || info->content_purpose == CMACS_GOWL_SELECTION_PURPOSE_PIN
+      || (info->content_hint & CMACS_GOWL_SELECTION_HINT_SECRET) != 0)
+    {
+      selection_answer_error (p, GOWL_IPC_ERROR_REFUSED,
+                              "the focused field holds a password, a PIN "
+                              "or sensitive text; its selection is never "
+                              "read");
+      return;
+    }
+
+  start = MIN (info->cursor, info->anchor);
+  end = MAX (info->cursor, info->anchor);
+  if (info->status == GOWL_TEXT_FIELD_NO_FIELD)
+    status = "no_field";
+  else if (info->status == GOWL_TEXT_FIELD_NO_SURROUNDING)
+    status = "no_text";
+  else if (start == end)
+    status = "no_selection";
+  else
+    status = "selection";
+
+  b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "window");
+  json_builder_add_int_value (b, p->window);
+  json_builder_set_member_name (b, "status");
+  json_builder_add_string_value (b, status);
+  json_builder_set_member_name (b, "text");
+  if (strcmp (status, "selection") == 0)
+    {
+      /* gowl pulls both offsets back to character boundaries and has
+         checked the text is UTF-8, so the span is UTF-8 as cut.  */
+      g_autofree gchar *span = g_strndup (info->text + start, end - start);
+
+      json_builder_add_string_value (b, span);
+    }
+  else
+    json_builder_add_null_value (b);
+  json_builder_set_member_name (b, "complete");
+  json_builder_add_boolean_value (b, info->status != GOWL_TEXT_FIELD_OK
+                                     || info->complete);
+  json_builder_end_object (b);
+
+  gowl_ipc_reply_return (p->reply, json_builder_get_root (b));
+  g_free (p);
+}
+
+/* Lisp never answered: dispatch thread, lock held.  */
+static int
+selection_on_timeout (void *data)
+{
+  SelectionPending *p = selection_take (GPOINTER_TO_UINT (data));
+
+  if (p != NULL)
+    selection_answer_error (p, GOWL_IPC_ERROR_FAILED,
+                            "cmacs did not decide whether the field may "
+                            "be read in time");
+  return 0;
+}
+
+/* Emacs's thread, no lock: hand the request to Lisp.  An error in
+   Lisp is reported by the safe call and leaves the request to its
+   timeout, which answers it.  */
+static gboolean
+selection_ask_on_main (gpointer data)
+{
+  guint *ids = data;
+  Lisp_Object fn = intern_c_string ("cmacs-gowl-selection-authorize");
+
+  cmacs_dispatch_safe_call2 (fn, make_uint (ids[0]), make_uint (ids[1]));
+  return G_SOURCE_REMOVE;
+}
+
+/* The window a request names: a gowl id, or the focused window for
+   "focused" or no id.  NULL when there is no such window.  */
+static GowlClient *
+selection_find_client (guint window)
+{
+  GList *l;
+
+  for (l = gowl_compositor_get_clients (cmacs_gowl_compositor);
+       l != NULL; l = l->next)
+    if (gowl_client_get_id (GOWL_CLIENT (l->data)) == window)
+      return GOWL_CLIENT (l->data);
+  return NULL;
+}
+
+/* `window.selection', cmacs's version.  Dispatch thread, lock held.
+   The refusals gowl's method makes up front are made here too, in the
+   same words, so a client sees one behaviour; then the answer is
+   deferred and Lisp is asked.  */
+static JsonNode *
+selection_method (GowlIpc *ipc, const GowlIpcCaller *caller,
+                  JsonObject *params, gpointer data, GError **error)
+{
+  GowlClient *focused;
+  JsonNode *n;
+  SelectionPending *p;
+  guint *ids;
+
+  (void) caller;
+  (void) data;
+  if (cmacs_gowl_compositor == NULL)
+    {
+      g_set_error_literal (error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_INTERNAL,
+                           "the compositor is gone");
+      return NULL;
+    }
+  if (gowl_compositor_is_locked (cmacs_gowl_compositor))
+    {
+      g_set_error_literal (error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
+                           "the session is locked");
+      return NULL;
+    }
+  focused = gowl_compositor_get_focused_client (cmacs_gowl_compositor);
+  n = json_object_has_member (params, "id")
+      ? json_object_get_member (params, "id") : NULL;
+  if (n != NULL && JSON_NODE_HOLDS_VALUE (n)
+      && json_node_get_value_type (n) != G_TYPE_STRING)
+    {
+      gint64 want = json_node_get_int (n);
+
+      if (want < 0 || want > (gint64) G_MAXUINT
+          || selection_find_client ((guint) want) == NULL)
+        {
+          g_set_error (error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_NOT_FOUND,
+                       "no window %" G_GINT64_FORMAT, want);
+          return NULL;
+        }
+      if (focused == NULL || gowl_client_get_id (focused) != (guint) want)
+        {
+          g_set_error (error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
+                       "window %" G_GINT64_FORMAT " does not have the "
+                       "keyboard focus, and text input reaches only the "
+                       "focused window", want);
+          return NULL;
+        }
+    }
+  if (focused == NULL)
+    {
+      g_set_error_literal (error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_NOT_FOUND,
+                           "no window is focused");
+      return NULL;
+    }
+
+  p = g_new0 (SelectionPending, 1);
+  p->reply = gowl_ipc_defer (ipc, error);
+  if (p->reply == NULL)
+    {
+      g_free (p);
+      return NULL;
+    }
+  p->id = selection_next_id++;
+  if (selection_next_id == 0)
+    selection_next_id = 1;
+  p->window = gowl_client_get_id (focused);
+  p->timer = wl_event_loop_add_timer
+    (gowl_compositor_get_event_loop (cmacs_gowl_compositor),
+     selection_on_timeout, GUINT_TO_POINTER (p->id));
+  if (p->timer != NULL)
+    wl_event_source_timer_update (p->timer,
+                                  CMACS_GOWL_SELECTION_TIMEOUT_MS);
+  if (selection_pending == NULL)
+    selection_pending = g_hash_table_new (g_direct_hash, g_direct_equal);
+  g_hash_table_insert (selection_pending, GUINT_TO_POINTER (p->id), p);
+
+  ids = g_new (guint, 2);
+  ids[0] = p->id;
+  ids[1] = p->window;
+  cmacs_glib_invoke_on_main (selection_ask_on_main, ids, g_free);
+  return NULL;
+}
+
+static const GowlIpcParam selection_params[] = {
+  { "id", GOWL_IPC_PARAM_WINDOW, FALSE,
+    "the window (the focused one; any other is refused)" },
+  { NULL, 0, FALSE, NULL }
+};
+
+void
+cmacs_gowl_selection_install (GowlIpc *ipc)
+{
+  /* Replaces gowl's own method of the same name; gowl_compositor_set_ipc
+     has registered the core methods by now.  */
+  gowl_ipc_register_method (ipc, "window.selection",
+                            "The text selected in the focused window's "
+                            "focused field, under cmacs's deny list and "
+                            "redaction rules (refuses passwords)",
+                            selection_params,
+                            "{window, status, text, complete}",
+                            selection_method, NULL, NULL);
+}
+
+void
+cmacs_gowl_selection_forget (void)
+{
+  GHashTableIter it;
+  gpointer value;
+
+  if (selection_pending == NULL)
+    return;
+  g_hash_table_iter_init (&it, selection_pending);
+  while (g_hash_table_iter_next (&it, NULL, &value))
+    {
+      SelectionPending *p = value;
+
+      if (p->timer != NULL)
+        wl_event_source_remove (p->timer);
+      gowl_ipc_reply_return_error (p->reply, GOWL_IPC_ERROR_FAILED,
+                                   "the compositor stopped");
+      g_free (p);
+    }
+  g_hash_table_destroy (selection_pending);
+  selection_pending = NULL;
+}
+
+DEFUN ("gowl-ipc-selection-read", Fgowl_ipc_selection_read,
+       Sgowl_ipc_selection_read, 1, 1, 0,
+       doc: /* Read the field for the `window.selection' request ID, and answer it.
+ID is what `cmacs-gowl-selection-authorize' was given.  The window it
+names must still hold the keyboard; a request whose window lost it is
+refused instead.  Return t when the request was still waiting (it is
+answered now or when the field replies), nil when it had been answered
+already -- it timed out, or was refused.  */)
+  (Lisp_Object id)
+{
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
+  SelectionPending *p;
+  GowlClient *c;
+  GowlTextCommitResult res;
+  guint key;
+
+  CHECK_FIXNAT (id);
+  if (cmacs_gowl_compositor == NULL || selection_pending == NULL
+      || XFIXNAT (id) > G_MAXUINT)
+    return unbind_to (lock_count, Qnil);
+  key = (guint) XFIXNAT (id);
+  p = g_hash_table_lookup (selection_pending, GUINT_TO_POINTER (key));
+  if (p == NULL)
+    return unbind_to (lock_count, Qnil);
+
+  c = selection_find_client (p->window);
+  if (c == NULL
+      || c != gowl_compositor_get_focused_client (cmacs_gowl_compositor))
+    {
+      p = selection_take (key);
+      selection_answer_error (p, GOWL_IPC_ERROR_REFUSED,
+                              "the keyboard moved to another window "
+                              "before the field was read");
+      return unbind_to (lock_count, Qt);
+    }
+
+  /* SENT and PENDING both call selection_on_read, which answers.  */
+  res = gowl_compositor_read_text_field (cmacs_gowl_compositor, c,
+                                         selection_on_read,
+                                         GUINT_TO_POINTER (key));
+  if (res == GOWL_TEXT_COMMIT_UNAVAILABLE)
+    {
+      GowlTextFieldInfo none;
+
+      memset (&none, 0, sizeof none);
+      none.status = GOWL_TEXT_FIELD_NO_FIELD;
+      selection_on_read (&none, GUINT_TO_POINTER (key));
+    }
+  return unbind_to (lock_count, Qt);
+}
+
+DEFUN ("gowl-ipc-selection-refuse", Fgowl_ipc_selection_refuse,
+       Sgowl_ipc_selection_refuse, 2, 2, 0,
+       doc: /* Refuse the `window.selection' request ID, saying WHY.
+WHY is a sentence for whoever asked; it goes out as the error's
+message, and the field is not read.  Return t when the request was
+still waiting, nil when it had been answered already.  */)
+  (Lisp_Object id, Lisp_Object why)
+{
+  specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
+  SelectionPending *p;
+  g_autofree gchar *message = NULL;
+
+  CHECK_FIXNAT (id);
+  CHECK_STRING (why);
+  if (XFIXNAT (id) > G_MAXUINT)
+    return unbind_to (lock_count, Qnil);
+  /* Converted before anything can signal: a longjmp runs no cleanup,
+     and nothing below signals.  */
+  message = cmacs_dispatch_string_to_utf8 (why);
+  p = selection_take ((guint) XFIXNAT (id));
+  if (p == NULL)
+    return unbind_to (lock_count, Qnil);
+  selection_answer_error (p, GOWL_IPC_ERROR_REFUSED, message);
+  return unbind_to (lock_count, Qt);
+}
+
 void
 syms_of_cmacs_gowl_textfield (void)
 {
@@ -489,6 +875,8 @@ syms_of_cmacs_gowl_textfield (void)
   defsubr (&Sgowl_text_field_replace);
   defsubr (&Sgowl_text_field_send_key);
   defsubr (&Sgowl_clipboard_set_transient);
+  defsubr (&Sgowl_ipc_selection_read);
+  defsubr (&Sgowl_ipc_selection_refuse);
 }
 
 #endif /* HAVE_CMACS_GOWL */

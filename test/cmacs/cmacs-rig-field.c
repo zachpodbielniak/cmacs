@@ -76,6 +76,7 @@ static gchar    *opt_app_id   = NULL;
 static gchar    *opt_text     = NULL;
 static gchar    *opt_dump     = NULL;
 static gboolean  opt_password = FALSE;
+static gint      opt_select   = 0;
 static gint      opt_heartbeat = 0;
 static gboolean  opt_license  = FALSE;
 
@@ -88,6 +89,9 @@ static GOptionEntry rig_field_entries[] = {
 	  "What the field holds at first (cursor after it)", "TEXT" },
 	{ "dump", 'd', 0, G_OPTION_ARG_FILENAME, &opt_dump,
 	  "Rewrite FILE with the field's text whenever it changes", "FILE" },
+	{ "select", 's', 0, G_OPTION_ARG_INT, &opt_select,
+	  "Start with the last N bytes of TEXT selected (anchor N bytes "
+	  "before the cursor)", "N" },
 	{ "password", 'p', 0, G_OPTION_ARG_NONE, &opt_password,
 	  "Declare the field a password (content purpose 8)", NULL },
 	{ "heartbeat", 'b', 0, G_OPTION_ARG_INT, &opt_heartbeat,
@@ -116,6 +120,8 @@ typedef struct
 
 	GString   *text;		/* the field, UTF-8 */
 	gsize      cursor;		/* a byte offset into it */
+	gsize      anchor;		/* the selection's other end; == cursor
+					   when nothing is selected */
 
 	/* One edit, collected between the events and their `done'. */
 	guint32    pending_before;
@@ -189,7 +195,8 @@ rig_field_report(
 
 	zwp_text_input_v3_set_surrounding_text(field->text_input, window,
 		(gint32)(field->cursor - start),
-		(gint32)(field->cursor - start));
+		(gint32)((field->anchor > start ? field->anchor : start)
+		         - start));
 	zwp_text_input_v3_set_content_type(field->text_input,
 		opt_password
 			? (ZWP_TEXT_INPUT_V3_CONTENT_HINT_HIDDEN_TEXT
@@ -311,6 +318,8 @@ ti_done(
 		                field->pending_commit);
 		field->cursor += strlen(field->pending_commit);
 	}
+	/* An edit replaces the selection, as typing over one does */
+	field->anchor = field->cursor;
 
 	g_clear_pointer(&field->pending_commit, g_free);
 	field->pending_before = 0;
@@ -682,8 +691,14 @@ main(
 		g_printerr("cmacs-rig-field: --text is not UTF-8\n");
 		return 2;
 	}
-	/* The cursor after the text, where typing would continue. */
+	/* The cursor after the text, where typing would continue, and the
+	   last --select bytes selected (pulled back to a character). */
 	field.cursor = field.text->len;
+	field.anchor = field.cursor
+		- MIN((gsize)MAX(opt_select, 0), field.cursor);
+	while (field.anchor > 0
+	       && (((guchar)field.text->str[field.anchor]) & 0xC0) == 0x80)
+		field.anchor--;
 	field.running = TRUE;
 
 	/* Only ever the display it was told: WAYLAND_DISPLAY, which the

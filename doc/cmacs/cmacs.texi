@@ -2827,7 +2827,10 @@ moves it (a path string), and @code{gowl-start-ipc},
 
 Commands run on the compositor's dispatch thread, inside the lock a
 keybind runs under, and do only what the compositor can already be
-asked to do --- nothing arriving here evaluates Lisp.  Anyone who can
+asked to do --- nothing arriving here evaluates Lisp it carries.  (One
+method consults Lisp: @code{window.selection} asks cmacs's own fixed
+check, @code{cmacs-gowl-selection-authorize}, on the main thread; see
+below.)  Anyone who can
 open the socket can drive the desktop, which is why it lives in the
 user's runtime directory.  While the session is locked it refuses
 focus, view, dispatch, actions, tray, @code{key.dispatch},
@@ -2878,6 +2881,20 @@ move, retag, float, fullscreen, pin or minimize one answer
 screenshots and opacity work on them.  The reference is
 @file{deps/gowl/docs/ipc.org}; @command{make -C deps/gowl
 install-skills} installs the @code{/gowl-msg} agent skill.
+
+@code{window.selection} answers with the text selected in the focused
+window's focused field.  Under cmacs it is held to the rules the
+edit-field commands obey: cmacs replaces the method, defers its answer,
+and asks @code{cmacs-gowl-selection-authorize} on the main thread,
+which refuses when @code{cmacs-gowl-selection-enabled} is off, the
+window is on @code{cmacs-gowl-edit-field-deny}, it is one of this
+Emacs's frames, the keyboard has moved, an edit-field session holds it,
+or @code{cmacs-redact-window} hides it from a model.  Otherwise the
+field is read over text-input-v3; a field that declares itself a
+password, a PIN, or hidden or sensitive text is refused before its text
+is looked at, and only the selected span is sent.  A request nobody
+decides is answered with an error after five seconds.  The primitives
+are @code{gowl-ipc-selection-read} and @code{gowl-ipc-selection-refuse}.
 
 @subsection Enable / Disable
 

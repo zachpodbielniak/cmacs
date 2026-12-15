@@ -2510,6 +2510,7 @@ cmacs_gowl_forget_compositor_state (void)
 
   cmacs_gowl_pointer_history_forget ();
   cmacs_gowl_textfield_forget ();
+  cmacs_gowl_selection_forget ();
   /* The token names a redirect on a seat that goes with the
      compositor; it is freed with it rather than popped.  */
   gowl_focus_token_free (cmacs_gowl_active_focus_token);
@@ -14368,6 +14369,9 @@ old socket is closed first.  `gowl-stop' closes it.  */)
 
   cmacs_gowl_ipc = ipc;
   gowl_compositor_set_ipc (cmacs_gowl_compositor, ipc);
+  /* window.selection under cmacs's own rules (cmacs-gowl-textfield.c):
+     registered after the core methods, so it replaces gowl's.  */
+  cmacs_gowl_selection_install (ipc);
   return unbind_to (count, build_string (gowl_ipc_get_socket_path (ipc)));
 }
 

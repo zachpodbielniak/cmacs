@@ -1211,7 +1211,7 @@ cmacs-gowl.c and cmacs-gowl-pointer.c only.)"
               (setq pos (match-end 0))
               (should (string-match-p "\\`return unbind_to (lock_count,"
                                       (match-string 0 body))))))))
-    (should (= 5 checked))))
+    (should (= 7 checked))))
 
 (ert-deftest cmacs-gowl-edit-field-test-gowl-callbacks-run-no-lisp ()
   "What gowl calls back on its dispatch thread touches nothing of Lisp.

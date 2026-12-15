@@ -990,6 +990,121 @@ open an editor on it nor change it."
                                (buffer-list))))
     (should (equal "hunter2" (cmacs-rig-field-text field)))))
 
+;;; window.selection on the gowl socket
+
+(defun cmacs-rig-tests--selection (rig)
+  "Ask RIG for `window.selection' over its gowl socket; return the reply.
+As a program outside Emacs asks it -- clawtilla's Point and Chat, say:
+a connection to the socket from this process, one JSON-RPC line, one
+line back.  The reply is an alist with `result' or `error'; the raw
+line is under `raw', for asserting what it must NOT contain."
+  (let* ((socket (cmacs-rig-eval rig '(gowl-start-ipc)))
+         (reply "")
+         (proc (make-network-process
+                :name "rig-selection" :family 'local :service socket
+                :coding 'utf-8-unix
+                :filter (lambda (_p out) (setq reply (concat reply out)))))
+         (deadline (+ (float-time) 8)))
+    (unwind-protect
+        (progn
+          (process-send-string
+           proc (concat "{\"jsonrpc\":\"2.0\",\"id\":1,"
+                        "\"method\":\"window.selection\"}\n"))
+          ;; The answer waits on Lisp in the child and then on the
+          ;; field, so it is not the next thing on the socket at once.
+          (while (and (not (string-search "\n" reply))
+                      (< (float-time) deadline))
+            (accept-process-output proc 0.1))
+          (should (string-search "\n" reply))
+          (let ((line (car (split-string reply "\n"))))
+            (cons (cons 'raw line)
+                  (json-parse-string line :object-type 'alist
+                                     :null-object nil
+                                     :false-object :false))))
+      (delete-process proc))))
+
+(cmacs-rig-deftest selection-on-the-socket ()
+  "`window.selection' answers with the selected span, and only that.
+Under cmacs the method is cmacs's (cmacs-gowl-textfield.c): the answer
+is deferred while Lisp checks the deny list and the redaction rules,
+then the field is read.  Nothing of the field outside the selection
+may be in the reply."
+  (skip-unless (cmacs-rig-field-client))
+  (let* ((field (cmacs-rig-spawn-field rig :title "rig-field-sel"
+                                       :text "héllo brave world"
+                                       :select 5))
+         (id (plist-get field :id))
+         reply result)
+    (cmacs-rig-focus rig id)
+    (cmacs-rig-shot rig "selection-field-focused")
+    (setq reply (cmacs-rig-tests--selection rig)
+          result (alist-get 'result reply))
+    (should-not (alist-get 'error reply))
+    (should (equal "selection" (alist-get 'status result)))
+    (should (equal "world" (alist-get 'text result)))
+    (should (eql id (alist-get 'window result)))
+    (should-not (string-search "brave" (alist-get 'raw reply)))
+    (should-not (string-search "llo" (alist-get 'raw reply)))
+    ;; Reading changed nothing in the application.
+    (should (equal "héllo brave world" (cmacs-rig-field-text field)))))
+
+(cmacs-rig-deftest selection-without-a-selection ()
+  "A field with only a caret is `no_selection', and sends no text."
+  (skip-unless (cmacs-rig-field-client))
+  (let* ((field (cmacs-rig-spawn-field rig :title "rig-field-caret"
+                                       :text "nothing chosen"))
+         (reply nil))
+    (cmacs-rig-focus rig (plist-get field :id))
+    (setq reply (cmacs-rig-tests--selection rig))
+    (should (equal "no_selection"
+                   (alist-get 'status (alist-get 'result reply))))
+    (should-not (alist-get 'text (alist-get 'result reply)))
+    (should-not (string-search "chosen" (alist-get 'raw reply)))))
+
+(cmacs-rig-deftest selection-refuses-a-password ()
+  "A password field is refused, and its text is nowhere in the reply."
+  (skip-unless (cmacs-rig-field-client))
+  (let* ((field (cmacs-rig-spawn-field rig :title "rig-field-sel-pw"
+                                       :text "hunter2" :password t
+                                       :select 7))
+         (reply nil))
+    (cmacs-rig-focus rig (plist-get field :id))
+    (setq reply (cmacs-rig-tests--selection rig))
+    (should (eql -32002 (alist-get 'code (alist-get 'error reply))))
+    (should-not (string-search "hunter" (alist-get 'raw reply)))))
+
+(cmacs-rig-deftest selection-refuses-a-denied-window ()
+  "A window on `cmacs-gowl-edit-field-deny' is refused before it is read.
+This is the rule gowl alone cannot apply -- the field is an ordinary
+one, only its application is a password manager by name -- and the
+reason the method is cmacs's under --gowl."
+  (skip-unless (cmacs-rig-field-client))
+  (let* ((field (cmacs-rig-spawn-field rig :title "Vault"
+                                       :app-id "org.keepassxc.KeePassXC"
+                                       :text "s3cret entry" :select 5))
+         (reply nil))
+    (cmacs-rig-focus rig (plist-get field :id))
+    (setq reply (cmacs-rig-tests--selection rig))
+    (should (eql -32002 (alist-get 'code (alist-get 'error reply))))
+    (should (string-search "cmacs-gowl-edit-field-deny"
+                           (alist-get 'message (alist-get 'error reply))))
+    (should-not (string-search "entry" (alist-get 'raw reply)))))
+
+(cmacs-rig-deftest selection-can-be-switched-off ()
+  "With `cmacs-gowl-selection-enabled' nil every request is refused."
+  (skip-unless (cmacs-rig-field-client))
+  (let* ((field (cmacs-rig-spawn-field rig :title "rig-field-sel-off"
+                                       :text "keep quiet" :select 5))
+         (reply nil))
+    (cmacs-rig-focus rig (plist-get field :id))
+    (cmacs-rig-eval rig '(progn (require 'cmacs-gowl-selection)
+                                (setq cmacs-gowl-selection-enabled nil)))
+    (unwind-protect
+        (setq reply (cmacs-rig-tests--selection rig))
+      (cmacs-rig-eval rig '(setq cmacs-gowl-selection-enabled t)))
+    (should (eql -32002 (alist-get 'code (alist-get 'error reply))))
+    (should-not (string-search "quiet" (alist-get 'raw reply)))))
+
 (cmacs-rig-deftest edit-field-end-to-end ()
   "The edit-field command: floating editor, tiled windows unmoved, write-back.
 Run as a key runs it.  The editor frame must be a FLOATING window of the
