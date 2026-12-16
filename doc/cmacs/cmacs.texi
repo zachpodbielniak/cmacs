@@ -2285,6 +2285,12 @@ declines the interface at startup without it so the frontend falls back to
 portal-wlr.  Cursor modes are Hidden and Embedded; Metadata is not
 advertised.
 
+A window capture renders the window itself, so the lock would not hide it.
+Locking the session therefore ends every window capture that is running
+(gowl 0.8.3; the log says @samp{lock: stopped N window capture(s)}), and a
+window capture asked for while locked is refused.  A share does not resume
+at unlock.  Sharing a whole screen is unaffected: it shows the lock.
+
 @table @asis
 @item The picker
 Tried in order: @env{GOWL_PORTAL_CHOOSER} (any dmenu-style command), the
