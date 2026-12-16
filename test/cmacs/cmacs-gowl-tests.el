@@ -113,7 +113,13 @@ would outlive the test, and nothing would fail on a critical."
                                                      (expand-file-name "emacs.d" runtime))
                                              "--eval"
                                              "(setq backtrace-on-error-noninteractive nil)"
-                                             "--eval" (prin1-to-string form))))))
+                                             ;; Non-ASCII escaped: test/Makefile runs
+                                             ;; under LANG=C, so the child decodes argv
+                                             ;; as raw bytes and a literal "ö" in FORM
+                                             ;; arrived as two eight-bit characters.
+                                             "--eval" (let ((print-escape-multibyte t)
+                                                            (print-escape-nonascii t))
+                                                        (prin1-to-string form)))))))
             (cons status (buffer-string))))
       (delete-directory runtime t))))
 

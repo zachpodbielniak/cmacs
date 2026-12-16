@@ -1118,12 +1118,12 @@ so a `client-removed' hook can tell which window went."
 it started no lock program and told no handler, so D-Bus `Lock' (or
 `emacsctl compositor lock', bacon, podomation) sealed the screen with
 no password prompt and no way back in."
-  (let ((src (expand-file-name
-              "../../cmacs/glib/cmacs-eval-dispatch.c"
-              (file-name-directory (or load-file-name
-                                       (locate-library
-                                        "cmacs-gowl-lock-tests"))))))
-    (skip-unless (file-readable-p src))
+  ;; Through the file's helper: `load-file-name' is nil while a test
+  ;; runs, and so is `locate-library' when test/cmacs is not on the
+  ;; load path, which made this an error rather than a check.
+  (let ((src (cmacs-gowl-lock-tests--source-file
+              "cmacs/glib/cmacs-eval-dispatch.c")))
+    (skip-unless src)
     (with-temp-buffer
       (insert-file-contents src)
       (should (re-search-forward "^cmacs_dispatch_gowl_lock (" nil t))
