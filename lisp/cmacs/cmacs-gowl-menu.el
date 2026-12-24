@@ -38,6 +38,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'cmacs-gowl-switcher)
 
 (defgroup cmacs-gowl-menu nil
   "The gowl session's control surface."
@@ -180,7 +181,8 @@ only Audio's nodes are returned."
                   (unless (string-empty-p name)
                     (push (cons (concat (if default "* " "  ") name) id)
                           nodes)))))))))))
-    (nreverse nodes)))
+    ;; Two of the same headset, or a card with several ports.
+    (cmacs-gowl-switcher-unique-labels (nreverse nodes))))
 
 (defun cmacs-gowl-menu-audio-output ()
   "Choose the default audio output."

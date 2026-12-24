@@ -766,7 +766,7 @@ socket.  It now refuses outright and touches no compositor state.
       (should-not (string-match-p "\\_<gowl_[a-z_]+ *(" body))
       (should (string-match-p "return NULL" body)))
     (let* ((body (plist-get defun :body))
-           (check (string-search "cmacs_gowl_rpc_or_agent_context_p" body))
+           (check (string-search "cmacs_dispatch_asked_from_aside_p" body))
            (unlock (string-search "gowl_compositor_unlock_session" body)))
       (should check)
       (should unlock)

@@ -108,6 +108,10 @@ Errors are swallowed: every caller here treats the strip as optional."
 
 ;;; Reading the candidate under point
 
+(defvar ivy-last)
+(declare-function ivy-state-current "ivy" (cl-x))
+(declare-function selectrum-get-current-candidate "selectrum" ())
+
 (defun cmacs-gowl-switcher--current-candidate ()
   "The candidate the minibuffer is currently on, or nil.
 
@@ -145,6 +149,30 @@ command that still works."
          (format "switcher-select %d" index))))))
 
 ;;; The candidate list
+
+(defun cmacs-gowl-switcher-unique-labels (candidates)
+  "Return CANDIDATES, an alist of (LABEL . VALUE), with no label twice.
+Completion hands back only the text that was chosen, so of two windows
+with the same application and title the second could never be picked.
+The first keeps its label; later ones get \"  (2)\", \"  (3)\" ..."
+  (let ((seen (make-hash-table :test #'equal)))
+    (dolist (candidate candidates)
+      (puthash (car candidate) 0 seen))
+    ;; Every original label is a key now, so a made-up one can also be
+    ;; kept clear of a window really titled \"foo  (2)\".
+    (mapcar
+     (lambda (candidate)
+       (let* ((label (car candidate))
+              (n (1+ (gethash label seen)))
+              (new label))
+         (if (= n 1)
+             (puthash label 1 seen)
+           (while (gethash (setq new (format "%s  (%d)" label n)) seen)
+             (setq n (1+ n)))
+           (puthash label n seen)
+           (puthash new 1 seen))
+         (cons new (cdr candidate))))
+     candidates)))
 
 (defun cmacs-gowl-switcher--label (client)
   "A display string for CLIENT."
@@ -197,7 +225,9 @@ completing-read over the window list."
                       ;; while `completing-read' was still waiting.
                       (cmacs-gowl-switcher--ok
                        (cmacs-gowl-switcher--command "switcher preview"))))
-         (cmacs-gowl-switcher--candidates (cmacs-gowl-switcher--collect))
+         (cmacs-gowl-switcher--candidates
+          (cmacs-gowl-switcher-unique-labels
+           (cmacs-gowl-switcher--collect)))
          (cmacs-gowl-switcher--previewing opened)
          (cmacs-gowl-switcher--last nil)
          (chosen nil))

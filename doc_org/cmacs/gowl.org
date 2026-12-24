@@ -2097,7 +2097,7 @@ Both ways.  *Your abbrevs everywhere*: the tables in =cmacs-gowl-gabbrev-abbrev-
 :CUSTOM_ID: gowl-gabbrev-extras
 :END:
 
-*What earns its keep.*  The module counts every use of every match (=cmacs-gowl-gabbrev-stats=, on; kept in =$XDG_STATE_HOME/gowl/gabbrev-stats.tsv=).  =M-x cmacs-gowl-gabbrev-list= has *Uses* and *Last used* columns --- click the Uses header to sort --- and =U= narrows it to the matches that never fired, which is the list to prune.  =(cmacs-gowl-gabbrev-stats)= returns the counts; =M-x cmacs-gowl-gabbrev-stats-reset= forgets them (with a prefix argument, one match's).  A match expanded inside Emacs through =cmacs-gowl-gabbrev-emacs-mode= counts too.
+*What earns its keep.*  The module counts every use of every match (=cmacs-gowl-gabbrev-stats=, on; kept in =$XDG_STATE_HOME/gowl/gabbrev-stats.tsv=).  =M-x cmacs-gowl-gabbrev-list= has *Uses* and *Last used* columns --- click the Uses header to sort --- and =U= narrows it to the matches that never fired, which is the list to prune.  =(cmacs-gowl-gabbrev-stats)= returns the counts; =M-x cmacs-gowl-gabbrev-stats-reset= forgets them (with a prefix argument, one match's); forgetting every count asks first.  A match expanded inside Emacs through =cmacs-gowl-gabbrev-emacs-mode= counts too.
 
 *Phrases you keep typing.*  With =cmacs-gowl-gabbrev-learn= (off by default) the module notices phrases typed again and again --- three times, =cmacs-gowl-gabbrev-learn-min-count= --- and proposes a trigger: "thank you very much" becomes =;tyvm=, never one that would shadow or be shadowed by a trigger you have.  It counts in memory only, never in a denied window, a terminal or synthetic input, and a run with a digit or a symbol in it is never part of a phrase, so a password or a number cannot become one.  When a phrase gets there a toast says so and =cmacs-gowl-gabbrev-suggestion-functions= runs.  =M-x cmacs-gowl-gabbrev-suggestions= lists them: =a= (or RET) accepts one, asking for the trigger with the proposal as default; =x= dismisses it; =L= switches learning.  An accepted phrase goes into =~/.config/gowl/gabbrev-learned.yml=, an ordinary match file --- edit or delete entries freely.  =M-x cmacs-gowl-gabbrev-accept= and =-dismiss= do the same from anywhere; =M-x cmacs-gowl-gabbrev-learn= switches learning for the session.
 
@@ -3918,7 +3918,7 @@ the integer code (0–7) or the canonical name (=normal=, =90=, =180=,
 Discover output names via =M-: (cmacs-gowl-list-monitors)= or
 =cmacsgi monitor list=.
 
-Changes take effect live on =M-x cmacs-gowl-reload-config= /
+Changes take effect live on =M-: (gowl-reload-config-from-search-path)= /
 =cmacsgi compositor reload= / =Mod+R= — no compositor restart needed.
 
 *** Monitor settings and profiles from Elisp
@@ -4414,13 +4414,15 @@ Core compositor control:
 | =gowl-close-client=        | Close a client window                           |
 | =gowl-move-client=         | Move client to x,y                              |
 | =gowl-resize-client=       | Resize client to w,h                            |
-| =gowl-set-tags=            | Set tag bitmask on client (bits past =tag-count= are dropped; a mask with no real tag does nothing) |
+| =gowl-set-tags=            | Set tag bitmask on client and re-tile (bits past =tag-count= are dropped; a mask with no real tag does nothing) |
 | =gowl-view-tags=           | Switch tag view (only tags up to =tag-count=)   |
+| =gowl-toggle-tag-view=     | Show or hide one tag (0-based index) and re-tile; the last visible one stays |
+| =gowl-toggle-client-tag=   | Add or remove one tag (0-based index) on a client and re-tile |
 | =gowl-set-layout=          | Set layout on current monitor                   |
 | =gowl-get-layout=          | Get current layout on a monitor                 |
-| =gowl-set-mfact=           | Set master-area ratio (0.05--0.95)              |
+| =gowl-set-mfact=           | Set master-area ratio (0.05--0.95) and re-tile  |
 | =gowl-get-mfact=           | Get master-area ratio                           |
-| =gowl-set-nmaster=         | Set master window count                         |
+| =gowl-set-nmaster=         | Set master window count and re-tile             |
 | =gowl-get-nmaster=         | Get master window count                         |
 | =gowl-set-vsplit=          | Enable vsplit tile orientation (master on top)  |
 | =gowl-get-vsplit=          | Get vsplit tile orientation                     |
@@ -5207,14 +5209,18 @@ Managing plugins:
 |------------------------------------+--------------------------------------------|
 | =M-x cmacs-gowl-bar-plugins=       | What is registered, and what is held back  |
 | =M-x cmacs-gowl-bar-plugin-load=   | Load one into the running session          |
-| =M-x cmacs-gowl-bar-plugin-reload= | Recompile and swap in an edit              |
+| =M-x cmacs-gowl-bar-plugin-reload= | Rebuild and swap in an edit                |
 | =M-x cmacs-gowl-bar-plugin-unload= | Drop it and every widget using it          |
 | =M-x cmacs-gowl-bar-plugin-clear=  | Let a quarantined plugin load again        |
 
-Compiling a =.c= plugin pauses the compositor for as long as the
-compiler takes --- a hundred milliseconds or so.  That is a deliberate,
-rare action; doing the registration off-thread would mean mutating the
-registry from a thread that does not own it.
+A =.c= plugin is compiled on the bar's own thread; the reply says
+=building ...=, and the plugin is loaded when the compiler is done.  The
+result comes as a log line, and a failure as a toast as well.
+
+Reloading a =.so= you rebuilt really loads the new one.  The exception is
+a plugin built on a =GType= factory instead of a vtable: a type cannot be
+unregistered, so the new object is refused with an error, the old one
+keeps running, and only a restart takes the new one.
 
 *** When a widget does not appear
 
@@ -5293,9 +5299,9 @@ that record the next start loads it again and crashes again.
 | =gowl-bar-set-title=             | Set the bar title (nil reverts)            |
 | =gowl-bar-plugins=               | The registered plugins, as a string        |
 | =gowl-bar-widgets=               | The laid-out widgets, per slot and region  |
-| =gowl-bar-plugin-load=           | Load a plugin from a path                  |
+| =gowl-bar-plugin-load=           | Load a plugin from a path; =building ...= for a =.c= |
 | =gowl-bar-plugin-unload=         | Drop a plugin by name                      |
-| =gowl-bar-plugin-reload=         | Recompile and reload a plugin              |
+| =gowl-bar-plugin-reload=         | Rebuild and reload a plugin, likewise      |
 | =gowl-bar-quarantined=           | What is being held back, and why           |
 | =gowl-bar-plugin-clear=          | Release a quarantined plugin               |
 | =gowl-bar-panel=                 | Open a widget's dropdown (nil closes)      |
@@ -5365,6 +5371,11 @@ The protocol is what makes the split safe rather than merely tidy: the
 stays sealed behind gowl's own opaque backdrop and a new lock screen is
 started.  There is no moment at which a dead lock screen is an open
 desktop.
+
+One holder has the lock at a time: the built-in =screenlock= module or a
+lock program.  A second lock is refused while the first is held.  What a
+lock program that died leaves behind stays sealed, and only another lock
+program can take it over.
 
 *** The keybind, and why it is a compositor bind
 
@@ -5454,11 +5465,20 @@ nothing could open.  Install the bundled profile with:
 sudo make install-cmacs-pam      # or it runs as part of `sudo make install'
 #+end_example
 
+There are two profiles, because distributions name the shared stack
+differently: =etc/pam.d/gowl= includes =system-auth= (Fedora, Arch) and
+=etc/pam.d/gowl.debian= includes =common-auth= and =common-account=
+(Debian, Ubuntu).  =admin/cmacs-install-pam.sh= installs the one this
+machine has as =/etc/pam.d/gowl=.  The other would refuse the right
+password: an include that does not exist is an error in PAM.  An existing
+profile is left alone, unless it is our unmodified =system-auth= one on a
+machine without =system-auth=, where it can never have worked.
+
 =M-x gowl-unlock= opens the session with no password: the administrative
 override, reachable only from inside the already-running session.  It is
 the escape hatch for a lock program that is broken, not a second door.
-It signals in an RPC or agent context (=inhibit-interaction= or a brigade
-call): D-Bus =Compositor.Unlock=, =emacsctl compositor unlock=,
+It signals in a timer, a GLib callback, a Lisp thread, and an RPC or
+agent context, which the calling form cannot rebind its way out of: D-Bus =Compositor.Unlock=, =emacsctl compositor unlock=,
 =cmacsctl gowl unlock=, bacon's =GowlUnlock=, podomation's =unlock= and
 MCP all return an error, and gowl's own socket no longer has =unlock=.
 
@@ -5478,7 +5498,10 @@ Setting =cmacs-gowl-lock-command= to nil goes back to gowl's
 (gowl-lock)
 #+end_src
 
-This is also the automatic fallback when no =gowl-lock= binary can be
+Its =auto-lock-timeout= starts whatever =cmacs-gowl-lock-command= names,
+and the module's own screen only when that is nil.
+
+The module is also the automatic fallback when no =gowl-lock= binary can be
 found or started --- a lock that quietly does nothing is the one failure
 a lock must not have.
 

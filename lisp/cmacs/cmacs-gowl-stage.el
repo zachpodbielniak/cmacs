@@ -41,6 +41,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'cmacs-gowl-switcher)
 (require 'tabulated-list)
 
 (declare-function gowl-running-p "cmacs-gowl.c")
@@ -304,14 +305,15 @@ the window is handed to \"mcp\", the external MCP client."
                                                 cmacs-gowl-stage--ready)
                                           1 0)))
                     clients))
-         (table (mapcar (lambda (c)
-                          (cons (format "%s  [%s]%s"
-                                        (cmacs-gowl-stage--describe c)
-                                        (cmacs-gowl-stage-owner c)
-                                        (if (plist-get (gowl-stage-info c) :ready)
-                                            "  ready" ""))
-                                c))
-                        clients)))
+         (table (cmacs-gowl-switcher-unique-labels
+                 (mapcar (lambda (c)
+                           (cons (format "%s  [%s]%s"
+                                         (cmacs-gowl-stage--describe c)
+                                         (cmacs-gowl-stage-owner c)
+                                         (if (plist-get (gowl-stage-info c) :ready)
+                                             "  ready" ""))
+                                 c))
+                         clients))))
     (unless table
       (user-error "Nothing is staged"))
     (cdr (assoc (completing-read prompt table nil t nil nil (caar table))

@@ -178,6 +178,10 @@ to the embed."
 
 ;;;; 5. the recording hook runs each function on its own
 
+(defconst cmacs-gowl-hunt2-tests--this-file
+  (or load-file-name buffer-file-name)
+  "This file; taken at load time, `load-file-name' is nil in a test.")
+
 (ert-deftest cmacs-gowl-hunt2-test-recording-hook-isolated ()
   "The recording-finished hook is not run with a bare `run-hook-with-args'.
 That stopped at the first function that signalled, so a user handler
@@ -186,9 +190,7 @@ spin out its whole timeout.  Source guard: the hook needs a real
 recording to fire."
   (let* ((src (expand-file-name "../../cmacs/gowl/cmacs-gowl.c"
                                 (file-name-directory
-                                 (or load-file-name buffer-file-name
-                                     (locate-library
-                                      "cmacs-gowl-elisp-hunt2-tests")))))
+                                 cmacs-gowl-hunt2-tests--this-file)))
          (body (with-temp-buffer
                  (insert-file-contents src)
                  (goto-char (point-min))

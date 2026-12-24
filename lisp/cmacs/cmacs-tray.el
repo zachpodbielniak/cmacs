@@ -49,6 +49,7 @@
 (require 'dbus)
 (require 'cl-lib)
 (require 'subr-x)
+(require 'cmacs-gowl-switcher)
 
 (defgroup cmacs-tray nil
   "A StatusNotifierItem tray rendered in Emacs."
@@ -543,9 +544,11 @@ in through repeated prompts would not."
   (interactive)
   (let* ((item (cmacs-tray--item-at-point)))
     (unless item (user-error "No tray item on this line"))
-    (let ((entries (if (plist-get item :gowl)
-                       (cmacs-tray--gowl-menu-entries item)
-                     (cmacs-tray--menu-entries item))))
+    ;; A menu may well have two entries that read the same.
+    (let ((entries (cmacs-gowl-switcher-unique-labels
+                    (if (plist-get item :gowl)
+                        (cmacs-tray--gowl-menu-entries item)
+                      (cmacs-tray--menu-entries item)))))
       (unless entries
         (user-error "%s exposes no menu" (cmacs-tray--label item)))
       (let* ((choice (completing-read

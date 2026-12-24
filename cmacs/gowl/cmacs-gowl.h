@@ -67,6 +67,11 @@ extern const gchar *cmacs_gowl_action_to_name (gint action);
 extern void cmacs_gowl_lock (void);
 extern void cmacs_gowl_unlock (void);
 
+/* The monitor a command with none named acts on: the focused window's,
+ * else the selected one.  NULL when there is none.  Call it, and use the
+ * answer, under the gowl lock. */
+extern GowlMonitor *cmacs_gowl_focused_monitor (void);
+
 /* Lock the session as `gowl-lock' does: the configured lock program, or
  * the screenlock module with a PAM service.  Takes the (recursive) gowl
  * lock itself; signals nothing, FALSE with ERROR set on failure. */
@@ -100,7 +105,8 @@ extern gboolean cmacs_gowl_xwidget_event_cb (GtkWidget *widget,
 extern void cmacs_gowl_xwidget_keyboard_enter (struct xwidget *xw);
 extern void cmacs_gowl_xwidget_keyboard_leave (void);
 
-/* Return the GtkWidget from an xwidget's gowl embed view, or NULL. */
+/* Return the GtkWidget from an xwidget's gowl embed view, or NULL when
+   there is no view, or its widget went with the frame it was in. */
 extern GtkWidget *cmacs_gowl_xwidget_get_widget (struct xwidget *xw);
 
 /* The two names a compiled C config expects to resolve against the

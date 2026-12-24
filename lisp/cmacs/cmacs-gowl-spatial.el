@@ -20,6 +20,8 @@
 
 (require 'cl-lib)
 
+(declare-function cmacs-gowl-signal-disconnect "cmacs-gowl" (handle))
+
 (defgroup cmacs-gowl-spatial nil
   "Spatial Org: tag-to-file workspace mapping."
   :group 'cmacs

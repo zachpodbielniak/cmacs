@@ -113,6 +113,7 @@ hello_poll(GowlBarPlugin *plugin, gpointer data)
 - Elisp: `cmacs-gowl-bar-plugin-load PATH`, `cmacs-gowl-bar-plugin-reload NAME`, `cmacs-gowl-bar-plugin-unload NAME`, `cmacs-gowl-bar-plugin-clear NAME`. DEFUNs: `gowl-bar-plugin-load`, `-reload`, `-unload`, `-clear`, `gowl-bar-quarantined`.
 - Every plugin entry point (poll, async poll/work, measure, draw, signature, interval, configure, activate, deactivate, click, scroll, every panel call) runs under `gowl_bar_guard_call`: SIGSEGV/BUS/FPE/ILL/ABRT unwind, quarantine the plugin, raise a critical toast. The faulted instance is never called again (not even `deactivate`/`panel_closed`) and every instance of that plugin is taken off the bar at the next tick.
 - A load that kills the session anyway is caught by `$XDG_STATE_HOME/gowl/bar-plugins.journal`: next start quarantines it. Clear with `gowl bar-plugin-clear NAME` after fixing.
+- A `.c` plugin is compiled on the bar's own thread: load/reload answer `building ...`, the result is a later log line, plus a toast on failure. Reload takes a rebuilt `.so`; one built on a GType factory is refused with an error and the old one keeps running until a restart.
 - Unload leaves the `.so` mapped (pending callbacks may point into it).
 - Heap corruption that crashes later is NOT recoverable -- test plugins in a headless child (`just test-rig`), never by loading into the user's live session.
 

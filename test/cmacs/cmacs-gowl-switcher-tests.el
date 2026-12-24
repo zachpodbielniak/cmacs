@@ -22,7 +22,7 @@
 (require 'cl-lib)
 (require 'cmacs-gowl-switcher)
 
-(defconst cmacs-gowl-switcher-tests--listing
+(defvar cmacs-gowl-switcher-tests--listing
   "0\tfoot\tterm\n1\tfirefox\tdocs page\n2\t\t\n"
   "A `switcher-list' reply, as gowl formats it.")
 
@@ -85,6 +85,26 @@
                         (quit 'quit))
                       'quit)))))
     (should (equal (car commands) "switcher-close cancel"))))
+
+(ert-deftest cmacs-gowl-switcher-test-unique-labels ()
+  "Equal labels are told apart, and never by one a window really has."
+  (should (equal (cmacs-gowl-switcher-unique-labels
+                  '(("a" . 1) ("a" . 2) ("a  (2)" . 3) ("a" . 4) ("b" . 5)))
+                 '(("a" . 1) ("a  (3)" . 2) ("a  (2)" . 3) ("a  (4)" . 4)
+                   ("b" . 5)))))
+
+(ert-deftest cmacs-gowl-switcher-test-twin-windows-can-both-be-chosen ()
+  "Of two windows with one application and title, the second is reachable."
+  (let ((cmacs-gowl-switcher-tests--listing "0\tfoot\tshell\n1\tfoot\tshell\n")
+        (cmacs-gowl-switcher-preview t)
+        commands)
+    (cmacs-gowl-switcher-tests--with-gowl commands
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt table &rest _)
+                   (cadr (all-completions "" table)))))
+        (cmacs-gowl-switch-window)))
+    (should (member "switcher-select 1" commands))
+    (should-not (member "switcher-select 0" commands))))
 
 (provide 'cmacs-gowl-switcher-tests)
 ;;; cmacs-gowl-switcher-tests.el ends here

@@ -461,6 +461,27 @@ and a trigger that collides is refused."
       (should (eql status 0))
       (should (string-search "gabbrev-learn: ok" output)))))
 
+(ert-deftest cmacs-gowl-gabbrev-test-stats-reset-asks-first ()
+  "M-x forgets every count only after a yes; one id needs no question."
+  (let ((answer nil) (asked 0) (lines nil) (current-prefix-arg nil))
+    (cl-letf (((symbol-function 'yes-or-no-p)
+               (lambda (&rest _) (cl-incf asked) answer))
+              ((symbol-function 'cmacs-gowl-gabbrev--command)
+               (lambda (line &rest _) (push line lines) "ok")))
+      ;; `called-interactively-p' is always nil in batch.
+      (let ((noninteractive nil))
+        (should-error (call-interactively #'cmacs-gowl-gabbrev-stats-reset)
+                      :type 'user-error)
+        (should (= asked 1))
+        (should (null lines))
+        (setq answer t)
+        (call-interactively #'cmacs-gowl-gabbrev-stats-reset)
+        (should (= (length lines) 1)))
+      (setq asked 0)
+      (cmacs-gowl-gabbrev-stats-reset ";today")
+      (should (= asked 0))
+      (should (= (length lines) 2)))))
+
 (provide 'cmacs-gowl-gabbrev-tests)
 
 ;;; cmacs-gowl-gabbrev-tests.el ends here

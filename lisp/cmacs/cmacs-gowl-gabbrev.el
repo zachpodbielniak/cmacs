@@ -1281,11 +1281,12 @@ With UNUSED, only the loaded matches that never fired."
 ;;;###autoload
 (defun cmacs-gowl-gabbrev-stats-reset (&optional id)
   "Forget the usage counts -- of ID only, when given.
-Interactively, with a prefix argument, ask which match."
+Interactively, with a prefix argument, ask which match.  Forgetting all
+of them cannot be undone, so that asks first."
   (interactive
    (list (when current-prefix-arg
            (cmacs-gowl-gabbrev--read-match "Forget the counts of: "))))
-  (unless (or id (called-interactively-p 'interactive)
+  (unless (or id
               (yes-or-no-p "Forget every usage count? "))
     (user-error "Kept"))
   (message "gabbrev: %s" (cmacs-gowl-gabbrev--command

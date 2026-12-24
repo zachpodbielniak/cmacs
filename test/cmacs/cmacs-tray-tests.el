@@ -182,6 +182,21 @@ leave the tray buffer unusable because one application misbehaved."
   (let ((cmacs-tray--registered nil))
     (should-not (cmacs-tray-serving-p))))
 
+(ert-deftest cmacs-tray-test-menu-entries-with-one-label ()
+  "Of two menu entries that read the same, the second can be picked."
+  (let (clicked)
+    (cl-letf (((symbol-function 'cmacs-tray--item-at-point)
+               (lambda () (list :gowl t :key "k" :title "App")))
+              ((symbol-function 'cmacs-tray--gowl-menu-entries)
+               (lambda (_) (list (cons "Open" 1) (cons "Open" 2))))
+              ((symbol-function 'gowl-tray-menu-click)
+               (lambda (_key id &rest _) (setq clicked id)))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt table &rest _)
+                 (cadr (all-completions "" table)))))
+      (cmacs-tray-menu))
+    (should (equal clicked 2))))
+
 (provide 'cmacs-tray-tests)
 
 ;;; cmacs-tray-tests.el ends here

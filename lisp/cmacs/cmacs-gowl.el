@@ -34,6 +34,8 @@
 (require 'seq)
 (require 'cmacs-gowl-focus)
 (require 'cmacs-gowl-app)
+(require 'cmacs-gowl-switcher)
+(require 'xdg)
 
 ;; Loaded on demand when `cmacs-gowl-media-keybindings' is on, rather
 ;; than required here: the media layer is only useful in a running
@@ -306,9 +308,9 @@ blur costs: one pass per tag switch and nothing per frame.
 whole SCREEN goes through a cathode ray tube.  It is a value here only
 so the key that tours the looks can reach it -- the tube is otherwise an
 independent switch (`cmacs-gowl-crt', \[cmacs-gowl-toggle-crt]) and can
-be on beside the rain.  So the tour switches it on when it lands on that stop and off
-when it leaves, and leaves it alone when it moves between backdrops: a
-tube switched on by hand survives a change of rain.
+be on beside the rain.  So the tour switches it on when it lands on that
+stop and off when it leaves, and leaves it alone when it moves between
+backdrops: a tube switched on by hand survives a change of rain.
 
 Every backdrop module reads this and only one of them draws, so
 switching is instant.  \[cmacs-gowl-cycle-backdrop] and Super+\" step
@@ -2321,13 +2323,14 @@ the Emacs that should own the compositor inside a graphical session"))
     (user-error "Gowl compositor is not running"))
   (let* ((clients (gowl-list-clients))
          (candidates
-          (mapcar (lambda (client)
-                    (let ((info (gowl-client-info client)))
-                      (cons (format "%s [%s]"
-                                    (cdr (assq 'title info))
-                                    (cdr (assq 'app-id info)))
-                            client)))
-                  clients))
+          (cmacs-gowl-switcher-unique-labels
+           (mapcar (lambda (client)
+                     (let ((info (gowl-client-info client)))
+                       (cons (format "%s [%s]"
+                                     (cdr (assq 'title info))
+                                     (cdr (assq 'app-id info)))
+                             client)))
+                   clients)))
          (choice (completing-read "Focus window: " candidates nil t))
          (client (cdr (assoc choice candidates))))
     (when client
@@ -2340,13 +2343,14 @@ the Emacs that should own the compositor inside a graphical session"))
     (user-error "Gowl compositor is not running"))
   (let* ((clients (gowl-list-clients))
          (candidates
-          (mapcar (lambda (client)
-                    (let ((info (gowl-client-info client)))
-                      (cons (format "%s [%s]"
-                                    (cdr (assq 'title info))
-                                    (cdr (assq 'app-id info)))
-                            client)))
-                  clients))
+          (cmacs-gowl-switcher-unique-labels
+           (mapcar (lambda (client)
+                     (let ((info (gowl-client-info client)))
+                       (cons (format "%s [%s]"
+                                     (cdr (assq 'title info))
+                                     (cdr (assq 'app-id info)))
+                             client)))
+                   clients)))
          (choice (completing-read "Close window: " candidates nil t))
          (client (cdr (assoc choice candidates))))
     (when client
@@ -2483,13 +2487,14 @@ excluded; reach those with \\[switch-to-buffer]."
   (unless (gowl-running-p)
     (user-error "Gowl compositor is not running"))
   (let ((candidates
-         (delq nil
-               (mapcar
-                (lambda (c)
-                  (let ((info (gowl-client-info c)))
-                    (unless (cdr (assq 'embedded info))
-                      (cons (cmacs-gowl--client-label info) c))))
-                (gowl-list-clients)))))
+         (cmacs-gowl-switcher-unique-labels
+          (delq nil
+                (mapcar
+                 (lambda (c)
+                   (let ((info (gowl-client-info c)))
+                     (unless (cdr (assq 'embedded info))
+                       (cons (cmacs-gowl--client-label info) c))))
+                 (gowl-list-clients))))))
     (if (null candidates)
         (message "No windows open")
       (let* ((choice (completing-read "Switch to window: " candidates nil t))
@@ -2909,6 +2914,8 @@ control to Emacs."
            "O" #'gowl-embed--enter-client
            (kbd "RET") #'gowl-embed--enter-client)))
 
+(defvar gowl-embedded-client)           ; buffer-local, defined below
+
 (defun gowl-embed--enter-client ()
   "Give keyboard focus to the embedded client in the current buffer."
   (interactive)
@@ -3004,6 +3011,9 @@ The compositor renders it directly — no xwidget or GTK widget involved."
     (let ((inhibit-read-only t))
       (insert (propertize (format " Embedding %s…" command)
                           'face 'shadow)))))
+
+(declare-function persp-add-buffer "persp-mode"
+                  (&optional buffs-or-names persp switchorno called-interactively))
 
 (defun gowl-embed--display-buffer (buf window)
   "Display BUF in WINDOW with soft dedication.
@@ -3360,7 +3370,10 @@ with the window and hides/shows with buffer switching."
             (puthash (file-name-nondirectory file) t seen)
             (when-let* ((app (gowl-embed--read-desktop-file file)))
               (push app apps))))))
-    (sort apps (lambda (a b) (string< (car a) (car b))))))
+    ;; Two .desktop files may carry one Name (a flatpak beside the
+    ;; distribution's own build).
+    (cmacs-gowl-switcher-unique-labels
+     (sort apps (lambda (a b) (string< (car a) (car b)))))))
 
 ;;;###autoload
 (defun gowl-embed-app ()
@@ -3378,13 +3391,14 @@ with the window and hides/shows with buffer switching."
   (interactive
    (list (let* ((clients (gowl-list-clients))
                 (candidates
-                 (mapcar (lambda (c)
-                           (let ((info (gowl-client-info c)))
-                             (cons (format "%s — %s"
-                                           (cdr (assq 'title info))
-                                           (cdr (assq 'app-id info)))
-                                   c)))
-                         clients))
+                 (cmacs-gowl-switcher-unique-labels
+                  (mapcar (lambda (c)
+                            (let ((info (gowl-client-info c)))
+                              (cons (format "%s — %s"
+                                            (cdr (assq 'title info))
+                                            (cdr (assq 'app-id info)))
+                                    c)))
+                          clients)))
                 (choice (completing-read "Embed client: " candidates nil t)))
            (cdr (assoc choice candidates)))))
   (unless (gowl-running-p)
@@ -5278,8 +5292,8 @@ region other than the one intended."
 ;;;###autoload
 (defun cmacs-gowl-bar-plugin-load (path)
   "Load the gowl bar plugin at PATH into the running session.
-PATH may be a compiled `.so' or a `.c' source.  Compiling a source
-pauses the compositor for as long as the compiler takes."
+PATH may be a compiled `.so' or a `.c' source.  A source is compiled in
+the background and loaded when that is done."
   (interactive
    (list (read-file-name "Bar plugin: " cmacs-gowl-bar-plugin-directory
                          nil t)))

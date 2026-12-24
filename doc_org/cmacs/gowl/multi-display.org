@@ -186,5 +186,6 @@ initialize correctly.
   update via the =on_layout_change= callback.
 - Each monitor gets its own independent tiling layout, wallpaper,
   and bar surface.
-- The =gowl-bar-restart= function recreates bar surfaces if they
-  appear at the wrong size after a layout change.
+- =M-: (gowl-bar-redraw)= repaints the bar.  If its surfaces have the
+  wrong size after a layout change, =(gowl-bar-disable)= followed by
+  =(gowl-bar-enable)= recreates them.

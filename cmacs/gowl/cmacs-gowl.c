@@ -306,7 +306,9 @@ static void cmacs_gowl_clipboard_rearm (void);
 
 struct gowl_embed_view
 {
-  GtkWidget *widget;            /* GtkDrawingArea in the Emacs frame */
+  GtkWidget *widget;            /* GtkDrawingArea in the Emacs frame, or
+                                   NULL once the frame took it along; set
+                                   through gowl_embed_view_set_widget */
   GowlClient *client;          /* The embedded Wayland client */
   struct frame *emacs_frame;   /* Emacs frame containing the widget */
   struct wl_listener commit;   /* wlr_surface commit listener */
@@ -334,6 +336,22 @@ struct gowl_embed_view
 };
 
 static GHashTable *embed_views = NULL; /* GowlClient* -> gowl_embed_view* */
+
+/* Set VIEW's widget.  A weak pointer, because the view does not own it:
+   the frame's GtkFixed destroys its children when the frame is deleted,
+   and the view, which lives as long as the client, kept the freed widget
+   and handed it to the next window that showed the buffer.  */
+static void
+gowl_embed_view_set_widget (struct gowl_embed_view *view, GtkWidget *widget)
+{
+  if (view->widget != NULL)
+    g_object_remove_weak_pointer (G_OBJECT (view->widget),
+                                  (gpointer *) &view->widget);
+  view->widget = widget;
+  if (widget != NULL)
+    g_object_add_weak_pointer (G_OBJECT (widget),
+                               (gpointer *) &view->widget);
+}
 
 /* The direct gowl-embed view that currently owns keyboard focus
    (click-to-focus model), or NULL.  Prevents xwidget focus-follows-mouse
@@ -543,12 +561,19 @@ gowl_embed_view_idle_capture (gpointer data)
 {
   struct gowl_embed_view *view = data;
 
+  gboolean dirty;
+
   /* Cleared under the lock: the surface's destroy listener reads and
-     cancels it on the dispatch thread.  */
+     cancels the source on the dispatch thread, and a commit there sets
+     the flag.  Both BEFORE the capture, so that a commit arriving during
+     it queues another; clearing the flag afterwards lost that commit, and
+     the client's last frame stayed off the screen until its next one.  */
   cmacs_gowl_lock ();
   view->idle_id = 0;
+  dirty = view->dirty;
+  view->dirty = FALSE;
   cmacs_gowl_unlock ();
-  if (!view->dirty || view->widget == NULL)
+  if (!dirty || (view->widget == NULL && !view->xwidget_managed))
     return G_SOURCE_REMOVE;
 
   /* Read pixels via wlr_buffer CPU access (no EGL needed): no GL
@@ -558,8 +583,27 @@ gowl_embed_view_idle_capture (gpointer data)
      reference on the next one.  Reading it unlocked was a copy from a
      buffer that could be released halfway through the memcpy.  */
   gowl_embed_view_capture (view);
-  view->dirty = FALSE;
-  gtk_widget_queue_draw (view->widget);
+  if (view->widget != NULL)
+    gtk_widget_queue_draw (view->widget);
+#ifdef HAVE_XWIDGETS
+  /* The buffer may be shown in several frames, each with a widget of its
+     own, all painting this one view.  */
+  if (view->xwidget_managed)
+    {
+      Lisp_Object tail = Vxwidget_view_list;
+
+      FOR_EACH_TAIL_SAFE (tail)
+        {
+          Lisp_Object xv = XCAR (tail);
+
+          if (XWIDGET_VIEW_P (xv)
+              && XXWIDGET (XXWIDGET_VIEW (xv)->model) == view->xw
+              && XXWIDGET_VIEW (xv)->widget != NULL
+              && XXWIDGET_VIEW (xv)->widget != view->widget)
+            gtk_widget_queue_draw (XXWIDGET_VIEW (xv)->widget);
+        }
+    }
+#endif
   return G_SOURCE_REMOVE;
 }
 
@@ -620,7 +664,7 @@ gowl_embed_view_destroy_idle (gpointer data)
          will destroy the widget when the xwidget itself is killed.  */
       if (view->widget != NULL)
         gtk_widget_hide (view->widget);
-      view->widget = NULL;
+      gowl_embed_view_set_widget (view, NULL);
 
       /* The xwidget still points at this view, which is about to be
          freed.  Clear that, or killing the xwidget later frees the
@@ -939,8 +983,10 @@ gowl_embed_view_free (struct gowl_embed_view *view)
 
   if (view->widget != NULL)
     {
-      gtk_widget_destroy (view->widget);
-      view->widget = NULL;
+      GtkWidget *widget = view->widget;
+
+      gowl_embed_view_set_widget (view, NULL);
+      gtk_widget_destroy (widget);
     }
 
   if (view->cr_surface != NULL)
@@ -1635,6 +1681,12 @@ gowl_get_focused_monitor (void)
     return GOWL_MONITOR (monitors->data);
 
   return NULL;
+}
+
+GowlMonitor *
+cmacs_gowl_focused_monitor (void)
+{
+  return gowl_get_focused_monitor ();
 }
 
 /* Helper: resolve optional MONITOR arg or use focused. */
@@ -3882,14 +3934,29 @@ CLIENT has no mirrors.  */)
   return unbind_to (lock_count, Fnreverse (result));
 }
 
+/* Re-tile the monitor C is on.  The raw setters of a client or a monitor
+   only store; a window moved to a hidden tag stayed on screen until
+   something else arranged.  Under the gowl lock.  */
+static void
+gowl_arrange_client_monitor (GowlClient *c)
+{
+  gpointer mon = gowl_client_get_monitor (c);
+
+  if (cmacs_gowl_compositor != NULL && mon != NULL)
+    gowl_compositor_arrange (cmacs_gowl_compositor, GOWL_MONITOR (mon));
+}
+
 DEFUN ("gowl-set-tags", Fgowl_set_tags, Sgowl_set_tags, 2, 2, 0,
-       doc: /* Set TAGS bitmask on CLIENT. */)
+       doc: /* Set TAGS bitmask on CLIENT and re-tile its monitor. */)
   (Lisp_Object client, Lisp_Object tags)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
+  GowlClient *c;
+
   CHECK_FIXNAT (tags);
-  gowl_client_set_tags (gowl_resolve_client (client),
-                        (guint32)XFIXNAT (tags));
+  c = gowl_resolve_client (client);
+  gowl_client_set_tags (c, (guint32)XFIXNAT (tags));
+  gowl_arrange_client_monitor (c);
   return unbind_to (count, Qnil);
 }
 
@@ -4402,6 +4469,8 @@ DEFUN ("gowl-embed-create-view", Fgowl_embed_create_view,
        doc: /* Create an embed view for CLIENT at X, Y with size W x H.
 Adds a GtkDrawingArea to the selected frame and renders the Wayland
 client's surface into it.  Coordinates are frame-relative pixels.
+Signals an error when the selected frame is not a GTK one, such as a
+terminal frame.
 The client's compositor scene node is disabled — all rendering goes
 through the GTK widget.  Returns t on success. */)
   (Lisp_Object client, Lisp_Object x, Lisp_Object y,
@@ -4422,6 +4491,10 @@ through the GTK widget.  Returns t on success. */)
 
   c = gowl_resolve_client (client);
   f = SELECTED_FRAME ();
+  /* Before anything is changed: FRAME_GTK_WIDGET reads the pgtk output
+     data, which a terminal or batch frame does not have.  */
+  if (!FRAME_LIVE_P (f) || !FRAME_PGTK_P (f) || FRAME_GTK_WIDGET (f) == NULL)
+    error ("The selected frame cannot hold an embed view");
 
   if (embed_views == NULL)
     embed_views = g_hash_table_new (g_direct_hash, g_direct_equal);
@@ -4453,7 +4526,7 @@ through the GTK widget.  Returns t on success. */)
                                      0, 0, view->view_w, view->view_h);
 
   /* Create the GtkDrawingArea. */
-  view->widget = gtk_drawing_area_new ();
+  gowl_embed_view_set_widget (view, gtk_drawing_area_new ());
   gtk_widget_set_app_paintable (view->widget, TRUE);
   gtk_widget_add_events (view->widget,
                          GDK_POINTER_MOTION_MASK
@@ -4548,9 +4621,15 @@ Coordinates are frame-relative pixels. */)
   view->view_h = nh;
 
   gtk_widget_set_size_request (view->widget, nw, nh);
-  gtk_fixed_move (GTK_FIXED (FRAME_GTK_WIDGET (view->emacs_frame)),
-                  view->widget,
-                  (gint) XFIXNUM (x), (gint) XFIXNUM (y));
+  /* Its own parent, not the frame remembered at creation, which may be
+     gone.  */
+  {
+    GtkWidget *parent = gtk_widget_get_parent (view->widget);
+
+    if (parent != NULL && GTK_IS_FIXED (parent))
+      gtk_fixed_move (GTK_FIXED (parent), view->widget,
+                      (gint) XFIXNUM (x), (gint) XFIXNUM (y));
+  }
   gtk_widget_show (view->widget);
   gtk_widget_queue_allocate (view->widget);
 
@@ -5257,10 +5336,19 @@ monitor, focuses its top client, and re-tiles. */)
   return unbind_to (lock_count, Qnil);
 }
 
+/* The bit of the tag with 0-based index TAG, a fixnat; 0 for an index
+   past the mask's width, which names no tag.  */
+static guint32
+gowl_tag_bit (Lisp_Object tag)
+{
+  return XFIXNAT (tag) < 32 ? 1u << XFIXNAT (tag) : 0;
+}
+
 DEFUN ("gowl-toggle-tag-view", Fgowl_toggle_tag_view,
        Sgowl_toggle_tag_view, 1, 2, 0,
        doc: /* Toggle visibility of TAG on MONITOR.
-TAG is a 0-based tag index.  MONITOR defaults to focused. */)
+TAG is a 0-based tag index.  MONITOR defaults to focused.  Re-tiles;
+the last visible tag stays visible. */)
   (Lisp_Object tag, Lisp_Object monitor)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
@@ -5271,27 +5359,32 @@ TAG is a 0-based tag index.  MONITOR defaults to focused. */)
 
   mon = gowl_resolve_monitor (monitor);
   if (mon != NULL)
-    gowl_monitor_toggle_tag (mon, (guint32)XFIXNAT (tag));
+    {
+      /* gowl takes the tag's bit; the index passed as one toggled some
+         other tags, or for tag 0 none.  */
+      gowl_monitor_toggle_tag (mon, gowl_tag_bit (tag));
+      gowl_compositor_arrange (cmacs_gowl_compositor, mon);
+    }
 
   return unbind_to (count, Qnil);
 }
 
 DEFUN ("gowl-toggle-client-tag", Fgowl_toggle_client_tag,
        Sgowl_toggle_client_tag, 2, 2, 0,
-       doc: /* Toggle TAG bit on CLIENT's tags.
+       doc: /* Toggle TAG bit on CLIENT's tags and re-tile its monitor.
 TAG is a 0-based index. */)
   (Lisp_Object client, Lisp_Object tag)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
   GowlClient *c;
-  guint32 tags, bit;
+  guint32 tags;
 
   CHECK_FIXNAT (tag);
   c = gowl_resolve_client (client);
 
-  bit = 1u << (guint32)XFIXNAT (tag);
   tags = gowl_client_get_tags (c);
-  gowl_client_set_tags (c, tags ^ bit);
+  gowl_client_set_tags (c, tags ^ gowl_tag_bit (tag));
+  gowl_arrange_client_monitor (c);
 
   return unbind_to (count, Qnil);
 }
@@ -5326,7 +5419,7 @@ Keys: active (visible tags bitmask), count (total tags from config). */)
 
 DEFUN ("gowl-set-mfact", Fgowl_set_mfact, Sgowl_set_mfact, 1, 2, 0,
        doc: /* Set master area factor to MFACT on MONITOR.
-MFACT is a float between 0.05 and 0.95. */)
+MFACT is a float between 0.05 and 0.95.  Re-tiles MONITOR. */)
   (Lisp_Object mfact, Lisp_Object monitor)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
@@ -5342,7 +5435,10 @@ MFACT is a float between 0.05 and 0.95. */)
 
   mon = gowl_resolve_monitor (monitor);
   if (mon != NULL)
-    gowl_monitor_set_mfact (mon, val);
+    {
+      gowl_monitor_set_mfact (mon, val);
+      gowl_compositor_arrange (cmacs_gowl_compositor, mon);
+    }
 
   return unbind_to (count, Qnil);
 }
@@ -5364,7 +5460,7 @@ DEFUN ("gowl-get-mfact", Fgowl_get_mfact, Sgowl_get_mfact, 0, 1, 0,
 
 DEFUN ("gowl-set-nmaster", Fgowl_set_nmaster, Sgowl_set_nmaster,
        1, 2, 0,
-       doc: /* Set number of master windows to N on MONITOR. */)
+       doc: /* Set number of master windows to N on MONITOR, and re-tile it. */)
   (Lisp_Object n, Lisp_Object monitor)
 {
   specpdl_ref count = cmacs_gowl_lock_scoped ();
@@ -5375,7 +5471,10 @@ DEFUN ("gowl-set-nmaster", Fgowl_set_nmaster, Sgowl_set_nmaster,
 
   mon = gowl_resolve_monitor (monitor);
   if (mon != NULL)
-    gowl_monitor_set_nmaster (mon, (gint)XFIXNUM (n));
+    {
+      gowl_monitor_set_nmaster (mon, (gint)XFIXNUM (n));
+      gowl_compositor_arrange (cmacs_gowl_compositor, mon);
+    }
 
   return unbind_to (count, Qnil);
 }
@@ -6582,36 +6681,6 @@ administrative override.  */)
   return unbind_to (lock_count, Qt);
 }
 
-/* Whether this call comes from an RPC or an agent rather than from the
-   user: the same test the human-only commands make in Lisp
-   (`cmacs-gsurf-page--model-facing-p', `cmacs-journal-agent-context-p').
-   `inhibit-interaction' is bound by the D-Bus, MCP, emacsctl, bacon and
-   podomation dispatch (cmacs-eval-dispatch.c); the others are bound
-   around brigade tool calls and by `cmacs-redact-as-model'.  Variables
-   that are not defined (their package is not loaded) count as nil.  */
-static bool
-cmacs_gowl_rpc_or_agent_context_p (void)
-{
-  static const char *const vars[] = {
-    "cmacs-brigade-current-call",
-    "cmacs-redact--as-model",
-    "cmacs-redact--in-tool-call",
-    "cmacs-journal--in-tool-call",
-  };
-  size_t i;
-
-  if (inhibit_interaction)
-    return true;
-  for (i = 0; i < G_N_ELEMENTS (vars); i++)
-    {
-      Lisp_Object value = find_symbol_value (intern_c_string (vars[i]));
-
-      if (!BASE_EQ (value, Qunbound) && !NILP (value))
-        return true;
-    }
-  return false;
-}
-
 DEFUN ("gowl-unlock", Fgowl_unlock, Sgowl_unlock, 0, 0, "",
        doc: /* Unlock the session (administrative override; no password).
 
@@ -6626,13 +6695,24 @@ or on behalf of an agent: anything that can reach those could
 otherwise open a locked screen without the password.  gowl's own IPC
 socket has no unlock command either.
 
+The refusal is decided in C and no binding in the calling form changes
+it.  It also covers what such a form starts on the side: a timer, a
+Lisp thread, a GLib callback.  Lisp run from any of those is refused,
+your own included.
+
+It does NOT make evaluating Lisp over an RPC safe.  A client that may
+do that can put code where your next command runs it -- a hook, advice,
+a process filter, a redefined command -- and it can call the
+compositor's own functions through GObject Introspection.  Nothing here
+prevents that; not giving a client `eval' does.
+
 This is the escape hatch for a lock program that is broken; the normal
 way out is your password.  */)
   (void)
 {
   specpdl_ref count;
 
-  if (cmacs_gowl_rpc_or_agent_context_p ())
+  if (cmacs_dispatch_asked_from_aside_p ())
     xsignal1 (Qgowl_error,
               build_string ("gowl-unlock is refused over RPC and for agents; "
                             "unlock with your password at the lock screen"));
@@ -8483,6 +8563,8 @@ DEFUN ("gowl-menu-title", Fgowl_menu_title, Sgowl_menu_title, 0, 1, 0,
   gchar      *title;
   Lisp_Object result;
 
+  if (!NILP (route))
+    CHECK_STRING (route);
   title = gowl_menu_get_title (gowl_menu_get_default (),
                                NILP (route) ? NULL : SSDATA (route));
   result = build_string (title != NULL ? title : "Menu");
@@ -8523,6 +8605,8 @@ would be on screen right now.  */)
   Lisp_Object     result = Qnil;
   guint           i;
 
+  if (!NILP (route))
+    CHECK_STRING (route);
   if (!NILP (search))
     {
       CHECK_STRING (search);
@@ -10923,6 +11007,8 @@ Triggers an immediate redraw. */)
   GowlModuleManager *mgr;
   const char *pos_str;
 
+  if (!NILP (title))
+    CHECK_STRING (title);
   GOWL_CHECK_RUNNING ();
   mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
   if (mgr == NULL)
@@ -10957,11 +11043,9 @@ Triggers an immediate redraw. */)
 
    The mutex is held for the call because the bar's command handlers
    touch the scene graph (opening a panel, repainting after an unload).
-   `bar-plugin-load' and `bar-plugin-reload' also compile a C plugin
-   inside that window, which pauses the compositor for as long as gcc
-   takes -- a hundred milliseconds or so for a small plugin.  That is a
-   deliberate, rare action, and doing the registration off-thread would
-   mean mutating the registry from a thread that does not own it. */
+   It is not held for a compiler: `bar-plugin-load' and
+   `bar-plugin-reload' of a `.c' source compile it on the bar's own
+   thread, and the reply says "building ...", not how that went. */
 static Lisp_Object
 cmacs_gowl_bar_command (const char *command, const char *args)
 {
@@ -11019,7 +11103,8 @@ DEFUN ("gowl-bar-plugin-load", Fgowl_bar_plugin_load,
        Sgowl_bar_plugin_load, 1, 1, 0,
        doc: /* Load the bar plugin at PATH.
 PATH may be a compiled `.so' or a plain `.c' source, which is compiled
-through crispy and cached.  Compiling briefly pauses the compositor.
+through crispy and cached.  A `.c' source is compiled in the background
+and loaded when that is done.
 
 Returns a status string. */)
   (Lisp_Object path)
@@ -11046,8 +11131,8 @@ Returns a status string. */)
 DEFUN ("gowl-bar-plugin-reload", Fgowl_bar_plugin_reload,
        Sgowl_bar_plugin_reload, 1, 1, 0,
        doc: /* Recompile and reload the bar plugin NAME.
-Only meaningful for a plugin loaded from a file.  Compiling briefly
-pauses the compositor.
+Only meaningful for a plugin loaded from a file.  A `.c' source is
+compiled in the background and loaded when that is done.
 
 Returns a status string. */)
   (Lisp_Object name)
@@ -11192,7 +11277,7 @@ cmacs_gowl_xwidget_setup (struct xwidget *xw, GtkWidget *view_widget,
     {
       struct gowl_embed_view *old = xw->gowl_view;
 
-      old->widget = NULL;
+      gowl_embed_view_set_widget (old, NULL);
       if (embed_views != NULL
           && g_hash_table_lookup (embed_views, c) == old)
         g_hash_table_remove (embed_views, c);
@@ -11202,7 +11287,7 @@ cmacs_gowl_xwidget_setup (struct xwidget *xw, GtkWidget *view_widget,
 
   view = g_new0 (struct gowl_embed_view, 1);
   view->client = c;
-  view->widget = view_widget;
+  gowl_embed_view_set_widget (view, view_widget);
   view->emacs_frame = frame;
   view->view_w = xw->width;
   view->view_h = xw->height;
@@ -11268,7 +11353,7 @@ cmacs_gowl_xwidget_teardown (struct xwidget *xw)
   if (view != NULL)
     {
       /* The xwidget system destroys the GtkWidget — don't double-free. */
-      view->widget = NULL;
+      gowl_embed_view_set_widget (view, NULL);
 
       /* Only our own entry: the direct embed path keys the same table
          by the same client.  */
@@ -12483,7 +12568,7 @@ clipboard_push_idle (gpointer user_data)
         "(cmacs-gowl--on-clipboard-changed \"%s\")", esc->str);
     g_string_free (esc, TRUE);
   }
-  cmacs_dispatch_eval (elisp, NULL);
+  g_free (cmacs_dispatch_eval (elisp, NULL));
   g_free (elisp);
   g_free (text);
 
@@ -12497,7 +12582,7 @@ static gboolean
 clipboard_cleared_idle (gpointer user_data)
 {
   (void) user_data;
-  cmacs_dispatch_eval ("(cmacs-gowl--on-clipboard-cleared)", NULL);
+  g_free (cmacs_dispatch_eval ("(cmacs-gowl--on-clipboard-cleared)", NULL));
   return G_SOURCE_REMOVE;
 }
 
@@ -13673,8 +13758,8 @@ cmacs_gowl_recording_done_free (gpointer data)
   g_free (done);
 }
 
-/* One hook function, isolated: safe_funcall reports an error (in
-   *Messages*) and swallows it, and the nil answer keeps
+/* One hook function, isolated: the dispatcher's guarded call reports an
+   error or a throw (in *Messages*) and swallows it, and the nil answer keeps
    run_hook_with_args going to the next function.  The hook used to be
    run with a single safe_calln of `run-hook-with-args', which stops at
    the first error -- so a user function that signalled, added after
@@ -13685,19 +13770,16 @@ cmacs_gowl_recording_done_free (gpointer data)
 static Lisp_Object
 cmacs_gowl_recording_hook_funcall (ptrdiff_t nargs, Lisp_Object *args)
 {
-  safe_funcall (nargs, args);
+  cmacs_dispatch_safe_callN (args[0], nargs - 1, args + 1);
   return Qnil;
 }
 
 /* On Emacs's thread: run the hook with the plist, each function on its
-   own (above), and `waiting_for_input' cleared as for every Lisp call
-   from a GLib callback (an error while Emacs waits for input would
-   abort).  */
+   own (above).  */
 static gboolean
 cmacs_gowl_recording_done_idle (gpointer data)
 {
   struct cmacs_gowl_recording_done *done = data;
-  bool was_waiting = waiting_for_input;
   Lisp_Object plist;
 
   plist = list4 (intern_c_string (":path"),
@@ -13707,8 +13789,6 @@ cmacs_gowl_recording_done_idle (gpointer data)
                   list4 (intern_c_string (":status"), make_fixnum (done->status),
                          intern_c_string (":frames-dropped"),
                          make_uint (done->frames_dropped)));
-  if (was_waiting)
-    waiting_for_input = false;
   {
     Lisp_Object hook_args[2];
 
@@ -13716,8 +13796,6 @@ cmacs_gowl_recording_done_idle (gpointer data)
     hook_args[1] = plist;
     run_hook_with_args (2, hook_args, cmacs_gowl_recording_hook_funcall);
   }
-  if (was_waiting)
-    waiting_for_input = true;
   return G_SOURCE_REMOVE;
 }
 
@@ -14589,12 +14667,16 @@ DEFUN ("gowl-key-mode", Fgowl_key_mode, Sgowl_key_mode, 0, 0, 0,
   (void)
 {
   const gchar *mode;
+  Lisp_Object result;
 
+  /* Copied under the lock: the string is the compositor's, which frees
+     it on the next mode change.  */
   GOWL_CHECK_RUNNING ();
   cmacs_gowl_lock ();
   mode = gowl_compositor_get_key_mode (cmacs_gowl_compositor);
+  result = build_string (mode != NULL ? mode : "default");
   cmacs_gowl_unlock ();
-  return build_string (mode != NULL ? mode : "default");
+  return result;
 }
 
 DEFUN ("gowl-switch-keyboard-layout", Fgowl_switch_keyboard_layout,
@@ -15102,7 +15184,7 @@ effect on devices already plugged in.  New devices get it on arrival. */)
  * The arrange callback runs on the compositor's dispatch thread, under
  * the gowl lock, exactly as a Lisp signal handler connected with
  * `gobject-connect' does (see cmacs-gclosure.c): the function is called
- * through safe_funcall, so an error in it is reported, not fatal, and
+ * guarded, so an error or a throw in it is reported, not fatal, and
  * that arrange simply places nothing.  Keep such a function quick --
  * pure arithmetic over the list it is given.  It runs with the gowl
  * lock held (every caller of an arrange holds it), so a layout that
@@ -15134,7 +15216,8 @@ cmacs_gowl_lisp_layout_retry_idle (gpointer data)
 static void
 cmacs_gowl_lisp_layout_retry_free (gpointer data)
 {
-  g_object_unref (data);
+  /* Possibly the last reference to an unplugged monitor.  */
+  cmacs_gowl_release_gobject (data);
 }
 
 static void
@@ -15203,20 +15286,13 @@ cmacs_gowl_lisp_layout_arrange (GowlCompositor *comp, GowlMonitor *mon)
   clients_list = Fnreverse (clients_list);
 
   {
-    Lisp_Object args[4];
-    bool was_waiting = waiting_for_input;
-
-    args[0] = func;
-    args[1] = cmacs_gobject_wrap (G_OBJECT (mon));
-    args[2] = list4 (make_fixnum (x), make_fixnum (y),
-                     make_fixnum (w), make_fixnum (h));
-    args[3] = clients_list;
-    /* As cmacs-gclosure.c: an error while Emacs waits for input would
-       otherwise abort rather than be caught. */
+    Lisp_Object args[3];
     specpdl_ref dbg_count = SPECPDL_INDEX ();
 
-    if (was_waiting)
-      waiting_for_input = false;
+    args[0] = cmacs_gobject_wrap (G_OBJECT (mon));
+    args[1] = list4 (make_fixnum (x), make_fixnum (y),
+                     make_fixnum (w), make_fixnum (h));
+    args[2] = clients_list;
     /* The function runs with the gowl lock held, so no debugger in it
        (see cmacs_gowl_lock_scoped): a recursive edit under the lock is
        a frozen session.  An error is still reported in *Messages*.  */
@@ -15226,12 +15302,13 @@ cmacs_gowl_lisp_layout_arrange (GowlCompositor *comp, GowlMonitor *mon)
        deliver while the dispatch thread waits for the lock held here.
        `y-or-n-p' in a layout, or an autoload asking about unsafe local
        variables, froze the session.  With this it signals
-       `inhibited-interaction' instead, which safe_funcall reports.  */
+       `inhibited-interaction' instead, which the call below reports.  */
     specbind (intern ("inhibit-interaction"), Qt);
-    result = safe_funcall (4, args);
+    /* As cmacs-gclosure.c: an error while Emacs waits for input would
+       otherwise abort rather than be caught, and a throw would leave
+       this function, GLib and the lock behind.  */
+    result = cmacs_dispatch_safe_callN_value (func, 3, args);
     unbind_to (dbg_count, Qnil);
-    if (was_waiting)
-      waiting_for_input = true;
   }
 
   /* Apply what came back: every (CLIENT X Y W H) whose client is one of
@@ -15245,13 +15322,12 @@ cmacs_gowl_lisp_layout_arrange (GowlCompositor *comp, GowlMonitor *mon)
       Lisp_Object lc, lx, ly, lw, lh;
       GObject *obj;
 
-      if (!CONSP (p))
-        continue;
-      lc = Fnth (make_fixnum (0), p);
-      lx = Fnth (make_fixnum (1), p);
-      ly = Fnth (make_fixnum (2), p);
-      lw = Fnth (make_fixnum (3), p);
-      lh = Fnth (make_fixnum (4), p);
+      /* `nth' signals on a dotted list, and nothing would catch it.  */
+      lc = CAR_SAFE (p), p = CDR_SAFE (p);
+      lx = CAR_SAFE (p), p = CDR_SAFE (p);
+      ly = CAR_SAFE (p), p = CDR_SAFE (p);
+      lw = CAR_SAFE (p), p = CDR_SAFE (p);
+      lh = CAR_SAFE (p);
       if (!FIXNUMP (lx) || !FIXNUMP (ly) || !FIXNUMP (lw) || !FIXNUMP (lh))
         continue;
       obj = cmacs_gobject_unwrap (lc);

@@ -2065,12 +2065,115 @@ dispatch thread waits for the lock: a frozen session."
     (skip-unless source)
     (let ((body (cdr (assoc "cmacs_gowl_lisp_layout_arrange"
                             (cmacs-gowl-tests--whole-functions
-                             source "safe_funcall")))))
+                             source "cmacs_dispatch_safe_callN_value")))))
       (should body)
       (should (string-match-p
                (concat "specbind (intern (\"inhibit-interaction\"), Qt);"
-                       "[[:space:]]*result = safe_funcall")
+                       "[[:space:]]*result"
+                       " = cmacs_dispatch_safe_callN_value")
                body)))))
+
+;;; The tag and factor setters, Elisp layouts, and arguments
+
+(defconst cmacs-gowl-tests--setters-form
+  '(let ((calls 0) (answer nil) mon)
+     (gowl-start)
+     (setq mon (car (gowl-list-monitors)))
+     (gowl-register-layout "counting" "C"
+                           (lambda (&rest _)
+                             (setq calls (1+ calls))
+                             (if (functionp answer) (funcall answer) answer)))
+     (gowl-set-layout "counting" mon)
+     (dolist (step `((gowl-set-mfact 0.4 ,mon)
+                     (gowl-set-nmaster 2 ,mon)))
+       (setq calls 0)
+       (apply step)
+       (when (zerop calls)
+         (error "%S did not re-tile" (car step))))
+     ;; An index, not a mask: tag 2 is bit 4, beside the first tag's 1.
+     (gowl-toggle-tag-view 2 mon)
+     (unless (eql (cdr (assq 'active (gowl-tag-info mon))) 5)
+       (error "Tags after toggling index 2: %S" (gowl-tag-info mon)))
+     ;; Off again, back to the first tag alone and its own layout.
+     (setq calls 0)
+     (gowl-toggle-tag-view 2 mon)
+     (unless (eql (cdr (assq 'active (gowl-tag-info mon))) 1)
+       (error "Tags after toggling it back: %S" (gowl-tag-info mon)))
+     (when (zerop calls)
+       (error "`gowl-toggle-tag-view' did not re-tile"))
+     ;; Whatever the layout does, the call that arranged returns.
+     (dolist (bad (list (lambda () (throw 'glue 'thrown))
+                        (lambda () (error "Layout error"))
+                        '((nil 0 . 1)) '((nil . 2)) '(7 . 8) 9))
+       (setq answer bad calls 0)
+       (unless (eq (catch 'glue (gowl-arrange) 'returned) 'returned)
+         (error "The layout's throw left `gowl-arrange'"))
+       (when (zerop calls) (error "Not arranged with %S" bad)))
+     (setq answer nil)
+     ;; Not strings.
+     (dolist (call '((gowl-menu-title 7) (gowl-menu-items 7)
+                     (gowl-menu-items nil 7) (gowl-bar-set-title 7)))
+       (unless (eq (car-safe (condition-case err (apply call) (error err)))
+                   'wrong-type-argument)
+         (error "%S did not check its type" call)))
+     (unless (stringp (gowl-menu-title)) (error "No menu title"))
+     ;; The lock is free again: another thread's work goes through.
+     (gowl-stop)
+     (princ "cmacs-gowl-setters: ok\n"))
+  "What `cmacs-gowl-test-setters-and-layouts-headless' runs.")
+
+(ert-deftest cmacs-gowl-test-setters-and-layouts-headless ()
+  "Setters re-tile, a layout cannot break out, arguments are checked.
+`gowl-set-mfact' and `gowl-set-nmaster' only stored the value,
+`gowl-toggle-tag-view' used its index as a mask, a layout's `throw' or
+dotted answer left C with the gowl lock's bookkeeping behind it, and a
+number for a string argument was a segfault."
+  (skip-unless (fboundp 'gowl-start))
+  (skip-unless (cmacs-gowl-tests--runtime-parent))
+  (let ((result (cmacs-gowl-tests--run-headless
+                 cmacs-gowl-tests--setters-form)))
+    (ert-info ((cdr result) :prefix "child output: ")
+      (should (eql (car result) 0))
+      (should (string-search "cmacs-gowl-setters: ok" (cdr result))))))
+
+(ert-deftest cmacs-gowl-test-embed-widgets-are-weak ()
+  "An embed view never keeps a plain pointer to its GTK widget.
+GTK destroys the widget with the frame that holds it.  Source guard: a
+batch Emacs has no GTK frame."
+  (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c")))
+    (skip-unless source)
+    (dolist (fn (cmacs-gowl-tests--whole-functions source "widget"))
+      (unless (equal (car fn) "gowl_embed_view_set_widget")
+        (ert-info ((car fn) :prefix "function: ")
+          (should-not (string-match-p "\\_<\\(?:view\\|old\\)->widget = "
+                                      (cdr fn))))))
+    (let ((body (cdr (assoc "gowl_embed_view_set_widget"
+                            (cmacs-gowl-tests--whole-functions
+                             source "widget")))))
+      (should (string-match-p "g_object_add_weak_pointer" body))
+      (should (string-match-p "g_object_remove_weak_pointer" body)))
+    ;; A frame that is not a GTK one has no widget to put it in.
+    (should (cl-find-if
+             (lambda (fn) (string-search "cannot hold an embed view" (cdr fn)))
+             (cmacs-gowl-tests--whole-functions source "FRAME_PGTK_P")))))
+
+(ert-deftest cmacs-gowl-test-embed-dirty-cleared-before-capture ()
+  "The embed's dirty flag is cleared, under the lock, before the capture.
+Cleared after it, a commit that arrived during the capture was lost.
+Source guard: the window is a few microseconds."
+  (let ((source (cmacs-gowl-tests--source-file "cmacs/gowl/cmacs-gowl.c")))
+    (skip-unless source)
+    (let ((body (cl-find-if
+                 (lambda (b) (string-search "idle_id = 0;" b))
+                 (mapcar #'cdr (cmacs-gowl-tests--whole-functions
+                                source "gowl_embed_view_capture")))))
+      (should body)
+      (let ((clear (string-search "view->dirty = FALSE;" body)))
+        (should (< (string-search "cmacs_gowl_lock ();" body) clear
+                   (string-search "cmacs_gowl_unlock ();" body)
+                   (string-search "gowl_embed_view_capture (view)" body)))
+        (should-not (string-search "view->dirty = FALSE;" body
+                                   (1+ clear)))))))
 
 (ert-deftest cmacs-gowl-test-dbus-client-strings-are-utf8 ()
   "Client strings go through `cmacs_gowl_dbus_utf8' before a GVariant.
