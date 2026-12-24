@@ -117,15 +117,19 @@ for a system =libregnum-1.0.pc=, falling back to the bundled
 =--with-cmacs-glib= (event loop integration) and =--with-pgtk=
 (the only compositor backend wired through =pgtk_handle_draw=).
 
-Emacs links the libregnum *static* archive with =-Wl,--whole-archive=
-and =-Wl,--allow-multiple-definition=.  The whole-archive pull-in is
+Emacs links the libregnum *static* archive with =-Wl,--whole-archive=.
+The whole-archive pull-in is
 what lets a buffer host an arbitrary game module: a host-agnostic
 module (see [[*Game module hosting]]) resolves its libregnum symbols
 from Emacs, so *every* libregnum symbol — not just the ones cmacs
 itself calls (e.g. game-template types) — must be present and, via
-=--export-dynamic=, exported.  =--allow-multiple-definition= absorbs
-raylib's inline raymath (=QuaternionToMatrix=, =MatrixDecompose=, …),
-which the headers emit without =static= into multiple objects.
+=--export-dynamic=, exported.  The archive also embeds crispy and
+yaml-glib objects, which =src/Makefile.in= strips from Emacs's copy
+(=liblibregnum-dedup.a=; see [[file:build.org::*Static Library Deduplication][Static Library Deduplication]]);
+=cmacs-screensaver-render= links the archive whole, having no other
+source of them.  No duplicate definition is permitted: the
+=--allow-multiple-definition= that used to absorb raylib's raymath
+helpers is gone, and so are those duplicates.
 
 The archive is built with libregnum's own defaults for =BUILD_EDITOR= and =BUILD_EDITOR_UI= (both 1), so the editor runtime /and/ the editor application behind =M-x cmacs-lrgeditor= are linked in.  Since libregnum 0.9 the archive also calls into =fribidi= whenever libregnum's =pkg-config fribidi= probe succeeds (bidirectional text shaping in =lrg-paint-font.c=); =configure= runs the same probe and appends =-lfribidi= after the archive, alongside the optional scripting backends (luajit, python3, gjs, girepository).  On Fedora that is =fribidi-devel=; =install-deps= and the =Containerfile= list it.
 
@@ -879,8 +883,8 @@ The general approach for headless level authoring from Elisp:
 The snippet above illustrates the approach.  Exact GI function names follow
 the C symbols stripped of the =lrg_= prefix and with the class name portion
 also stripped per typelib convention; when in doubt, use
-=cmacs-gi-list-functions "Libregnum"= to enumerate what is available, or
-=cmacs-gi-describe "Libregnum" "editor_new"= to inspect a specific function's
+=(gi-list-functions "Libregnum")= to enumerate what is available, or
+=(gi-function-info "Libregnum" "editor_new")= to inspect a specific function's
 signature.
 
 Play-in-editor from Elisp is also reachable: =lrg_level_instantiate= produces
@@ -1155,8 +1159,9 @@ rotate/scale gizmo handles and play-in-editor remain planned (see below).
     swap the underlying asset file without recreating the node.
   - *tilemap* — *Enter paint mode*, *Clear*, and *Resize* (in addition to the
     existing *Set tilemap brush*).
-  - *prefab* — *Unpack* (=cmacs-libregnum-unpack-prefab=) expands the prefab
-    instance into a plain node subtree in place.
+  - *prefab* — =cmacs-libregnum-editor-save-prefab= writes a node's subtree
+    to an =.rprefab= file and =cmacs-libregnum-editor-instantiate-prefab=
+    adds one to the scene.  There is no command to unpack an instance.
 
   *Multi-selection* — the engine =LrgEditorSelection= is exposed as Lisp:
   =cmacs-libregnum-editor-select-add= /​ =-select-remove= /​ =-select-clear= /
@@ -1176,7 +1181,7 @@ rotate/scale gizmo handles and play-in-editor remain planned (see below).
   the ground (the mesh path that composites in the FBO batch), cached per tile
   index, with a colour-sampled cell as fallback.  DEFUNs:
   =cmacs-libregnum-editor-tilemap-config= /​ =-set-tile= /​ =-info=.
-- *Dedicated MCP tools* — =cmacs/mcp/cmacs-mcp-tools-libregnum.c= registers
+- *Dedicated MCP tools* — =lisp/cmacs/cmacs-libregnum-tools.el= registers
   =lrg_editor_object_tree= / =_add_primitive= / =_add_visual= / =_move= /
   =_select= / =_delete= / =_open= / =_save= / =_play= / =_stop=, so an agent can
   author levels with typed tools (the =eval= tool still reaches every DEFUN).

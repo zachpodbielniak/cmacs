@@ -139,5 +139,76 @@ game can be won -- exactly what the :fixed-update hook drives on-screen."
   (should (cmacs-lrgscript-breakout--hit-rect-p 10 10 5 8 8 20 20))
   (should-not (cmacs-lrgscript-breakout--hit-rect-p 100 100 5 8 8 20 20)))
 
+;;; Errors the guard has to hold
+
+(ert-deftest cmacs-lrgscript-test-read-errors-stay-in-the-guard ()
+  "A script that does not read is a script error like any other.
+Only evaluation was guarded: a read error unwound through libregnum."
+  (cmacs-lrgscript-tests--skip-unless-built)
+  (dolist (text '("(defun cmacs-lrgscript-tests--open ("
+                  "(quote . )"
+                  "#<buffer x>"
+                  "(setq cmacs-lrgscript-tests--ok 1) \"open"))
+    (should-error (cmacs-lrgscript-eval text) :type 'cmacs-lrgscript-error))
+  (should-error (cmacs-lrgscript-set "most-positive-fixnum" 1)
+                :type 'cmacs-lrgscript-error)
+  ;; Still in working order.
+  (cmacs-lrgscript-eval "(defvar cmacs-lrgscript-tests--ok 3)")
+  (should (= 3 (cmacs-lrgscript-get "cmacs-lrgscript-tests--ok"))))
+
+(ert-deftest cmacs-lrgscript-test-game-ends-itself-in-a-hook ()
+  "A game may stop, replace or unload itself from any of its hooks.
+Each freed the context that was rendering it.  In a child: it crashed.
+MALLOC_PERTURB_ overwrites freed memory, so a use of it cannot pass."
+  (cmacs-lrgscript-tests--skip-unless-built)
+  (skip-unless (and (fboundp 'cmacs-lrgscript-run-game)
+                    (or (getenv "WAYLAND_DISPLAY") (getenv "DISPLAY"))))
+  (let ((process-environment (cons "MALLOC_PERTURB_=165"
+                                   process-environment))
+        (form
+         '(let ((buf nil) (ticks 0))
+            (require 'cmacs)
+            (dolist (hooks
+                     (list
+                      ;; First, that a game ticks here at all.
+                      (list :update (lambda (_) (setq ticks (1+ ticks))))
+                      (list :update (lambda (_) (cmacs-lrgscript-stop-game buf)))
+                      (list :draw (lambda () (cmacs-lrgscript-stop-game buf)))
+                      (list :startup (lambda () (cmacs-lrgscript-stop-game buf)))
+                      (list :update (lambda (_) (cmacs-libregnum-detach buf)))
+                      (list :update (lambda (_) (cmacs-libregnum-unload-game buf)))
+                      (list :update
+                            (lambda (_)
+                              (cmacs-lrgscript-run-game
+                               buf (list :update #'ignore) "two" 320 240)))
+                      (list :update (lambda (_)
+                                      (cmacs-libregnum-resize buf 400 300)))
+                      (list :update (lambda (_) (cmacs-lrgscript-stop-game buf))
+                            :shutdown
+                            (lambda () (cmacs-lrgscript-stop-game buf)))))
+              (setq buf (generate-new-buffer "game"))
+              (condition-case err
+                  (cmacs-lrgscript-run-game buf hooks "one" 320 240)
+                (error (princ (format "ERR %S\n" err))))
+              (dotimes (_ 10)
+                (cmacs-glib-iteration)
+                (sleep-for 0.02))
+              (ignore-errors (cmacs-libregnum-detach buf))
+              (kill-buffer buf)
+              (garbage-collect)
+              (when (= ticks 0)
+                (princ "NO-GL\n")
+                (kill-emacs 0)))
+            (princ "SURVIVED\n"))))
+    (with-temp-buffer
+      (let ((status (call-process
+                     (expand-file-name invocation-name invocation-directory)
+                     nil t nil "--batch" "-Q" "--eval"
+                     (prin1-to-string form))))
+        (when (string-match-p "^NO-GL$" (buffer-string))
+          (ert-skip "no GL context reachable"))
+        (should (equal status 0))
+        (should (string-match-p "^SURVIVED$" (buffer-string)))))))
+
 (provide 'cmacs-lrgscript-tests)
 ;;; cmacs-lrgscript-tests.el ends here

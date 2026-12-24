@@ -3995,6 +3995,9 @@ an optional magnitude (degrees for orbit, distance factor for zoom).  FRAME
 defaults to the selected frame.  Returns t, or nil off a 3D lrg frame.  */)
   (Lisp_Object op, Lisp_Object amount, Lisp_Object frame)
 {
+  if (!NILP (amount))
+    CHECK_NUMBER (amount);
+
   struct frame *f = decode_live_frame (frame);
   Lrg3DSurface *s3 = lrg_3d_surface_of_frame (f);
   LrgSpatialCamera *cam;
@@ -4132,6 +4135,11 @@ DEFUN ("cmacs-lrg-3d-orbit", Fcmacs_lrg_3d_orbit, Scmacs_lrg_3d_orbit, 0, 3, 0,
 Returns t, or nil off a 3D lrg frame.  */)
   (Lisp_Object dyaw, Lisp_Object dpitch, Lisp_Object frame)
 {
+  if (!NILP (dyaw))
+    CHECK_NUMBER (dyaw);
+  if (!NILP (dpitch))
+    CHECK_NUMBER (dpitch);
+
   struct frame *f = decode_live_frame (frame);
   Lrg3DSurface *s3 = lrg_3d_surface_of_frame (f);
   LrgSpatialCamera *cam;
@@ -4156,6 +4164,8 @@ DEFUN ("cmacs-lrg-3d-dolly", Fcmacs_lrg_3d_dolly, Scmacs_lrg_3d_dolly, 1, 2, 0,
 Returns t, or nil off a 3D lrg frame.  */)
   (Lisp_Object factor, Lisp_Object frame)
 {
+  CHECK_NUMBER (factor);
+
   struct frame *f = decode_live_frame (frame);
   Lrg3DSurface *s3 = lrg_3d_surface_of_frame (f);
   LrgSpatialCamera *cam;
@@ -4180,6 +4190,11 @@ Returns t, or nil off a 3D lrg frame.  */)
   (Lisp_Object window, Lisp_Object dx, Lisp_Object dy, Lisp_Object dz,
    Lisp_Object frame)
 {
+  CHECK_NUMBER (dx);
+  CHECK_NUMBER (dy);
+  if (!NILP (dz))
+    CHECK_NUMBER (dz);
+
   struct frame *f = decode_live_frame (frame);
   Lrg3DSurface *s3 = lrg_3d_surface_of_frame (f);
 
@@ -4376,6 +4391,12 @@ lrg_place_workspace_panel (Lisp_Object index, Lisp_Object px, Lisp_Object py,
   guint64 key;
 
   CHECK_FIXNUM (index);
+  CHECK_NUMBER (px);
+  CHECK_NUMBER (py);
+  CHECK_NUMBER (pz);
+  CHECK_NUMBER (yaw);
+  CHECK_NUMBER (w);
+  CHECK_NUMBER (h);
   if (s3 == NULL)
     return Qnil;
   key = LRG_WS_KEY (XFIXNUM (index));
@@ -4447,6 +4468,8 @@ it there.  FRAME defaults to the selected frame.  Returns t, or nil if the panel
 does not exist / off a 3D lrg frame.  */)
   (Lisp_Object index, Lisp_Object dyaw, Lisp_Object frame)
 {
+  CHECK_NUMBER (dyaw);
+
   struct frame *f = decode_live_frame (frame);
   Lrg3DSurface *s3 = lrg_3d_surface_of_frame (f);
   gboolean ok;

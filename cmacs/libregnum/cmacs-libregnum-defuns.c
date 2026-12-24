@@ -206,6 +206,14 @@ DEFUN ("cmacs-libregnum-image-refresh", Fcmacs_libregnum_image_refresh,
   (Lisp_Object buffer, Lisp_Object x, Lisp_Object y, Lisp_Object w,
    Lisp_Object h)
 {
+  if (!NILP (x))
+    {
+      CHECK_FIXNUM (x);
+      CHECK_FIXNUM (y);
+      CHECK_FIXNUM (w);
+      CHECK_FIXNUM (h);
+    }
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_image_ctx (buffer);
   if (ctx)
@@ -226,6 +234,10 @@ DEFUN ("cmacs-libregnum-image-set-view", Fcmacs_libregnum_image_set_view,
        doc: /* Set BUFFER image view SCALE and pan PAN-X PAN-Y (FBO px).  */)
   (Lisp_Object buffer, Lisp_Object scale, Lisp_Object px, Lisp_Object py)
 {
+  CHECK_NUMBER (scale);
+  CHECK_NUMBER (px);
+  CHECK_NUMBER (py);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_image_ctx (buffer);
   if (ctx)
@@ -254,6 +266,10 @@ DEFUN ("cmacs-libregnum-image-zoom-at", Fcmacs_libregnum_image_zoom_at,
        doc: /* Zoom BUFFER image by FACTOR about view pixel (VX VY).  */)
   (Lisp_Object buffer, Lisp_Object vx, Lisp_Object vy, Lisp_Object factor)
 {
+  CHECK_NUMBER (vx);
+  CHECK_NUMBER (vy);
+  CHECK_NUMBER (factor);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_image_ctx (buffer);
   if (ctx)
@@ -289,6 +305,9 @@ DEFUN ("cmacs-libregnum-image-view-to-doc", Fcmacs_libregnum_image_view_to_doc,
 if outside the document.  */)
   (Lisp_Object buffer, Lisp_Object vx, Lisp_Object vy)
 {
+  CHECK_NUMBER (vx);
+  CHECK_NUMBER (vy);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_image_ctx (buffer);
   int dx = 0, dy = 0;
@@ -330,6 +349,10 @@ DEFUN ("cmacs-libregnum-image-set-cursor", Fcmacs_libregnum_image_set_cursor,
 (DX < 0 hides it).  */)
   (Lisp_Object buffer, Lisp_Object dx, Lisp_Object dy, Lisp_Object radius)
 {
+  CHECK_NUMBER (dx);
+  CHECK_NUMBER (dy);
+  CHECK_NUMBER (radius);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_image_ctx (buffer);
   if (ctx)
@@ -346,6 +369,15 @@ DEFUN ("cmacs-libregnum-image-set-marquee", Fcmacs_libregnum_image_set_marquee,
   (Lisp_Object buffer, Lisp_Object on, Lisp_Object x, Lisp_Object y,
    Lisp_Object w, Lisp_Object h)
 {
+  if (!NILP (x))
+    CHECK_FIXNUM (x);
+  if (!NILP (y))
+    CHECK_FIXNUM (y);
+  if (!NILP (w))
+    CHECK_FIXNUM (w);
+  if (!NILP (h))
+    CHECK_FIXNUM (h);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_image_ctx (buffer);
   if (ctx)
@@ -381,6 +413,11 @@ view.  Returns (FRAME CLIP-ID NEAR-EDGE) when inside the strip, else nil.  */)
   (Lisp_Object buffer, Lisp_Object vx, Lisp_Object vy, Lisp_Object vw,
    Lisp_Object vh)
 {
+  CHECK_NUMBER (vx);
+  CHECK_NUMBER (vy);
+  CHECK_FIXNUM (vw);
+  CHECK_FIXNUM (vh);
+
   CmacsLibregnumRenderCtx *ctx;
   int frame = 0, cid = -1;
   gboolean edge = FALSE;
@@ -403,6 +440,19 @@ The number of tracks is inferred from the clips.  */)
   (Lisp_Object buffer, Lisp_Object playhead, Lisp_Object total,
    Lisp_Object clips)
 {
+  if (!NILP (playhead))
+    CHECK_FIXNUM (playhead);
+  if (!NILP (total))
+    CHECK_FIXNUM (total);
+  for (Lisp_Object l = clips; CONSP (l); l = XCDR (l))
+    for (int i = 0; i < 7; i++)
+      {
+        Lisp_Object v = Fnth (make_fixnum (i), XCAR (l));
+
+        if (i > 1 || !NILP (v))
+          CHECK_FIXNUM (v);
+      }
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_image_ctx (buffer);
   if (ctx)
@@ -1876,6 +1926,9 @@ layer + scripting/tests; interactive use is the mouse itself.  */)
   (Lisp_Object buffer, Lisp_Object node_id, Lisp_Object vx, Lisp_Object vy,
    Lisp_Object vw, Lisp_Object vh)
 {
+  CHECK_FIXNUM (vw);
+  CHECK_FIXNUM (vh);
+
   CHECK_BUFFER (buffer);
   CHECK_FIXNUM (node_id);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
@@ -1896,6 +1949,9 @@ VW-by-VH viewport (live, no undo entry).  Returns non-nil on success.  */)
   (Lisp_Object buffer, Lisp_Object vx, Lisp_Object vy,
    Lisp_Object vw, Lisp_Object vh)
 {
+  CHECK_FIXNUM (vw);
+  CHECK_FIXNUM (vh);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -2191,6 +2247,9 @@ VW-by-VH viewport of BUFFER, as a list (X Y Z), or nil.  */)
   (Lisp_Object buffer, Lisp_Object vx, Lisp_Object vy,
    Lisp_Object vw, Lisp_Object vh)
 {
+  CHECK_FIXNUM (vw);
+  CHECK_FIXNUM (vh);
+
   double x = 0, y = 0, z = 0;
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
@@ -2211,6 +2270,9 @@ a VW-by-VH viewport.  Returns (SX SY) floats, or nil if behind the camera.  */)
   (Lisp_Object buffer, Lisp_Object wx, Lisp_Object wy, Lisp_Object wz,
    Lisp_Object vw, Lisp_Object vh)
 {
+  CHECK_FIXNUM (vw);
+  CHECK_FIXNUM (vh);
+
   double sx = 0, sy = 0;
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
@@ -2239,6 +2301,11 @@ disagree with each other.  */)
   (Lisp_Object buffer, Lisp_Object vx, Lisp_Object vy,
    Lisp_Object vw, Lisp_Object vh)
 {
+  if (!NILP (vw))
+    CHECK_FIXNUM (vw);
+  if (!NILP (vh))
+    CHECK_FIXNUM (vh);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -2290,6 +2357,9 @@ Mainly for the C input layer + scripting/tests.  */)
   (Lisp_Object buffer, Lisp_Object vx, Lisp_Object vy,
    Lisp_Object vw, Lisp_Object vh)
 {
+  CHECK_FIXNUM (vw);
+  CHECK_FIXNUM (vh);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -2308,6 +2378,9 @@ in a VW-by-VH viewport (live, no undo entry).  */)
   (Lisp_Object buffer, Lisp_Object vx, Lisp_Object vy,
    Lisp_Object vw, Lisp_Object vh)
 {
+  CHECK_FIXNUM (vw);
+  CHECK_FIXNUM (vh);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -2345,6 +2418,12 @@ within the overlap survive a resize.  Persisted in the level.  */)
    Lisp_Object tile_w, Lisp_Object tile_h, Lisp_Object cols,
    Lisp_Object map_w, Lisp_Object map_h)
 {
+  CHECK_FIXNUM (tile_w);
+  CHECK_FIXNUM (tile_h);
+  CHECK_FIXNUM (cols);
+  CHECK_FIXNUM (map_w);
+  CHECK_FIXNUM (map_h);
+
   CHECK_BUFFER (buffer);
   CHECK_FIXNUM (node_id);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);

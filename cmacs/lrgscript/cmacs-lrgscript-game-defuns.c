@@ -158,6 +158,11 @@ usage: (cmacs-lrgscript-run-game BUFFER HOOKS &optional TITLE WIDTH HEIGHT)  */)
       xsignal1 (Qcmacs_lrgscript_error, m);
     }
 
+  /* The :startup hook has run by now, and may have done anything. */
+  v = cmacs_libregnum_view_for_buffer (buffer);
+  if (!v)
+    return make_uint (id);
+
   /* Drive the game at 60 FPS; the timer idles when the buffer is off-screen. */
   cmacs_libregnum_view_set_animated (v, true, 60);
   cmacs_libregnum_view_request_redraw (v);

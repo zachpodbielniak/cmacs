@@ -50,6 +50,41 @@ eval_form_body (Lisp_Object form)
   return Feval (form, Qnil);
 }
 
+/* Read TEXT (one form) and evaluate it.  The read belongs in the guarded
+   body as much as the evaluation: an unbalanced paren in a script signals
+   from the reader, and that signal used to leave through the C frames of
+   whoever loaded the script.  */
+static Lisp_Object
+read_eval_body (Lisp_Object text)
+{
+  return Feval (Fcar (Fread_from_string (text, Qnil, Qnil)), Qnil);
+}
+
+/* Bodies for the other primitives here that can signal: printing (a
+   deeply nested object), and storing into a constant such as nil.  */
+static Lisp_Object
+prin1_body (Lisp_Object v)
+{
+  return Fprin1_to_string (v, Qnil, Qnil);
+}
+
+static Lisp_Object
+set_body (Lisp_Object packed)
+{
+  return Fset (XCAR (packed), XCDR (packed));
+}
+
+/* Bind the function of PACKED's car, (SYMBOL . NAME-STRING), to the
+   host trampoline.  */
+static Lisp_Object
+bind_host_body (Lisp_Object packed)
+{
+  return Ffset (XCAR (packed),
+                calln (intern ("apply-partially"),
+                       intern ("cmacs-lrgscript--invoke-host"),
+                       XCDR (packed)));
+}
+
 /* body for a funcall: PACKED = (fn . args-list); apply fn to the list. */
 static Lisp_Object
 apply_body (Lisp_Object packed)
@@ -66,6 +101,13 @@ err_handler (Lisp_Object data)
   return Fcons (Vlrgscript_err_tag, data);
 }
 
+static Lisp_Object
+nil_handler (Lisp_Object data)
+{
+  (void) data;
+  return Qnil;
+}
+
 /* Store a g_strdup'd message from a tagged error cons into *ERR. */
 static void
 take_error (Lisp_Object tagged, gchar **err)
@@ -73,7 +115,9 @@ take_error (Lisp_Object tagged, gchar **err)
   if (err == NULL)
     return;
   Lisp_Object data = XCDR (tagged);
-  Lisp_Object msg = Ferror_message_string (data);
+  /* The error data is the script's own; describing it can signal too. */
+  Lisp_Object msg = internal_condition_case_1 (Ferror_message_string, data,
+                                               Qt, nil_handler);
   *err = STRINGP (msg) ? g_strdup (SSDATA (msg)) : g_strdup ("elisp error");
 }
 
@@ -88,6 +132,7 @@ guarded_run (Lisp_Object (*body) (Lisp_Object),
 {
   Lisp_Object result;
   bool was_waiting;
+  gboolean failed = FALSE;
 
   ensure_err_tag ();
 
@@ -95,14 +140,15 @@ guarded_run (Lisp_Object (*body) (Lisp_Object),
   if (was_waiting)
     clear_waiting_for_input ();
   result = internal_condition_case_1 (body, arg, Qt, err_handler);
-  if (was_waiting)
-    set_waiting_for_input (input_available_clear_time);
-
   if (CONSP (result) && EQ (XCAR (result), Vlrgscript_err_tag))
     {
       take_error (result, err);
-      return FALSE;
+      failed = TRUE;
     }
+  if (was_waiting)
+    set_waiting_for_input (input_available_clear_time);
+  if (failed)
+    return FALSE;
 
   if (out != NULL)
     *out = result;
@@ -155,9 +201,10 @@ cmacs_lrgscript_bridge_lisp_to_gvalue (Lisp_Object v, GValue *out)
     {
       /* Fallback: printed representation.  Lists, vectors, etc. cross the
        * GValue boundary as their prin1 text (documented limitation). */
-      Lisp_Object printed = Fprin1_to_string (v, Qnil, Qnil);
+      Lisp_Object printed;
       g_value_init (out, G_TYPE_STRING);
-      g_value_set_string (out, SSDATA (printed));
+      if (guarded_run (prin1_body, v, &printed, NULL))
+        g_value_set_string (out, SSDATA (printed));
     }
 }
 
@@ -216,7 +263,7 @@ cmacs_lrgscript_bridge_load_string (const gchar *name,
                                     const gchar *code,
                                     gchar      **err)
 {
-  Lisp_Object wrapped, form;
+  Lisp_Object wrapped;
 
   if (code == NULL)
     {
@@ -230,9 +277,8 @@ cmacs_lrgscript_bridge_load_string (const gchar *name,
   (void) name;
   wrapped = concat3 (build_string ("(progn\n"), build_string (code),
                      build_string ("\n)"));
-  form = Fcar (Fread_from_string (wrapped, Qnil, Qnil));
 
-  return guarded_run (eval_form_body, form, NULL, err);
+  return guarded_run (read_eval_body, wrapped, NULL, err);
 }
 
 gboolean
@@ -339,8 +385,7 @@ cmacs_lrgscript_bridge_set_global (const gchar  *name,
 
   sym = intern (name);
   lval = cmacs_lrgscript_bridge_gvalue_to_lisp (val);
-  Fset (sym, lval);
-  return TRUE;
+  return guarded_run (set_body, Fcons (sym, lval), NULL, err);
 }
 
 /* ── host-function trampoline binding ─────────────────────────────── */
@@ -348,7 +393,7 @@ cmacs_lrgscript_bridge_set_global (const gchar  *name,
 gboolean
 cmacs_lrgscript_bridge_bind_host_fn (const gchar *name, gchar **err)
 {
-  Lisp_Object sym, bound;
+  Lisp_Object sym;
 
   if (name == NULL)
     {
@@ -358,11 +403,8 @@ cmacs_lrgscript_bridge_bind_host_fn (const gchar *name, gchar **err)
 
   /* (fset 'NAME (apply-partially #'cmacs-lrgscript--invoke-host "NAME")) */
   sym = intern (name);
-  bound = calln (intern ("apply-partially"),
-                 intern ("cmacs-lrgscript--invoke-host"),
-                 build_string (name));
-  Ffset (sym, bound);
-  return TRUE;
+  return guarded_run (bind_host_body, Fcons (sym, build_string (name)),
+                      NULL, err);
 }
 
 void

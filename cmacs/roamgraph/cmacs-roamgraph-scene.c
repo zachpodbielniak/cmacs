@@ -122,14 +122,15 @@ scene_state (CmacsLibregnumRenderCtx *r, gboolean create)
   return st;
 }
 
+/* Forget everything about R.  The table is keyed by the context's
+   ADDRESS, and a freed context's address is what the allocator hands the
+   next one: a state left behind would be inherited, borrowed shapes and
+   all, by a view that never made it.  */
 void
 cmacs_roamgraph_scene_reset (CmacsLibregnumRenderCtx *r)
 {
-  SceneState *st = scene_state (r, FALSE);
-
-  if (!st) return;
-  g_ptr_array_set_size (st->node_shapes, 0);
-  g_ptr_array_set_size (st->edge_shapes, 0);
+  if (!r || !s_states) return;
+  g_hash_table_remove (s_states, r);
 }
 
 /* ── Colours ──────────────────────────────────────────────────────── */

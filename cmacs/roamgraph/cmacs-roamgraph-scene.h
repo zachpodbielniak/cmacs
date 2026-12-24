@@ -46,8 +46,7 @@ extern guint cmacs_roamgraph_scene_build (CmacsLibregnumRenderCtx *r,
 extern void cmacs_roamgraph_scene_sync_positions (CmacsLibregnumRenderCtx *r,
                                                   CmacsGraph *g);
 
-/* Drop the retained drawable references (called before the render
- * context clears its drawable list out from under us). */
+/* Forget everything kept for R.  Called when its view is detached. */
 extern void cmacs_roamgraph_scene_reset (CmacsLibregnumRenderCtx *r);
 
 /* Recolour the retained shapes from the render context's per-node flags

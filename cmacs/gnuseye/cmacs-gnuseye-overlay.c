@@ -75,6 +75,11 @@ mode (draped rasters are globe-only).  */)
   (Lisp_Object buffer, Lisp_Object name, Lisp_Object radius_scale,
    Lisp_Object tex_w, Lisp_Object tex_h, Lisp_Object cache_bytes)
 {
+  if (!NILP (radius_scale))
+    CHECK_NUMBER (radius_scale);
+  if (!NILP (cache_bytes))
+    CHECK_NUMBER (cache_bytes);
+
   CmacsLibregnumView *v = NULL;
   CmacsLibregnumRenderCtx *ctx = wx_ctx (buffer, &v);
   if (!ctx) return Qnil;
@@ -166,7 +171,7 @@ of tiles decoded, or nil when nothing was composed.  */)
     ? CMACS_GNUSEYE_OVERLAY_MERCATOR : CMACS_GNUSEYE_OVERLAY_EQUIRECT;
   Lisp_Object la = plist_get (opts, QCwx_luma_alpha);
   double luma_lo = -1.0, luma_gain = 0.0;
-  if (CONSP (la))
+  if (CONSP (la) && NUMBERP (XCAR (la)) && NUMBERP (XCDR (la)))
     {
       luma_lo = XFLOATINT (XCAR (la));
       luma_gain = XFLOATINT (XCDR (la));
@@ -237,6 +242,8 @@ DEFUN ("cmacs-gnuseye-overlay-set-alpha", Fcmacs_gnuseye_overlay_set_alpha,
 ALPHA is 0.0 (invisible) .. 1.0 (the frame's own alpha).  */)
   (Lisp_Object buffer, Lisp_Object name, Lisp_Object alpha)
 {
+  CHECK_NUMBER (alpha);
+
   CmacsLibregnumView *v = NULL;
   CmacsLibregnumRenderCtx *ctx = wx_ctx (buffer, &v);
   if (!ctx) return Qnil;

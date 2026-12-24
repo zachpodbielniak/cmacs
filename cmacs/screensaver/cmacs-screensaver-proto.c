@@ -316,6 +316,8 @@ scr_proto_build_set_target (const ScrSetTarget *t)
   json_builder_add_int_value (b, t->h);
   json_builder_set_member_name (b, "covered");
   json_builder_add_boolean_value (b, t->covered);
+  json_builder_set_member_name (b, "serial");
+  json_builder_add_int_value (b, t->serial);
   json_builder_set_member_name (b, "args");
   json_builder_begin_array (b);
   if (t->args != NULL)
@@ -356,6 +358,7 @@ scr_proto_parse_set_target (const gchar *json, gssize len, ScrSetTarget *out)
   out->h = (int) proto_get_int (o, "h");
   out->covered = json_object_has_member (o, "covered")
                  && proto_get_bool (o, "covered");
+  out->serial = (int) proto_get_int (o, "serial");
 
   if (json_object_has_member (o, "args"))
     {
@@ -478,6 +481,8 @@ scr_proto_build_load_result (const ScrLoadResult *t)
   json_builder_add_boolean_value (b, t->ok);
   json_builder_set_member_name (b, "err");
   json_builder_add_string_value (b, t->err ? t->err : "");
+  json_builder_set_member_name (b, "serial");
+  json_builder_add_int_value (b, t->serial);
   json_builder_end_object (b);
 
   out = proto_builder_to_string (b);
@@ -505,6 +510,7 @@ scr_proto_parse_load_result (const gchar *json, gssize len, ScrLoadResult *out)
             && proto_get_bool (o, "ok");
   err = proto_get_string (o, "err");
   out->err = (err != NULL && *err != '\0') ? g_strdup (err) : NULL;
+  out->serial = (int) proto_get_int (o, "serial");
 
   g_object_unref (p);
   return TRUE;

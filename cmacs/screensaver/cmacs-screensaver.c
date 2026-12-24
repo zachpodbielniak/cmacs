@@ -65,9 +65,16 @@ typedef struct
   char  *so_path;        /* owned */
   char **argv;           /* owned, NULL-terminated, or NULL */
   int    pause_covered;
+  int    serial;         /* which start this is; the child echoes it */
 } ScrSession;
 
 /* ---- per (sink, monitor) target ------------------------------------------ */
+
+/* A target exists from the moment the child was asked for it, not from
+   its first frame buffer.  The pump looks at this table on every tick;
+   a target it could not see yet was asked for again 30 times a second,
+   and a module that failed to load never became visible, so the child
+   loaded it 30 times a second for as long as the session lasted.  */
 
 typedef struct
 {
@@ -75,6 +82,7 @@ typedef struct
   char    *mon;          /* owned */
   int      w, h;         /* last geometry we told the child */
   int      covered;      /* last covered flag we told the child */
+  int      failed;       /* the child could not load it: do not ask again */
   int      memfd;        /* received frame-buffer fd, or -1 */
   void    *map;          /* read-only mmap of the frame ring, or NULL */
   gsize    map_size;
@@ -108,7 +116,6 @@ typedef struct
   gboolean  got;
   gboolean  ok;
   int       sink;
-  char     *mon;             /* the target we're waiting on (owned) */
   char     *err;             /* owned on failure */
 } ScrHandshake;
 
@@ -143,7 +150,7 @@ static gint64       scr_start_timeout_us = SCR_START_TIMEOUT_DEFAULT;
 
 static void scr_child_teardown (void);
 static gboolean scr_child_spawn (char **err_out);
-static void scr_child_send_str (gchar *json /* takes ownership */);
+static gboolean scr_child_send_str (gchar *json /* takes ownership */);
 static void scr_targets_clear_all (void);
 static void scr_resync_all (void);
 static void scr_ensure_pump (void);
@@ -219,6 +226,7 @@ scr_gowl_clear_target (ScrTarget *t)
 static gboolean
 scr_gowl_push_target (ScrTarget *t, GowlCompositor *comp)
 {
+  gboolean pushed = TRUE;
   ScrShmFrame f;
 
   if (t->map == NULL)
@@ -230,12 +238,22 @@ scr_gowl_push_target (ScrTarget *t, GowlCompositor *comp)
 
   cmacs_gowl_lock ();
   if (t->sink == CMACS_SCREENSAVER_LOCK)
-    gowl_compositor_push_lock_frame (comp, t->mon, f.pixels,
-                                     t->w, t->h, t->w * 4);
+    {
+      /* Ask again under the lock the push itself holds.  The pump's own
+         look at the lock state let go of it, and the dispatch thread can
+         unlock the session in between: this frame would then lie above
+         every window of an open desktop.  */
+      pushed = gowl_compositor_is_locked (comp);
+      if (pushed)
+        gowl_compositor_push_lock_frame (comp, t->mon, f.pixels,
+                                         t->w, t->h, t->w * 4);
+    }
   else
     gowl_compositor_push_wallpaper_frame (comp, t->mon, f.pixels,
                                           t->w, t->h, t->w * 4);
   cmacs_gowl_unlock ();
+  if (!pushed)
+    return FALSE;
 
   /* gowl copied the pixels; only advance our cursor if the slot didn't tear
    * underneath the copy (extremely rare -- 3 slots + a full GL frame to lap). */
@@ -267,31 +285,60 @@ scr_resolve_binary (void)
 /* ---- child: control sends ------------------------------------------------ */
 
 /* Send a JSON datagram (no fd).  Non-blocking + best-effort: a dead/full socket
- * never blocks Emacs's main thread. */
-static void
+ * never blocks Emacs's main thread.  Returns whether it went out. */
+static gboolean
 scr_child_send_str (gchar *json)
 {
+  gboolean sent = FALSE;
+
   if (json == NULL)
-    return;
+    return FALSE;
   if (child_proc.sock != NULL)
-    g_socket_send (child_proc.sock, json, strlen (json),
-                   NULL, NULL);          /* errors ignored: watchdog/EOF handle */
+    sent = g_socket_send (child_proc.sock, json, strlen (json),
+                          NULL, NULL) >= 0; /* watchdog/EOF handle errors */
   g_free (json);
+  return sent;
 }
 
+/* Ask the child for (SINK, MON) at W x H and note that it was asked.  A
+   message that did not go out leaves no target behind, so the next pump
+   tick tries again. */
 static void
-scr_child_send_set_target (int sink, const char *mon, const char *so,
-                           char **argv, int w, int h, int covered)
+scr_child_request_target (int sink, const char *mon, int w, int h, int covered)
 {
+  ScrSession *s = &sessions[sink];
   ScrSetTarget st = { 0 };
+  gchar *key = target_key (sink, mon);
+  ScrTarget *t = g_hash_table_lookup (targets_table (), key);
+
   st.sink = sink;
   st.mon = (char *) mon;
-  st.so = (char *) so;
-  st.args = argv;
+  st.so = s->so_path;
+  st.args = s->argv;
+  st.serial = s->serial;
   st.w = w;
   st.h = h;
   st.covered = covered ? TRUE : FALSE;
-  scr_child_send_str (scr_proto_build_set_target (&st));
+  if (!scr_child_send_str (scr_proto_build_set_target (&st)))
+    {
+      g_hash_table_remove (targets_table (), key);
+      g_free (key);
+      return;
+    }
+  if (t == NULL)
+    {
+      t = g_new0 (ScrTarget, 1);
+      t->sink = sink;
+      t->mon = g_strdup (mon);
+      t->memfd = -1;
+      g_hash_table_insert (targets_table (), key, t);
+    }
+  else
+    g_free (key);
+  t->w = w;
+  t->h = h;
+  t->covered = covered;
+  t->failed = 0;
 }
 
 /* ---- child: receive ------------------------------------------------------ */
@@ -352,21 +399,16 @@ scr_child_on_frame_buffer (const ScrFrameBuffer *fb, int fd)
 
   key = target_key (fb->sink, fb->mon);
   t = g_hash_table_lookup (targets_table (), key);
-  if (t == NULL)
+  g_free (key);
+  if (t == NULL || t->w != fb->w || t->h != fb->h)
     {
-      t = g_new0 (ScrTarget, 1);
-      t->sink = fb->sink;
-      t->mon = g_strdup (fb->mon);
-      t->memfd = -1;
-      g_hash_table_insert (targets_table (), key, t);
+      /* An answer to a question since taken back: the sink was stopped,
+         or the monitor changed size and the right buffer is coming.  */
+      munmap (map, size);
+      close (fd);
+      return;
     }
-  else
-    {
-      target_unmap (t);                  /* drop a previous (resized) mapping */
-      g_free (key);
-    }
-  t->w = fb->w;
-  t->h = fb->h;
+  target_unmap (t);                      /* drop a previous mapping */
   t->memfd = fd;
   t->map = map;
   t->map_size = size;
@@ -377,12 +419,31 @@ scr_child_on_frame_buffer (const ScrFrameBuffer *fb, int fd)
 static void
 scr_child_on_load_result (const ScrLoadResult *lr)
 {
+  gchar *key;
+  ScrTarget *t;
+
+  /* An answer to an earlier start of this sink, still in the socket: it
+     says nothing about the module that runs there now.  Serial 0 is a
+     render child from before the serial existed.  */
+  if (lr->sink < 0 || lr->sink >= CMACS_SCREENSAVER_N_SINKS
+      || !sessions[lr->sink].active
+      || (lr->serial != 0 && lr->serial != sessions[lr->sink].serial))
+    return;
+
   g_clear_pointer (&scr_last_error, g_free);
   if (!lr->ok && lr->err != NULL)
     scr_last_error = g_strdup (lr->err);
 
-  if (handshake.waiting && handshake.sink == lr->sink
-      && g_strcmp0 (handshake.mon, lr->mon) == 0)
+  key = target_key (lr->sink, lr->mon);
+  t = g_hash_table_lookup (targets_table (), key);
+  g_free (key);
+  if (t != NULL)
+    t->failed = !lr->ok;
+
+  /* Every monitor of a sink loads the same module, so the first answer
+     of this start is the answer, whichever monitor it is for.  */
+  if (handshake.waiting && !handshake.got
+      && handshake.sink == lr->sink)
     {
       handshake.got = TRUE;
       handshake.ok = lr->ok;
@@ -521,6 +582,17 @@ scr_any_session_active (void)
 }
 
 static void scr_child_schedule_respawn (void);
+
+/* Reap a child nobody supervises any more.  Emacs's SIGCHLD handler
+   waits only for the processes it started itself, so a render child whose
+   watch was simply removed stayed a zombie until Emacs exited.  */
+static void
+scr_child_reaped (GPid pid, gint status, gpointer data)
+{
+  (void) status;
+  (void) data;
+  g_spawn_close_pid (pid);
+}
 
 static void
 scr_child_on_exit (GPid pid, gint status, gpointer data)
@@ -714,8 +786,8 @@ scr_child_spawn (char **err_out)
       *err_out = g_strdup (gerr ? gerr->message : "socket wrap failed");
       g_clear_error (&gerr);
       close (sv[0]);
-      g_spawn_close_pid (pid);
       kill (pid, SIGKILL);
+      g_child_watch_add (pid, scr_child_reaped, NULL);
       return FALSE;
     }
   g_socket_set_blocking (child_proc.sock, FALSE);
@@ -776,7 +848,7 @@ scr_child_teardown (void)
           g_source_remove (child_proc.child_watch);
           child_proc.child_watch = 0;
         }
-      g_spawn_close_pid (child_proc.pid);
+      g_child_watch_add (child_proc.pid, scr_child_reaped, NULL);
       child_proc.pid = 0;
     }
   if (child_proc.sock != NULL)
@@ -788,6 +860,23 @@ scr_child_teardown (void)
   child_proc.gave_up = FALSE;
   child_proc.restart_count = 0;
   scr_targets_clear_all ();
+}
+
+/* Begin a session on S: from here on, answers to any earlier start of
+   the same sink are not answers to this one.  */
+static void
+scr_session_begin (ScrSession *s, const char *so_path,
+                   const char *const *argv)
+{
+  static int serial;
+
+  g_clear_pointer (&s->so_path, g_free);
+  g_clear_pointer (&s->argv, g_strfreev);
+  s->active = 1;
+  s->so_path = g_strdup (so_path);
+  s->argv = (argv != NULL) ? g_strdupv ((char **) argv) : NULL;
+  serial = serial == G_MAXINT ? 1 : serial + 1;
+  s->serial = serial;
 }
 
 /* ---- targets: clear / resync against gowl monitors ----------------------- */
@@ -899,29 +988,19 @@ scr_sync_sink (int sink, GowlCompositor *comp)
 
       if (t == NULL)
         {
-          /* New monitor: ask the child to render it.  The ScrTarget appears
-           * Emacs-side when its frame-buffer is announced. */
-          scr_child_send_set_target (sink, g->name, s->so_path, s->argv,
-                                     g->w, g->h, covered);
+          /* New monitor: ask the child to render it. */
+          scr_child_request_target (sink, g->name, g->w, g->h, covered);
         }
       else if (t->w != g->w || t->h != g->h)
         {
           /* Resized: drop the stale-size mapping now (don't push it), and ask
            * the child to re-create + re-announce at the new size. */
           target_unmap (t);
-          t->w = g->w;
-          t->h = g->h;
-          t->covered = covered;
           scr_gowl_clear_target (t);
-          scr_child_send_set_target (sink, g->name, s->so_path, s->argv,
-                                     g->w, g->h, covered);
+          scr_child_request_target (sink, g->name, g->w, g->h, covered);
         }
-      else if (t->covered != covered)
-        {
-          t->covered = covered;
-          scr_child_send_set_target (sink, g->name, s->so_path, s->argv,
-                                     g->w, g->h, covered);
-        }
+      else if (t->covered != covered && !t->failed)
+        scr_child_request_target (sink, g->name, g->w, g->h, covered);
       g_free (k);
     }
 
@@ -951,7 +1030,6 @@ scr_sync_sink (int sink, GowlCompositor *comp)
 
 #endif /* HAVE_CMACS_GOWL */
 
-/* Re-send every active session's targets after a (re)spawn. */
 /* Ask the child to render the TEXTURE sink at the requested size.  No
    gowl, no monitor list: one target, one size, given by the caller. */
 static void
@@ -969,18 +1047,15 @@ scr_sync_texture (void)
   g_free (k);
 
   if (t == NULL)
-    scr_child_send_set_target (CMACS_SCREENSAVER_TEXTURE, SCR_TEXTURE_MON,
-                               s->so_path, s->argv, texture_w, texture_h, 0);
+    scr_child_request_target (CMACS_SCREENSAVER_TEXTURE, SCR_TEXTURE_MON,
+                              texture_w, texture_h, 0);
   else if (t->w != texture_w || t->h != texture_h)
     {
       /* Drop the stale-size mapping rather than handing a consumer a
          frame whose dimensions no longer match what it asked for. */
       target_unmap (t);
-      t->w = texture_w;
-      t->h = texture_h;
-      scr_child_send_set_target (CMACS_SCREENSAVER_TEXTURE, SCR_TEXTURE_MON,
-                                 s->so_path, s->argv,
-                                 texture_w, texture_h, 0);
+      scr_child_request_target (CMACS_SCREENSAVER_TEXTURE, SCR_TEXTURE_MON,
+                                texture_w, texture_h, 0);
     }
 }
 
@@ -1112,7 +1187,6 @@ scr_restart_pump (void)
 
 /* ---- bounded start handshake -------------------------------------------- */
 
-#ifdef HAVE_CMACS_GOWL
 /* After sending the initial set-targets for SINK, block (bounded) on the child
  * socket until the first target's load-result arrives, so a bad module reports
  * synchronously.  Blocks ONLY on the screensaver socket (never pumps the cmacs
@@ -1123,82 +1197,49 @@ scr_wait_first_load (int sink)
 {
   gint64 deadline = g_get_monotonic_time () + scr_start_timeout_us;
   GHashTableIter it;
-  gpointer key, val;
-  char *first_mon = NULL;
+  gpointer val;
+  gboolean asked = FALSE;
+  gboolean eof = FALSE;
   char *err = NULL;
 
-  /* Pick any monitor of this sink to wait on (they load the same module). */
-  if (targets != NULL)
-    {
-      g_hash_table_iter_init (&it, targets);
-      while (g_hash_table_iter_next (&it, &key, &val))
-        {
-          ScrTarget *t = val;
-          if (t->sink == sink)
-            {
-              first_mon = g_strdup (t->mon);
-              break;
-            }
-        }
-    }
-  /* No target appeared yet (announce not received); wait on the sink generally
-   * by matching the first load-result for this sink. */
+  /* Nothing was asked for (no monitor, or no child yet): nothing will
+     answer.  */
+  g_hash_table_iter_init (&it, targets_table ());
+  while (!asked && g_hash_table_iter_next (&it, NULL, &val))
+    asked = ((ScrTarget *) val)->sink == sink;
+  if (!asked)
+    return NULL;
 
   handshake.waiting = TRUE;
   handshake.got = FALSE;
   handshake.ok = FALSE;
   handshake.sink = sink;
-  g_clear_pointer (&handshake.mon, g_free);
-  handshake.mon = first_mon;             /* may be NULL -> match-any below */
   g_clear_pointer (&handshake.err, g_free);
 
-  while (!handshake.got)
+  while (!handshake.got && !eof)
     {
-      gint64 now = g_get_monotonic_time ();
-      gint64 remain = deadline - now;
-      GError *werr = NULL;
+      gint64 remain = deadline - g_get_monotonic_time ();
+      int r;
 
-      if (remain <= 0)
+      if (remain <= 0 || child_proc.sock == NULL)
         break;                            /* timeout: leave async */
-      if (child_proc.sock == NULL)
-        break;
       if (!g_socket_condition_timed_wait (child_proc.sock, G_IO_IN,
-                                          remain, NULL, &werr))
-        {
-          gboolean to = g_error_matches (werr, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
-          g_clear_error (&werr);
-          if (to)
-            break;
-          break;                          /* error: leave async */
-        }
-      /* Drain whatever arrived. */
-      for (;;)
-        {
-          int r = scr_child_recv_one ();
-          if (r <= 0)
-            break;
-        }
-      /* If we didn't yet know the monitor name, accept the first load-result
-       * for this sink (on_load_result matches mon when set; when NULL it never
-       * matches, so fall back here). */
-      if (!handshake.got && handshake.mon == NULL && scr_last_error != NULL)
-        {
-          /* a failure was latched for this sink during drain */
-          handshake.got = TRUE;
-          handshake.ok = FALSE;
-          handshake.err = g_strdup (scr_last_error);
-        }
+                                          remain, NULL, NULL))
+        break;                            /* timeout or error: leave async */
+      /* Drain whatever arrived.  A child that died leaves the socket
+         readable for good: stop there, its watch restarts it.  */
+      while ((r = scr_child_recv_one ()) > 0)
+        ;
+      eof = r < 0;
     }
 
   if (handshake.got && !handshake.ok)
     err = g_strdup (handshake.err ? handshake.err : "module load failed");
 
   handshake.waiting = FALSE;
-  g_clear_pointer (&handshake.mon, g_free);
   g_clear_pointer (&handshake.err, g_free);
   return err;
 }
-#endif /* HAVE_CMACS_GOWL */
 
 /* ---- public API ---------------------------------------------------------- */
 
@@ -1228,13 +1269,9 @@ cmacs_screensaver_start_texture (const char *so_path, const char *const *argv,
   s = &sessions[CMACS_SCREENSAVER_TEXTURE];
   if (s->active)
     scr_targets_remove_sink (CMACS_SCREENSAVER_TEXTURE);
-  g_clear_pointer (&s->so_path, g_free);
-  g_clear_pointer (&s->argv, g_strfreev);
-  s->active = 1;
+  scr_session_begin (s, so_path, argv);
   s->is_lock = 0;
   s->pause_covered = 0;
-  s->so_path = g_strdup (so_path);
-  s->argv = (argv != NULL) ? g_strdupv ((char **) argv) : NULL;
   texture_w = w;
   texture_h = h;
 
@@ -1332,13 +1369,9 @@ cmacs_screensaver_start (int sink, const char *so_path,
     s = &sessions[sink];
     if (s->active)
       scr_targets_remove_sink (sink);
-    g_clear_pointer (&s->so_path, g_free);
-    g_clear_pointer (&s->argv, g_strfreev);
-    s->active = 1;
+    scr_session_begin (s, so_path, argv);
     s->is_lock = (sink == CMACS_SCREENSAVER_LOCK) ? 1 : 0;
     s->pause_covered = pause_covered ? 1 : 0;
-    s->so_path = g_strdup (so_path);
-    s->argv = (argv != NULL) ? g_strdupv ((char **) argv) : NULL;
     if (sink == CMACS_SCREENSAVER_LOCK)
       {
         lock_seen = FALSE;
@@ -1450,7 +1483,16 @@ cmacs_screensaver_get_status (CmacsScreensaverStatus *out)
   out->fps = pump_fps;
   out->paused = child_paused;
   out->gave_up = child_proc.gave_up;
-  out->n_targets = targets != NULL ? (int) g_hash_table_size (targets) : 0;
+  /* Targets that have a frame buffer, not merely ones asked for. */
+  if (targets != NULL)
+    {
+      GHashTableIter it;
+      gpointer val;
+      g_hash_table_iter_init (&it, targets);
+      while (g_hash_table_iter_next (&it, NULL, &val))
+        if (((ScrTarget *) val)->map != NULL)
+          out->n_targets++;
+    }
   out->wallpaper_active = sessions[CMACS_SCREENSAVER_WALLPAPER].active;
   out->lock_active = sessions[CMACS_SCREENSAVER_LOCK].active;
   out->last_error = scr_last_error;

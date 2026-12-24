@@ -27,6 +27,7 @@ typedef struct
   gchar                  **args;       /* NULL-terminated or NULL */
   int                      w, h;
   gboolean                 covered;
+  int                      serial;     /* of the last set-target */
   CmacsLibregnumRenderCtx *ctx;        /* owns the loaded game module */
   SsrShm                  *shm;        /* frame ring (announced to Emacs) */
   uint32_t                 last_written;
@@ -228,6 +229,7 @@ ssr_build_target (SsrRenderer *self, const ScrSetTarget *st)
   gchar *werr = NULL;
 
   lr.sink = st->sink;
+  lr.serial = st->serial;
   lr.mon = g_strdup (st->mon);
 
   if (!scr_shm_dims_valid ((uint32_t) st->w, (uint32_t) st->h))
@@ -260,6 +262,7 @@ ssr_build_target (SsrRenderer *self, const ScrSetTarget *st)
   t->w = st->w;
   t->h = st->h;
   t->covered = st->covered;
+  t->serial = st->serial;
   t->last_written = SCR_SHM_SENTINEL;
 
   t->ctx = cmacs_libregnum_render_ctx_new (t->w, t->h);
@@ -320,6 +323,17 @@ on_set_target (const ScrSetTarget *st, gpointer user)
     {
       /* Same module + geometry: only the covered flag may have changed. */
       existing->covered = st->covered;
+      if (existing->serial != st->serial)
+        {
+          /* Started anew: Emacs waits for this start's own answer. */
+          ScrLoadResult lr = { 0 };
+          existing->serial = st->serial;
+          lr.sink = st->sink;
+          lr.mon = (gchar *) st->mon;
+          lr.ok = TRUE;
+          lr.serial = st->serial;
+          ssr_ipc_send_load_result (self->ipc, &lr);
+        }
       g_free (key);
       return;
     }

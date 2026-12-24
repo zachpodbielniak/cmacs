@@ -404,6 +404,23 @@ the origin."
       (ignore-errors (cmacs-roamgraph-detach buf))
       (kill-buffer buf))))
 
+(ert-deftest cmacs-roamgraph-test-detach-forgets-the-scene ()
+  "A new view does not start with a detached one's scene state.
+The state is keyed by the address of the render context, which a later
+view is likely to be given again, and nothing dropped it."
+  (cmacs-roamgraph-tests--skip)
+  (dotimes (_ 10)
+    (let ((buf (generate-new-buffer " *roamgraph-scene*")))
+      (unwind-protect
+          (progn
+            (cmacs-roamgraph-attach buf 320 240)
+            (should-not (cmacs-roamgraph-flat-p buf))
+            (cmacs-roamgraph-set-graph buf '((:id "a")) nil 2)
+            (cmacs-roamgraph-set-projection buf t)
+            (should (cmacs-roamgraph-flat-p buf)))
+        (ignore-errors (cmacs-roamgraph-detach buf))
+        (kill-buffer buf)))))
+
 (ert-deftest cmacs-roamgraph-test-projection-toggle ()
   "The 2D/3D toggle round-trips."
   (cmacs-roamgraph-tests--skip)

@@ -84,6 +84,13 @@ ge_string (Lisp_Object plist, Lisp_Object key, Lisp_Object *keep)
   return SSDATA (*keep);
 }
 
+/* V as a double.  Feeds leave holes in their data; 0 stands in for one. */
+static double
+ge_number (Lisp_Object v)
+{
+  return NUMBERP (v) ? XFLOATINT (v) : 0.0;
+}
+
 /* Render one entity plist onto CTX/V; returns the marker node id or -1. */
 static int
 render_entity (CmacsLibregnumView *v, CmacsLibregnumRenderCtx *ctx,
@@ -130,16 +137,16 @@ render_entity (CmacsLibregnumView *v, CmacsLibregnumRenderCtx *ctx,
           double a = 0, b = 0, c = 0;
           if (VECTORP (p) && ASIZE (p) >= 2)
             {
-              a = XFLOATINT (AREF (p, 0));
-              b = XFLOATINT (AREF (p, 1));
-              c = ASIZE (p) >= 3 ? XFLOATINT (AREF (p, 2)) : 0.0;
+              a = ge_number (AREF (p, 0));
+              b = ge_number (AREF (p, 1));
+              c = ASIZE (p) >= 3 ? ge_number (AREF (p, 2)) : 0.0;
             }
           else if (CONSP (p))
             {
-              a = XFLOATINT (XCAR (p));
+              a = ge_number (XCAR (p));
               Lisp_Object r = XCDR (p);
-              if (CONSP (r)) { b = XFLOATINT (XCAR (r)); r = XCDR (r); }
-              if (CONSP (r)) c = XFLOATINT (XCAR (r));
+              if (CONSP (r)) { b = ge_number (XCAR (r)); r = XCDR (r); }
+              if (CONSP (r)) c = ge_number (XCAR (r));
             }
           la[i] = a; lo[i] = b; al[i] = c;
         }
@@ -162,11 +169,11 @@ render_entity (CmacsLibregnumView *v, CmacsLibregnumRenderCtx *ctx,
           Lisp_Object p = AREF (poly, i);
           double a = 0, b = 0;
           if (VECTORP (p) && ASIZE (p) >= 2)
-            { a = XFLOATINT (AREF (p, 0)); b = XFLOATINT (AREF (p, 1)); }
+            { a = ge_number (AREF (p, 0)); b = ge_number (AREF (p, 1)); }
           else if (CONSP (p))
             {
-              a = XFLOATINT (XCAR (p));
-              if (CONSP (XCDR (p))) b = XFLOATINT (XCAR (XCDR (p)));
+              a = ge_number (XCAR (p));
+              if (CONSP (XCDR (p))) b = ge_number (XCAR (XCDR (p)));
             }
           la[i] = a; lo[i] = b;
         }
@@ -336,6 +343,11 @@ is non-nil, tween there; otherwise snap.  */)
   (Lisp_Object buffer, Lisp_Object lat, Lisp_Object lon, Lisp_Object range,
    Lisp_Object animate)
 {
+  if (!NILP (range))
+    CHECK_NUMBER (range);
+  CHECK_NUMBER (lat);
+  CHECK_NUMBER (lon);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -352,6 +364,8 @@ DEFUN ("cmacs-gnuseye-set-spin", Fcmacs_gnuseye_set_spin,
        doc: /* Set BUFFER's globe spin to DEG degrees about the polar axis.  */)
   (Lisp_Object buffer, Lisp_Object deg)
 {
+  CHECK_NUMBER (deg);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -408,6 +422,11 @@ and persist across marker refreshes.  */)
   if (!VECTORP (lats) || !VECTORP (lons)) return Qnil;
   ptrdiff_t n = ASIZE (lats);
   if (ASIZE (lons) < n) n = ASIZE (lons);
+  for (ptrdiff_t i = 0; i < n; i++)
+    {
+      CHECK_NUMBER (AREF (lats, i));
+      CHECK_NUMBER (AREF (lons, i));
+    }
   if (n < 2) return Qnil;
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -454,6 +473,11 @@ a per-tick fill cleared with the markers.  */)
   if (!VECTORP (lats) || !VECTORP (lons)) return Qnil;
   ptrdiff_t n = ASIZE (lats);
   if (ASIZE (lons) < n) n = ASIZE (lons);
+  for (ptrdiff_t i = 0; i < n; i++)
+    {
+      CHECK_NUMBER (AREF (lats, i));
+      CHECK_NUMBER (AREF (lons, i));
+    }
   if (n < 3) return Qnil;
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -513,6 +537,9 @@ only once the camera is zoomed in, and persist across marker refreshes.  */)
   (Lisp_Object buffer, Lisp_Object lat, Lisp_Object lon, Lisp_Object text,
    Lisp_Object color)
 {
+  CHECK_NUMBER (lat);
+  CHECK_NUMBER (lon);
+
   CHECK_BUFFER (buffer);
   CHECK_STRING (text);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
@@ -583,6 +610,9 @@ camera ray through the pixel and intersects the globe; returns nil if the
 pixel is off the globe.  */)
   (Lisp_Object buffer, Lisp_Object vx, Lisp_Object vy)
 {
+  CHECK_NUMBER (vx);
+  CHECK_NUMBER (vy);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -637,6 +667,11 @@ Earth orbit.  ANIMATE is reserved.  */)
   (Lisp_Object buffer, Lisp_Object lat, Lisp_Object lon, Lisp_Object alt_m,
    Lisp_Object radius, Lisp_Object animate)
 {
+  CHECK_NUMBER (radius);
+  CHECK_NUMBER (lat);
+  CHECK_NUMBER (lon);
+  CHECK_NUMBER (alt_m);
+
   (void) animate;
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
@@ -672,6 +707,8 @@ surface, so zoom refines as you approach and can never pass through the
 globe.  */)
   (Lisp_Object buffer, Lisp_Object ticks)
 {
+  CHECK_NUMBER (ticks);
+
   CHECK_BUFFER (buffer);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -716,6 +753,11 @@ Returns t on success, nil if the image could not be loaded.  */)
   (Lisp_Object buffer, Lisp_Object lat, Lisp_Object lon, Lisp_Object flag_path,
    Lisp_Object size)
 {
+  if (!NILP (size))
+    CHECK_NUMBER (size);
+  CHECK_NUMBER (lat);
+  CHECK_NUMBER (lon);
+
   CHECK_BUFFER (buffer);
   CHECK_STRING (flag_path);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);

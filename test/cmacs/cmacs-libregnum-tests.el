@@ -1407,6 +1407,77 @@ Headless-safe arity check -- no GL needed."
     (should (= (car ar) 1))            ; MODULE required
     (should (>= (cdr ar) 2))))         ; optional ARGV
 
+;; ── Arguments of the wrong type ────────────────────────────────────────
+
+(ert-deftest cmacs-libregnum-tests-wrong-types-never-crash ()
+  "No graphics primitive crashes on an argument of the wrong type.
+Many read a string or a fixnum out of whatever they were given.  Every
+one of them is called in a child with values that fit nothing, bare and
+with a view attached when there is a display."
+  (skip-unless (fboundp 'cmacs-libregnum-attach))
+  (let* ((dir (make-temp-file "cmacs-sweep" t))
+         (last (expand-file-name "last" dir))
+         (process-environment
+          (append (list (concat "HOME=" dir) (concat "XDG_STATE_HOME=" dir)
+                        (concat "XDG_CONFIG_HOME=" dir)
+                        (concat "XDG_CACHE_HOME=" dir)
+                        ;; The render child is not what is tested here.
+                        "CMACS_SCREENSAVER_RENDER_BIN=/bin/false")
+                  process-environment))
+         (form
+          `(let ((view (generate-new-buffer "view"))
+                 (bads '(nil t 42 -1 "s" (a . b) (1 2) [1 "a"] 1.5 sym
+                             (("a" . 1)) (:id 4 :name 3)))
+                 (calls 0))
+             (require 'cmacs)
+             (when (or (getenv "WAYLAND_DISPLAY") (getenv "DISPLAY"))
+               (ignore-errors (cmacs-libregnum-attach view 320 240)))
+             (mapatoms
+              (lambda (fn)
+                (when (and (string-match-p
+                            ,(concat "\\`cmacs-\\(cad\\|libregnum\\|gnuseye"
+                                     "\\|lrgterm\\|lrgscript\\|lrgeditor"
+                                     "\\|roamgraph\\|secondbrain"
+                                     "\\|screensaver\\)")
+                            (symbol-name fn))
+                           (primitive-function-p (symbol-function fn))
+                           ;; These end the view the others need.
+                           (not (string-match-p "detach\\|destroy\\|restart"
+                                                (symbol-name fn))))
+                  (let* ((arity (func-arity fn))
+                         (n (if (integerp (cdr arity)) (cdr arity) 4)))
+                    (when (> n 0)
+                      (dolist (first (list nil view "x"))
+                        (dolist (bad bads)
+                          (let ((args (if first
+                                          (cons first
+                                                (make-list (1- n) bad))
+                                        (make-list n bad))))
+                            (write-region (format "%S %S" fn args) nil
+                                          ,last nil 'quiet)
+                            (setq calls (1+ calls))
+                            (condition-case nil (apply fn args)
+                              (error nil))))))))))
+             (princ (format "SWEPT %d\n" calls)))))
+    (unwind-protect
+        (with-temp-buffer
+          ;; Some take a file name, and will write "s" where they run.
+          (let* ((default-directory (file-name-as-directory dir))
+                 (status (call-process
+                          (expand-file-name invocation-name
+                                            invocation-directory)
+                          nil t nil "--batch" "-Q" "--eval"
+                          (prin1-to-string form))))
+            (should (equal (list 0 nil)
+                           (list status
+                                 (and (not (equal status 0))
+                                      (with-temp-buffer
+                                        (insert-file-contents last)
+                                        (buffer-string)))))))
+          (should (re-search-backward "^SWEPT \\([0-9]+\\)$" nil t))
+          (should (> (string-to-number (match-string 1)) 1000)))
+      (delete-directory dir t))))
+
 ;; ── 2D image-display mode (live viewport) ──────────────────────────────
 ;; The image-mode DEFUNs are pure state until a frame renders, but view-to-doc
 ;; / fit depend on a bound doc size that only a GL upload establishes, so the

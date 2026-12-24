@@ -217,7 +217,10 @@ read_elset (Lisp_Object elset, double *out)
 {
   if (!VECTORP (elset) || ASIZE (elset) < ELSET_LEN) return false;
   for (int i = 0; i < ELSET_LEN; i++)
-    out[i] = XFLOATINT (AREF (elset, i));
+    {
+      if (!NUMBERP (AREF (elset, i))) return false;
+      out[i] = XFLOATINT (AREF (elset, i));
+    }
   return true;
 }
 
@@ -227,6 +230,8 @@ DEFUN ("cmacs-gnuseye-sat-propagate", Fcmacs_gnuseye_sat_propagate,
 ELSET is from `cmacs-gnuseye-tle-parse'.  Returns (LAT LON ALT-M).  */)
   (Lisp_Object elset, Lisp_Object epoch)
 {
+  CHECK_NUMBER (epoch);
+
   double el[ELSET_LEN];
   if (!read_elset (elset, el)) return Qnil;
   double lat, lon, alt;
@@ -241,6 +246,9 @@ Starting at START (Unix seconds), take N samples STEP seconds apart.
 Returns a vector of N [LAT LON ALT-M] vectors.  */)
   (Lisp_Object elset, Lisp_Object start, Lisp_Object step, Lisp_Object n)
 {
+  CHECK_NUMBER (start);
+  CHECK_NUMBER (step);
+
   double el[ELSET_LEN];
   if (!read_elset (elset, el)) return Qnil;
   CHECK_FIXNAT (n);

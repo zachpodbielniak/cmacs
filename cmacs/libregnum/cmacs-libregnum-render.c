@@ -471,6 +471,12 @@ struct CmacsLibregnumRenderCtx
   /* Game-module hosting. When game_mode is TRUE, render_to_bgra drives the
    * loaded game instead of the scene drawables. */
   gboolean          game_mode;
+  /* See ctx_enter: Lisp run by a game may end the game or the view. */
+  int               busy;
+  gboolean          free_pending;  /* freed while busy; ctx_leave does it */
+  gboolean          destroying;
+  gboolean          in_game_frame;
+  GSList           *doomed_games;  /* CmacsDoomedGame*, unloaded while busy */
   LrgLoadedGame    *loaded_game;   /* owned */
   /* When TRUE the view captures ALL mouse events on the frame while focused
    * (full-focus, suitable for a game).  When FALSE (the default, suitable for
@@ -657,6 +663,8 @@ struct CmacsLibregnumRenderCtx
 #endif
 };
 
+static void ctx_destroy (CmacsLibregnumRenderCtx *r);
+
 CmacsLibregnumRenderCtx *
 cmacs_libregnum_render_ctx_new (int w, int h)
 {
@@ -714,7 +722,16 @@ cmacs_libregnum_render_ctx_new (int w, int h)
 void
 cmacs_libregnum_render_ctx_free (CmacsLibregnumRenderCtx *r)
 {
-  if (!r) return;
+  if (!r || r->free_pending) return;
+  r->free_pending = TRUE;
+  if (r->busy == 0)
+    ctx_destroy (r);
+}
+
+static void
+ctx_destroy (CmacsLibregnumRenderCtx *r)
+{
+  r->destroying = TRUE;
   if (r->game_mode) cmacs_libregnum_render_ctx_unload_game (r);
   cmacs_libregnum_render_ctx_guest_attach (r, NULL, NULL);
 #ifdef LRG_BUILD_EDITOR
@@ -786,12 +803,13 @@ cmacs_libregnum_render_ctx_free (CmacsLibregnumRenderCtx *r)
   g_free (r);
 }
 
-void
+/* Returns whether R now has a valid target of W x H.  */
+gboolean
 cmacs_libregnum_render_ctx_resize (CmacsLibregnumRenderCtx *r, int w, int h)
 {
   RenderTexture2D nfbo;
-  if (!r) return;
-  if (w == r->width && h == r->height) return;
+  if (!r) return FALSE;
+  if (w == r->width && h == r->height && r->fbo_valid) return TRUE;
   /* Allocate the new target BEFORE discarding the old one.  If allocation
    * fails -- e.g. this is reached from a Lisp timer before the view's GL
    * context is current -- keep the current (valid) FBO and do NOT record the
@@ -800,7 +818,7 @@ cmacs_libregnum_render_ctx_resize (CmacsLibregnumRenderCtx *r, int w, int h)
    * failure, so the retry early-returned and the view stayed blank forever. */
   nfbo = LoadRenderTexture (w, h);
   if (nfbo.id == 0)
-    return;
+    return FALSE;
   if (r->fbo_valid)
     UnloadRenderTexture (r->fbo);
   /* The cached wrapper points at the old fbo.texture; drop it so the lrg
@@ -818,6 +836,7 @@ cmacs_libregnum_render_ctx_resize (CmacsLibregnumRenderCtx *r, int w, int h)
    * resize; this also fires its `window-size-changed' signal. */
   if (r->game_mode && r->game != NULL)
     lrg_game_template_set_window_size (r->game, w, h);
+  return TRUE;
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -4634,6 +4653,152 @@ cmacs_fbo_game_host_new (CmacsLibregnumRenderCtx *ctx)
 
 /* ── Game lifecycle on the render ctx ─────────────────────────────── */
 
+/* Everything one hosted game holds.  Taken off the ctx as a unit, so a
+   game that ends while its own code is on the stack is out of the way at
+   once and torn down when that code has returned.  */
+typedef struct
+{
+  LrgGameTemplate  *game;       /* owned iff `owned', else by loaded_game */
+  gboolean          owned;
+  LrgLoadedGame    *loaded;     /* owned */
+  LrgGameHost      *host;       /* owned */
+} CmacsDoomedGame;
+
+static void
+doomed_game_free (CmacsDoomedGame *d)
+{
+  if (d->game)
+    lrg_game_template_shutdown_game (d->game);
+  if (d->owned)
+    g_clear_object (&d->game);
+  g_clear_object (&d->host);
+  if (d->loaded)
+    {
+      lrg_loaded_game_unload (d->loaded);
+      g_clear_object (&d->loaded);
+    }
+  g_free (d);
+}
+
+static void
+ctx_drop_game_input (CmacsLibregnumRenderCtx *r, LrgInputSoftware *input)
+{
+  lrg_input_manager_remove_source (lrg_input_manager_get_default (),
+                                   LRG_INPUT (input));
+  if (r->game_input == input)
+    r->game_input = NULL;
+  g_object_unref (input);
+}
+
+/* A game's hooks are Lisp, and Lisp can do anything to the view it runs
+   in: stop the game, start another, kill the buffer.  Between ctx_enter
+   and ctx_leave neither the ctx nor a game taken off it is freed; the
+   last ctx_leave does that, so after it R may be gone.  */
+static void
+ctx_enter (CmacsLibregnumRenderCtx *r)
+{
+  r->busy++;
+}
+
+static void
+ctx_leave (CmacsLibregnumRenderCtx *r)
+{
+  if (r->busy > 1)
+    {
+      r->busy--;
+      return;
+    }
+  /* Still busy here: a :shutdown hook is Lisp too. */
+  while (r->doomed_games)
+    {
+      CmacsDoomedGame *d = r->doomed_games->data;
+      r->doomed_games = g_slist_delete_link (r->doomed_games,
+                                             r->doomed_games);
+      doomed_game_free (d);
+    }
+  r->busy--;
+  if (r->free_pending && !r->destroying)
+    ctx_destroy (r);
+}
+
+void
+cmacs_libregnum_render_ctx_unload_game (CmacsLibregnumRenderCtx *r)
+{
+  CmacsDoomedGame *d;
+
+  if (!r || !r->game_mode) return;
+
+  ctx_enter (r);
+  if (r->game_input)
+    ctx_drop_game_input (r, r->game_input);
+
+  d = g_new0 (CmacsDoomedGame, 1);
+  d->game = g_steal_pointer (&r->game);
+  d->owned = r->game_owned;
+  d->loaded = g_steal_pointer (&r->loaded_game);
+  d->host = g_steal_pointer (&r->game_host);
+  r->game_owned = FALSE;
+  r->game_mode = FALSE;
+  r->doomed_games = g_slist_append (r->doomed_games, d);
+  ctx_leave (r);
+}
+
+/* Start GAME in R.  Takes over GAME when LOADED is NULL, else LOADED,
+   which owns it.  */
+static gboolean
+ctx_start_game (CmacsLibregnumRenderCtx *r, LrgGameTemplate *game,
+                LrgLoadedGame *loaded, char **error_msg)
+{
+  GError           *error = NULL;
+  CmacsFboGameHost *host = cmacs_fbo_game_host_new (r);
+  LrgInputSoftware *input;
+  gboolean          started;
+
+  ctx_enter (r);
+
+  /* Create the injected input source before startup so the host can expose
+   * it (cfgh_get_input_source reads r->game_input). */
+  input = lrg_input_software_new ();
+  r->game_input = input;
+  lrg_input_manager_add_source (lrg_input_manager_get_default (),
+                                LRG_INPUT (input));
+
+  started = lrg_game_template_startup (game, LRG_GAME_HOST (host), &error);
+
+  /* A :startup hook may have closed this view, or put another game in it. */
+  if (!started || r->free_pending || r->game_mode)
+    {
+      if (error_msg)
+        *error_msg = g_strdup (error ? error->message
+                               : started ? "stopped during startup"
+                               : "startup failed");
+      g_clear_error (&error);
+      if (started)
+        lrg_game_template_shutdown_game (game);
+      ctx_drop_game_input (r, input);
+      g_object_unref (host);
+      if (loaded)
+        g_object_unref (loaded);
+      else
+        g_object_unref (game);
+      ctx_leave (r);
+      return FALSE;
+    }
+
+  r->loaded_game = loaded;
+  r->game        = game;
+  r->game_owned  = loaded == NULL;
+  r->game_host   = LRG_GAME_HOST (host);
+  r->game_mode   = TRUE;
+
+  /* The hosted game has no window, so tell it the FBO size up front (its
+   * cached default is 1280x720); otherwise it renders at that size regardless
+   * of the actual view/monitor.  Resizes are handled in ..._ctx_resize. */
+  lrg_game_template_set_window_size (game, r->width, r->height);
+  ctx_leave (r);
+  return TRUE;
+}
+
 gboolean
 cmacs_libregnum_render_ctx_load_game (CmacsLibregnumRenderCtx *r,
                                       const char *so_path,
@@ -4643,7 +4808,6 @@ cmacs_libregnum_render_ctx_load_game (CmacsLibregnumRenderCtx *r,
   GError           *error = NULL;
   LrgLoadedGame    *loaded;
   LrgGameTemplate  *game;
-  CmacsFboGameHost *host;
 
   if (!r || !so_path) return FALSE;
   if (r->game_mode) cmacs_libregnum_render_ctx_unload_game (r);
@@ -4671,82 +4835,18 @@ cmacs_libregnum_render_ctx_load_game (CmacsLibregnumRenderCtx *r,
                    args_err != NULL ? args_err->message : "unknown");
     }
 
-  host = cmacs_fbo_game_host_new (r);
-
-  /* Create the injected input source before startup so the host can expose
-   * it (cfgh_get_input_source reads r->game_input). */
-  r->game_input = lrg_input_software_new ();
-  lrg_input_manager_add_source (lrg_input_manager_get_default (),
-                                LRG_INPUT (r->game_input));
-
-  if (!lrg_game_template_startup (game, LRG_GAME_HOST (host), &error))
-    {
-      if (error_msg)
-        *error_msg = g_strdup (error ? error->message : "startup failed");
-      g_clear_error (&error);
-      lrg_input_manager_remove_source (lrg_input_manager_get_default (),
-                                       LRG_INPUT (r->game_input));
-      g_clear_object (&r->game_input);
-      g_object_unref (host);
-      g_object_unref (loaded);
-      return FALSE;
-    }
-
-  r->loaded_game = loaded;
-  r->game        = game;          /* borrowed from loaded_game */
-  r->game_host   = LRG_GAME_HOST (host);
-  r->game_mode   = TRUE;
-
-  /* The hosted game has no window, so tell it the FBO size up front (its
-   * cached default is 1280x720); otherwise it renders at that size regardless
-   * of the actual view/monitor.  Resizes are handled in ..._ctx_resize. */
-  lrg_game_template_set_window_size (game, r->width, r->height);
-  return TRUE;
-}
-
-void
-cmacs_libregnum_render_ctx_unload_game (CmacsLibregnumRenderCtx *r)
-{
-  if (!r || !r->game_mode) return;
-
-  if (r->game)
-    lrg_game_template_shutdown_game (r->game);
-
-  if (r->game_input)
-    {
-      lrg_input_manager_remove_source (lrg_input_manager_get_default (),
-                                       LRG_INPUT (r->game_input));
-      g_clear_object (&r->game_input);
-    }
-
-  if (r->game_owned)
-    g_clear_object (&r->game);     /* directly owned (no loaded_game) */
-  else
-    r->game = NULL;                /* owned by loaded_game */
-  r->game_owned = FALSE;
-  g_clear_object (&r->game_host);
-
-  if (r->loaded_game)
-    {
-      lrg_loaded_game_unload (r->loaded_game);
-      g_clear_object (&r->loaded_game);
-    }
-
-  r->game_mode = FALSE;
+  return ctx_start_game (r, game, loaded, error_msg);
 }
 
 /* Host an already-constructed LrgGameTemplate (transfer full) in this render
  * ctx -- the elisp-game path, which builds its own template instead of loading
- * a `.so'.  Mirrors cmacs_libregnum_render_ctx_load_game's host/input/startup
- * setup, but owns `game' directly (game_owned) since there is no loaded_game. */
+ * a `.so'. */
 gboolean
 cmacs_libregnum_render_ctx_host_game (CmacsLibregnumRenderCtx *r,
                                       void *game_template,
                                       char **error_msg)
 {
-  GError           *error = NULL;
-  LrgGameTemplate  *game = game_template;
-  CmacsFboGameHost *host;
+  LrgGameTemplate *game = game_template;
 
   if (!r || !game)
     {
@@ -4755,31 +4855,7 @@ cmacs_libregnum_render_ctx_host_game (CmacsLibregnumRenderCtx *r,
     }
   if (r->game_mode) cmacs_libregnum_render_ctx_unload_game (r);
 
-  host = cmacs_fbo_game_host_new (r);
-
-  r->game_input = lrg_input_software_new ();
-  lrg_input_manager_add_source (lrg_input_manager_get_default (),
-                                LRG_INPUT (r->game_input));
-
-  if (!lrg_game_template_startup (game, LRG_GAME_HOST (host), &error))
-    {
-      if (error_msg)
-        *error_msg = g_strdup (error ? error->message : "startup failed");
-      g_clear_error (&error);
-      lrg_input_manager_remove_source (lrg_input_manager_get_default (),
-                                       LRG_INPUT (r->game_input));
-      g_clear_object (&r->game_input);
-      g_object_unref (host);
-      g_object_unref (game);
-      return FALSE;
-    }
-
-  r->game       = game;           /* owned directly */
-  r->game_owned = TRUE;
-  r->game_host  = LRG_GAME_HOST (host);
-  r->game_mode  = TRUE;
-  lrg_game_template_set_window_size (game, r->width, r->height);
-  return TRUE;
+  return ctx_start_game (r, game, NULL, error_msg);
 }
 
 gboolean
@@ -4922,8 +4998,13 @@ cmacs_libregnum_render_ctx_render_to_bgra (CmacsLibregnumRenderCtx *r,
                                            unsigned char *dst,
                                            int dst_w, int dst_h)
 {
-  gboolean ok = render_to_bgra_1 (r, dst, dst_w, dst_h);
+  gboolean ok;
+
+  if (!r) return FALSE;
+  ctx_enter (r);
+  ok = render_to_bgra_1 (r, dst, dst_w, dst_h);
   rlDisableDepthTest ();
+  ctx_leave (r);                        /* R may be gone after this */
   return ok;
 }
 
@@ -4942,19 +5023,38 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
    * LrgGameHost. The readback stays inside BeginTextureMode/EndTextureMode. */
   if (r->game_mode && r->game && r->game_host)
     {
-      gdouble dt = lrg_game_host_get_frame_delta (r->game_host);
+      /* Ending the game only takes it off R (see ctx_enter), so these two
+         stay good for the whole frame.  */
+      LrgGameTemplate *game = r->game;
+      LrgGameHost *host = r->game_host;
+      gdouble dt;
 
+      /* A hook that asks for a frame (a snapshot from :draw) would come
+         straight back here, for ever.  */
+      if (r->in_game_frame) return FALSE;
+      r->in_game_frame = TRUE;
+
+      dt = lrg_game_host_get_frame_delta (host);
       if (r->game_input)
         lrg_input_software_update (r->game_input);
-      lrg_game_template_update (r->game, dt);
+      lrg_game_template_update (game, dt);
 
-      lrg_game_host_begin_frame (r->game_host);   /* BeginTextureMode(fbo) */
+      /* Stopped, replaced or resized by its own update: no frame. */
+      if (r->game != game || r->free_pending || !r->fbo_valid
+          || dst_w != r->width || dst_h != r->height)
+        {
+          r->in_game_frame = FALSE;
+          return FALSE;
+        }
+
+      lrg_game_host_begin_frame (host);   /* BeginTextureMode(fbo) */
       ClearBackground ((Color){ 0, 0, 0, 255 });
-      lrg_game_template_render (r->game);
+      lrg_game_template_render (game);
       if (dst)
         glReadPixels (0, 0, r->width, r->height,
                       GL_BGRA, GL_UNSIGNED_BYTE, dst);
-      lrg_game_host_end_frame (r->game_host);     /* EndTextureMode */
+      lrg_game_host_end_frame (host);     /* EndTextureMode */
+      r->in_game_frame = FALSE;
       return TRUE;
     }
 
@@ -6041,6 +6141,7 @@ cmacs_libregnum_render_ctx_snapshot_png (CmacsLibregnumRenderCtx *r,
   unsigned char   *buf;
   cairo_surface_t *surface;
   cairo_status_t   st;
+  int              w, h;
 
   if (!r || !path)
     {
@@ -6053,8 +6154,11 @@ cmacs_libregnum_render_ctx_snapshot_png (CmacsLibregnumRenderCtx *r,
       return FALSE;
     }
 
-  buf = g_malloc0 ((gsize) r->width * (gsize) r->height * 4);
-  if (!cmacs_libregnum_render_ctx_render_to_bgra (r, buf, r->width, r->height))
+  /* Rendering may free R (a game that closes its own view). */
+  w = r->width;
+  h = r->height;
+  buf = g_malloc0 ((gsize) w * (gsize) h * 4);
+  if (!cmacs_libregnum_render_ctx_render_to_bgra (r, buf, w, h))
     {
       g_free (buf);
       if (error_msg) *error_msg = g_strdup ("snapshot: render failed");
@@ -6068,20 +6172,20 @@ cmacs_libregnum_render_ctx_snapshot_png (CmacsLibregnumRenderCtx *r,
    * silently inverted every snapshot-based orientation check.  Flip the
    * rows so snapshots match what the user sees. */
   {
-    gsize stride = (gsize) r->width * 4;
+    gsize stride = (gsize) w * 4;
     g_autofree unsigned char *tmp = g_malloc (stride);
-    for (int y = 0; y < r->height / 2; y++)
+    for (int y = 0; y < h / 2; y++)
       {
         unsigned char *a = buf + (gsize) y * stride;
-        unsigned char *b = buf + (gsize) (r->height - 1 - y) * stride;
+        unsigned char *b = buf + (gsize) (h - 1 - y) * stride;
         memcpy (tmp, a, stride);
         memcpy (a, b, stride);
         memcpy (b, tmp, stride);
       }
   }
   surface = cairo_image_surface_create_for_data (buf, CAIRO_FORMAT_ARGB32,
-                                                 r->width, r->height,
-                                                 r->width * 4);
+                                                 w, h,
+                                                 w * 4);
   st = cairo_surface_write_to_png (surface, path);
   cairo_surface_destroy (surface);
   g_free (buf);

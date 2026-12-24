@@ -150,6 +150,7 @@ typedef struct
   gchar   **args;     /* NULL-terminated argv tail, or NULL (owned) */
   int       w, h;
   gboolean  covered;  /* skip GL render while covered */
+  int       serial;   /* echoed in the load-result it causes; 0 = none */
 } ScrSetTarget;
 
 void     scr_set_target_clear (ScrSetTarget *t);
@@ -177,6 +178,7 @@ typedef struct
   gchar    *mon;
   gboolean  ok;
   gchar    *err;   /* NULL when ok */
+  int       serial; /* the set-target's */
 } ScrLoadResult;
 
 void     scr_load_result_clear (ScrLoadResult *t);

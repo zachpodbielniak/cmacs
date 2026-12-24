@@ -224,6 +224,7 @@ DEFUN ("cmacs-roamgraph-detach", Fcmacs_roamgraph_detach,
   v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
 
+  cmacs_roamgraph_scene_reset (cmacs_libregnum_view_get_render_ctx (v));
   if (s_states) g_hash_table_remove (s_states, v);
   if (!NILP (Vcmacs_roamgraph__payloads))
     Fremhash (buffer, Vcmacs_roamgraph__payloads);

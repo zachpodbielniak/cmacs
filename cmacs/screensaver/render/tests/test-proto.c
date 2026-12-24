@@ -219,6 +219,7 @@ test_json_set_target (void)
   in.w = 2560;
   in.h = 1440;
   in.covered = TRUE;
+  in.serial = 7;
 
   json = scr_proto_build_set_target (&in);
   g_assert_nonnull (json);
@@ -229,6 +230,7 @@ test_json_set_target (void)
   g_assert_cmpint (out.w, ==, 2560);
   g_assert_cmpint (out.h, ==, 1440);
   g_assert_true (out.covered);
+  g_assert_cmpint (out.serial, ==, 7);
   g_assert_nonnull (out.args);
   g_assert_cmpstr (out.args[0], ==, "--profile");
   g_assert_cmpstr (out.args[3], ==, "60");
@@ -288,11 +290,13 @@ test_json_load_result (void)
 
   in.sink = 1; in.mon = (gchar *) "DP-2"; in.ok = FALSE;
   in.err = (gchar *) "bad --infall value";
+  in.serial = 9;
   json = scr_proto_build_load_result (&in);
   g_assert_true (scr_proto_parse_load_result (json, -1, &out));
   g_assert_cmpint (out.sink, ==, 1);
   g_assert_false (out.ok);
   g_assert_cmpstr (out.err, ==, "bad --infall value");
+  g_assert_cmpint (out.serial, ==, 9);
   scr_load_result_clear (&out);
   g_free (json);
 

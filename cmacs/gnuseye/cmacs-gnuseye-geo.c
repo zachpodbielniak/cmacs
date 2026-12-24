@@ -33,6 +33,11 @@ LAT and LON are degrees; optional ALT-M is altitude above the sphere in
 metres.  Right-handed, Y-up, 1 world unit == 1000 km.  */)
   (Lisp_Object lat, Lisp_Object lon, Lisp_Object alt_m)
 {
+  CHECK_NUMBER (lat);
+  CHECK_NUMBER (lon);
+  if (!NILP (alt_m))
+    CHECK_NUMBER (alt_m);
+
   double x, y, z;
   gnuseye_latlon_to_xyz (XFLOATINT (lat), XFLOATINT (lon),
                          NILP (alt_m) ? 0.0 : XFLOATINT (alt_m), &x, &y, &z);
@@ -44,6 +49,10 @@ DEFUN ("cmacs-gnuseye-xyz-to-latlon", Fcmacs_gnuseye_xyz_to_latlon,
        doc: /* Return (LAT LON ALT-M) for globe world position X, Y, Z.  */)
   (Lisp_Object x, Lisp_Object y, Lisp_Object z)
 {
+  CHECK_NUMBER (x);
+  CHECK_NUMBER (y);
+  CHECK_NUMBER (z);
+
   double lat, lon, alt;
   gnuseye_xyz_to_latlon (XFLOATINT (x), XFLOATINT (y), XFLOATINT (z),
                          &lat, &lon, &alt);
@@ -57,6 +66,10 @@ For an object at LAT, LON travelling on HEADING degrees clockwise from
 true north.  Tangent to the globe surface.  */)
   (Lisp_Object lat, Lisp_Object lon, Lisp_Object heading)
 {
+  CHECK_NUMBER (lat);
+  CHECK_NUMBER (lon);
+  CHECK_NUMBER (heading);
+
   double fx, fy, fz;
   gnuseye_heading_forward (XFLOATINT (lat), XFLOATINT (lon),
                            XFLOATINT (heading), &fx, &fy, &fz);
@@ -70,6 +83,11 @@ Returns a vector of N [LAT LON] pairs (degrees) including both ends.  */)
   (Lisp_Object lat1, Lisp_Object lon1, Lisp_Object lat2, Lisp_Object lon2,
    Lisp_Object n)
 {
+  CHECK_NUMBER (lat1);
+  CHECK_NUMBER (lon1);
+  CHECK_NUMBER (lat2);
+  CHECK_NUMBER (lon2);
+
   CHECK_FIXNAT (n);
   EMACS_INT count = XFIXNUM (n);
   if (count < 2) count = 2;
@@ -94,6 +112,11 @@ DEFUN ("cmacs-gnuseye-haversine", Fcmacs_gnuseye_haversine,
        doc: /* Great-circle distance in metres between two lat/lon points.  */)
   (Lisp_Object lat1, Lisp_Object lon1, Lisp_Object lat2, Lisp_Object lon2)
 {
+  CHECK_NUMBER (lat1);
+  CHECK_NUMBER (lon1);
+  CHECK_NUMBER (lat2);
+  CHECK_NUMBER (lon2);
+
   return make_float (gnuseye_haversine_m (XFLOATINT (lat1), XFLOATINT (lon1),
                                           XFLOATINT (lat2), XFLOATINT (lon2)));
 }
@@ -103,6 +126,11 @@ DEFUN ("cmacs-gnuseye-bearing", Fcmacs_gnuseye_bearing,
        doc: /* Initial bearing in degrees (cw from north) from p1 to p2.  */)
   (Lisp_Object lat1, Lisp_Object lon1, Lisp_Object lat2, Lisp_Object lon2)
 {
+  CHECK_NUMBER (lat1);
+  CHECK_NUMBER (lon1);
+  CHECK_NUMBER (lat2);
+  CHECK_NUMBER (lon2);
+
   return make_float (gnuseye_bearing_deg (XFLOATINT (lat1), XFLOATINT (lon1),
                                           XFLOATINT (lat2), XFLOATINT (lon2)));
 }

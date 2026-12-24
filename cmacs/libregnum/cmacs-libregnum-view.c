@@ -88,6 +88,15 @@ struct CmacsLibregnumView
    * and when the next may be drawn.  See guest_pace. */
   gint64            frame_us;
   gint64            not_before_us;
+
+  /* A size asked for and not in effect yet: the GL target could not be
+   * made, or a frame was being drawn.  0 = none.  See view_sync_size. */
+  int               want_w, want_h;
+
+  /* Drawing a game runs its Lisp, which may destroy this very view: while
+   * `busy' it is only marked `dead', and view_leave frees it. */
+  int               busy;
+  gboolean          dead;
 };
 
 /* ── Registries ─────────────────────────────────────────────────── */
@@ -161,6 +170,47 @@ alloc_surface (CmacsLibregnumView *v, int w, int h)
     v->front_data, CAIRO_FORMAT_ARGB32, w, h, w * 4);
   v->back = cairo_image_surface_create_for_data (
     v->back_data, CAIRO_FORMAT_ARGB32, w, h, w * 4);
+}
+
+/* Bring V to the size last asked for.  The size is V's only once the GL
+ * target has it: recording it first made a failure final, because the
+ * next resize to the same size then looked already done, and every frame
+ * after that was refused for a size mismatch.  Until it works the old
+ * size keeps drawing, and each redraw tries again.  */
+static void
+view_sync_size (CmacsLibregnumView *v)
+{
+  int w = v->want_w ? v->want_w : v->width;
+  int h = v->want_w ? v->want_h : v->height;
+
+  /* A frame is being drawn into the buffers this would replace. */
+  if (v->busy > 0 || !v->render) return;
+  if (!cmacs_libregnum_render_ctx_resize (v->render, w, h)) return;
+  v->want_w = v->want_h = 0;
+  if (w == v->width && h == v->height) return;
+  v->width = w; v->height = h;
+  g_mutex_lock (&v->frame_mtx);
+  alloc_surface (v, w, h);
+  g_mutex_unlock (&v->frame_mtx);
+}
+
+static void view_free (CmacsLibregnumView *v);
+
+static void
+view_enter (CmacsLibregnumView *v)
+{
+  v->busy++;
+}
+
+/* V may be gone afterwards. */
+static void
+view_leave (CmacsLibregnumView *v)
+{
+  if (--v->busy > 0) return;
+  if (v->dead)
+    view_free (v);
+  else if (v->want_w != 0)
+    cmacs_libregnum_view_request_redraw (v);
 }
 
 /* ── Redraw idle ─────────────────────────────────────────────────── */
@@ -283,6 +333,7 @@ redraw_idle (gpointer user)
   if (!g_atomic_int_compare_and_exchange (&v->redraw_pending, 1, 0))
     return G_SOURCE_REMOVE;
   if (!v->render) return G_SOURCE_REMOVE;
+  view_sync_size (v);
 
   /* Dropped, not queued: an animated view's clock asks again. */
   if (!guest_may_draw (v)) return G_SOURCE_REMOVE;
@@ -294,13 +345,16 @@ redraw_idle (gpointer user)
      blits fbo.texture.  No cairo readback/swap.  */
   if (cmacs_lrgterm_active_p != NULL && cmacs_lrgterm_active_p ())
     {
-      if (cmacs_libregnum_render_ctx_render_into_fbo (v->render))
+      view_enter (v);
+      if (cmacs_libregnum_render_ctx_render_into_fbo (v->render) && !v->dead)
         {
           notify_frame_ready (v);
           if (cmacs_libregnum_render_ctx_focus_active (v->render))
             cmacs_libregnum_view_request_redraw (v);
         }
-      guest_pace (v, started_us);
+      if (!v->dead)
+        guest_pace (v, started_us);
+      view_leave (v);
       return G_SOURCE_REMOVE;
     }
 #endif
@@ -308,9 +362,11 @@ redraw_idle (gpointer user)
   /* Render into the back buffer WITHOUT holding frame_mtx: the paint
    * hook only ever touches `front', so the slow render+readback runs
    * concurrently with redisplay.  Lock only for the cheap swap. */
+  view_enter (v);
   if (v->back_data
       && cmacs_libregnum_render_ctx_render_to_bgra (
-           v->render, v->back_data, v->width, v->height))
+           v->render, v->back_data, v->width, v->height)
+      && !v->dead)
     {
       g_mutex_lock (&v->frame_mtx);
       cairo_surface_mark_dirty (v->back);
@@ -328,6 +384,7 @@ redraw_idle (gpointer user)
       if (cmacs_libregnum_render_ctx_focus_active (v->render))
         cmacs_libregnum_view_request_redraw (v);
     }
+  view_leave (v);
   return G_SOURCE_REMOVE;
 }
 
@@ -335,22 +392,22 @@ redraw_idle (gpointer user)
  * cmacs GMainContext.  Same work redraw_idle does for the pgtk path,
  * factored out so the nested-loop fallback can do it directly. */
 static void
-view_present_now (CmacsLibregnumView *v)
+view_present_now_1 (CmacsLibregnumView *v)
 {
-  if (!v || !v->render) return;
 #ifdef HAVE_CMACS_LRGTERM
   /* lrg backend: as redraw_idle -- into the FBO the present blits, with no
      readback into cairo buffers nothing reads.  */
   if (cmacs_lrgterm_active_p != NULL && cmacs_lrgterm_active_p ())
     {
-      if (cmacs_libregnum_render_ctx_render_into_fbo (v->render))
+      if (cmacs_libregnum_render_ctx_render_into_fbo (v->render) && !v->dead)
         notify_frame_ready (v);
       return;
     }
 #endif
   if (!v->back_data) return;
   if (!cmacs_libregnum_render_ctx_render_to_bgra (v->render, v->back_data,
-                                                  v->width, v->height))
+                                                  v->width, v->height)
+      || v->dead)
     return;
 
   g_mutex_lock (&v->frame_mtx);
@@ -363,6 +420,18 @@ view_present_now (CmacsLibregnumView *v)
   g_mutex_unlock (&v->frame_mtx);
 
   notify_frame_ready (v);
+}
+
+/* V may be gone afterwards. */
+static void
+view_present_now (CmacsLibregnumView *v, gint64 started_us)
+{
+  if (!v || !v->render) return;
+  view_enter (v);
+  view_present_now_1 (v);
+  if (!v->dead)
+    guest_pace (v, started_us);
+  view_leave (v);
 }
 
 /* ── View construction / destruction ───────────────────────────── */
@@ -405,7 +474,7 @@ cmacs_libregnum_view_new (Lisp_Object buffer, int width, int height)
 void
 cmacs_libregnum_view_destroy (CmacsLibregnumView *v)
 {
-  if (!v) return;
+  if (!v || v->dead) return;
   cmacs_libregnum_input_forget_view (v);
   if (cmacs_libregnum__views)
     g_hash_table_remove (cmacs_libregnum__views,
@@ -413,6 +482,17 @@ cmacs_libregnum_view_destroy (CmacsLibregnumView *v)
   if (!NILP (Vcmacs_libregnum__buffers))
     Fremhash (v->buffer, Vcmacs_libregnum__buffers);
 
+  /* From here on nothing finds V; its own frame may still be on the
+     stack (see `busy').  */
+  v->dead = TRUE;
+  v->animated = FALSE;
+  if (v->busy == 0)
+    view_free (v);
+}
+
+static void
+view_free (CmacsLibregnumView *v)
+{
   cmacs_libregnum_render_ctx_free (v->render);
 
   g_mutex_lock (&v->frame_mtx);
@@ -463,10 +543,24 @@ cmacs_libregnum_view_lookup (guint id)
 void
 cmacs_libregnum_view_request_redraw (CmacsLibregnumView *v)
 {
-  if (!v) return;
-  if (g_atomic_int_compare_and_exchange (&v->redraw_pending, 0, 1))
-    g_main_context_invoke (cmacs_glib_get_context (), redraw_idle,
-                           GUINT_TO_POINTER (v->view_id));
+  if (!v || v->dead) return;
+  if (!g_atomic_int_compare_and_exchange (&v->redraw_pending, 0, 1))
+    return;
+  if (v->render && cmacs_libregnum_render_ctx_is_game (v->render))
+    {
+      /* g_main_context_invoke draws right here when this thread owns the
+         context, and drawing a game runs its hooks: V could be gone when
+         this returns to a caller that still holds it.  */
+      GSource *src = g_idle_source_new ();
+      g_source_set_priority (src, G_PRIORITY_DEFAULT);
+      g_source_set_callback (src, redraw_idle,
+                             GUINT_TO_POINTER (v->view_id), NULL);
+      g_source_attach (src, cmacs_glib_get_context ());
+      g_source_unref (src);
+      return;
+    }
+  g_main_context_invoke (cmacs_glib_get_context (), redraw_idle,
+                         GUINT_TO_POINTER (v->view_id));
 }
 
 /* ── Animation clock ─────────────────────────────────────────────── */
@@ -539,6 +633,7 @@ anim_tick_nested (gpointer user)
   guint live_animated = 0;
   GHashTableIter it;
   gpointer val;
+  GList *ids, *l;
 
   (void) user;
 
@@ -563,21 +658,21 @@ anim_tick_nested (gpointer user)
   if (now - cmacs_libregnum__last_present_us < stale_us)
     return G_SOURCE_CONTINUE;
 
-  g_hash_table_iter_init (&it, cmacs_libregnum__views);
-  while (g_hash_table_iter_next (&it, NULL, &val))
+  /* By id, not by iterator: a game may open or close views. */
+  ids = g_hash_table_get_keys (cmacs_libregnum__views);
+  for (l = ids; l != NULL; l = l->next)
     {
-      CmacsLibregnumView *v = val;
-      if (!v->animated) continue;
+      CmacsLibregnumView *v = g_hash_table_lookup (cmacs_libregnum__views,
+                                                   l->data);
+      if (!v || !v->animated) continue;
       /* Same on-screen test the main clock uses. */
       if (cmacs_libregnum__anim_gen - v->painted_gen <= 2
           && guest_may_draw (v))
         {
-          gint64 started_us = g_get_monotonic_time ();
-
-          view_present_now (v);
-          guest_pace (v, started_us);
+          view_present_now (v, g_get_monotonic_time ());
         }
     }
+  g_list_free (ids);
   return G_SOURCE_CONTINUE;
 }
 
@@ -691,12 +786,9 @@ cmacs_libregnum_view_resize (CmacsLibregnumView *v, int w, int h)
 {
   if (!v) return;
   w = MAX (w, 16); h = MAX (h, 16);
-  if (w == v->width && h == v->height) return;
-  v->width = w; v->height = h;
-  cmacs_libregnum_render_ctx_resize (v->render, w, h);
-  g_mutex_lock (&v->frame_mtx);
-  alloc_surface (v, w, h);
-  g_mutex_unlock (&v->frame_mtx);
+  if (w == v->width && h == v->height && v->want_w == 0) return;
+  v->want_w = w; v->want_h = h;
+  view_sync_size (v);
   cmacs_libregnum_view_request_redraw (v);
 }
 

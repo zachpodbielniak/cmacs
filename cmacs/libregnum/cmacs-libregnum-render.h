@@ -32,7 +32,7 @@ typedef struct CmacsLibregnumRenderCtx CmacsLibregnumRenderCtx;
 extern CmacsLibregnumRenderCtx *cmacs_libregnum_render_ctx_new
                                             (int w, int h);
 extern void cmacs_libregnum_render_ctx_free  (CmacsLibregnumRenderCtx *r);
-extern void cmacs_libregnum_render_ctx_resize (CmacsLibregnumRenderCtx *r,
+extern gboolean cmacs_libregnum_render_ctx_resize (CmacsLibregnumRenderCtx *r,
                                                int w, int h);
 
 /* Borrowed pointers (typed as void* so callers don't need libregnum

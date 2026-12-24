@@ -618,6 +618,6 @@ strongly-concave country fills, and full SGP4/SDP4.
 | ~lisp/cmacs/cmacs-gnuseye-{natural,space,conflict}.el~ | wave-1 layers |
 | ~cmacs/gnuseye/cmacs-gnuseye-geomath.h~ | shared geodesy (subsolar, destination) |
 | ~cmacs/libregnum/cmacs-libregnum-render.{c,h}~ | polygon-model lists + draw |
-| ~cmacs/mcp/cmacs-mcp-tools-gnuseye.c~  | MCP tools                         |
+| ~lisp/cmacs/cmacs-gnuseye-tools.el~    | MCP tools                         |
 | ~doc_org/cmacs/gnuseye/~                | comprehensive reference (this dir) |
 | ~test/cmacs/cmacs-gnuseye-tests.el~    | ERT tests                         |
