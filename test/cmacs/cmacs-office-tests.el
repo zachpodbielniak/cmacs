@@ -1029,6 +1029,26 @@ one place too early -- and wrote it there."
     (should-error (cmacs-office-set-cell h nil 1 2 "x")
                   :type 'cmacs-office-error)))
 
+(ert-deftest cmacs-office-xlsx-refuses-cells-under-a-merge ()
+  "A value written under a merge would be in the file and never shown."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-part
+      h "xlsx" "xl/worksheets/sheet1.xml"
+      (string-replace
+       "</sheetData>"
+       "</sheetData><mergeCells count=\"2\"><mergeCell ref=\"B2:C3\"/><mergeCell ref=\"E1\"/></mergeCells>"
+       (cmacs-office-tests--xlsx
+        "<row r=\"2\"><c r=\"B2\"><v>1</v></c></row>"))
+    (dolist (cell '((2 3) (3 2) (3 3)))
+      (should-error (cmacs-office-set-cell h nil (car cell) (cadr cell) "x")
+                    :type 'cmacs-office-error))
+    ;; The first cell of the merge, and those around it.
+    (cmacs-office-set-cell h nil 2 2 "top")
+    (dolist (cell '((1 2) (2 1) (2 4) (4 3) (1 5)))
+      (cmacs-office-set-cell h nil (car cell) (cadr cell) "ok"))
+    (should (equal (cdr (assoc "B2" (cmacs-office-tests--sheet h :text)))
+                   "top"))))
+
 (ert-deftest cmacs-office-ods-formula-keeps-one-prefix ()
   "Accepting a formula as it is offered leaves it as it was.
 It was read with `of:=' in front and written with another, so every

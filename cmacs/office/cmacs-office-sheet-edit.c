@@ -489,6 +489,36 @@ xlsx_unshare_formula (xmlNode *data, xmlNode *cell, gint row, gint col)
   g_free (master);
 }
 
+/* Whether (ROW, COL) lies under a merge that starts at another cell.  Its
+   value would be kept in the file and never shown. */
+static gboolean
+xlsx_under_merge (xmlNode *root, gint row, gint col)
+{
+  xmlNode *merges = cmacs_office_xml_child (root, "mergeCells", NS_S);
+  xmlNode *m;
+  gboolean under = FALSE;
+
+  if (merges == NULL)
+    return FALSE;
+  for (m = cmacs_office_xml_first (merges, "mergeCell", NS_S);
+       m != NULL && !under;
+       m = cmacs_office_xml_next (m, "mergeCell", NS_S))
+    {
+      gchar *ref = cmacs_office_xml_attr (m, "ref");
+      gchar **ends = g_strsplit (ref != NULL ? ref : "", ":", 2);
+      gint r1, c1, r2, c2;
+
+      if (g_strv_length (ends) == 2
+          && cmacs_office_sheet_parse (ends[0], &r1, &c1)
+          && cmacs_office_sheet_parse (ends[1], &r2, &c2))
+        under = (row >= r1 && row <= r2 && col >= c1 && col <= c2
+                 && !(row == r1 && col == c1));
+      g_strfreev (ends);
+      g_free (ref);
+    }
+  return under;
+}
+
 static gboolean
 xlsx_set (CmacsOfficePackage *pkg, const gchar *part, gint row, gint col,
           const gchar *text, const gchar *formula, GError **error)
@@ -509,6 +539,15 @@ xlsx_set (CmacsOfficePackage *pkg, const gchar *part, gint row, gint col,
                                           (const xmlChar *) "sheetData"));
 
   ref = cmacs_office_sheet_ref (row, col);
+  if (xlsx_under_merge (root, row, col))
+    {
+      g_set_error (error, CMACS_OFFICE_ZIP_ERROR, CMACS_OFFICE_ZIP_ERROR_NO_PART,
+                   "%s is covered by a merged cell; set the cell the merge "
+                   "starts at", ref);
+      g_free (ref);
+      xmlFreeDoc (doc);
+      return FALSE;
+    }
   r = xlsx_row (data, row);
   c = xlsx_cell (r, col, ref);
   g_free (ref);

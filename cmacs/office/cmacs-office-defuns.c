@@ -568,7 +568,8 @@ FORMULA, when given, is the source formula WITHOUT its leading `=';
 each format's own formula syntax is written as-is.
 
 Text that parses as a number is stored as a number, so it sums; anything
-else is stored as text.
+else is stored as text.  A cell covered by a merge is refused: set the
+cell the merge starts at.
 
 The edit is queued like every other, so nothing reaches the file until
 `cmacs-office-save'.  Only the one sheet part is rewritten, and within
