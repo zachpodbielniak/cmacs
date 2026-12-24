@@ -297,6 +297,33 @@ declare -A AFFORDANCES=(
     ["matrix cross-signing"]="show_recovery_key|settings--show-recovery-key"
     ["matrix recovery key file"]="recovery_key_saved|recovery_key_saved"
     ["grok set up in one step"]="on_setup_bot|clawtilla-grok-setup"
+
+    # -- the rest of 0.84 to 0.102.
+    ["confined tools switch"]="clawt_agent_confine_tools_label|agent-confine-tools"
+    ["confined tools badge"]="clawt_agent_confine_tools_badge|'badge words"
+    ["confined tools reset"]="offer_confine_tools_reset|'reset_note"
+    ["refused drafts"]="clawt_refused_drafts_label|\"refused-drafts\""
+    ["agent delete its computer"]="clawt_computer_type_delete_label|\"computer-delete\""
+    ["waiting dots"]="clawt_roster_ticker_new|fleet--dots-step"
+    ["agent row tip"]="clawt_roster_agent_tip|'tip roster"
+    ["team roster words"]="clawt_roster_team_text|\"roster-team\""
+    ["team members of linked fleets"]="clawt_team_remote_members_label|\"team-remote\""
+    ["linked fleet leads"]="clawt_fed_agent_is_lead|'lead more"
+    ["linked fleet agent details"]="clawt_fed_agent_details|'details more"
+    ["linked fleet tasks"]="clawt_fed_fleet_tasks|\"fed-tasks\""
+    ["spend charts"]="clawt_usage_chart_model|defun cmacs-clawtilla-spend-chart--draw "
+    ["integration form"]="clawt_integration_fields|settings--integration-form"
+    ["integration needs"]="clawt_integration_needs_summary|\"integration-needs\""
+    ["large files sent"]="clawt_client_put_attachment|cmacs-clawtilla--file-put"
+    ["large files fetched"]="clawt_client_get_attachment|cmacs-clawtilla--file-get"
+    ["file to a group room"]="clawt_attachment_room_agent|\"attachment-room-agent\""
+    ["verification prompt"]="clawt_verify_prompts_new|cmacs-clawtilla--verify-list"
+    ["remote view"]="clawt_view_host_offer_async|cmacs-clawtilla--view-offer"
+    ["remote view banner"]="clawt_view_host_get_lease|clawtilla-view-banner"
+    ["remote view context line"]="clawt_view_host_context_async|cmacs-clawtilla--view-context"
+    ["remote view off everywhere"]="clawt_view_host_withdraw_all|view-off-everywhere"
+    ["point and chat"]="clawt_point_session_new|cmacs-clawtilla--point-open"
+    ["point settings"]="clawt_point_settings_set_key_async|defun cmacs-clawtilla-point-set"
 )
 
 #

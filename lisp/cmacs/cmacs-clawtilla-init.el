@@ -40,6 +40,9 @@
 (require 'cmacs-clawtilla-fleet)
 (require 'cmacs-clawtilla-agent)
 (require 'cmacs-clawtilla-chat)
+(require 'cmacs-clawtilla-view)
+(require 'cmacs-clawtilla-verify)
+(require 'cmacs-clawtilla-point)
 (require 'cmacs-clawtilla-files)
 (require 'cmacs-clawtilla-computer)
 (require 'cmacs-clawtilla-tasks)
@@ -68,6 +71,7 @@
     ("e" "mail: agents' addresses" cmacs-clawtilla-mail)
     ("o" "the office, drawn" cmacs-clawtilla-office-view)
     ("y" "recordings" cmacs-clawtilla-teach)
+    ("." "ask about what is under the pointer" cmacs-clawtilla-point)
     ("," "settings" cmacs-clawtilla-settings)
     ("m" "more: projects, ledger, history, devices…"
      cmacs-clawtilla-more-menu)]]

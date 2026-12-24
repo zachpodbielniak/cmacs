@@ -1770,6 +1770,593 @@ collects (KIND . PAYLOAD), copied: a secret is wiped once it is sent."
     (should (equal '((integration . "work"))
                    (cdr (assoc "integration.matrix_rooms" sent))))))
 
+;;;; Up to clawtilla 0.102: a daemon to talk to.
+
+;; Every file of it now: one autoloaded inside a `cl-letf' puts back what
+;; the test stubbed.
+(when (cmacs-clawtilla-tests--available-p)
+  (require 'cmacs-clawtilla-init))
+
+(defun cmacs-clawtilla-tests--until (predicate &optional seconds)
+  "Wait until PREDICATE holds, at most SECONDS (10); return what it did."
+  (let ((deadline (+ (float-time) (or seconds 10))) value)
+    (while (and (not (setq value (funcall predicate)))
+                (< (float-time) deadline))
+      (accept-process-output nil 0.02))
+    value))
+
+(defun cmacs-clawtilla-tests--daemon (path answer)
+  "Listen on the socket PATH as a daemon would.
+ANSWER is called with (KIND PAYLOAD) and returns the reply's payload, an
+alist, or a string to refuse with; a nil payload is an empty one."
+  (make-network-process
+   :name "clawtilla-test-daemon" :server t :service path :family 'local
+   :noquery t :coding 'utf-8-unix
+   :filter
+   (lambda (process chunk)
+     (let ((text (concat (process-get process 'rest) chunk)) end)
+       (while (setq end (string-search "\n" text))
+         (let* ((frame (json-parse-string (substring text 0 end)
+                                          :object-type 'alist))
+                (said (funcall answer (alist-get 'kind frame)
+                               (alist-get 'payload frame))))
+           (setq text (substring text (1+ end)))
+           (process-send-string
+            process
+            (concat (json-serialize
+                     `((v . 1) (kind . ,(alist-get 'kind frame))
+                       (id . ,(alist-get 'id frame))
+                       ,@(if (stringp said)
+                             `((ok . :false) (code . 1) (error . ,said))
+                           `((ok . t)
+                             (payload . ,(or said (make-hash-table)))))))
+                    "\n"))))
+       (process-put process 'rest text)))))
+
+(defun cmacs-clawtilla-tests--say (server subject kind detail)
+  "Have the daemon SERVER tell its clients KIND about SUBJECT with DETAIL."
+  (dolist (process (process-list))
+    (when (and (eq (process-type process) 'network)
+               (not (eq process server))
+               (string-prefix-p (process-name server) (process-name process)))
+      (process-send-string
+       process
+       (concat (json-serialize
+                `((v . 1) (kind . "event")
+                  (payload . ((id . "1") (kind . ,kind) (subject . ,subject)
+                              (detail . ,detail)))))
+               "\n")))))
+
+(defmacro cmacs-clawtilla-tests--with-daemon (spec &rest body)
+  "Run BODY with HANDLE connected to a daemon answering with ANSWER.
+SPEC is (HANDLE SERVER DIR ANSWER); DIR is a directory of the test's own."
+  (declare (indent 1))
+  (pcase-let ((`(,handle ,server ,dir ,answer) spec))
+    `(let* ((,dir (make-temp-file "cmacs-clawt" t))
+            (,server (cmacs-clawtilla-tests--daemon
+                      (expand-file-name "s" ,dir) ,answer))
+            (up nil)
+            (,handle (cmacs-clawtilla--connect-local
+                      (expand-file-name "s" ,dir)
+                      (lambda (_json err) (setq up (or err t))))))
+       (unwind-protect
+           (progn
+             (cmacs-clawtilla-tests--until (lambda () up))
+             (should (eq t up))
+             ,@body)
+         (cmacs-clawtilla--close ,handle)
+         (delete-process ,server)
+         (delete-directory ,dir t)))))
+
+(ert-deftest cmacs-clawtilla-files-travel-in-pieces ()
+  "A large file is sent and fetched in pieces, whole and private.
+A frame holds a few MiB; one bigger than that never arrived."
+  (skip-unless (fboundp 'cmacs-clawtilla--file-put))
+  (let* ((bytes (apply #'concat (make-list 40960 (unibyte-string
+                                                  0 255 10 13 7 128 200 65
+                                                  1 2 3 4 5 6 7 8))))
+         (bytes (apply #'concat (make-list 14 bytes)))
+         (held "") (kinds nil) (piece (* 1024 1024)))
+    (cmacs-clawtilla-tests--with-daemon
+        (handle server dir
+                (lambda (kind payload)
+                  (push kind kinds)
+                  (pcase kind
+                    ("attachment.begin" '((upload . "u1")))
+                    ((or "attachment.piece" "attachment.put")
+                     (setq held (concat held (base64-decode-string
+                                              (alist-get 'data payload))))
+                     '((id . "a1") (name . "big.bin")))
+                    ("attachment.get"
+                     (if (equal (alist-get 'id payload) "gone")
+                         "no such file"
+                       (let ((from (or (alist-get 'offset payload) 0)))
+                         `((name . "big.bin") (bytes . ,(length held))
+                           (offset . ,from)
+                           (base64 . ,(base64-encode-string
+                                       (substring held from
+                                                  (min (length held)
+                                                       (+ from piece)))
+                                       t)))))))))
+      (let ((from (expand-file-name "big.bin" dir))
+            (to (expand-file-name "copy.bin" dir))
+            (answer nil))
+        (let ((coding-system-for-write 'binary))
+          (write-region bytes nil from nil 'quiet))
+        (should (cmacs-clawtilla--file-put
+                 handle "ada" from (lambda (json err)
+                                     (setq answer (list json err)))))
+        (cmacs-clawtilla-tests--until (lambda () answer) 30)
+        (should-not (cadr answer))
+        (should (member "attachment.begin" kinds))
+        (should (> (seq-count (lambda (k) (equal k "attachment.piece")) kinds)
+                   1))
+        (should (equal bytes held))
+        (setq answer nil)
+        (should (cmacs-clawtilla--file-get
+                 handle "a1" to (lambda (json err)
+                                  (setq answer (list json err)))))
+        (cmacs-clawtilla-tests--until (lambda () answer) 30)
+        (should-not (cadr answer))
+        (should (equal #o600 (file-modes to)))
+        (should (equal bytes (with-temp-buffer
+                               (set-buffer-multibyte nil)
+                               (insert-file-contents-literally to)
+                               (buffer-string))))
+        ;; One that is not there says so, and leaves no file behind.
+        (setq answer nil)
+        (cmacs-clawtilla--file-get handle "gone"
+                                   (expand-file-name "none" dir)
+                                   (lambda (json err)
+                                     (setq answer (list json err))))
+        (cmacs-clawtilla-tests--until (lambda () answer))
+        (should (string-match-p "no such file" (cadr answer)))
+        (should-not (file-exists-p (expand-file-name "none" dir)))))))
+
+(ert-deftest cmacs-clawtilla-view-lease-of-another-client-is-shown ()
+  "A lease another client made is said here, and is not this Emacs's."
+  (skip-unless (fboundp 'cmacs-clawtilla--view-follow))
+  (cmacs-clawtilla-tests--with-daemon
+      (handle server dir
+              (lambda (kind _payload)
+                (when (equal kind "view.list")
+                  '((leases . [((lease . "v1") (room . "r1") (agent . "ada")
+                                (drive . t) (expires_at . 9999999999)
+                                (endpoints . [((name . "gowl")
+                                               (tools . []))]))])))))
+    (should-not (cmacs-clawtilla--view-lease handle "r1" nil))
+    (cmacs-clawtilla--view-follow handle)
+    (let ((lease (cmacs-clawtilla-tests--until
+                  (lambda () (cmacs-clawtilla--view-lease handle "r1" nil)))))
+      (should lease)
+      (setq lease (cmacs-clawtilla--parse lease))
+      (should (equal "ada" (alist-get 'agent lease)))
+      (should (eq t (alist-get 'drive lease)))
+      (should-not (eq t (alist-get 'mine lease)))
+      (should (stringp (alist-get 'label lease)))
+      (should (string-prefix-p "#" (alist-get 'color lease))))
+    ;; What is not ours is never looked at for a line to send along.
+    (should-not (cmacs-clawtilla--view-context handle "r1" nil #'ignore))))
+
+(ert-deftest cmacs-clawtilla-screen-is-offered-by-a-person-only ()
+  "Showing the screen, asking about it and its settings refuse a timer.
+Batch Lisp is the program the user started; a timer's is anybody's."
+  (skip-unless (fboundp 'cmacs-clawtilla--view-offer))
+  (cmacs-clawtilla-tests--with-daemon
+      (handle server dir (lambda (&rest _) nil))
+    (let ((said nil))
+      (run-at-time
+       0 nil
+       (lambda ()
+         (setq said
+               (mapcar
+                (lambda (form)
+                  (condition-case err (progn (apply form) 'let-through)
+                    (error (error-message-string err))))
+                (list (list #'cmacs-clawtilla--view-offer handle "r1" nil t
+                            #'ignore)
+                      (list #'cmacs-clawtilla--point-send 1 nil "hi" #'ignore)
+                      (list #'cmacs-clawtilla--point-set "deny" "" #'ignore
+                            (expand-file-name "point.yaml" dir)))))))
+      (cmacs-clawtilla-tests--until (lambda () said))
+      (should (= 3 (length said)))
+      (dolist (answer said) (should (stringp answer)))
+      (should-not (file-exists-p (expand-file-name "point.yaml" dir))))))
+
+(ert-deftest cmacs-clawtilla-point-settings-are-kept-in-their-file ()
+  "A setting is written to point.yaml and read back; a bad one is refused."
+  (skip-unless (fboundp 'cmacs-clawtilla--point-set))
+  (let* ((dir (make-temp-file "cmacs-point" t))
+         (file (expand-file-name "point.yaml" dir))
+         (read (lambda (key)
+                 (alist-get
+                  'value
+                  (seq-find (lambda (s) (equal key (alist-get 'key s)))
+                            (alist-get 'settings
+                                       (cmacs-clawtilla-ask-parsed
+                                        "point-settings" :path file))))))
+         (set (lambda (key text)
+                (let ((answer nil))
+                  (cmacs-clawtilla--point-set
+                   key text (lambda (json err) (setq answer (list json err)))
+                   file)
+                  (cmacs-clawtilla-tests--until (lambda () answer))
+                  answer))))
+    (unwind-protect
+        (progn
+          (should (funcall read "view_minutes"))
+          (should-not (cadr (funcall set "view_minutes" "7")))
+          (should (equal "7" (funcall read "view_minutes")))
+          (should (stringp (cadr (funcall set "view_minutes" "soon"))))
+          (should (equal "7" (funcall read "view_minutes"))))
+      (delete-directory dir t))))
+
+
+;;;; Emoji to compare.
+
+(defconst cmacs-clawtilla-tests--verification
+  (json-serialize
+   `[((id . "mxv-1") (agent . "chief") (kind . "matrix_verification")
+      (question . "Matrix device verification")
+      (options . ["match" "mismatch" "cancel"]) (urgent . t)
+      (verification
+       . ((id . "flow-1") (state . "sas") (other_user . "@me:example.org")
+          (other_device . "DEV1") (we_started . t)
+          (emoji . [((symbol . "🐶") (name . "Dog"))
+                    ((symbol . "🚀") (name . "Rocket"))
+                    ((symbol . "🎸") (name . "Guitar"))
+                    ((symbol . "❤️") (name . "Heart"))
+                    ((symbol . "🌵") (name . "Cactus"))
+                    ((symbol . "🔑") (name . "Key"))
+                    ((symbol . "🐧") (name . "Penguin"))])
+          (decimals . [1234 5678 9012]))))])
+  "Decisions with one device verification waiting for its emoji.")
+
+(ert-deftest cmacs-clawtilla-verification-prompt-opens-answers-closes ()
+  "The emoji come up, are answered once, and go when it is settled."
+  (skip-unless (fboundp 'cmacs-clawtilla--verify-list))
+  (cmacs-clawtilla-tests--with-daemon
+      (handle server dir (lambda (&rest _) nil))
+    (let ((conn (cmacs-clawtilla--connection-create :name "t" :handle handle))
+          (sent nil))
+      (cl-letf (((symbol-function 'cmacs-clawtilla-request)
+                 (lambda (_conn kind payload &rest _)
+                   (push (cons kind payload) sent)))
+                ((symbol-function 'display-buffer) #'ignore))
+        (cmacs-clawtilla-verify--apply
+         conn (cmacs-clawtilla--parse
+               (cmacs-clawtilla--verify-list
+                handle cmacs-clawtilla-tests--verification)))
+        (let ((buffer (cmacs-clawtilla-verify--buffer conn "mxv-1")))
+          (should buffer)
+          (with-current-buffer buffer
+            (should (string-match-p "Penguin" (buffer-string)))
+            (should (string-match-p "1234" (buffer-string)))
+            ;; Not one of its answers.
+            (should-error (cmacs-clawtilla-verify-answer "yes")
+                          :type 'user-error)
+            (goto-char (point-min))
+            (should (next-button (point)))
+            (cmacs-clawtilla-verify-answer "match")
+            (should-not (next-button (point-min)))
+            (should-error (cmacs-clawtilla-verify-answer "match")
+                          :type 'user-error))
+          (should (equal '("decision.answer")  (mapcar #'car sent)))
+          (should (equal "match" (alist-get 'answer (cdar sent))))
+          (should (equal "mxv-1" (alist-get 'decision (cdar sent))))
+          (cmacs-clawtilla-verify--apply
+           conn (cmacs-clawtilla--parse
+                 (cmacs-clawtilla--verify-settled handle "mxv-1" "match")))
+          (should-not (buffer-live-p buffer)))))))
+
+
+;;;; The rest of what those releases added.
+
+(ert-deftest cmacs-clawtilla-confined-tools-row-and-reset ()
+  "Whether an agent's tools are confined is shown, and changing it says reset."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((words (cmacs-clawtilla-ask-parsed "confine-tools")))
+    (dolist (key '(label explanation badge reset_note))
+      (should (stringp (alist-get key words)))))
+  (let ((sent nil) (asked nil))
+    (cmacs-clawtilla-tests--answering
+        '(("agent.set" ((ok . t)) nil)) sent
+      (cl-letf (((symbol-function 'y-or-n-p)
+                 (lambda (prompt) (setq asked prompt) t))
+                ((symbol-function 'cmacs-clawtilla-agent--load) #'ignore))
+        (with-temp-buffer
+          (setq-local cmacs-clawtilla-agent--id "ada")
+          (setq-local cmacs-clawtilla-agent--data
+                      '((id . "ada") (state . "running")))
+          (cmacs-clawtilla-agent-confine-tools t))))
+    (should (stringp asked))
+    (let ((set (cdr (assoc "agent.set" sent))))
+      (should (equal "computer.confine_tools" (alist-get 'key set))))
+    (should (assoc "agent.reset" sent))))
+
+(ert-deftest cmacs-clawtilla-external-agent-is-not-started-here ()
+  "An agent that runs elsewhere has no process here to act on."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((sent nil))
+    (cmacs-clawtilla-tests--answering nil sent
+      (cl-letf (((symbol-function 'cmacs-clawtilla-value-at-point)
+                 (lambda (&rest _) '((id . "bob") (state . "external"))))
+                ((symbol-function 'cmacs-clawtilla-fleet--agent-id)
+                 (lambda (&rest _) "bob")))
+        (dolist (command '(cmacs-clawtilla-fleet-start
+                           cmacs-clawtilla-fleet-stop
+                           cmacs-clawtilla-fleet-restart))
+          (should-error (funcall command) :type 'user-error))))
+    (should-not sent)))
+
+(ert-deftest cmacs-clawtilla-waiting-marks-move-without-a-redraw ()
+  "Only a display property changes, and nothing ticks with nobody waiting."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((buffer (generate-new-buffer " *clawt dots*"))
+        (cmacs-clawtilla-fleet--dots-tick 0)
+        (cmacs-clawtilla-fleet--dots-timer nil))
+    (unwind-protect
+        (save-window-excursion
+          (with-current-buffer buffer
+            (cmacs-clawtilla-fleet-mode)
+            (let ((inhibit-read-only t))
+              (insert "ada " (propertize "." 'cmacs-clawtilla-dots t) " x"))
+            (set-buffer-modified-p nil))
+          (switch-to-buffer buffer)
+          (let ((text (buffer-string)) (seen nil))
+            (dotimes (_ 6)
+              (cmacs-clawtilla-fleet--dots-step)
+              (push (get-text-property 5 'display) seen))
+            (should (equal-including-properties
+                     (substring-no-properties text)
+                     (buffer-substring-no-properties (point-min) (point-max))))
+            (should (> (length (delete-dups seen)) 1))
+            (should-not (get-text-property 1 'display))
+            (should-not (buffer-modified-p)))
+          (setq cmacs-clawtilla-fleet--dots-timer (run-at-time 999 nil #'ignore))
+          (let ((inhibit-read-only t)) (erase-buffer))
+          (cmacs-clawtilla-fleet--dots-step)
+          (should-not cmacs-clawtilla-fleet--dots-timer))
+      (kill-buffer buffer))))
+
+(ert-deftest cmacs-clawtilla-integration-form-follows-the-library ()
+  "Fields that do not apply are not asked, and a pasted secret is refused."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let* ((fields (cmacs-clawtilla-ask-parsed "integration-fields"
+                                             :type "matrix"))
+         (secret (seq-find (lambda (f) (equal "secret" (alist-get 'kind f)))
+                           fields)))
+    (should fields)
+    (dolist (field fields)
+      (should (stringp (alist-get 'key field)))
+      (should (stringp (alist-get 'label field)))
+      ;; One that depends on another is out until that one says so.
+      (when (alist-get 'when_key field)
+        (should-not (cmacs-clawtilla-settings--field-applies-p field nil))
+        (should (cmacs-clawtilla-settings--field-applies-p
+                 field (list (cons (alist-get 'when_key field)
+                                   (alist-get 'when_value field)))))))
+    (should secret)
+    (should-error (cmacs-clawtilla-settings--integration-payload
+                   "matrix" (list (cons (alist-get 'label secret)
+                                        "hunter2")))
+                  :type 'user-error)
+    (should (cmacs-clawtilla-settings--integration-payload
+             "matrix" (list (cons (alist-get 'label secret)
+                                  "env:MATRIX_TOKEN"))))
+    ;; A no and an emptied list reach the daemon as that.
+    (cl-flet ((sent (key value)
+                (cmacs-clawtilla--encode
+                 (cmacs-clawtilla-settings--integration-payload
+                  "matrix"
+                  (list (cons (alist-get
+                               'label
+                               (seq-find (lambda (f)
+                                           (equal key (alist-get 'key f)))
+                                         fields))
+                              value))))))
+      (should (equal "{\"encryption\":false}" (sent "encryption" "false")))
+      (should (equal "{\"rooms\":[]}" (sent "rooms" ""))))))
+
+(ert-deftest cmacs-clawtilla-team-takes-agents-of-linked-fleets ()
+  "An agent of another fleet joins and leaves a team by its AGENT@ALIAS."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((sent nil))
+    (cmacs-clawtilla-tests--answering nil sent
+      (cl-letf (((symbol-function 'cmacs-clawtilla-settings--row-id)
+                 (lambda (&rest _) "docs"))
+                ((symbol-function 'cmacs-clawtilla-settings--reload)
+                 (lambda (&rest _) #'ignore)))
+        (cmacs-clawtilla-settings-team-member-add "mary@studio" t)
+        (cmacs-clawtilla-settings-team-member-remove "mary@studio")))
+    (should (equal '(("team.member.remove" (team . "docs")
+                      (ref . "mary@studio"))
+                     ("team.member.add" (team . "docs") (ref . "mary@studio")
+                      (lead . t)))
+                   sent))))
+
+(ert-deftest cmacs-clawtilla-spend-chart-asks-and-draws ()
+  "The chart's requests and bars are libclawt's; the agent only narrows tags."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (cl-flet ((payload (view trend)
+              (cmacs-clawtilla--parse
+               (cmacs-clawtilla-ask "usage-chart-payload" :view view
+                                    :period (cmacs-clawtilla-ask
+                                             "usage-chart-default")
+                                    :agent "ada" :trend trend))))
+    (dolist (view (cmacs-clawtilla-enum-nicks "usage-chart-view"))
+      (should (alist-get 'by (payload view :false)))
+      (should (equal (and (string-match-p "tag" view) "ada")
+                     (alist-get 'agent (payload view :false))))))
+  ;; Parts of a bar never add up past it, and a little is not nothing.
+  (should (= 40 (length (cmacs-clawtilla-spend-chart--bar
+                         '((333 . "#111111") (333 . "#222222")
+                           (334 . "#333333"))))))
+  (should (= 1 (length (cmacs-clawtilla-spend-chart--bar '((1 . "#111111"))))))
+  (should (string-empty-p (cmacs-clawtilla-spend-chart--bar '((0 . nil))))))
+
+(ert-deftest cmacs-clawtilla-screen-line-goes-with-the-message ()
+  "What is on the screen heads a message only while this Emacs shows it."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((mine nil) (body nil)
+        (conn (cmacs-clawtilla--connection-create :name "t" :handle 1)))
+    (cl-letf (((symbol-function 'cmacs-clawtilla-view-lease)
+               (lambda (&rest _) `((mine . ,mine))))
+              ((symbol-function 'cmacs-redact-capture-refused-p) #'ignore)
+              ((symbol-function 'cmacs-redact-text) #'identity)
+              ((symbol-function 'cmacs-clawtilla--view-context)
+               (lambda (_h _r _a callback)
+                 (funcall callback "{\"line\":\"[on screen: foot]\"}" nil)
+                 t)))
+      (cmacs-clawtilla-view-decorate conn "r" nil "hello"
+                                     (lambda (text) (setq body text)))
+      (should (equal "hello" body))
+      (setq mine t)
+      (cmacs-clawtilla-view-decorate conn "r" nil "hello"
+                                     (lambda (text) (setq body text)))
+      (should (equal "[on screen: foot]\n\nhello" body))
+      ;; Something excluded is on the screen: the message goes alone.
+      (cl-letf (((symbol-function 'cmacs-redact-capture-refused-p)
+                 (lambda (&rest _) t)))
+        (cmacs-clawtilla-view-decorate conn "r" nil "hello"
+                                       (lambda (text) (setq body text))))
+      (should (equal "hello" body)))))
+
+(ert-deftest cmacs-clawtilla-point-keeps-excluded-windows-out ()
+  "A window the filters exclude, or rewrite, is dropped and never opened."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((dropped nil) (opened nil)
+        (capture "{\"id\":7,\"app\":\"foot\",\"title\":\"secret plan\"}")
+        (window (lambda (app title) (cons app title))))
+    (cl-letf (((symbol-function 'cmacs-clawtilla-current) (lambda () 'conn))
+              ((symbol-function 'cmacs-redact-capture-refused-p) #'ignore)
+              ((symbol-function 'cmacs-redact-window)
+               (lambda (app title) (funcall window app title)))
+              ((symbol-function 'cmacs-clawtilla--point-capture)
+               (lambda (_identify callback) (funcall callback capture nil)))
+              ((symbol-function 'cmacs-clawtilla--point-drop)
+               (lambda (id) (push id dropped)))
+              ((symbol-function 'cmacs-clawtilla-point--open)
+               (lambda (&rest args) (push args opened))))
+      (cmacs-clawtilla-point)
+      (should (and opened (not dropped)))
+      (setq opened nil window #'ignore)
+      (cmacs-clawtilla-point)
+      (should (and (not opened) (equal '(7) dropped)))
+      (setq dropped nil window (lambda (app _title) (cons app "[hidden]")))
+      (cmacs-clawtilla-point)
+      (should (and (not opened) (equal '(7) dropped))))))
+
+;;;; Drawn.
+
+(defmacro cmacs-clawtilla-tests--drawn (mode &rest body)
+  "Run BODY, which draws, in a buffer in MODE; return the buffer's text."
+  (declare (indent 1))
+  `(with-temp-buffer
+     (funcall ,mode)
+     (setq-local cmacs-clawtilla-connection
+                 (cmacs-clawtilla--connection-create
+                  :name "test" :state 'connected))
+     (let ((inhibit-read-only t)) ,@body)
+     (buffer-string)))
+
+(ert-deftest cmacs-clawtilla-fleet-draws-waiting-confined-and-remote ()
+  "A waiting agent, a confined one, and a team's members elsewhere are seen."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let* ((agents "[{\"id\":\"ox\",\"name\":\"ox\",\"team\":\"forge\",\"state\":\"running\",\"confine_tools\":true,\"waiting\":true}]")
+         (teams "[{\"id\":\"forge\",\"name\":\"forge\",\"remote_members\":[{\"ref\":\"mary@studio\",\"name\":\"Mary\"}]}]")
+         (text (cmacs-clawtilla-tests--drawn #'cmacs-clawtilla-fleet-mode
+                 (setq cmacs-clawtilla-fleet--agents
+                       (cmacs-clawtilla--parse agents)
+                       cmacs-clawtilla-fleet--agents-json agents
+                       cmacs-clawtilla-fleet--agents-faithful
+                       (cmacs-clawtilla-faithful agents)
+                       cmacs-clawtilla-fleet--teams
+                       (cmacs-clawtilla--parse teams)
+                       cmacs-clawtilla-fleet--teams-json teams)
+                 (cmacs-clawtilla-fleet--draw))))
+    (should (string-match-p
+             (regexp-quote (alist-get 'badge (cmacs-clawtilla-ask-parsed
+                                              "confine-tools")))
+             text))
+    (should (string-match-p "mary@studio\\|Mary" text))
+    (should (text-property-any 0 (length text) 'cmacs-clawtilla-dots t text))))
+
+(ert-deftest cmacs-clawtilla-overview-draws-the-new-settings ()
+  "Confined tools, and what to do with a refused draft, have rows to edit."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((text (cmacs-clawtilla-tests--drawn #'cmacs-clawtilla-agent-mode
+                (setq cmacs-clawtilla-agent--id "ada"
+                      cmacs-clawtilla-agent--data
+                      '((id . "ada") (name . "ada") (state . "running")
+                        (provider . "claude-code") (confine_tools . t)
+                        (confine_tools_refusal . "it has no computer")))
+                (cmacs-clawtilla-agent--draw-overview))))
+    (should (string-match-p
+             (regexp-quote (alist-get 'label (cmacs-clawtilla-ask-parsed
+                                              "confine-tools")))
+             text))
+    (should (string-match-p "it has no computer" text))
+    (should (string-match-p
+             (regexp-quote (alist-get 'title (cmacs-clawtilla-ask-parsed
+                                              "refused-drafts")))
+             text))))
+
+(ert-deftest cmacs-clawtilla-linked-fleet-draws-lead-and-tasks ()
+  "The lead of a linked fleet's team is marked, and its open work listed."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((text (cmacs-clawtilla-tests--drawn #'cmacs-clawtilla-fleet-mode
+                (cmacs-clawtilla-federation-draw-fleets
+                 (json-serialize
+                  '[((alias . "studio") (label . "Studio") (health . "ok")
+                     (tier . "trusted")
+                     (teams . [((id . "art") (name . "Art") (lead . "mary"))])
+                     (agents . [((id . "mary") (name . "Mary") (team . "art")
+                                 (ref . "mary@studio") (state . "running"))])
+                     (tasks . [((id . "t1") (title . "Paint it")
+                                (state . "running"))]))])))))
+    (should (string-match-p "Mary.*lead" text))
+    (should (string-match-p "Paint it" text))))
+
+(ert-deftest cmacs-clawtilla-spend-chart-page-draws ()
+  "The Spend page draws every view, from upstream's own replies."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let* ((dir (expand-file-name
+               "../../deps/clawtilla/tests/fixtures/usage-chart/"
+               (file-name-directory (locate-library "cmacs-clawtilla"))))
+         (reply (lambda (name)
+                  (with-temp-buffer
+                    (insert-file-contents (expand-file-name name dir))
+                    (buffer-string)))))
+    (skip-unless (file-exists-p (expand-file-name "reply-agent.json" dir)))
+    (pcase-dolist (`(,breakdown ,trend ,seen)
+                   '(("reply-agent.json" "reply-day-agent.json" "worker")
+                     ("reply-tag.json" "reply-day-tag.json" "feature")
+                     ("reply-agent-tag.json" "reply-day-tag.json" "chief")
+                     ("reply-model.json" "reply-day.json" nil)
+                     ("reply-origin.json" nil nil)))
+      (let ((text
+             (cmacs-clawtilla-tests--drawn #'cmacs-clawtilla-page-mode
+               (setq cmacs-clawtilla-page--name "spend-chart")
+               (cl-letf (((symbol-function 'cmacs-clawtilla-page-text)
+                          (lambda (key &rest _)
+                            (pcase key
+                              ('breakdown (funcall reply breakdown))
+                              ('trend (and trend (funcall reply trend))))))
+                         ((symbol-function 'cmacs-clawtilla-page-error)
+                          #'ignore)
+                         ((symbol-function 'cmacs-clawtilla-page-data)
+                          (lambda (&rest _)
+                            '(((id . "worker")
+                               (color_resolved . "#112233"))))))
+                 (cmacs-clawtilla-spend-chart--draw)))))
+        (ert-info (breakdown)
+          (should (string-match-p "█" text))
+          (when seen (should (string-match-p seen text)))
+          (when (getenv "CMACS_SHOW") (princ (concat "\n" text)))
+          (should (eq (and trend t)
+                      (and (string-match-p "Day by day" text) t))))))))
+
 (provide 'cmacs-clawtilla-tests)
 
 ;;; cmacs-clawtilla-tests.el ends here

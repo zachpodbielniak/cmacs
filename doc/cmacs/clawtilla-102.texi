@@ -1,0 +1,84 @@
+@c clawtilla-102.texi --- what the clawtilla client gained from 0.83 to 0.102
+@c Copyright (C) 2026 Zach Podbielniak
+@c SPDX-License-Identifier: AGPL-3.0-or-later
+@c The Org chapter of the same name is the primary copy.
+
+@node clawtilla 0.102
+@section clawtilla 0.102 in cmacs
+
+@cindex clawtilla, remote view
+@cindex clawtilla, Point and Chat
+@cindex clawtilla, device verification
+@cindex clawtilla, spend charts
+@cindex clawtilla, confined tools
+
+Between clawtilla 0.83 and 0.102 the GTK client gained remote view, Point and Chat, spend charts, a window for device verification, confined tools, files of any size, teams that reach into linked fleets, and an integration form that knows each type's fields. This chapter says where each one is in cmacs. What each means, and every word shown for it, is libclawt's.
+
+@subsubheading Where things are
+
+@multitable @columnfractions .35 .65
+@headitem What @tab How
+@item Show an agent your screen @tab @kbd{V} in its conversation (or in its menu, @kbd{?}); @kbd{0} in the menu, or @kbd{M-x cmacs-clawtilla-view-off-everywhere}, stops it everywhere
+@item Ask about what is under the pointer @tab @kbd{M-x cmacs-clawtilla-point}, or @kbd{.} in @code{cmacs-clawtilla-menu}
+@item Settings of both @tab @kbd{M-x cmacs-clawtilla-point-set}
+@item Compare emoji @tab comes up by itself when an agent's device is being verified
+@item Spend charts @tab @kbd{M-x cmacs-clawtilla-spend-chart}, or @kbd{c} in @code{cmacs-clawtilla-more-menu}: @kbd{p} period, @kbd{o} break down by, @kbd{a} one agent's tags
+@item Confined tools @tab the row on an agent's page (@kbd{RET}), or @kbd{M-x cmacs-clawtilla-agent-confine-tools}; a badge in the fleet
+@item Refused drafts @tab the row on an agent's page
+@item Agents of linked fleets on a team @tab @kbd{+} and @kbd{-} in the settings menu, on a team; @kbd{C-u} makes it the lead
+@item Add or change an integration @tab as before, in Settings; it now asks for each field the type has
+@item Files @tab @kbd{a} attaches and @kbd{RET} opens, as before, at any size the daemon takes
+@end multitable
+
+@subsubheading Showing your screen
+
+Remote view lets the agent of one conversation look at this machine's screen for a while, or use its mouse and keyboard as well. @code{cmacs-clawtilla-view-toggle} asks which, and asks again before it hands over the mouse and keyboard. While it is on, the conversation's header line says so in the colour every clawtilla client uses, also when another client turned it on. It ends by itself after @code{view_minutes}, or when you turn it off.
+
+Only a command you ran can turn it on: the C primitive refuses a hook, a timer, an agent, D-Bus and MCP. Nothing refuses to turn it off.
+
+While this Emacs is the one being shown, each message you send in that conversation starts with a line saying what is on the screen. The line goes through the redaction rules: with a window on the screen that your journal filters exclude, the message goes without it.
+
+What the agent itself may look at is a different list. libclawt serves its calls and applies the @code{deny} list of clawtilla's @code{point.yaml}, not cmacs's journal filters. Put a window you want hidden from it in both.
+
+@subsubheading Point and Chat
+
+@code{cmacs-clawtilla-point} takes what is under the mouse pointer (the window, a picture around the pointer, the text there) and opens a small buffer about it. Nothing is sent until you ask. @kbd{RET} asks, @kbd{w} hands it over as a piece of work, @kbd{a} picks another agent, @kbd{o} opens the whole conversation, @kbd{q} closes and forgets the picture. With a prefix argument it reads which agent first; otherwise libclawt picks.
+
+It has no global key. The pointer is usually over another program, so under gowl bind it in the compositor:
+
+@example
+(gowl-add-keybind "Super+Ctrl+slash" 'custom "(cmacs-clawtilla-point)")
+@end example
+
+Three things keep a window out: the @code{deny} list in @code{point.yaml}, applied before anything is read; the journal filters, where a rule that would only rewrite the title also refuses, because the message is not cmacs's to rewrite; and @code{cmacs-gowl-edit-field-deny}. When any window your filters exclude is on the screen, only the window's name is taken and no picture. What was captured stays in memory.
+
+Drawing on the picture before sending it is the GTK client's; cmacs has no equivalent.
+
+@subsubheading Comparing emoji
+
+When an agent's Matrix device is being verified the daemon asks somebody to compare seven emoji before it times out. @code{*clawtilla verify*} comes up beside what you are doing, with the emoji, the numbers, and a button for each answer. @kbd{q} leaves it; the decision stays on the Decisions page. It closes when it has been answered anywhere.
+
+@subsubheading Spend charts
+
+The Spending page lists the ledger's rows. The Spend page draws them: totals, a bar for each agent, kind of work, model or origin, and a bar a day, in the agents' own colours. The agent filter applies to the two views about tags. A daemon older than 0.86 cannot split a day, so its days are drawn whole.
+
+@subsubheading Agents and teams
+
+A waiting agent has a moving mark in the fleet buffer, and hovering says what it waits for. Set @code{cmacs-clawtilla-fleet-animate-waiting} to nil to keep it still. An agent whose state is @code{external} runs outside this fleet, so start, stop, restart, reset and remove refuse it. Removing an agent offers to delete its computer only when it has one to delete.
+
+Confining an agent's tools runs them inside its computer. A session already going keeps the tools it started with, so changing it on a running agent offers the reset that makes it take.
+
+@subsubheading Files
+
+@multitable @columnfractions .35 .65
+@headitem Path @tab What
+@item @code{lisp/cmacs/cmacs-clawtilla-view.el} @tab remote view, its banner and the line sent along
+@item @code{lisp/cmacs/cmacs-clawtilla-point.el} @tab Point and Chat, and the settings of both
+@item @code{lisp/cmacs/cmacs-clawtilla-verify.el} @tab comparing emoji
+@item @code{lisp/cmacs/cmacs-clawtilla-pages.el} @tab the Spend page
+@item @code{cmacs/clawtilla/cmacs-clawtilla-remote.c} @tab file transfer, verification prompts, remote view
+@item @code{cmacs/clawtilla/cmacs-clawtilla-point.c} @tab capture, Point sessions, @code{point.yaml}
+@item @code{test/cmacs/cmacs-rig-clawtilla-tests.el} @tab the capture, in a gowl session of its own
+@end multitable
+
+libclawt takes a picture through PipeWire outside gowl when @code{pipewire-devel} is installed; configure finds it and links it.

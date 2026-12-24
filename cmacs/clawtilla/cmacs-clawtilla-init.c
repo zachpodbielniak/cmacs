@@ -32,6 +32,8 @@ void
 syms_of_cmacs_clawtilla (void)
 {
   syms_of_cmacs_clawtilla_defuns ();
+  syms_of_cmacs_clawtilla_remote ();
+  syms_of_cmacs_clawtilla_point ();
 #ifdef HAVE_CMACS_CLAWTILLA_OFFICE
   syms_of_cmacs_clawtilla_office ();
 #endif

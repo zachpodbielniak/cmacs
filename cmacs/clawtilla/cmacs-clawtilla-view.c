@@ -1077,6 +1077,480 @@ cmacs_clawt_vnc_viewer_launch (const char *uri, const char *password,
   return false;
 }
 
+/* -- The roster's words (clawt-roster.h).  -- */
+
+/* What one agent row says beyond its state: `activity' (idle, working or
+   waiting on its own background work), and for a waiting one the `label'
+   and the `tip' that says on what and since when.  */
+static char *
+ask_roster_agent (JsonObject *args)
+{
+  JsonObject *agent = ask_obj (args, "agent");
+  gint64 now = ask_now_seconds (args);
+  g_autofree gchar *label = NULL;
+  g_autofree gchar *tip = NULL;
+
+  if (agent == NULL)
+    return NULL;
+
+  label = clawt_roster_agent_waiting_label (agent, now);
+  tip = clawt_roster_agent_tip (agent, now);
+
+  {
+    ASK_OBJECT (builder);
+    ask_put (builder, "activity",
+             clawt_enum_to_nick (CLAWT_TYPE_AGENT_ACTIVITY,
+                                 (gint) clawt_roster_agent_activity (agent)));
+    ask_put (builder, "label", label);
+    ask_put (builder, "tip", tip);
+    ASK_ANSWER (builder);
+  }
+}
+
+/* One frame of the waiting mark; TICK counts up for ever.  */
+static char *
+ask_roster_dots (JsonObject *args)
+{
+  return g_strdup (clawt_roster_dots_frame ((guint) ask_int (args, "tick")));
+}
+
+static char *
+ask_roster_waiting (JsonObject *args)
+{
+  JsonArray *agents = ask_arr (args, "agents");
+
+  return agents != NULL && clawt_roster_any_waiting (agents)
+         ? g_strdup ("true") : NULL;
+}
+
+/* How many of a team are working and how many are waiting, in words.  */
+static char *
+ask_roster_team (JsonObject *args)
+{
+  JsonArray *agents = ask_arr (args, "agents");
+  const gchar *team = ask_str (args, "team");
+  guint working = 0;
+  guint waiting = 0;
+
+  if (agents == NULL || team == NULL)
+    return NULL;
+
+  clawt_roster_team_tally (agents, team, &working, &waiting);
+  return clawt_roster_team_text (working, waiting);
+}
+
+static char *
+ask_team_remote (JsonObject *args)
+{
+  JsonObject *team = ask_obj (args, "team");
+
+  return team != NULL ? clawt_team_remote_members_label (team) : NULL;
+}
+
+/* -- Agent settings with words of their own.  -- */
+
+/* The switch that keeps an agent's own tools inside its computer.  */
+static char *
+ask_confine_tools (JsonObject *args)
+{
+  ASK_OBJECT (builder);
+
+  (void) args;
+  ask_put (builder, "label", clawt_agent_confine_tools_label ());
+  ask_put (builder, "explanation", clawt_agent_confine_tools_explanation ());
+  ask_put (builder, "badge", clawt_agent_confine_tools_badge ());
+  ask_put (builder, "reset_note", clawt_agent_confine_tools_reset_note ());
+  ASK_ANSWER (builder);
+}
+
+/* What `model.refused_drafts' set to NICK means under PROVIDER.  */
+static char *
+ask_refused_drafts (JsonObject *args)
+{
+  ClawtRefusedDrafts setting
+    = clawt_refused_drafts_from_nick (ask_str (args, "nick"));
+  ASK_OBJECT (builder);
+
+  ask_put (builder, "title", clawt_refused_drafts_title ());
+  ask_put (builder, "nick", clawt_refused_drafts_nick (setting));
+  ask_put (builder, "label", clawt_refused_drafts_label (setting));
+  ask_put (builder, "explanation",
+           clawt_refused_drafts_explanation (setting));
+  ask_put (builder, "notice",
+           clawt_refused_drafts_notice (setting, ask_str (args, "provider")));
+  ASK_ANSWER (builder);
+}
+
+/* What removing AGENT may delete besides it, or nothing when its kind of
+   computer has nothing to delete.  */
+static char *
+ask_computer_delete (JsonObject *args)
+{
+  const gchar *nick = ask_str (args, "type");
+  gint type = 0;
+
+  if (nick == NULL
+      || !clawt_enum_from_nick (CLAWT_TYPE_COMPUTER_TYPE, nick, &type))
+    return NULL;
+
+  return clawt_computer_type_delete_label ((ClawtComputerType) type,
+                                           ask_str (args, "agent"));
+}
+
+/* -- Linked fleets: the lead, the details, the tasks handed over.  -- */
+
+static char *
+ask_fed_member (JsonObject *args)
+{
+  JsonObject *fleet = ask_obj (args, "fleet");
+  JsonObject *agent = ask_obj (args, "agent");
+  g_autofree gchar *details = NULL;
+
+  if (agent == NULL)
+    return NULL;
+
+  details = clawt_fed_agent_details (fleet, agent);
+
+  {
+    ASK_OBJECT (builder);
+    ask_put_bool (builder, "lead", clawt_fed_agent_is_lead (fleet, agent));
+    ask_put (builder, "details", details);
+    ASK_ANSWER (builder);
+  }
+}
+
+static char *
+ask_fed_tasks (JsonObject *args)
+{
+  JsonObject *fleet = ask_obj (args, "fleet");
+  g_autoptr (JsonBuilder) builder = json_builder_new ();
+  g_autoptr (GPtrArray) tasks = NULL;
+  guint i;
+
+  if (fleet == NULL)
+    return NULL;
+
+  tasks = clawt_fed_fleet_tasks (fleet);
+  json_builder_begin_array (builder);
+
+  for (i = 0; tasks != NULL && i < tasks->len; i++)
+    {
+      JsonObject *task = g_ptr_array_index (tasks, i);
+      g_autofree gchar *line = clawt_fed_task_line (task);
+
+      json_builder_begin_object (builder);
+      ask_put (builder, "id", ask_str (task, "id"));
+      ask_put (builder, "line", line);
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  return ask_finish (builder);
+}
+
+/* -- The Spend page's chart (clawt-usage-chart.h).  -- */
+
+/* Everything the page draws from its two ledger replies.  */
+static char *
+ask_usage_chart (JsonObject *args)
+{
+  JsonObject *breakdown = ask_obj (args, "breakdown");
+  g_autoptr (JsonNode) model = NULL;
+
+  if (breakdown == NULL)
+    return NULL;
+
+  model = clawt_usage_chart_model (breakdown, ask_obj (args, "trend"),
+                                   ask_obj (args, "colors"));
+  return model != NULL ? cmacs_clawt_render_node_to_json (model) : NULL;
+}
+
+/* The `usage.ledger' payload for a PERIOD and a VIEW, both by nickname:
+   the breakdown's, or with TREND the trend's.  PLAIN asks the trend by
+   day alone, for a daemon too old to split a day.  An AGENT narrows the
+   views that are about tags.  */
+static char *
+ask_usage_chart_payload (JsonObject *args)
+{
+  guint period = ask_str (args, "period") != NULL
+    ? clawt_usage_chart_period_index (ask_str (args, "period"))
+    : clawt_usage_chart_period_default ();
+  guint view = clawt_usage_chart_view_index (ask_str (args, "view"));
+  const gchar *by = clawt_usage_chart_view_by (view);
+  const gchar *agent = ask_str (args, "agent");
+  g_autoptr (JsonNode) payload = NULL;
+
+  /* The two views of tags, as the GTK client's `view_takes_agent'.  */
+  if (strstr (by, "tag") == NULL)
+    agent = NULL;
+
+  if (ask_bool (args, "trend"))
+    by = ask_bool (args, "plain") ? "day"
+         : clawt_usage_chart_view_trend_by (view);
+
+  payload = clawt_usage_ledger_payload
+    (clawt_usage_chart_period_since (period, ask_now_seconds (args)), by,
+     agent);
+  return payload != NULL ? cmacs_clawt_render_node_to_json (payload) : NULL;
+}
+
+static char *
+ask_usage_chart_default (JsonObject *args)
+{
+  (void) args;
+  return g_strdup (clawt_usage_chart_period_nth
+                   (clawt_usage_chart_period_default ()));
+}
+
+/* -- An integration's form (clawt-integration-field.h).  -- */
+
+static const char *
+field_kind_name (ClawtFieldKind kind)
+{
+  switch (kind)
+    {
+    case CLAWT_FIELD_SECRET:  return "secret";
+    case CLAWT_FIELD_INT:     return "int";
+    case CLAWT_FIELD_BOOLEAN: return "boolean";
+    case CLAWT_FIELD_CHOICE:  return "choice";
+    case CLAWT_FIELD_LIST:    return "list";
+    case CLAWT_FIELD_FLAGS:   return "flags";
+    case CLAWT_FIELD_TEXT:
+    default:                  return "text";
+    }
+}
+
+static void
+put_field (JsonBuilder *builder, const ClawtIntegrationField *field)
+{
+  gsize c;
+
+  json_builder_begin_object (builder);
+  ask_put (builder, "key", field->key);
+  ask_put (builder, "label", field->label);
+  ask_put (builder, "hint", field->hint);
+  ask_put (builder, "example", field->example);
+  ask_put (builder, "kind", field_kind_name (field->kind));
+  ask_put (builder, "when_key", field->when_key);
+  ask_put (builder, "when_value", field->when_value);
+  ask_put (builder, "default", clawt_integration_field_default (field));
+  ask_put_bool (builder, "required", field->required);
+  ask_put_bool (builder, "on", field->kind == CLAWT_FIELD_BOOLEAN
+                && clawt_integration_field_flag_default (field));
+  json_builder_set_member_name (builder, "choices");
+  json_builder_begin_array (builder);
+
+  for (c = 0; field->choices != NULL && field->choices[c] != NULL; c++)
+    {
+      json_builder_begin_object (builder);
+      ask_put (builder, "nick", field->choices[c]);
+      ask_put (builder, "label", field->choice_labels != NULL
+               ? field->choice_labels[c] : field->choices[c]);
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  json_builder_end_object (builder);
+}
+
+/* The fields of an integration of TYPE, in the form's order.  */
+static char *
+ask_integration_fields (JsonObject *args)
+{
+  g_autoptr (JsonBuilder) builder = json_builder_new ();
+  const gchar *type = ask_str (args, "type");
+  const ClawtIntegrationField *fields;
+  gsize n = 0;
+  gsize i;
+
+  if (type == NULL)
+    return NULL;
+
+  fields = clawt_integration_fields (type, &n);
+  json_builder_begin_array (builder);
+
+  for (i = 0; fields != NULL && i < n; i++)
+    put_field (builder, &fields[i]);
+
+  json_builder_end_array (builder);
+  return ask_finish (builder);
+}
+
+static char *
+ask_integration_needs (JsonObject *args)
+{
+  const gchar *type = ask_str (args, "type");
+
+  return type != NULL ? clawt_integration_needs_summary (type) : NULL;
+}
+
+/* Write what somebody typed in FIELD's box into BUILDER, or into SECRETS
+   for a secret, which has to wait for the others.  */
+static gboolean
+put_field_value (const ClawtIntegrationField *field, const gchar *text,
+                 JsonBuilder *builder, JsonArray *secrets, GError **error)
+{
+  g_auto (GStrv) parts = NULL;
+  gsize i;
+
+  switch (field->kind)
+    {
+    case CLAWT_FIELD_INT:
+      return clawt_integration_field_add_int (field, builder, text, error);
+
+    case CLAWT_FIELD_SECRET:
+      return clawt_integration_field_add_secret (field, secrets, text, error);
+
+    case CLAWT_FIELD_BOOLEAN:
+      json_builder_set_member_name (builder, field->key);
+      json_builder_add_boolean_value (builder, g_str_equal (text, "true"));
+      return TRUE;
+
+    case CLAWT_FIELD_LIST:
+    case CLAWT_FIELD_FLAGS:
+      json_builder_set_member_name (builder, field->key);
+      json_builder_begin_array (builder);
+      parts = g_strsplit (text, ",", -1);
+
+      for (i = 0; parts[i] != NULL; i++)
+        if (*g_strstrip (parts[i]) != '\0')
+          json_builder_add_string_value (builder, parts[i]);
+
+      json_builder_end_array (builder);
+      return TRUE;
+
+    case CLAWT_FIELD_TEXT:
+    case CLAWT_FIELD_CHOICE:
+    default:
+      json_builder_set_member_name (builder, field->key);
+      json_builder_add_string_value (builder, text);
+      return TRUE;
+    }
+}
+
+/* The members of an `integration.add' or `.update' payload from VALUES,
+   an object of field label -> what its box holds.  By label because one
+   key can be two fields, each for another choice.  Answers `payload', or
+   `error' with the library's reason and no payload at all.  */
+static char *
+ask_integration_payload (JsonObject *args)
+{
+  const gchar *type = ask_str (args, "type");
+  JsonObject *values = ask_obj (args, "values");
+  g_autoptr (JsonBuilder) members = json_builder_new ();
+  g_autoptr (JsonArray) secrets = json_array_new ();
+  g_autoptr (GError) error = NULL;
+  const ClawtIntegrationField *fields;
+  gsize n = 0;
+  gsize i;
+
+  if (type == NULL || values == NULL)
+    return NULL;
+
+  fields = clawt_integration_fields (type, &n);
+  json_builder_begin_object (members);
+
+  for (i = 0; fields != NULL && i < n && error == NULL; i++)
+    {
+      const gchar *text = ask_str (values, fields[i].label);
+
+      if (text != NULL)
+        put_field_value (&fields[i], text, members, secrets, &error);
+    }
+
+  clawt_integration_secrets_write (secrets, members);
+  json_builder_end_object (members);
+
+  {
+    ASK_OBJECT (builder);
+
+    if (error != NULL)
+      ask_put (builder, "error", error->message);
+    else
+      ask_put_node (builder, "payload", json_builder_get_root (members));
+
+    ASK_ANSWER (builder);
+  }
+}
+
+/* Whether the decision ID is a device verification.  */
+static char *
+ask_verify_decision (JsonObject *args)
+{
+  return clawt_verify_decision_id_is_one (ask_str (args, "id"))
+         ? g_strdup ("true") : NULL;
+}
+
+/* -- Files.  -- */
+
+/* Whose exchange a file sent to a room goes in, from its members.  */
+static char *
+ask_attachment_room_agent (JsonObject *args)
+{
+  JsonArray *members = ask_arr (args, "members");
+
+  return members != NULL ? clawt_attachment_room_agent (members) : NULL;
+}
+
+/* -- Point and Chat's settings (clawt-point-settings.h).  -- */
+
+/* Every key of point.yaml with its words and its value, and what was
+   wrong with the file.  */
+static char *
+ask_point_settings (JsonObject *args)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (ClawtPointSettings) settings
+    = clawt_point_settings_load (ask_str (args, "path"), &error);
+  GPtrArray *problems;
+  guint i;
+  ASK_OBJECT (builder);
+
+  if (settings == NULL)
+    {
+      ask_put (builder, "error", error != NULL ? error->message
+                                               : "point.yaml was not read");
+      ASK_ANSWER (builder);
+    }
+
+  json_builder_set_member_name (builder, "settings");
+  json_builder_begin_array (builder);
+
+  for (i = 0; i < clawt_point_setting_count (); i++)
+    {
+      const ClawtPointSettingInfo *info = clawt_point_setting_nth (i);
+      g_autofree gchar *value = clawt_point_settings_get_text (settings,
+                                                               info->key);
+      gsize c;
+
+      json_builder_begin_object (builder);
+      ask_put (builder, "key", info->key);
+      ask_put (builder, "title", info->title);
+      ask_put (builder, "doc", info->doc);
+      ask_put (builder, "value", value);
+      ask_put (builder, "default", info->default_text);
+      json_builder_set_member_name (builder, "choices");
+      json_builder_begin_array (builder);
+
+      for (c = 0; info->choices != NULL && info->choices[c] != NULL; c++)
+        json_builder_add_string_value (builder, info->choices[c]);
+
+      json_builder_end_array (builder);
+      json_builder_end_object (builder);
+    }
+
+  json_builder_end_array (builder);
+  json_builder_set_member_name (builder, "problems");
+  json_builder_begin_array (builder);
+  problems = clawt_point_settings_get_problems (settings);
+
+  for (i = 0; problems != NULL && i < problems->len; i++)
+    json_builder_add_string_value (builder, g_ptr_array_index (problems, i));
+
+  json_builder_end_array (builder);
+  ASK_ANSWER (builder);
+}
+
 const CmacsClawtQuestion cmacs_clawt_view_questions[] = {
   { "mention",             ask_mention },
   { "draft",               ask_draft },
@@ -1119,6 +1593,25 @@ const CmacsClawtQuestion cmacs_clawt_view_questions[] = {
   { "rehearsal-report",    ask_rehearsal_report },
   { "diff-locate",         ask_diff_locate },
   { "why-text",            ask_why_text },
+  { "roster-agent",          ask_roster_agent },
+  { "roster-dots",           ask_roster_dots },
+  { "roster-waiting",        ask_roster_waiting },
+  { "roster-team",           ask_roster_team },
+  { "team-remote",           ask_team_remote },
+  { "confine-tools",         ask_confine_tools },
+  { "refused-drafts",        ask_refused_drafts },
+  { "computer-delete",       ask_computer_delete },
+  { "fed-member",            ask_fed_member },
+  { "fed-tasks",             ask_fed_tasks },
+  { "usage-chart",           ask_usage_chart },
+  { "usage-chart-payload",   ask_usage_chart_payload },
+  { "usage-chart-default",   ask_usage_chart_default },
+  { "integration-fields",    ask_integration_fields },
+  { "integration-needs",     ask_integration_needs },
+  { "integration-payload",   ask_integration_payload },
+  { "attachment-room-agent", ask_attachment_room_agent },
+  { "verify-decision",     ask_verify_decision },
+  { "point-settings",        ask_point_settings },
   { NULL, NULL },
 };
 

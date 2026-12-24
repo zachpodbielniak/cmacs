@@ -465,9 +465,10 @@ The types are asked for rather than listed: matrix, email, webhook,
 local, cmacs, mcp, notify and connector are the daemon's set today and
 a client holding its own copy is one that disagrees after an upgrade."
   (interactive)
-  (let ((buffer (current-buffer)))
+  (let ((buffer (current-buffer))
+        (conn (cmacs-clawtilla-current)))
     (cmacs-clawtilla-request
-     (cmacs-clawtilla-current) "integration.types" nil
+     conn "integration.types" nil
      (lambda (data err)
        (if err
            (message "clawtilla: %s" err)
@@ -481,24 +482,133 @@ a client holding its own copy is one that disagrees after an upgrade."
                 (id (read-string "Call it: "))
                 (agent (read-string "For which agent (blank for all): ")))
            (cmacs-clawtilla-request
-            (cmacs-clawtilla-current) "integration.add"
+            conn "integration.add"
             (append (list (cons 'name id) (cons 'type type))
                     (unless (string-empty-p agent)
                       (list (cons 'scope "selected")
-                            (cons 'agents (vector agent)))))
+                            (cons 'agents (vector agent))))
+                    (cmacs-clawtilla-settings--integration-form type))
             (with-current-buffer buffer
               (cmacs-clawtilla-settings--reload)))))))))
+
+(defun cmacs-clawtilla-settings--field-label (field)
+  "Return what the integration FIELD is asked as."
+  (concat (alist-get 'label field)
+          (if (eq t (alist-get 'required field)) " (required)" "")
+          (let ((hint (or (alist-get 'example field)
+                          (alist-get 'hint field))))
+            (if (member hint '(nil "")) "" (format " [%s]" hint)))
+          ": "))
+
+(defun cmacs-clawtilla-settings--read-field (field &optional current)
+  "Read a value for the integration FIELD, a string, offering CURRENT.
+
+A secret is a reference to one -- env:NAME, file:PATH or command:... --
+and never the secret itself: it is what the daemon's file will say, and
+libclawt refuses anything else."
+  (let ((prompt (cmacs-clawtilla-settings--field-label field))
+        (default (or current (alist-get 'default field)))
+        (choices (mapcar (lambda (choice)
+                           (cons (alist-get 'label choice)
+                                 (alist-get 'nick choice)))
+                         (alist-get 'choices field))))
+    (pcase (alist-get 'kind field)
+      ("boolean"
+       (if (equal "yes" (completing-read
+                         prompt '("yes" "no") nil t nil nil
+                         (if (if current (equal current "true")
+                               (eq t (alist-get 'on field)))
+                             "yes" "no")))
+           "true" "false"))
+      ("choice"
+       (let ((said (completing-read prompt choices nil t nil nil
+                                    (car (rassoc default choices)))))
+         (or (cdr (assoc said choices)) said)))
+      ("flags"
+       (mapconcat (lambda (said) (or (cdr (assoc said choices)) said))
+                  (completing-read-multiple prompt choices nil t) ","))
+      ("secret"
+       (read-string (concat (string-remove-suffix ": " prompt)
+                            " (env:NAME, file:PATH or command:...): ")))
+      (_ (read-string prompt default)))))
+
+(defun cmacs-clawtilla-settings--field-applies-p (field values)
+  "Non-nil if FIELD is asked for given VALUES, an alist of key to string."
+  (or (null (alist-get 'when_key field))
+      (equal (cdr (assoc (alist-get 'when_key field) values))
+             (alist-get 'when_value field))))
+
+(defun cmacs-clawtilla-settings--integration-payload (type values)
+  "Return the payload libclawt builds for TYPE from VALUES, or signal.
+VALUES is an alist of field label to string.  A no, a number taken away
+and an emptied list stay `:false', `:null' and [], which is what goes on
+the wire; read as nil, all three would be sent as an empty object."
+  (let ((answer (json-parse-string
+                 (or (cmacs-clawtilla-ask
+                      "integration-payload" :type type
+                      :values (cons :json
+                                    (json-serialize
+                                     (or (mapcar (lambda (pair)
+                                                   (cons (intern (car pair))
+                                                         (cdr pair)))
+                                                 values)
+                                         (make-hash-table)))))
+                     "{}")
+                 :object-type 'alist)))
+    (when (alist-get 'error answer)
+      (user-error "%s" (alist-get 'error answer)))
+    (alist-get 'payload answer)))
+
+(defun cmacs-clawtilla-settings--integration-form (type)
+  "Ask for every field an integration of TYPE has; return its payload.
+Which fields those are, their words and when each applies are
+libclawt's, the form the GTK client draws.  One left empty is not sent."
+  (let ((needs (cmacs-clawtilla-ask "integration-needs" :type type))
+        by-key by-label)
+    (when needs (message "clawtilla: %s" needs))
+    (dolist (field (cmacs-clawtilla-ask-parsed "integration-fields"
+                                               :type type))
+      (when (cmacs-clawtilla-settings--field-applies-p field by-key)
+        (let ((value (cmacs-clawtilla-settings--read-field field)))
+          (push (cons (alist-get 'key field) value) by-key)
+          (unless (string-empty-p value)
+            (push (cons (alist-get 'label field) value) by-label)))))
+    (cmacs-clawtilla-settings--integration-payload type by-label)))
 
 (defun cmacs-clawtilla-settings-integration-update ()
   "Change a field of the integration at point."
   (interactive)
   (let* ((id (cmacs-clawtilla-settings--row-id))
-         (field (read-string "Field: "))
-         (value (read-string (format "%s: " field))))
-    (cmacs-clawtilla-request
-     (cmacs-clawtilla-current) "integration.update"
-     (list (cons 'name id) (cons (intern field) value))
-     (cmacs-clawtilla-settings--reload))))
+         (row (cmacs-clawtilla-value-at-point 'setting-row))
+         (type (alist-get 'type row))
+         ;; Two fields may share a key, each for another choice; only
+         ;; the ones that apply to what it is now are offered.
+         (known (mapcar (lambda (pair)
+                          (cons (symbol-name (car pair))
+                                (format "%s" (cdr pair))))
+                        row))
+         (fields (seq-filter
+                  (lambda (field)
+                    (cmacs-clawtilla-settings--field-applies-p field known))
+                  (and type (cmacs-clawtilla-ask-parsed "integration-fields"
+                                                        :type type))))
+         (choices (mapcar (lambda (field) (cons (alist-get 'label field) field))
+                          fields)))
+    (unless choices (user-error "Nothing about %s can be changed here" id))
+    (let* ((field (cdr (assoc (completing-read "Change: " choices nil t)
+                              choices)))
+           (held (alist-get (intern (alist-get 'key field)) row))
+           (value (cmacs-clawtilla-settings--read-field
+                   field (cond ((eq held t) "true")
+                               ((eq held :false) "false")
+                               ((stringp held) held)
+                               ((numberp held) (number-to-string held))))))
+      (cmacs-clawtilla-request
+       (cmacs-clawtilla-current) "integration.update"
+       (cons (cons 'name id)
+             (cmacs-clawtilla-settings--integration-payload
+              type (list (cons (alist-get 'label field) value))))
+       (cmacs-clawtilla-settings--reload)))))
 
 (defun cmacs-clawtilla-settings-integration-remove ()
   "Remove the integration at point."
@@ -930,6 +1040,53 @@ asking."
              (cmacs-clawtilla-settings--load buffer))))))))
 
 
+(defun cmacs-clawtilla-settings--read-remote-member ()
+  "Read an agent of a linked fleet, as AGENT@ALIAS."
+  (let ((refs (delq nil
+                    (mapcan
+                     (lambda (fleet)
+                       (mapcar (lambda (agent) (alist-get 'ref agent))
+                               (alist-get 'agents fleet)))
+                     (append
+                      (cmacs-clawtilla--parse
+                       (or (cmacs-clawtilla-connection-fleets-json
+                            (cmacs-clawtilla-current))
+                           "[]"))
+                      nil)))))
+    (completing-read "Agent of a linked fleet (AGENT@ALIAS): " refs)))
+
+(defun cmacs-clawtilla-settings-team-member-add (ref &optional lead)
+  "Put REF, an agent of a linked fleet, on the team at point.
+With LEAD (the prefix argument) it is to lead it.  An agent is on one
+team at a time, so this takes it off any other."
+  (interactive (list (cmacs-clawtilla-settings--read-remote-member)
+                     current-prefix-arg))
+  (cmacs-clawtilla-request
+   (cmacs-clawtilla-current) "team.member.add"
+   (list (cons 'team (cmacs-clawtilla-settings--row-id)) (cons 'ref ref)
+         (cons 'lead (if lead t :false)))
+   (cmacs-clawtilla-settings--reload)))
+
+(defun cmacs-clawtilla-settings-team-member-remove (ref)
+  "Take REF, an agent of a linked fleet, off the team at point."
+  (interactive
+   (let ((members (append (alist-get 'remote_members
+                                     (cmacs-clawtilla-value-at-point
+                                      'setting-row))
+                          nil)))
+     (unless members (user-error "No agent of another fleet is on it"))
+     (list (completing-read "Take off: "
+                            (mapcar (lambda (member)
+                                      (if (stringp member) member
+                                        (alist-get 'ref member)))
+                                    members)
+                            nil t))))
+  (cmacs-clawtilla-request
+   (cmacs-clawtilla-current) "team.member.remove"
+   (list (cons 'team (cmacs-clawtilla-settings--row-id)) (cons 'ref ref))
+   (cmacs-clawtilla-settings--reload)))
+
+
 ;;;; Folders shared with every agent.
 
 (defun cmacs-clawtilla-settings-folder-add (source target mode)
@@ -1104,7 +1261,10 @@ between trying again and not."
   ["Teams and folders"
    [("t" "make a team" cmacs-clawtilla-settings-team-create)
     ("e" "change a team" cmacs-clawtilla-settings-team-set)
-    ("x" "remove a team" cmacs-clawtilla-settings-team-remove)]
+    ("x" "remove a team" cmacs-clawtilla-settings-team-remove)
+    ("+" "add an agent of a linked fleet to it"
+     cmacs-clawtilla-settings-team-member-add)
+    ("-" "take one off it" cmacs-clawtilla-settings-team-member-remove)]
    [("d" "share a folder" cmacs-clawtilla-settings-folder-add)
     ("X" "stop sharing" cmacs-clawtilla-settings-folder-remove)]]
   ["Cloud images"

@@ -560,16 +560,24 @@ An empty answer leaves them as they are."
   "The filters switched on in this fleet buffer.")
 (defvar-local cmacs-clawtilla-federation--show-hidden nil)
 
-(defun cmacs-clawtilla-federation--draw-remote-agent (agent json)
-  "Draw AGENT of a linked fleet; JSON is it as the daemon sent it."
-  (let ((view (cmacs-clawtilla-ask-parsed "fed-agent" :agent (cons :json json))))
+(defun cmacs-clawtilla-federation--draw-remote-agent (agent json fleet)
+  "Draw AGENT of a linked fleet; JSON is it as the daemon sent it.
+FLEET is the text of the fleet it is listed under."
+  (let ((view (cmacs-clawtilla-ask-parsed "fed-agent" :agent (cons :json json)))
+        (more (cmacs-clawtilla-ask-parsed "fed-member"
+                                          :fleet (cons :json fleet)
+                                          :agent (cons :json json))))
     (cmacs-clawtilla-insert-section
      :type 'fed-agent :value agent :level 1 :foldable nil
      :heading
      (concat (propertize "●" 'face (cmacs-clawtilla-page-tone-face
                                      (alist-get 'tone view)))
              " " (propertize (or (alist-get 'name agent) "?")
-                             'face 'cmacs-clawtilla-agent)
+                             'face 'cmacs-clawtilla-agent
+                             'help-echo (alist-get 'details more))
+             (if (eq t (alist-get 'lead more))
+                 (concat " " (cmacs-clawtilla-badge "lead"))
+               "")
              "  " (cmacs-clawtilla-dim
                    (string-join (delq nil (list (alist-get 'presence view)
                                                 (alist-get 'team agent)))
@@ -640,8 +648,16 @@ An empty answer leaves them as they are."
                 (cmacs-clawtilla-federation--draw-remote-agent
                  agent
                  (cmacs-clawtilla-faithful-text
-                  (cmacs-clawtilla-faithful-get faithful index 'agents n))))
-              (alist-get 'agents fleet))))))
+                  (cmacs-clawtilla-faithful-get faithful index 'agents n))
+                 text))
+              (alist-get 'agents fleet))
+             ;; What was handed to them and is still open.
+             (dolist (task (cmacs-clawtilla-ask-parsed
+                            "fed-tasks" :fleet (cons :json text)))
+               (cmacs-clawtilla-insert-section
+                :type 'fed-task :value task :level 1 :foldable nil
+                :heading (cmacs-clawtilla-dim
+                          (or (alist-get 'line task) ""))))))))
 
 (defun cmacs-clawtilla-federation-filter (json)
   "Switch one of the linked fleets' filters on or off.

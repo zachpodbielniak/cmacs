@@ -51,6 +51,8 @@
 (require 'cmacs-clawtilla)
 (require 'cmacs-clawtilla-ui)
 (require 'cmacs-clawtilla-alerts)
+(require 'cmacs-clawtilla-files)
+(require 'cmacs-clawtilla-view)
 
 (declare-function cmacs-clawtilla--run-is-start "cmacs-clawtilla-defuns.c")
 (declare-function cmacs-clawtilla--time-label "cmacs-clawtilla-defuns.c")
@@ -59,7 +61,6 @@
 (declare-function cmacs-clawtilla--step-precedes "cmacs-clawtilla-defuns.c")
 (declare-function cmacs-clawtilla--unread-should-count
                   "cmacs-clawtilla-defuns.c")
-(declare-function cmacs-clawtilla-files "cmacs-clawtilla-files")
 (declare-function cmacs-clawtilla-open-app "cmacs-clawtilla-pages")
 (declare-function cmacs-clawtilla-fleet "cmacs-clawtilla-fleet")
 (declare-function cmacs-clawtilla-agent "cmacs-clawtilla-agent")
@@ -998,7 +999,12 @@ background has shown nobody anything."
                            'face 'cmacs-clawtilla-team)
                       (if lineage
                           (concat "  " (cmacs-clawtilla-dim lineage))
-                        ""))))))))
+                        ""))))))
+    ;; Being watched is said over everything else, for as long as it is so.
+    (when-let* ((said (cmacs-clawtilla-view-banner
+                       conn cmacs-clawtilla-chat--room
+                       cmacs-clawtilla-chat--agent)))
+      (setq header-line-format (concat " " said header-line-format)))))
 
 (defun cmacs-clawtilla-chat--load (&optional buffer)
   "Fetch history and steps for BUFFER."
@@ -1085,22 +1091,27 @@ are left as typed."
         (target (cmacs-clawtilla-chat--target))
         (body (or (cmacs-clawtilla-ask "emoji-expand" :text body) body))
         (buffer (current-buffer)))
-    (cmacs-clawtilla-request
-     conn "msg.send"
-     (list (cons 'target target) (cons 'body body) (cons 'from "user"))
-     (lambda (data err)
-       (cond
-        (err (message "clawtilla: %s" err)
-             (when refused (funcall refused)))
-        ;; A stopped agent accepts mail -- that is what the mailbox is
-        ;; for -- but nothing will read it until it starts, and a client
-        ;; that cannot say so shows a spinner that never resolves.
-        ((equal (cmacs-clawtilla-get data 'target_state) "stopped")
-         (message "clawtilla: held in %s's mailbox until it starts" target))
-        ((eq t (cmacs-clawtilla-get data 'steered))
-         (message "clawtilla: steered into the running turn")))
-       (when (buffer-live-p buffer)
-         (cmacs-clawtilla-chat--load buffer))))))
+    ;; While this Emacs shows its screen here, the message says what is on
+    ;; it; at once when it does not.
+    (cmacs-clawtilla-view-decorate
+     conn cmacs-clawtilla-chat--room cmacs-clawtilla-chat--agent body
+     (lambda (body)
+       (cmacs-clawtilla-request
+        conn "msg.send"
+        (list (cons 'target target) (cons 'body body) (cons 'from "user"))
+        (lambda (data err)
+          (cond
+           (err (message "clawtilla: %s" err)
+                (when refused (funcall refused)))
+           ;; A stopped agent accepts mail -- that is what the mailbox is
+           ;; for -- but nothing will read it until it starts, and a client
+           ;; that cannot say so shows a spinner that never resolves.
+           ((equal (cmacs-clawtilla-get data 'target_state) "stopped")
+            (message "clawtilla: held in %s's mailbox until it starts" target))
+           ((eq t (cmacs-clawtilla-get data 'steered))
+            (message "clawtilla: steered into the running turn")))
+          (when (buffer-live-p buffer)
+            (cmacs-clawtilla-chat--load buffer))))))))
 
 (defvar-local cmacs-clawtilla-chat--parent nil
   "The transcript a compose buffer belongs to.")
@@ -1872,14 +1883,19 @@ losing a conversation."
         (cmacs-clawtilla-chat--send last)
       (user-error "Nothing of yours to send again"))))
 
-(defun cmacs-clawtilla-chat--file-data (file)
-  "Return FILE's bytes as base64 on one line."
-  (base64-encode-string
-   (with-temp-buffer
-     (set-buffer-multibyte nil)
-     (insert-file-contents-literally file)
-     (buffer-string))
-   t))
+(defun cmacs-clawtilla-chat--exchange-agent (conn)
+  "Return whose exchange a file sent to this conversation on CONN goes in.
+In a room with several agents that is libclawt's pick among its members,
+as in every client."
+  (or cmacs-clawtilla-chat--agent
+      (when-let* ((room (seq-find (lambda (room)
+                                    (equal (alist-get 'id room)
+                                           cmacs-clawtilla-chat--room))
+                                  (cmacs-clawtilla-connection-rooms conn)))
+                  (members (alist-get 'members room)))
+        (cmacs-clawtilla-ask "attachment-room-agent"
+                             :members (vconcat members)))
+      (user-error "No agent here has a place for files")))
 
 (defun cmacs-clawtilla-chat-attach (files &optional body)
   "Send FILES with the message BODY to this conversation.
@@ -1906,7 +1922,7 @@ Interactively, reads files until an empty answer, then the message."
      (list (nreverse files) (read-string "Say with it (optional): "))))
   (let* ((files (if (listp files) files (list files)))
          (conn (cmacs-clawtilla-current))
-         (agent (or cmacs-clawtilla-chat--agent ""))
+         (agent (cmacs-clawtilla-chat--exchange-agent conn))
          (buffer (current-buffer))
          (pending (length files))
          (items (make-vector (length files) nil))
@@ -1914,10 +1930,8 @@ Interactively, reads files until an empty answer, then the message."
     (dolist (file files)
       (let ((slot index)
             (name (file-name-nondirectory file)))
-        (cmacs-clawtilla-request
-         conn "attachment.put"
-         (list (cons 'agent agent) (cons 'name name)
-               (cons 'data (cmacs-clawtilla-chat--file-data file)))
+        (cmacs-clawtilla-files-put
+         conn agent file
          (lambda (data err)
            ;; Both paths and the id, as attachment.put reports them: the
            ;; host path for the agent's own read tool, the guest path for
@@ -2070,20 +2084,12 @@ Interactively, reads files until an empty answer, then the message."
          (id (and message (or (alist-get 'attachment message)
                               (alist-get 'attachment_id message)))))
     (unless id (user-error "No attachment on the message at point"))
-    (cmacs-clawtilla-request
-     (cmacs-clawtilla-current) "attachment.get" (list (cons 'id id))
-     (lambda (data err)
+    (cmacs-clawtilla-files-fetch
+     (cmacs-clawtilla-current) id
+     (lambda (file err)
        (if err
            (message "clawtilla: %s" err)
-         (let* ((name (or (cmacs-clawtilla-get data 'name) id))
-                (encoded (cmacs-clawtilla-get data 'base64))
-                (file (expand-file-name name temporary-file-directory)))
-           (when encoded
-             (let ((coding-system-for-write 'binary))
-               (with-temp-file file
-                 (set-buffer-multibyte nil)
-                 (insert (base64-decode-string encoded))))
-             (find-file file))))))))
+         (find-file file))))))
 
 (defun cmacs-clawtilla-chat-attachment-remove ()
   "Remove the attachment at point."
@@ -2186,6 +2192,9 @@ doing."
     ("m" "memory" cmacs-clawtilla-chat-memory)]
    [("t" "tasks" cmacs-clawtilla-chat-tasks)
     ("F" "flow" cmacs-clawtilla-chat-flow)]]
+  ["Your screen"
+   [("V" "show it to this agent / stop" cmacs-clawtilla-view-toggle)]
+   [("0" "stop showing it to anybody" cmacs-clawtilla-view-off-everywhere)]]
   ["Sessions, forks and reactions"
    [("w" "switch session" cmacs-clawtilla-chat-session-switch)
     ("W" "new named session" cmacs-clawtilla-chat-session-new)
@@ -2218,6 +2227,7 @@ doing."
     (define-key map (kbd "z") #'cmacs-clawtilla-chat-toggle-mute)
     (define-key map (kbd "P") #'cmacs-clawtilla-chat-gallery)
     (define-key map (kbd "o") #'cmacs-clawtilla-chat-open-app)
+    (define-key map (kbd "V") #'cmacs-clawtilla-view-toggle)
     (define-key map (kbd "+") #'cmacs-clawtilla-chat-react)
     (define-key map (kbd "-") #'cmacs-clawtilla-chat-unreact)
     (define-key map (kbd "Y") #'cmacs-clawtilla-chat-fork)

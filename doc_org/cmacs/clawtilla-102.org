@@ -1,0 +1,79 @@
+#+title: clawtilla 0.102 in cmacs
+#+description: What the client gained when clawtilla went from 0.83 to 0.102
+#+authors: Zach Podbielniak
+#+categories: cmacs
+#+created: 2026-12-24T13:00:00-05:00
+#+updated: 2026-12-24T13:00:00-05:00
+#+version: 1
+#+options: toc:2
+
+* clawtilla 0.102 in cmacs
+
+Between clawtilla 0.83 and 0.102 the GTK client gained remote view, Point and Chat, spend charts, a window for device verification, confined tools, files of any size, teams that reach into linked fleets, and an integration form that knows each type's fields. This chapter says where each one is in cmacs. What each means, and every word shown for it, is libclawt's.
+
+** Where things are
+
+| What | How |
+|---+---|
+| Show an agent your screen | =V= in its conversation (or in its menu, =?=); =0= in the menu, or =M-x cmacs-clawtilla-view-off-everywhere=, stops it everywhere |
+| Ask about what is under the pointer | =M-x cmacs-clawtilla-point=, or =.= in =cmacs-clawtilla-menu= |
+| Settings of both | =M-x cmacs-clawtilla-point-set= |
+| Compare emoji | comes up by itself when an agent's device is being verified |
+| Spend charts | =M-x cmacs-clawtilla-spend-chart=, or =c= in =cmacs-clawtilla-more-menu=: =p= period, =o= break down by, =a= one agent's tags |
+| Confined tools | the row on an agent's page (=RET=), or =M-x cmacs-clawtilla-agent-confine-tools=; a badge in the fleet |
+| Refused drafts | the row on an agent's page |
+| Agents of linked fleets on a team | =+= and =-= in the settings menu, on a team; =C-u= makes it the lead |
+| Add or change an integration | as before, in Settings; it now asks for each field the type has |
+| Files | =a= attaches and =RET= opens, as before, at any size the daemon takes |
+
+** Showing your screen
+
+Remote view lets the agent of one conversation look at this machine's screen for a while, or use its mouse and keyboard as well. =cmacs-clawtilla-view-toggle= asks which, and asks again before it hands over the mouse and keyboard. While it is on, the conversation's header line says so in the colour every clawtilla client uses, also when another client turned it on. It ends by itself after =view_minutes=, or when you turn it off.
+
+Only a command you ran can turn it on: the C primitive refuses a hook, a timer, an agent, D-Bus and MCP. Nothing refuses to turn it off.
+
+While this Emacs is the one being shown, each message you send in that conversation starts with a line saying what is on the screen. The line goes through [[file:cmacs-redact.org][the redaction rules]]: with a window on the screen that your journal filters exclude, the message goes without it.
+
+What the agent itself may look at is a different list. libclawt serves its calls and applies the =deny= list of clawtilla's =point.yaml=, not cmacs's journal filters. Put a window you want hidden from it in both.
+
+** Point and Chat
+
+=cmacs-clawtilla-point= takes what is under the mouse pointer (the window, a picture around the pointer, the text there) and opens a small buffer about it. Nothing is sent until you ask. =RET= asks, =w= hands it over as a piece of work, =a= picks another agent, =o= opens the whole conversation, =q= closes and forgets the picture. With a prefix argument it reads which agent first; otherwise libclawt picks.
+
+It has no global key. The pointer is usually over another program, so under gowl bind it in the compositor:
+
+#+begin_src elisp
+(gowl-add-keybind "Super+Ctrl+slash" 'custom "(cmacs-clawtilla-point)")
+#+end_src
+
+Three things keep a window out: the =deny= list in =point.yaml=, applied before anything is read; the journal filters, where a rule that would only rewrite the title also refuses, because the message is not cmacs's to rewrite; and =cmacs-gowl-edit-field-deny=. When any window your filters exclude is on the screen, only the window's name is taken and no picture. What was captured stays in memory.
+
+Drawing on the picture before sending it is the GTK client's; cmacs has no equivalent.
+
+** Comparing emoji
+
+When an agent's Matrix device is being verified the daemon asks somebody to compare seven emoji before it times out. =*clawtilla verify*= comes up beside what you are doing, with the emoji, the numbers, and a button for each answer. =q= leaves it; the decision stays on the Decisions page. It closes when it has been answered anywhere.
+
+** Spend charts
+
+The Spending page lists the ledger's rows. The Spend page draws them: totals, a bar for each agent, kind of work, model or origin, and a bar a day, in the agents' own colours. The agent filter applies to the two views about tags. A daemon older than 0.86 cannot split a day, so its days are drawn whole.
+
+** Agents and teams
+
+A waiting agent has a moving mark in the fleet buffer, and hovering says what it waits for. Set =cmacs-clawtilla-fleet-animate-waiting= to nil to keep it still. An agent whose state is =external= runs outside this fleet, so start, stop, restart, reset and remove refuse it. Removing an agent offers to delete its computer only when it has one to delete.
+
+Confining an agent's tools runs them inside its computer. A session already going keeps the tools it started with, so changing it on a running agent offers the reset that makes it take.
+
+** Files
+
+| Path | What |
+|---+---|
+| =lisp/cmacs/cmacs-clawtilla-view.el= | remote view, its banner and the line sent along |
+| =lisp/cmacs/cmacs-clawtilla-point.el= | Point and Chat, and the settings of both |
+| =lisp/cmacs/cmacs-clawtilla-verify.el= | comparing emoji |
+| =lisp/cmacs/cmacs-clawtilla-pages.el= | the Spend page |
+| =cmacs/clawtilla/cmacs-clawtilla-remote.c= | file transfer, verification prompts, remote view |
+| =cmacs/clawtilla/cmacs-clawtilla-point.c= | capture, Point sessions, =point.yaml= |
+| =test/cmacs/cmacs-rig-clawtilla-tests.el= | the capture, in a gowl session of its own |
+
+libclawt takes a picture through PipeWire outside gowl when =pipewire-devel= is installed; configure finds it and links it.

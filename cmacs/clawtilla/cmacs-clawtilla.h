@@ -210,7 +210,80 @@ extern bool cmacs_clawt_pair (const char *name, const char *host, int port,
                               const char *code, const char *device_name,
                               uint64_t cookie);
 
+/* An attachment to and from the daemon, in pieces when it is large
+   (clawt-client-attachment.h).  `put' reads PATH on a worker and answers
+   COOKIE with `attachment.put's reply; `get' writes the file ID to PATH,
+   0600, and answers `{}'.  False when HANDLE names no connection.  */
+extern bool cmacs_clawt_file_put (uint64_t handle, const char *agent,
+                                  const char *path, uint64_t cookie);
+extern bool cmacs_clawt_file_get (uint64_t handle, const char *id,
+                                  const char *path, uint64_t cookie);
+
+/* Matrix device verification as a prompt (clawt-verify-prompt.h).
+
+   One set of prompts a connection, kept by the library so every client
+   opens, redraws and closes them alike.  Both answer a JSON array of
+   changes, `{"change": "open"|"update"|"close", "id", ...}'.  */
+extern char *cmacs_clawt_verify_list (uint64_t handle,
+                                      const char *decisions_json);
+extern char *cmacs_clawt_verify_settled (uint64_t handle, const char *id,
+                                         const char *answer);
+extern void cmacs_clawt_verify_dismiss (uint64_t handle, const char *id);
+
+/* Remote view: showing this screen to the agent of one conversation
+   (clawt-view-host.h).
+
+   ROOM or AGENT names the conversation, as the library takes them.  A
+   change of any lease, whoever made it, arrives as the event
+   `client.view'.  `lease' answers how one is drawn, or NULL when it is
+   off.  `context' answers `{"line": TEXT-OR-NULL}' within half a second
+   whatever happens.  */
+extern bool cmacs_clawt_view_follow (uint64_t handle);
+extern char *cmacs_clawt_view_lease (uint64_t handle, const char *room,
+                                     const char *agent);
+extern bool cmacs_clawt_view_offer (uint64_t handle, const char *room,
+                                    const char *agent, bool drive,
+                                    uint64_t cookie);
+extern bool cmacs_clawt_view_withdraw (uint64_t handle, const char *room,
+                                       const char *agent);
+extern bool cmacs_clawt_view_withdraw_all (uint64_t handle);
+extern bool cmacs_clawt_view_context (uint64_t handle, const char *room,
+                                      const char *agent, uint64_t cookie);
+
+/* Point and Chat: a question about what is under the pointer
+   (clawt-point-capture.h, clawt-point-session.h).
+
+   `capture' keeps what it read here, in memory, and answers what it is
+   called; `open' starts a conversation about it on a connection and
+   answers the conversation's id, 0 for none.  A change arrives as the
+   event `client.point'.  Nothing captured leaves this process before
+   `send'.  */
+extern void cmacs_clawt_point_capture (bool identify_only, uint64_t cookie);
+extern bool cmacs_clawt_point_drop (uint64_t capture);
+extern uint64_t cmacs_clawt_point_open (uint64_t handle, uint64_t capture,
+                                        const char *agents_json,
+                                        const char *chief,
+                                        const char *agent);
+extern bool cmacs_clawt_point_set_agent (uint64_t id, const char *agent);
+extern char *cmacs_clawt_point_state (uint64_t id);
+extern bool cmacs_clawt_point_send (uint64_t id, bool work, const char *text,
+                                    uint64_t cookie);
+extern bool cmacs_clawt_point_close (uint64_t id);
+extern void cmacs_clawt_point_image (uint64_t capture, const void **data,
+                                     size_t *size);
+extern void cmacs_clawt_point_set (const char *path, const char *key,
+                                   const char *text, uint64_t cookie);
+
+/* Between the transport files only: CLIENT is going away.  */
+struct _ClawtEvent;
+extern void cmacs_clawt_remote_forget (struct _ClawtClient *client);
+extern void cmacs_clawt_point_forget (struct _ClawtClient *client);
+extern void cmacs_clawt_point_take_event (struct _ClawtClient *client,
+                                          struct _ClawtEvent *event);
+
 /* syms_of_/init_ for each translation unit.  */
 extern void syms_of_cmacs_clawtilla_defuns (void);
+extern void syms_of_cmacs_clawtilla_remote (void);
+extern void syms_of_cmacs_clawtilla_point (void);
 
 #endif /* CMACS_CLAWTILLA_H */

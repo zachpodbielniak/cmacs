@@ -14769,6 +14769,7 @@ the same feature set as clawtilla's GTK client.
 * clawtilla Federation::        Fleets linked with this one.
 * clawtilla Office::            The office, drawn in a buffer.
 * clawtilla 0.83::              Sessions, forks, reactions, rehearsals, Why?.
+* clawtilla 0.102::             Your screen, Point and Chat, spend charts.
 * Clawtilla Parity::            How this client is kept honest.
 * Clawtilla Nothing Blocks::    Why there is no synchronous request.
 @end menu
@@ -15083,6 +15084,7 @@ verification status.
 
 @include clawtilla-080.texi
 @include clawtilla-083.texi
+@include clawtilla-102.texi
 
 @node Clawtilla Parity
 @section Parity

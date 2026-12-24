@@ -44,6 +44,9 @@
 
 ;;; Code:
 
+(declare-function cmacs-clawtilla--file-put "cmacs-clawtilla-remote-defuns.c")
+(declare-function cmacs-clawtilla--file-get "cmacs-clawtilla-remote-defuns.c")
+
 (require 'cl-lib)
 (require 'subr-x)
 (require 'cmacs-clawtilla)
@@ -93,21 +96,25 @@ rather than a path, because the daemon may be on another machine."
   (let ((path (cmacs-clawtilla-files--cache-path id)))
     (if (file-exists-p path)
         (funcall callback path nil)
-      (cmacs-clawtilla-request
-       conn "attachment.get" (list (cons 'id id))
-       (lambda (data err)
-         (let ((encoded (cmacs-clawtilla-get data 'base64)))
-           (cond
-            (err (funcall callback nil err))
-            ((not (stringp encoded))
-             (funcall callback nil "that file is not available here"))
-            (t
-             (let ((coding-system-for-write 'binary))
-               (with-file-modes #o600
-                 (with-temp-file path
-                   (set-buffer-multibyte nil)
-                   (insert (base64-decode-string encoded)))))
-             (funcall callback path nil)))))))))
+      ;; libclawt joins the pieces of a large one, and writes it whole
+      ;; and private.
+      (unless (cmacs-clawtilla--file-get
+               (cmacs-clawtilla-connection-handle conn) (format "%s" id) path
+               (lambda (_json err)
+                 (funcall callback (and (not err) path) err)))
+        (user-error "%s" (cmacs-clawtilla-link-notice conn))))))
+
+(defun cmacs-clawtilla-files-put (conn agent file callback)
+  "Send FILE to AGENT's exchange on CONN; call CALLBACK with (DATA ERROR).
+
+DATA is the daemon's `attachment.put' reply.  A large file travels in
+pieces (`clawt_client_put_attachment_async'), and is read on a worker."
+  (unless (cmacs-clawtilla--file-put
+           (cmacs-clawtilla-connection-handle conn) agent
+           (expand-file-name file)
+           (lambda (json err)
+             (cmacs-clawtilla--handle-reply json err callback)))
+    (user-error "%s" (cmacs-clawtilla-link-notice conn))))
 
 
 ;;;; Previews.

@@ -95,6 +95,22 @@ Rules when driving it:
 - Booleans to the daemon are JSON `t`/`:false`, never strings — a string is read as the default and silently succeeds.
 - Rehearsals (`cmacs-clawtilla-rehearse PAYLOAD`) cost money: start one only when the user asks. Forking, deleting a session and reacting act as the operator — ask first.
 
+### Since 0.83 (clawtilla 0.102)
+
+| Command | What |
+|---|---|
+| `cmacs-clawtilla-view-toggle` (`V` in a conversation), `cmacs-clawtilla-view-off-everywhere` | Remote view: the agent of that conversation sees, or drives, this screen for a while |
+| `cmacs-clawtilla-point` | Ask an agent about the window under the pointer; no key of its own |
+| `cmacs-clawtilla-point-set` | `point.yaml`: deny list, picture size, `view_minutes`, endpoints |
+| `cmacs-clawtilla-spend-chart` | Spend as bars: `p` period, `o` view, `a` agent (tag views only) |
+| `cmacs-clawtilla-agent-confine-tools` | `computer.confine_tools`; offers the reset a running agent needs |
+| `cmacs-clawtilla-settings-team-member-add` / `-remove` | `AGENT@ALIAS` of a linked fleet on a team |
+
+- Turning remote view on, sending from Point and changing `point.yaml` are **human only**: refused in C under any RPC, hook, timer or agent. Do not look for another way in; ask the user to run the command.
+- Remote view obeys the `deny` list of `point.yaml`, not cmacs's journal filters. Point and the line sent with a message obey both.
+- `*clawtilla verify*` (emoji for a Matrix device verification) is answered by the person who can see the other device, never by an agent.
+- An agent whose state is `external` cannot be started, stopped, reset or removed from here.
+
 ### The drawn office
 
 `cmacs-clawtilla-office-view` draws the fleet in a libregnum view (needs `--with-cmacs-libregnum`; otherwise Work's Office page in words). Keys: `wasd`/arrows move, `q`/`e` turn, `f` fit, `m` 2D/3D, `z` zoom, `u` usage board, `o` find, `x` leave, click opens a conversation. Options: `cmacs-clawtilla-office-mode` (`"2d"`), `cmacs-clawtilla-office-fps`, `cmacs-clawtilla-office-slow-ms` (slow 3D falls back to 2D), `cmacs-clawtilla-office-adapter-directory` (nil: never load daemon-named native adapters — leave it nil unless the user sets it). It runs on the main thread, capped at 2/5 of it.
@@ -158,6 +174,7 @@ src/emacsctl eval '(cmacs-libreclaw-remote-connected-p)'
 - doc_org/cmacs/clawtilla-parity.org
 - doc_org/cmacs/clawtilla-080.org
 - doc_org/cmacs/clawtilla-083.org
+- doc_org/cmacs/clawtilla-102.org
 - doc_org/cmacs/clawtilla-federation.org
 - doc_org/cmacs/clawtilla-office.org
 - doc_org/cmacs/lql.org

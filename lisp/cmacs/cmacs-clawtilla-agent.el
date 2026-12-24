@@ -153,6 +153,29 @@ that is what `agent.set' parses back against the same schema.")
                                  (alist-get 'explanation view))))
                    (if said (concat "  " (cmacs-clawtilla-dim said)) "")))
          'runtime.network)))
+    ;; Whether its own tools run inside its computer: the library's words,
+    ;; and why it cannot be had when it cannot.
+    (when-let* ((words (cmacs-clawtilla-ask-parsed "confine-tools")))
+      (cmacs-clawtilla-agent--field
+       (alist-get 'label words)
+       (concat (if (eq t (alist-get 'confine_tools agent)) "yes" "no")
+               "  "
+               (cmacs-clawtilla-dim
+                (or (alist-get 'confine_tools_refusal agent)
+                    (alist-get 'explanation words) "")))
+       'computer.confine_tools))
+    (let ((drafts (cmacs-clawtilla-ask-parsed
+                   "refused-drafts"
+                   :nick (cmacs-clawtilla-agent--setting 'model.refused_drafts)
+                   :provider (alist-get 'provider agent))))
+      (when drafts
+        (cmacs-clawtilla-agent--field
+         (alist-get 'title drafts)
+         (concat (or (alist-get 'label drafts) "")
+                 (let ((said (or (alist-get 'notice drafts)
+                                 (alist-get 'explanation drafts))))
+                   (if said (concat "  " (cmacs-clawtilla-dim said)) "")))
+         'model.refused_drafts)))
     (cmacs-clawtilla-agent--field
      "Cross-talk summary"
      (or (alist-get 'crosstalk_summary agent)) 'crosstalk_summary)
@@ -483,6 +506,7 @@ it exists, and `make parity' fails a client holding its own copy."
      (cmacs-clawtilla-enum-nicks "crosstalk-summary-to"))
     ('runtime.network (cmacs-clawtilla-enum-nicks "runtime-network"))
     ('runtime.confine (cmacs-clawtilla-enum-nicks "confine"))
+    ('model.refused_drafts (cmacs-clawtilla-enum-nicks "refused-drafts"))
     ;; The library's choices, or any agent by id.
     ('review_by
      (append (cmacs-clawtilla-enum-nicks "review-by")
@@ -490,7 +514,8 @@ it exists, and `make parity' fails a client holding its own copy."
                                (cmacs-clawtilla-connection-agents
                                 (cmacs-clawtilla-current))))))
     ('team_role '("member" "lead"))
-    ((or 'autostart 'chief_of_staff 'enabled) '("yes" "no"))
+    ((or 'autostart 'chief_of_staff 'enabled 'computer.confine_tools)
+     '("yes" "no"))
     (_ nil)))
 
 (defun cmacs-clawtilla-agent--choice-label (family nick)
@@ -514,7 +539,8 @@ means."
   (when-let* ((family (pcase key
                         ('effort "effort")
                         ('steer "steer-policy")
-                        ('review_by "review-by"))))
+                        ('review_by "review-by")
+                        ('model.refused_drafts "refused-drafts"))))
     (lambda (candidate)
       (let ((entry (seq-find (lambda (e) (equal (alist-get 'nick e) candidate))
                              (cmacs-clawtilla-enum family))))
@@ -539,6 +565,8 @@ means."
       ('model.fallbacks
        (call-interactively #'cmacs-clawtilla-agent-fallbacks))
       ('runtime.confine (call-interactively #'cmacs-clawtilla-agent-confine))
+      ('computer.confine_tools
+       (call-interactively #'cmacs-clawtilla-agent-confine-tools))
       (_
        (let* ((agent cmacs-clawtilla-agent--data)
               (choices (cmacs-clawtilla-agent--choices key))
@@ -585,6 +613,38 @@ have a gated one, and the daemon refuses the pair in that order."
        "runtime.network" "open"
        (lambda () (cmacs-clawtilla-agent--put "runtime.confine" mode)))
     (cmacs-clawtilla-agent--put "runtime.confine" mode)))
+
+(defun cmacs-clawtilla-agent-confine-tools (on)
+  "Run this agent's own tools inside its computer when ON, else outside.
+A session that is already going keeps the tools it started with, so a
+running agent is offered the reset that makes it take."
+  (interactive
+   (list (yes-or-no-p
+          (format "%s? " (or (alist-get 'label (cmacs-clawtilla-ask-parsed
+                                                "confine-tools"))
+                             "Confine its tools")))))
+  (let ((conn (cmacs-clawtilla-current))
+        (agent (or cmacs-clawtilla-agent--id
+                   (alist-get 'id cmacs-clawtilla-agent--data)))
+        (running (equal (alist-get 'state cmacs-clawtilla-agent--data)
+                        "running"))
+        (note (alist-get 'reset_note
+                         (cmacs-clawtilla-ask-parsed "confine-tools"))))
+    (cmacs-clawtilla-agent--put
+     "computer.confine_tools" (if on "yes" "no")
+     (lambda ()
+       (when running
+         ;; Asked from a timer: a question in a reply's callback would
+         ;; hold up everything else the daemon is saying.
+         (run-at-time
+          0 nil
+          (lambda ()
+            (when (y-or-n-p (format "%s  Reset %s now? " (or note "") agent))
+              (cmacs-clawtilla-request
+               conn "agent.reset" (list (cons 'agent agent))
+               (lambda (_data err)
+                 (message "clawtilla: %s"
+                          (or err (format "%s reset" agent)))))))))))))
 
 
 ;;;; Account, shared computer and browser.

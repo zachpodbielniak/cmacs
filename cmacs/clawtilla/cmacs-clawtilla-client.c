@@ -67,6 +67,10 @@ cmacs_clawt_conn_free (gpointer data)
          delivery into Lisp from inside teardown would run against a
          handle the table is in the middle of removing.  */
       g_signal_handlers_disconnect_by_data (conn->client, conn);
+      /* What was hung on the client holds a reference to it, so it goes
+         by name here or neither is ever freed.  */
+      cmacs_clawt_remote_forget (conn->client);
+      cmacs_clawt_point_forget (conn->client);
       clawt_client_set_auto_reconnect (conn->client, FALSE);
       clawt_client_disconnect (conn->client);
       g_clear_object (&conn->client);
@@ -186,6 +190,8 @@ cmacs_clawt_on_event (ClawtClient *client, ClawtEvent *event, gpointer data)
 
   if (event == NULL)
     return;
+
+  cmacs_clawt_point_take_event (client, event);
 
   node = clawt_event_to_json (event);
   json = cmacs_clawt_node_to_json (node);
@@ -376,6 +382,171 @@ cmacs_clawt_request (uint64_t handle, const char *kind,
   clawt_client_request_async_full (client, kind, payload, timeout, NULL,
                                    cmacs_clawt_on_request_done, call);
 
+  return true;
+}
+
+/* ------------------------------------------------------------------
+   Files, in pieces when one frame does not hold them.
+
+   The library cuts and joins them, and only so many travel at once; the
+   bytes never pass through Lisp.  Reading a file is a worker's job: the
+   main thread is the desktop under `--gowl'.
+   ------------------------------------------------------------------ */
+
+typedef struct
+{
+  uint64_t  cookie;
+  char     *agent;
+  char     *path;
+  ClawtClient *client;          /* a ref */
+} CmacsClawtFile;
+
+static void
+cmacs_clawt_file_free (CmacsClawtFile *file)
+{
+  g_free (file->agent);
+  g_free (file->path);
+  g_clear_object (&file->client);
+  g_free (file);
+}
+
+/* Answer FILE's callback and free it.  */
+static void
+cmacs_clawt_file_done (CmacsClawtFile *file, const char *json,
+                       const GError *error)
+{
+  cmacs_clawt_deliver_reply (file->cookie, json,
+                             json != NULL ? NULL
+                             : error != NULL ? error->message
+                             : "the file did not travel");
+  cmacs_clawt_file_free (file);
+}
+
+static void
+cmacs_clawt_on_file_put (GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (JsonNode) reply
+    = clawt_client_put_attachment_finish (CLAWT_CLIENT (source), result,
+                                          &error);
+  g_autofree char *json = reply != NULL ? cmacs_clawt_node_to_json (reply)
+                                        : NULL;
+
+  cmacs_clawt_file_done (data, json, error);
+}
+
+static void
+cmacs_clawt_file_load (GTask *task, gpointer source, gpointer data,
+                       GCancellable *cancellable)
+{
+  CmacsClawtFile *file = data;
+  g_autoptr (GFile) path = g_file_new_for_path (file->path);
+  GError *error = NULL;
+  GBytes *bytes = clawt_attachment_load (path, &error);
+
+  (void) source;
+  (void) cancellable;
+
+  if (bytes != NULL)
+    g_task_return_pointer (task, bytes, (GDestroyNotify) g_bytes_unref);
+  else
+    g_task_return_error (task, error);
+}
+
+static void
+cmacs_clawt_on_file_loaded (GObject *source, GAsyncResult *result,
+                            gpointer data)
+{
+  CmacsClawtFile *file = data;
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GBytes) bytes = g_task_propagate_pointer (G_TASK (result),
+                                                       &error);
+  g_autofree char *name = g_path_get_basename (file->path);
+
+  (void) source;
+
+  if (bytes == NULL)
+    cmacs_clawt_file_done (file, NULL, error);
+  else
+    clawt_client_put_attachment_async (file->client, file->agent, name, bytes,
+                                       NULL, cmacs_clawt_on_file_put, file);
+}
+
+bool
+cmacs_clawt_file_put (uint64_t handle, const char *agent, const char *path,
+                      uint64_t cookie)
+{
+  ClawtClient *client = cmacs_clawt_client (handle);
+  CmacsClawtFile *file;
+  g_autoptr (GTask) task = NULL;
+
+  if (client == NULL)
+    return false;
+
+  file = g_new0 (CmacsClawtFile, 1);
+  file->cookie = cookie;
+  file->agent = g_strdup (agent);
+  file->path = g_strdup (path);
+  file->client = g_object_ref (client);
+
+  /* The struct outlives the task: its callback carries it on.  */
+  task = g_task_new (NULL, NULL, cmacs_clawt_on_file_loaded, file);
+  g_task_set_task_data (task, file, NULL);
+  g_task_run_in_thread (task, cmacs_clawt_file_load);
+  return true;
+}
+
+static void
+cmacs_clawt_on_file_saved (GObject *source, GAsyncResult *result,
+                           gpointer data)
+{
+  g_autoptr (GError) error = NULL;
+  gboolean saved = g_file_replace_contents_finish (G_FILE (source), result,
+                                                   NULL, &error);
+
+  cmacs_clawt_file_done (data, saved ? "{}" : NULL, error);
+}
+
+static void
+cmacs_clawt_on_file_got (GObject *source, GAsyncResult *result, gpointer data)
+{
+  CmacsClawtFile *file = data;
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GBytes) bytes
+    = clawt_client_get_attachment_finish (CLAWT_CLIENT (source), result, NULL,
+                                          &error);
+  g_autoptr (GFile) path = NULL;
+
+  if (bytes == NULL)
+    {
+      cmacs_clawt_file_done (file, NULL, error);
+      return;
+    }
+
+  /* The person's alone: an attachment may be anything.  */
+  path = g_file_new_for_path (file->path);
+  g_file_replace_contents_bytes_async (path, bytes, NULL, FALSE,
+                                       G_FILE_CREATE_PRIVATE
+                                       | G_FILE_CREATE_REPLACE_DESTINATION,
+                                       NULL, cmacs_clawt_on_file_saved, file);
+}
+
+bool
+cmacs_clawt_file_get (uint64_t handle, const char *id, const char *path,
+                      uint64_t cookie)
+{
+  ClawtClient *client = cmacs_clawt_client (handle);
+  CmacsClawtFile *file;
+
+  if (client == NULL)
+    return false;
+
+  file = g_new0 (CmacsClawtFile, 1);
+  file->cookie = cookie;
+  file->path = g_strdup (path);
+
+  clawt_client_get_attachment_async (client, id, NULL,
+                                     cmacs_clawt_on_file_got, file);
   return true;
 }
 
@@ -583,6 +754,18 @@ cmacs_clawt_enum_simple (JsonBuilder *builder, CmacsClawtCountFn count,
                                                         : nick_text);
       json_builder_end_object (builder);
     }
+}
+
+static const gchar *
+cmacs_clawt_refused_drafts_nick (guint n)
+{
+  return clawt_refused_drafts_nick ((ClawtRefusedDrafts) n);
+}
+
+static const gchar *
+cmacs_clawt_refused_drafts_label (guint n)
+{
+  return clawt_refused_drafts_label ((ClawtRefusedDrafts) n);
 }
 
 static void
@@ -1028,6 +1211,18 @@ cmacs_clawt_enum_json (const char *family)
   else if (g_str_equal (family, "usage-group"))
     cmacs_clawt_enum_simple (builder, clawt_usage_group_count,
                              clawt_usage_group_nth, clawt_usage_group_label);
+  else if (g_str_equal (family, "usage-chart-period"))
+    cmacs_clawt_enum_simple (builder, clawt_usage_chart_period_count,
+                             clawt_usage_chart_period_nth,
+                             clawt_usage_chart_period_label);
+  else if (g_str_equal (family, "usage-chart-view"))
+    cmacs_clawt_enum_simple (builder, clawt_usage_chart_view_count,
+                             clawt_usage_chart_view_nth,
+                             clawt_usage_chart_view_label);
+  else if (g_str_equal (family, "refused-drafts"))
+    cmacs_clawt_enum_simple (builder, clawt_refused_drafts_count,
+                             cmacs_clawt_refused_drafts_nick,
+                             cmacs_clawt_refused_drafts_label);
   else if (g_str_equal (family, "ack-check-model"))
     cmacs_clawt_enum_simple (builder, clawt_ack_check_model_count,
                              clawt_ack_check_model_nth_value,

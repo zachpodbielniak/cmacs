@@ -249,7 +249,7 @@ message at point with an emoji or a =:shortcode:=, =-= takes yours
 back.  In the compose buffer =completion-at-point= completes a
 =:shortcode= once two characters follow the colon (never in =12:30= or
 =http://=), and every complete =:shortcode:= is sent as its emoji.
-What each of these means is libclawt's; see [[file:clawtilla-083.org][clawtilla 0.83 in cmacs]].
+What each of these means is libclawt's; see [[file:clawtilla-083.org][clawtilla 0.83 in cmacs]].  Since 0.102 they include what [[file:clawtilla-102.org][clawtilla 0.102 in cmacs]] describes.
 
 **** Slash commands
 
@@ -553,6 +553,7 @@ needed adding to clawtilla for this: =clawt_client_connect_async()= and
 | =lisp/cmacs/cmacs-clawtilla-page.el= | one buffer kind for a list and its verbs |
 | =lisp/cmacs/cmacs-clawtilla-{tasks,files,devices,pages,events}.el= | what 0.52 added |
 | [[file:clawtilla-083.org][clawtilla-083.org]] | what 0.83 added: sessions, forks, reactions, rehearsals, Why?, best-of, the VNC viewer |
+| [[file:clawtilla-102.org][clawtilla-102.org]] | what 0.102 added: remote view, Point and Chat, spend charts, comparing emoji, confined tools |
 | =test/cmacs/cmacs-clawtilla-tests.el= | the suite |
 | =test/cmacs/cmacs-clawtilla-parity-tests.el= | the suite for what 0.52 added |
 | =admin/cmacs-clawtilla-parity.sh= | the parity check |

@@ -87,6 +87,80 @@ scroll rather than read."
   "The linked fleets of `agent.list', exactly as the daemon sent them.")
 
 
+;;;; The mark of a waiting agent.
+
+(defcustom cmacs-clawtilla-fleet-animate-waiting t
+  "Whether the mark beside a waiting agent moves.
+The frames are libclawt's, the ones every clawtilla client shows."
+  :type 'boolean
+  :group 'cmacs-clawtilla)
+
+(defvar cmacs-clawtilla-fleet--dots-tick 0
+  "How many frames of the waiting mark have been shown.")
+
+(defvar cmacs-clawtilla-fleet--dots-timer nil
+  "The timer moving the waiting marks, while there is one to move.")
+
+(defun cmacs-clawtilla-fleet--dots ()
+  "Return the waiting mark's current frame, always as wide.
+One frame has no dot at all.  It is still drawn as spaces: a mark of no
+characters has nowhere to hold the property that has it move, and the
+words after it would jump."
+  (string-pad (or (cmacs-clawtilla-ask "roster-dots"
+                                       :tick cmacs-clawtilla-fleet--dots-tick)
+                  "")
+              4))
+
+(defun cmacs-clawtilla-fleet--dots-buffers ()
+  "Return the fleet buffers on screen that show a waiting mark."
+  (seq-filter (lambda (buffer)
+                (with-current-buffer buffer
+                  (and (derived-mode-p 'cmacs-clawtilla-fleet-mode)
+                       (get-buffer-window buffer 'visible)
+                       (text-property-any (point-min) (point-max)
+                                          'cmacs-clawtilla-dots t))))
+              (buffer-list)))
+
+(defun cmacs-clawtilla-fleet--dots-step ()
+  "Show the next frame of every waiting mark, or stop when there is none.
+Only a display property moves: the rows are not drawn again."
+  (let ((buffers (cmacs-clawtilla-fleet--dots-buffers)))
+    (if (null buffers)
+        (cmacs-clawtilla-fleet--dots-stop)
+      (cl-incf cmacs-clawtilla-fleet--dots-tick)
+      (let ((frame (cmacs-clawtilla-fleet--dots)))
+        (dolist (buffer buffers)
+          (with-current-buffer buffer
+            (with-silent-modifications
+              (let ((pos (point-min)) end)
+                (while (setq pos (text-property-any pos (point-max)
+                                                    'cmacs-clawtilla-dots t))
+                  (setq end (or (next-single-property-change
+                                 pos 'cmacs-clawtilla-dots)
+                                (point-max)))
+                  (put-text-property pos end 'display frame)
+                  (setq pos end))))))))))
+
+(defun cmacs-clawtilla-fleet--dots-stop ()
+  "Stop moving the waiting marks."
+  (when (timerp cmacs-clawtilla-fleet--dots-timer)
+    (cancel-timer cmacs-clawtilla-fleet--dots-timer))
+  (setq cmacs-clawtilla-fleet--dots-timer nil))
+
+(defun cmacs-clawtilla-fleet--dots-start (&rest _)
+  "Move the waiting marks if one is on screen and nothing does yet."
+  (when (and cmacs-clawtilla-fleet-animate-waiting
+             (null cmacs-clawtilla-fleet--dots-timer)
+             (not noninteractive)
+             (cmacs-clawtilla-fleet--dots-buffers))
+    (setq cmacs-clawtilla-fleet--dots-timer
+          (run-at-time 0.3 0.3 #'cmacs-clawtilla-fleet--dots-step))))
+
+;; A fleet buffer that comes back on screen has its marks move again.
+(add-hook 'window-buffer-change-functions
+          #'cmacs-clawtilla-fleet--dots-start)
+
+
 ;;;; Drawing.
 
 (defun cmacs-clawtilla-fleet--agent-line (agent)
@@ -107,6 +181,9 @@ scroll rather than read."
                           "ephemeral-badge" :agent (cons :json raw))))
          (waiting (and raw (cmacs-clawtilla-ask
                             "waiting" :agent (cons :json raw))))
+         ;; The mark beside a waiting row and what hovering over it says.
+         (roster (and raw (cmacs-clawtilla-ask-parsed
+                           "roster-agent" :agent (cons :json raw))))
          (pressure (and raw (cmacs-clawtilla-ask
                              "container-pressure"
                              :id (alist-get 'id agent)
@@ -118,6 +195,12 @@ scroll rather than read."
       (push (cmacs-clawtilla-badge "chief") parts))
     (when (equal (alist-get 'team_role agent) "lead")
       (push (cmacs-clawtilla-badge "lead") parts))
+    ;; Its own tools run inside its computer (`computer.confine_tools').
+    (when (eq t (alist-get 'confine_tools agent))
+      (when-let* ((words (cmacs-clawtilla-ask-parsed "confine-tools")))
+        (push (propertize (cmacs-clawtilla-badge (alist-get 'badge words))
+                          'help-echo (alist-get 'explanation words))
+              parts)))
     (when ephemeral
       (push (propertize "ephemeral"
                         'face (cmacs-clawtilla-page-tone-face
@@ -139,8 +222,16 @@ scroll rather than read."
      (when activity (concat "  " (cmacs-clawtilla-dim activity)))
      ;; Waiting on its own background work, which is neither working nor
      ;; idle: what on, and since when.
-     (when waiting
-       (concat "  " (propertize waiting 'face 'cmacs-clawtilla-busy)))
+     (when (or waiting (equal (alist-get 'activity roster) "waiting"))
+       (concat "  "
+               (propertize (cmacs-clawtilla-fleet--dots)
+                           'face 'cmacs-clawtilla-busy
+                           'cmacs-clawtilla-dots t
+                           'help-echo (alist-get 'tip roster))
+               " "
+               (propertize (or waiting (alist-get 'label roster) "")
+                           'face 'cmacs-clawtilla-busy
+                           'help-echo (alist-get 'tip roster))))
      (when pressure
        (concat "  " (propertize pressure 'face 'cmacs-clawtilla-error)))
      ;; Running on a fallback model, in the library's words: the row
@@ -218,7 +309,12 @@ re-encoded from the parsed one."
                   (alist-get 'id team))))
          (total (or (alist-get 'total tally) 0))
          (running (or (alist-get 'running tally) 0))
-         (busy (or (alist-get 'busy tally) 0)))
+         ;; Working and waiting are two things, and the words are
+         ;; libclawt's (`clawt_roster_team_text').
+         (doing (cmacs-clawtilla-ask
+                 "roster-team" :team (alist-get 'id team)
+                 :agents (cons :json (or cmacs-clawtilla-fleet--agents-json
+                                         "[]")))))
     (concat
      (propertize (or (alist-get 'name team) (alist-get 'id team))
                  'face 'cmacs-clawtilla-team)
@@ -227,14 +323,19 @@ re-encoded from the parsed one."
       (if (zerop total)
           "empty"
         (format "%d/%d up%s" running total
-                (if (> busy 0) (format ", %d busy" busy) ""))))
+                (if (member doing '(nil "")) "" (concat ", " doing)))))
+     ;; Members that live in another fleet.
+     (let ((remote (and (alist-get 'remote_members team)
+                        (cmacs-clawtilla-fleet--team-ask "team-remote"
+                                                         team))))
+       (if remote (concat "  " (cmacs-clawtilla-dim remote)) ""))
      ;; The jobs the team's tags give it.
      (let ((tags (cmacs-clawtilla-fleet--team-tags team)))
        (if tags (concat "  " (cmacs-clawtilla-dim tags)) "")))))
 
-(defun cmacs-clawtilla-fleet--team-tags (team)
-  "Return TEAM's tags in the library's words, or nil."
-  (when (and (alist-get 'tags team) cmacs-clawtilla-fleet--teams-json)
+(defun cmacs-clawtilla-fleet--team-ask (question team)
+  "Ask libclawt QUESTION of TEAM as the daemon sent it, or nil."
+  (when cmacs-clawtilla-fleet--teams-json
     (let* ((index (seq-position cmacs-clawtilla-fleet--teams team))
            (json (and index
                       (cmacs-clawtilla-faithful-text
@@ -242,8 +343,12 @@ re-encoded from the parsed one."
                         (cmacs-clawtilla-faithful
                          cmacs-clawtilla-fleet--teams-json)
                         index)))))
-      (and json (cmacs-clawtilla-ask "team-tags-label"
-                                     :team (cons :json json))))))
+      (and json (cmacs-clawtilla-ask question :team (cons :json json))))))
+
+(defun cmacs-clawtilla-fleet--team-tags (team)
+  "Return TEAM's tags in the library's words, or nil."
+  (and (alist-get 'tags team)
+       (cmacs-clawtilla-fleet--team-ask "team-tags-label" team)))
 
 (defun cmacs-clawtilla-fleet--agents-in (team-id)
   "Return the agents whose team is TEAM-ID."
@@ -252,6 +357,11 @@ re-encoded from the parsed one."
 
 (defun cmacs-clawtilla-fleet--draw ()
   "Redraw the fleet buffer."
+  (cmacs-clawtilla-fleet--draw-rows)
+  (cmacs-clawtilla-fleet--dots-start))
+
+(defun cmacs-clawtilla-fleet--draw-rows ()
+  "Write the fleet buffer again."
   (cmacs-clawtilla-ui-preserving
     (let ((conn cmacs-clawtilla-connection))
       (insert (propertize (cmacs-clawtilla-connection-label conn)
@@ -433,6 +543,15 @@ turn or removes a machine is not one to discover you have run."
   (let* ((id (cmacs-clawtilla-fleet--agent-id))
          (conn (cmacs-clawtilla-current))
          (buffer (current-buffer)))
+    ;; An external agent runs elsewhere: the daemon lists it and routes
+    ;; mail to it, and has no process or machine of its to act on.
+    (when (and (member kind '("agent.start" "agent.stop" "agent.restart"
+                              "agent.reset" "agent.remove"))
+               (equal "external" (alist-get 'state
+                                            (cmacs-clawtilla-value-at-point
+                                             'agent))))
+      (user-error "%s runs outside this fleet; it is started and stopped there"
+                  id))
     (when (or (null confirm) (yes-or-no-p (format confirm id)))
       (cmacs-clawtilla-request
        conn kind (append (list (cons 'agent id)) extra)
@@ -478,7 +597,15 @@ makes an identity change take."
   (interactive)
   (let* ((id (cmacs-clawtilla-fleet--agent-id))
          (files (yes-or-no-p (format "Remove %s's files as well? " id)))
-         (computer (yes-or-no-p (format "Remove %s's computer as well? " id))))
+         ;; Which kinds of machine have something to delete, and what it
+         ;; is called, is libclawt's: a host agent is not offered it.
+         (delete (cmacs-clawtilla-ask
+                  "computer-delete" :agent id
+                  :type (alist-get 'computer
+                                   (cmacs-clawtilla-value-at-point 'agent))))
+         (computer (and delete
+                        (yes-or-no-p (concat (string-trim-right delete "[?.]")
+                                             "? ")))))
     (when (yes-or-no-p (format "Really remove %s? " id))
       (cmacs-clawtilla-fleet--act "agent.remove"
                                   ;; :false, not nil: nil encodes as {}

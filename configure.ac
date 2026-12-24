@@ -1057,7 +1057,7 @@ if test "$with_cmacs_clawtilla" != "no"; then
   # archives, searched again for members only libclawt wants.
   CMACS_CLAWTILLA_LIBS="$cmacs_clawtilla_dir/build/$cmacs_dep_buildtype/libclawt-1.0.a \
     $CMACS_LIBRECLAW_TAIL_LIBS"
-  # clawtilla >= 0.5x auto-probes two optional libraries in its config.mk
+  # clawtilla >= 0.5x auto-probes optional libraries in its config.mk
   # (QRENCODE ?=, POPPLER ?=) and libclawt-1.0.a then references them:
   # the pairing QR code and a PDF's first page as a thumbnail.  Same
   # questions asked here, so the link line matches the archive.
@@ -1067,6 +1067,11 @@ if test "$with_cmacs_clawtilla" != "no"; then
   PKG_CHECK_EXISTS([poppler-glib cairo],
     [CMACS_CLAWTILLA_LIBS="$CMACS_CLAWTILLA_LIBS `$PKG_CONFIG --libs poppler-glib cairo`"],
     [AC_MSG_NOTICE([poppler-glib not found -- clawtilla shows no PDF thumbnails])])
+  # clawtilla >= 0.9x reads the screen for Point and Chat with libpipewire
+  # itself when it finds it, so the final link needs it exactly then.
+  PKG_CHECK_EXISTS([libpipewire-0.3],
+    [CMACS_CLAWTILLA_LIBS="$CMACS_CLAWTILLA_LIBS `$PKG_CONFIG --libs libpipewire-0.3`"],
+    [AC_MSG_NOTICE([libpipewire-0.3 not found -- clawtilla's Point and Chat captures through gowl only])])
   # clawtilla >= 0.66 seals its federation envelopes with nettle and
   # hogweed, and lists both among its required libraries -- unlike the
   # two above there is no building without them, so say which package is
@@ -1091,6 +1096,8 @@ if test "$with_cmacs_clawtilla" != "no"; then
   CMACS_CLAWTILLA_OBJ="cmacs-clawtilla-init.o cmacs-clawtilla-defuns.o \
     cmacs-clawtilla-client.o cmacs-clawtilla-render.o \
     cmacs-clawtilla-view.o cmacs-clawtilla-models.o \
+    cmacs-clawtilla-remote.o cmacs-clawtilla-remote-defuns.o \
+    cmacs-clawtilla-point.o cmacs-clawtilla-point-defuns.o \
     cmacs-clawtilla-lrg-board.o cmacs-clawtilla-lrg-schedule.o \
     cmacs-clawtilla-lrg-condition.o cmacs-clawtilla-lrg-fleet.o"
   # The drawn office: clawtilla's own scene and feed, hosted in a libregnum

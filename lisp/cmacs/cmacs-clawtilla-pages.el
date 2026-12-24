@@ -186,6 +186,197 @@ GTK client's Export writes."
            ("o" "group by" cmacs-clawtilla-spending-group)
            ("x" "export CSV" cmacs-clawtilla-spending-export)))
 
+;;;; Spending: the charts.
+
+(defun cmacs-clawtilla-spend-chart--period ()
+  "Return the nick of the period on show."
+  (or (cmacs-clawtilla-page-state :period)
+      (cmacs-clawtilla-ask "usage-chart-default")))
+
+(defun cmacs-clawtilla-spend-chart--view ()
+  "Return the nick of the view on show."
+  (or (cmacs-clawtilla-page-state :view)
+      (car (cmacs-clawtilla-enum-nicks "usage-chart-view"))))
+
+(defun cmacs-clawtilla-spend-chart--payload (&optional trend)
+  "Return the `usage.ledger' payload of the breakdown, or with TREND its days."
+  (cmacs-clawtilla--parse
+   (cmacs-clawtilla-ask
+    "usage-chart-payload"
+    :period (cmacs-clawtilla-spend-chart--period)
+    :view (cmacs-clawtilla-spend-chart--view)
+    :agent (cmacs-clawtilla-page-state :agent)
+    :trend (if trend t :false)
+    :plain (if (cmacs-clawtilla-page-state :plain) t :false))))
+
+(defun cmacs-clawtilla-spend-chart--colors ()
+  "Return the agents' own colours, as JSON for libclawt."
+  (json-serialize
+   (or (cl-loop for agent in (cmacs-clawtilla-page-data 'agents 'agents)
+                for color = (alist-get 'color_resolved agent)
+                when (stringp color)
+                collect (cons (intern (alist-get 'id agent)) color))
+       (make-hash-table))))
+
+(defun cmacs-clawtilla-spend-chart--bar (parts &optional width)
+  "Return a bar of PARTS, conses of thousandths and colour, WIDTH wide.
+The parts are rounded together, so they never add up past their sum."
+  (let ((width (or width 40)) (sum 0) (drawn 0) (bar ""))
+    (pcase-dolist (`(,share . ,color) parts)
+      (setq sum (+ sum (or share 0)))
+      (let ((to (round (* width sum) 1000.0)))
+        (setq bar (concat bar (propertize (make-string (max 0 (- to drawn)) ?█)
+                                          'face (and color
+                                                     (list :foreground color)))))
+        (setq drawn (max drawn to))))
+    ;; Something was spent: the least a bar can say is one mark.
+    (if (and (= drawn 0) (> sum 0))
+        (propertize "▏" 'face (list :foreground (cdar parts)))
+      bar)))
+
+(defun cmacs-clawtilla-spend-chart--draw-rows (rows)
+  "Draw the breakdown ROWS of the chart model."
+  (dolist (row rows)
+    (let* ((bar (or (alist-get 'bar row) 0))
+           (segments (alist-get 'segments row))
+           (colors (alist-get 'colors row)))
+      (cmacs-clawtilla-page-insert-row
+       'spend-row row
+       (format "%-24s %10s  %s"
+               (truncate-string-to-width (or (alist-get 'label row) "?") 24
+                                         nil nil t)
+               (propertize (or (alist-get 'cost row) "") 'face 'bold)
+               (cmacs-clawtilla-spend-chart--bar
+                (if segments
+                    (mapcar (lambda (part)
+                              (cons (/ (* bar (or (alist-get 'width part) 0))
+                                       1000.0)
+                                    (alist-get 'color part)))
+                            segments)
+                  (list (cons bar (or (alist-get 'color row)
+                                      (car colors)))))))
+       (alist-get 'subtitle row)))))
+
+(defun cmacs-clawtilla-spend-chart--draw-trend (trend)
+  "Draw TREND, one bar a day."
+  (let ((series (alist-get 'series trend))
+        (days (alist-get 'days trend)))
+    (when days
+      (insert "\n  " (propertize "Day by day" 'face 'cmacs-clawtilla-team)
+              "  "
+              (mapconcat (lambda (entry)
+                           (concat (propertize "■" 'face
+                                               (list :foreground
+                                                     (alist-get 'color entry)))
+                                   " " (alist-get 'label entry)))
+                         series "  ")
+              "\n")
+      (dolist (day days)
+        (let ((bar (or (alist-get 'bar day) 0)))
+          (insert (format "  %-12s %10s  %s\n"
+                          (or (alist-get 'label day) "")
+                          (or (alist-get 'cost day) "")
+                          (cmacs-clawtilla-spend-chart--bar
+                           (cl-loop for part in (alist-get 'parts day)
+                                    for entry in series
+                                    collect (cons (/ (* bar part) 1000.0)
+                                                  (alist-get 'color
+                                                             entry)))))))))))
+
+(defun cmacs-clawtilla-spend-chart--draw ()
+  "Draw the Spend page: what was spent, on what, and when."
+  ;; A daemon before 0.86 cannot split a day: asked again, once, for the
+  ;; days alone.
+  (when (and (cmacs-clawtilla-page-error 'trend)
+             (not (cmacs-clawtilla-page-state :plain)))
+    (cmacs-clawtilla-page-set-state :plain t)
+    (cmacs-clawtilla-page-reload-soon (current-buffer)))
+  (let* ((breakdown (cmacs-clawtilla-page-text 'breakdown))
+         (trend (cmacs-clawtilla-page-text 'trend))
+         (model (and breakdown
+                     (cmacs-clawtilla-ask-parsed
+                      "usage-chart" :breakdown (cons :json breakdown)
+                      :trend (and trend (cons :json trend))
+                      :colors (cons :json
+                                    (cmacs-clawtilla-spend-chart--colors)))))
+         (rows (or (alist-get 'agents model) (alist-get 'sets model)
+                   (alist-get 'rows model))))
+    (insert "  " (cmacs-clawtilla-dim
+                  (string-join
+                   (delq nil
+                         (list (cmacs-clawtilla-pages--label
+                                "usage-chart-view"
+                                (cmacs-clawtilla-spend-chart--view))
+                               (cmacs-clawtilla-pages--label
+                                "usage-chart-period"
+                                (cmacs-clawtilla-spend-chart--period))
+                               (cmacs-clawtilla-page-state :agent)))
+                   " · "))
+            "\n\n")
+    (dolist (card (alist-get 'cards model))
+      (insert "  " (propertize (format "%-22s" (alist-get 'label card))
+                               'face 'cmacs-clawtilla-agent)
+              " " (propertize (or (alist-get 'value card) "") 'face 'bold)
+              "  " (cmacs-clawtilla-dim (or (alist-get 'detail card) ""))
+              "\n"))
+    (insert "\n")
+    (if (null rows)
+        (cmacs-clawtilla-page-insert-note "Nothing recorded"
+                                          "No turns in this period.")
+      (cmacs-clawtilla-spend-chart--draw-rows rows))
+    (when-let* ((note (alist-get 'note model)))
+      (insert "\n  " (cmacs-clawtilla-dim note) "\n"))
+    (cmacs-clawtilla-spend-chart--draw-trend (alist-get 'trend model))))
+
+(defun cmacs-clawtilla-pages--label (family nick)
+  "Return libclawt's label for NICK in FAMILY, or NICK."
+  (or (alist-get 'label (seq-find (lambda (entry)
+                                    (equal (alist-get 'nick entry) nick))
+                                  (cmacs-clawtilla-enum family)))
+      nick))
+
+(defun cmacs-clawtilla-spend-chart-period ()
+  "Choose the period the charts cover."
+  (interactive)
+  (cmacs-clawtilla-page-set-state
+   :period (cmacs-clawtilla-pages--choose "Period: " "usage-chart-period"))
+  (cmacs-clawtilla-page-load))
+
+(defun cmacs-clawtilla-spend-chart-view ()
+  "Choose what the spending is broken down by."
+  (interactive)
+  (cmacs-clawtilla-page-set-state
+   :view (cmacs-clawtilla-pages--choose "Show: " "usage-chart-view"))
+  (cmacs-clawtilla-page-load))
+
+(defun cmacs-clawtilla-spend-chart-agent ()
+  "Narrow the views about tags to one agent, or to every agent again."
+  (interactive)
+  (cmacs-clawtilla-page-set-state
+   :agent (cmacs-clawtilla-read-agent "Agent (empty for all): " nil t))
+  (cmacs-clawtilla-page-load))
+
+(cmacs-clawtilla-define-page "spend-chart"
+  :title "Spend"
+  :intro "What the fleet has cost, by agent, by kind of work and day by day."
+  :fetch (list (list 'breakdown "usage.ledger"
+                     #'cmacs-clawtilla-spend-chart--payload)
+               (list 'trend "usage.ledger"
+                     (lambda () (cmacs-clawtilla-spend-chart--payload t)))
+               (list 'agents "agent.list"))
+  :draw #'cmacs-clawtilla-spend-chart--draw
+  :events "\\`\\(turn\\.cost\\|usage\\.\\|spending\\.\\)"
+  :verbs '(("p" "period" cmacs-clawtilla-spend-chart-period)
+           ("o" "break down by" cmacs-clawtilla-spend-chart-view)
+           ("a" "one agent's tags" cmacs-clawtilla-spend-chart-agent)))
+
+;;;###autoload
+(defun cmacs-clawtilla-spend-chart (&optional conn)
+  "Show charts of what the fleet on CONN has cost."
+  (interactive)
+  (cmacs-clawtilla-page-open "spend-chart" conn))
+
+
 ;;;###autoload
 (defun cmacs-clawtilla-spending (&optional conn)
   "Show what the fleet on CONN has cost, from the daemon's ledger."
@@ -1737,6 +1928,7 @@ to the agent this buffer is about."
   ["What the work is for, and what it cost"
    [("p" "projects and budgets" cmacs-clawtilla-projects)
     ("s" "spending: the ledger" cmacs-clawtilla-spending)
+    ("c" "spending: charts" cmacs-clawtilla-spend-chart)
     ("i" "issues the sentinel found" cmacs-clawtilla-issues)]]
   ["Keeping and moving a fleet"
    [("h" "version history" cmacs-clawtilla-history)
