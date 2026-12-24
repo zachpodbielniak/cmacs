@@ -555,7 +555,8 @@ rows are turned into JSON on the editor thread just before a query is
 submitted, inside the dynamic extent of whoever submitted it.  When that
 is a model-facing caller the rows go through the rules first; your own
 queries (@kbd{M-x cmacs-lql-query}, the REPL, a results buffer) never
-do.
+do.  A query that may name a source counts as reading it, and the rows
+are dropped when the query ends.
 
 A source says what its columns @emph{are}, and the rules do the rest.
 The declaration is the fifth argument of @code{cmacs-lql-define-source},

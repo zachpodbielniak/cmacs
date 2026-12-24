@@ -62,6 +62,11 @@ byte-identical.  Authoring copies a template document and replaces its
 body, so output inherits styles someone actually designed rather than a
 generated stylesheet.
 
+An OpenDocument cell covered by a merge is refused: set the cell the
+merge starts at.  Overwriting the first cell of a shared @file{.xlsx}
+formula gives the others their own copy of it.  Tables, charts and
+pictures on a slide are read-only.
+
 One limit worth stating up front: parts are parsed as trees, so a part
 larger than 64@tie{}MB is refused rather than read or edited.  There is
 no streaming reader.  The refusal names the part and its size---it is
@@ -90,6 +95,10 @@ cells, and @code{cmacs-office-text} for the whole document as one
 searchable string.  Every block carries a writeback anchor---the part it
 came from, a stable id the file provides, and its ordinal within that
 part.
+
+When the package cannot be opened the buffer is left as it was read.
+When rendering fails after that, the buffer is made to visit no file, so
+saving it cannot overwrite the document.
 
 @node Office Entry Points
 @section Entry points

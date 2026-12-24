@@ -350,7 +350,7 @@ and @code{second_brain} are aliases.
 
 @example
 emacsctl sb ingest https://youtu.be/dQw4w9WgXcQ            # captions -> summary -> note
-emacsctl sb ingest -p resources -c technical/linux notes.pdf
+emacsctl sb ingest -p resources --category technical/linux notes.pdf
 emacsctl sb ingest -w -t "meeting,work" -T meeting call.mp3 # wait for the note
 emacsctl sb ingest --crawl --depth 2 --max-pages 30 https://docs.example.com/
 git log -5 | emacsctl sb ingest -f text --title "Recent commits" -p inbox
@@ -359,7 +359,7 @@ emacsctl sb ingest -N -p inbox scan.pdf                    # no model at all
 
 emacsctl sb jobs                                            # the queue
 emacsctl sb status sbi-3
-emacsctl sb tree -p resources -c technical                  # sbi --list
+emacsctl sb tree -p resources --category technical          # sbi --list
 emacsctl sb find zfs snapshots                              # sbf
 emacsctl sb doctor                                          # what this host can read
 @end example
@@ -371,7 +371,7 @@ work runs on the editor's main loop.  @option{-w/--wait} polls
 rather than blocking in the editor is deliberate: a @option{--gowl}
 editor's main thread is the desktop.
 
-Placement: @option{-p/--para} and @option{-c/--category}, or
+Placement: @option{-p/--para} and @option{--category}, or
 @option{-d/--directory} for an exact root-relative directory.  Without
 any, the editor's @code{cmacs-secondbrain-ingest-placement} decides ---
 by default the model chooses from the real tree and falls back to the

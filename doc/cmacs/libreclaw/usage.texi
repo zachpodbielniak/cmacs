@@ -101,7 +101,9 @@ lists, footnotes all work as usual.
 Type below @samp{* Compose} and press @kbd{C-c C-c}.  The compose
 region is read, cleared, sent async through the libreclaw channel,
 and inserted as a new @samp{** TIMESTAMP you} heading above the
-sentinel as a local echo.
+sentinel as a local echo.  While the channel is not connected yet the
+message is refused and your text stays in the compose region: send again
+in a moment.
 
 Buffer-local bindings:
 

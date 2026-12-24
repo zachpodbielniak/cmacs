@@ -95,13 +95,19 @@ C DEFUN.  Returns @code{t} if the in-process LcCmacsChannel is
 bound.  Requires both @code{(cmacs-libreclaw-running-p)} and
 @code{channels: cmacs: enabled: true} in the loaded YAML.
 
+@item cmacs-libreclaw-cmacs-channel-connected-p
+C DEFUN.  Returns @code{t} if that channel is bound and connected, so
+that a message injected now is taken.  It is not for a moment after a
+start.
+
 @item cmacs-libreclaw-cmacs-channel-inject ROOM-ID SENDER-ID BODY &optional SENDER-NAME
 C DEFUN.  Pushes @var{BODY} as an inbound message on
 @var{ROOM-ID} into libreclaw's pipeline.  Routes through
 @code{LcChannelManager}, @code{LcRouter}, and
 @code{LcSessionManager}, so the AI provider generates a response
 that eventually arrives through
-@code{cmacs-libreclaw--on-cmacs-response}.
+@code{cmacs-libreclaw--on-cmacs-response}.  Signals
+@code{cmacs-libreclaw-error} while the channel is not connected.
 
 @item cmacs-libreclaw-cmacs-channel-register-room ROOM-ID
 C DEFUN.  Marks @var{ROOM-ID} as a known room.  Idempotent.

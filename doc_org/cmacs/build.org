@@ -106,6 +106,16 @@ All CMacs features are auto-detected.  You can force them on or off:
 | =--with-cmacs-org-ex=         | Org-Ex interactive widget embedding     |
 | =--with-cmacs-mcp=            | MCP server for AI-native control        |
 | =--with-cmacs-video=          | GStreamer video overlay + =#+BEGIN_VIDEO= blocks |
+| =--with-cmacs-print=           | "Print to cmacs" CUPS printer and PDF intake |
+| =--with-cmacs-audio=           | GStreamer audio capture and playback, =#+BEGIN_AUDIO= blocks |
+| =--with-cmacs-whisper=         | Offline speech-to-text and dictation (whisper.cpp; requires audio) |
+| =--with-cmacs-piper=           | Offline text-to-speech through the Piper subprocess (requires audio) |
+| =--with-cmacs-libregnum=       | libregnum game engine: 3D scene buffers and the lrgeditor application (requires glib + pgtk) |
+| =--with-cmacs-gnuseye=         | GNU's Eye: live planetary situational-awareness globe (requires libregnum + glib) |
+| =--with-cmacs-gsurf=           | Embedded web browser (gsurf) as live WebKitGTK buffers |
+| =--with-cmacs-gsurf-lrg=       | gsurf's GTK-free libregnum backend, for =emacs --lrg= (requires gsurf + libregnum) |
+| =--with-cmacs-imgedit=         | Image and sprite editor on libregnum's layer compositor (requires libregnum) |
+| =--with-cmacs-vidstudio=       | Video editor on libregnum's Reel system (requires libregnum; ffmpeg to export) |
 | =--with-cmacs-cintrospect=    | Runtime C self-introspection (libdw+JIT)|
 | =--with-cmacs-emacsctl=       | emacsctl/cmacsctl CLI (standalone binary)|
 | =--with-cmacs-lrgterm=        | output_lrg libregnum/raylib display backend (=emacs --lrg=) |
@@ -175,17 +185,27 @@ Example with explicit flags:
   --with-cmacs-libreclaw \
   --with-cmacs-org-ex \
   --with-cmacs-mcp \
+  --with-cmacs-ai \
+  --with-cmacs-print \
   --with-cmacs-video \
+  --with-cmacs-audio \
+  --with-cmacs-whisper \
+  --with-cmacs-piper \
   --with-cmacs-cintrospect \
   --with-cmacs-libregnum \
+  --with-cmacs-gnuseye \
   --with-cmacs-lrgscript \
   --with-cmacs-roamgraph \
   --with-cmacs-secondbrain \
   --with-cmacs-office \
   --with-cmacs-screensaver \
+  --with-cmacs-gsurf \
+  --with-cmacs-gsurf-lrg \
   --with-cmacs-emacsctl \
   --with-cmacs-lrgterm \
   --with-cmacs-lrgvr \
+  --with-cmacs-imgedit \
+  --with-cmacs-vidstudio \
   --with-cmacs-transcode \
   --with-cmacs-transcribe \
   --with-cmacs-journal \
@@ -305,8 +325,7 @@ subsystems because it speaks multiple messaging protocols:
 - =libetpan= — IMAP / SMTP for the email channel
 - =libpq= — optional PostgreSQL audit backend
 - =yaml-0.1= — YAML configuration (via libreclaw's bundled
-  yaml-glib; cmacs dedups this at link time via the
-  =_libreclaw_strip= logic in =src/Makefile.in=)
+  yaml-glib headers; the code comes from cmacs's one copy)
 
 On Fedora: =libsoup3-devel json-glib-devel libcmark-devel
 sqlite-devel libetpan-devel libpq-devel libyaml-devel=.
@@ -319,18 +338,22 @@ libclawt (=deps/clawtilla/=) seals the messages between federated fleets with =n
 
 Clawtilla, libreclaw and ai-glib move together. libreclaw pins the ai-glib it was tested with, and libclawt calls ai-glib's media clients directly, so a newer clawtilla against an older ai-glib does not link.
 
-** Pinned dependency versions (2026-12)
+** Pinned dependency versions (2026-12-24)
 
-The four deps cmacs exposes most directly, and what each pin requires of the build. Bump them by checking out the tag in the submodule *after* =admin/cmacs-submodules.sh= (which resets pins), then update the nested submodules each parent pins by hand.
+What each pin requires of the build. Bump them by checking out the tag in the submodule *after* =admin/cmacs-submodules.sh= (which resets pins), then update the nested submodules each parent pins by hand.
 
 | Dep | Pin | Build notes |
 |-----------+----------+-------------|
-| libregnum | v0.14.1 | graylib a36019ce (v0.14.0). Colour emoji in paint text =dlopen=s =libcairo.so.2=, =libharfbuzz.so.0= and =libfontconfig.so.1= at run time; nothing new is linked, and emoji simply stay monochrome when one is missing. |
-| ai-glib | v0.18.3 | =AiCliClientClass= grew a field; cmacs subclasses nothing, so a rebuild is enough. =jansson= is optional and only for one ai-glib test. |
-| clawtilla | v0.83.10 | Nests libreclaw 0.32.3, which needs ai-glib >= 0.18.3 and podomation v1.0.7 (=deps/podomation= is pinned there too). No new link libraries. |
-| gsurf | v0.7.4 | The typelib is now =Gsurf-0.7= (=(gi-require "Gsurf" "0.7")=). The new =frames= module builds a WebKit web-process extension against =webkit2gtk-web-extension-4.1=, which =webkit2gtk4.1-devel= (Fedora) / =libwebkit2gtk-4.1-dev= (Debian) already provide; without it =frames.so= still builds and the frame calls report "not supported". |
+| libregnum | v0.33.2 | graylib v0.33.0. Colour emoji in paint text =dlopen=s =libcairo.so.2=, =libharfbuzz.so.0= and =libfontconfig.so.1= at run time; nothing new is linked, and emoji simply stay monochrome when one is missing. |
+| ai-glib | v0.26.0 | Links onnxruntime when =pkg-config libonnxruntime= finds it; =configure= repeats the probe. =jansson= is optional and only for one ai-glib test. |
+| clawtilla | v0.102.0 | Nests libreclaw v0.47.0. libreclaw's =deps/matrix-glib= is not cloned (see /Then stop cloning what nobody builds/). |
+| podomation | v1.2.2 | |
+| mcp-glib | v1.0.5 | |
+| yaml-glib | v1.0.4 | |
+| crispy | v0.2.2 | |
+| gsurf | v0.7.4 | The typelib is =Gsurf-0.7= (=(gi-require "Gsurf" "0.7")=). The =frames= module builds a WebKit web-process extension against =webkit2gtk-web-extension-4.1=, which =webkit2gtk4.1-devel= (Fedora) / =libwebkit2gtk-4.1-dev= (Debian) already provide; without it =frames.so= still builds and the frame calls report "not supported". |
 
-No new Fedora package is required by these pins. Optional: =jansson-devel= (ai-glib's =test-cursor-jansson=).
+Optional: =jansson-devel= (ai-glib's =test-cursor-jansson=).
 
 ** libcmacs-api.so
 
@@ -354,12 +377,13 @@ make -C cmacs/api
 
 ** Bacon modules (cmacs_gi, cmacs_pod)
 
-Built automatically by the top-level =make= when both
-=--with-cmacs-bacon= and =--with-cmacs-gi= are enabled
-(=src/Makefile.in= adds =$(CMACS_BACON_MODULES)= to the =all=
-target).  =make install= installs both =.so= files to
-=$prefix/lib64/bacon/modules/= (or =lib/bacon/modules/= on
-systems without =/usr/lib64=) --- no separate step required.
+Built by the top-level =make= when both =--with-cmacs-bacon= and
+=--with-cmacs-gi= are enabled.  Like =libcmacs-api.so=, they are handed
+to their own makefile on every =make=, which rebuilds them when a source
+changed.  =make install= installs both =.so= files to
+=$(libdir)/bacon/modules/=, the directory configure compiled into Emacs
+--- no separate step required.  Podomation's modules go to
+=$(libdir)/podomation/modules/= the same way.
 
 To rebuild them in isolation during development:
 
@@ -371,10 +395,10 @@ This automatically builds =libcmacs-api.so= first.  To install
 after a dev rebuild without re-running a full =make install=:
 
 #+begin_example
-sudo install -d /usr/local/lib64/bacon/modules
+sudo install -d /usr/local/lib/bacon/modules
 sudo install -m 644 cmacs/bacon/modules/cmacs_gi.so \
                     cmacs/bacon/modules/cmacs_pod.so \
-                    /usr/local/lib64/bacon/modules/
+                    /usr/local/lib/bacon/modules/
 #+end_example
 
 If the modules are missing after =sudo make install=, check that
@@ -508,6 +532,11 @@ Together these take a fresh checkout from about 8 GB to under 4 GB, and
 leave exactly one *build* of crispy, yaml-glib and mcp-glib where there
 were five, six and four.
 
+One skip is there for a different reason.  libreclaw's =deps/matrix-glib=
+is not a second copy of anything: it is opt-in (=MATRIX_GLIB=1=) and
+linked only into libreclaw's own executable, which cmacs does not build,
+and the SQLCipher it needs would shadow the SQLite cmacs links.
+
 The rule has a compile-line half too.  cmacs's own objects name the
 canonical header directories --- =deps/crispy/src= and
 =deps/yaml-glib/src= --- in the bacon, podomation and libregnum CFLAGS,
@@ -580,14 +609,30 @@ changing, not as a build that silently picks the wrong copy.
 
 * Static Library Deduplication
 
-Crispy and yaml-glib objects are vendored in multiple static archives
-(=libcrispy.a=, =libbacon-1.0.a=, =libgowl.a=), potentially compiled
-from different git commits.  The build system in =src/Makefile.in= strips
-duplicate objects from downstream archives before linking.
+Crispy and yaml-glib objects are embedded in several static archives:
+=libbacon-1.0.a=, =libgowl.a=, =libgsurf.a= and =liblibregnum.a=, beside
+the standalone =libcrispy.a=.  All of them are linked whole, so
+=src/Makefile.in= leaves each library in exactly one archive --- its
+/owner/ --- and links stripped copies of the others
+(=src/lib*-dedup.a=).  crispy's owner is =libcrispy.a=; yaml-glib's is
+=libbacon-1.0.a=.  When one of those is not bundled, the next archive in
+the list above owns it.
+
+The object names are taken from =deps/crispy/src= and
+=deps/yaml-glib/src= at make time, never from a list written in the
+makefile.  A written list went stale the first time crispy grew a file,
+and =--allow-multiple-definition=, which the libregnum link line carried
+then, hid it.  That flag is gone: a duplicate definition is a link error
+again, and a clean link is the proof that there are none.  No duplicate
+is needed or tolerated today.  libreclaw, podomation, ai-glib, mcp-glib,
+orm-glib, cad-glib, clawtilla and LQL embed neither library.
+
+When a new archive brings a copy, the link says =multiple definition=;
+add it to =_embedders= with a rule like its neighbours'.
 
 #+begin_quote
-*Warning*: Do NOT use =-Wl,-z,muldefs= --- it silently picks one
-implementation of duplicated symbols, causing ABI mismatches and
+*Warning*: Do NOT use =-Wl,-z,muldefs= or its synonym
+=--allow-multiple-definition= --- they silently pick one implementation of duplicated symbols, causing ABI mismatches and
 non-deterministic crashes.
 #+end_quote
 
@@ -919,6 +964,8 @@ file it is given and refuses =%ymm=/=%zmm= (AVX, AVX2, AVX-512; SVE
 z-registers on aarch64) outside the =libggml-cpu-*.so= variants and a
 short allow list of functions whose callers check the CPU.  The
 Containerfile runs it over =/build/stage/usr= after =make install=;
+A path that does not exist, or holds no ELF file at all, is an error
+(status 2) and not a clean result.
 =just isa-check= runs it over the tree and, with qemu-user installed,
 also starts =src/emacs= on emulated Nehalem (SSE4.2) and Haswell (AVX2,
 no AVX-512) and loads ggml's CPU backend --- which catches what a
@@ -945,8 +992,11 @@ their base.
 
 *** Updating is the same command
 
-There is no separate update path.  A second run copies the new image
-over the top and then *removes the files the previous image had and
+There is no separate update path, and it is safe from inside the session
+being updated.  A second run writes the new image's files --- each one
+unlinked and created again, never written in place, so a running
+=emacs --gowl= and the libraries it has mapped keep the old ones until
+they exit --- and then *removes the files the previous image had and
 this one does not*.
 
 That prune step is the reason the install keeps a manifest at
@@ -962,11 +1012,29 @@ still runs.  The other order leaves it with neither.  The manifest is
 written last, so an interrupted install leaves the previous manifest in
 place and the next run re-prunes from a state we know we wrote.
 
+A symlink to a directory is followed (Arch's =/usr/lib64= is one), and a
+path that left the manifest under one of its two names and joined it
+under the other is not deleted.  A symlink where the image has a /file/ is
+replaced, never written through.
+
 Only paths from our own manifest are ever considered for deletion, and
 only regular files and symlinks --- never directories, and never
 recursively.  An empty directory left behind is harmless; an installer
 that removes directories recursively is one that eventually removes
 something it does not own.
+
+*** Files in =/etc=
+
+An update replaces a file in =/etc= only while it still is what the last
+install wrote; =/usr/share/cmacs/container-etc-sums= holds the checksums.
+One you edited, or made a symlink, stays as it is, and the image's
+version is put beside it as =NAME.cmacs-new=.  Move that over yours and
+later updates replace the file again.  =--dry-run= names the files that
+would be kept.  An install from before the checksums existed keeps every
+file that differs from the image's, except the old stock
+=/etc/pam.d/gowl=, which is recognised.
+
+*** Asking without installing
 
 =--check= answers "is there anything new?" and touches nothing, exiting
 0 when up to date and 1 when an update is available, so it composes:
@@ -1134,7 +1202,8 @@ synced-on: 2026-12-05
   =rm -rf native-lisp/=
 - =g_main_context_iteration= in =cmacs-glib-iteration= does NOT go
   through the =waiting_for_input= guard --- only use from Lisp code
-  that knows Emacs is not in input-wait state
+  that knows Emacs is not in input-wait state, on the main thread
+  (it signals on any other)
 - Bacon =--bacon= mode forks the emacs process --- =fork()= safety
   constraints apply (no threads before fork)
 
@@ -1157,6 +1226,7 @@ Test files in =test/cmacs/=:
 | =cmacs-config-tests.el=      | Config loading    |
 | =cmacs-office-tests.el=      | Office packages (round-trip gate) |
 | =cmacs-verify-fresh-tests.el= | The stale-artifact guard below |
+| =cmacs-packaging-tests.el=    | Installer, PAM profiles, link rules, install paths, flags in the docs |
 | =cmacs-perf-tests.el=         | The perf harness (below)       |
 
 ** Before trusting a result: =just verify-fresh=
@@ -1167,7 +1237,7 @@ tree has done that through every door it has: =test/cmacs/*.elc= older
 than the =src/emacs= that should have recompiled them (33 fake failures
 in 8 suites), =lisp/cmacs/*.elc= older than their =.el= (Emacs loads the
 =.elc= anyway), =libcmacs-api.so= and the bacon modules (which
-=src/Makefile.in= builds only when they are /absent/), gowl module =.so=
+=src/Makefile.in= used to build only when they were /absent/), gowl module =.so=
 files and =xdg-desktop-portal-gowl= (a portal test ran a binary weeks
 old), a bundled =libwhisper.a= linked against new headers, and a
 =src/temacs= that was never relinked after a dep archive it links

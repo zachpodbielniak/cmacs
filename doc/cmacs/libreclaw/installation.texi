@@ -70,10 +70,9 @@ subsystem used by the remote mode; libdex-1 was also added to the
 system-deps set at the same time)
 @end itemize
 
-The bundled path pulls in libreclaw's vendored ai-glib, yaml-glib,
-and podomation submodules.  The dedup logic in
-@file{src/Makefile.in} (@code{_libreclaw_strip}) strips yaml-glib
-and podomation duplicates from libreclaw's archive before linking.
+The bundled path builds libreclaw against cmacs's own ai-glib, yaml-glib,
+podomation and mcp-glib, so its archive carries no second copy of any of
+them.
 
 @subsection GIR / typelib
 

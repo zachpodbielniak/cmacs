@@ -128,10 +128,11 @@ The classifier is `cmacs/gesture/cmacs-hand-gesture.c`, shared with VR. Continuo
 | `cmacs-audio-play-file` | Play a file (`C-c v p`) |
 | `cmacs-audio-stop-all` | Stop everything (`C-c v x`) |
 | `cmacs-audio-list` | List handles |
+| `cmacs-audio-capturing-p HANDLE` | t if HANDLE is a capture stream that is recording |
 | `cmacs-audio-level` | `(PEAK . RMS)` dB |
 | `cmacs-audio-waveform-svg` | Waveform as an SVG string |
 
-**Org block:** `#+BEGIN_AUDIO :src "x.wav" :width :height :colour`. Start capture with `M-x cmacs-audio-org-record` inside a `:record t` block, and stop with `cmacs-audio-org-finish`. The WAV goes to `cmacs-audio-output-dir`.
+**Org block:** `#+BEGIN_AUDIO :src "x.wav" :width :height :colour`. Start capture with `M-x cmacs-audio-org-record` inside a `:record t` block, and stop with `cmacs-audio-org-finish`. The WAV goes to `cmacs-audio-output-dir`. Recordings are kept whole; if writing fails the mic is released and `cmacs-audio-finish-recording` can save it again.
 
 **MCP:** `record_audio` (`seconds*`, `output_path`) writes a WAV and returns its path. From the shell: `emacsctl tool audio record --seconds 5`.
 

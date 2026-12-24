@@ -924,6 +924,7 @@ Run an LQL query inside the editor and return the rows as a text table. LQL is a
 - CLI :: =emacsctl tool data lql-query=
 - Surfaces :: mcp, dbus, cli, menu, agents
 - Returns :: string
+- Flags :: async (timeout 135s)
 
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
@@ -4611,6 +4612,7 @@ Run an LQL query on the libresearch metasearch server and return the rows. LQL i
 - CLI :: =emacsctl tool web lql=
 - Surfaces :: mcp, dbus, cli, menu, agents
 - Returns :: string
+- Flags :: async (timeout 960s)
 
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
@@ -4624,6 +4626,7 @@ Research a question on the web and return a cited answer. A libresearch server s
 - CLI :: =emacsctl tool web research=
 - Surfaces :: mcp, dbus, cli, menu, agents
 - Returns :: string
+- Flags :: async (timeout 960s)
 
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|

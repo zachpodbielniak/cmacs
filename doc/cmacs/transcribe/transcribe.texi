@@ -219,6 +219,12 @@ By default every output is a sidecar next to its input.  Set
 and @code{cmacs-transcribe-summary-dir} (@kbd{O}) to file summary documents into a
 notes / PARA repository independently.
 
+Two inputs never share an output: with @code{base} naming a second
+@file{talk.*} becomes @file{talk.mov.txt}, then @file{talk.mov-2.txt}.
+Starting interactively asks before replacing files not made in this
+session; from Lisp it only logs.  A summary never replaces an Org file
+that lacks this input's @samp{- Source file:} line.
+
 Once a file is done its queue line becomes a button: press @kbd{v} (or click it
 with @kbd{mouse-2}) to open the @file{.txt} transcript, and @kbd{V} to open the
 @file{.org} summary if one exists.  If you ran the queue with summaries off, put

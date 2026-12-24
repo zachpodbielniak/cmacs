@@ -119,9 +119,9 @@ when they moved, because the interface name now carries that context.
 @item SetClientGeometry        @tab (ssiiii) -> (s) @tab pattern, by, x, y, width, height
 @item Spawn                    @tab (s) -> (s)     @tab Launch a command with WAYLAND_DISPLAY set
 @item SetLayout                @tab (s) -> (s)     @tab "tile" / "float" / "monocle"
-@item SetMfact                 @tab (d) -> (s)     @tab Master-area split
-@item SetNmaster               @tab (i) -> (s)     @tab Master-window count
-@item ViewTags                 @tab (u) -> (s)     @tab Visible tag mask
+@item SetMfact                 @tab (d) -> (s)     @tab Master-area split of the focused monitor
+@item SetNmaster               @tab (i) -> (s)     @tab Master-window count of the focused monitor
+@item ViewTags                 @tab (u) -> (s)     @tab Visible tag mask of the focused monitor
 @item WorkspaceList            @tab () -> (s)      @tab Workspaces, as JSON
 @item WorkspaceSwitch          @tab (i) -> (s)     @tab Switch to workspace by id
 @item AddRule                  @tab (ssubi) -> (s) @tab app_id, title, tags, floating, monitor
@@ -129,9 +129,9 @@ when they moved, because the interface name now carries that context.
 @item AddKeybindFull           @tab (siss) -> (s)  @tab key, action-id, arg, desc
 @item RunKeybind               @tab (s) -> (s)     @tab Run what a key is bound to
 @item ListKeybinds             @tab () -> (s)      @tab Bound keys with action nick, arg and desc
-@item Lock / Unlock            @tab () -> (s)      @tab Toggle the session lock
+@item Lock / Unlock            @tab () -> (s)      @tab Lock the session; @code{Unlock} always returns an error
 @item Screenshot               @tab (ssss) -> (s)  @tab mode, client, by, file
-@item ReloadConfig             @tab () -> (s)      @tab Reload the gowl config
+@item ReloadConfig             @tab () -> (s)      @tab Reload the gowl config; an error when the file does not load
 @item ConfigGet                @tab (s) -> (s)     @tab Read a top-level config property
 @item SetScreensaverWallpaper  @tab (s) -> (s)     @tab Animated screensaver wallpaper (config name)
 @item StopScreensaverWallpaper @tab () -> (s)      @tab Stop the animated wallpaper

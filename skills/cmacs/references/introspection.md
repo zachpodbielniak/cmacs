@@ -20,7 +20,7 @@ How to inspect and patch cmacs's own C layer, embed widgets and ink in Org, prin
 
 - Browsers: `cmacs-c-list-symbols`, `cmacs-c-list-defuns-buffer`, `cmacs-c-list-objects-buffer`, `cmacs-c-show-symbol`, `cmacs-c-show-type`, `cmacs-c-show-defun`, `cmacs-c-show-stack`.
 - JIT REPL: `M-x cmacs-c-jit-repl`.
-- JIT files go to a private `mkdtemp` directory (`cmacs-jit-XXXXXX`, mode 0700) under `$XDG_RUNTIME_DIR`. `cmacs-c-handle-dispose` removes them.
+- JIT files go to a private `mkdtemp` directory (`cmacs-jit-XXXXXX`, mode 0700) under `$XDG_RUNTIME_DIR`. `cmacs-c-handle-dispose` removes them; it is an error while a patch uses the handle.
 - MCP tools are published dotted; clients may show them as `cmacs_c_*`:
   - Read: `cmacs.c.list`, `cmacs.c.symbol_info`, `cmacs.c.type_info`, `cmacs.c.function_source` (arg `name`), `cmacs.c.defun_info` (arg `symbol`), `cmacs.c.addr_to_source` (arg `addr`), `cmacs.c.stack_trace` (arg `depth`).
   - `cmacs.c.compile_snippet` and `cmacs.c.call_handle` are still Phase 2 stubs over MCP and return `cmacs-cintrospect-not-implemented`.
@@ -37,7 +37,7 @@ Prefer these static reads over `eval` when answering "where is X defined" or "wh
 ## cpatch: runtime C hot-patching (`--enable-cmacs-cpatch`, **off by default**)
 
 - Phase 1 swaps `Lisp_Subr.function` pointers atomically: `cmacs-c-patch-defun SYM NEW-FN-ADDR`, `cmacs-c-unpatch-defun SYM`, `cmacs-c-patch-list`, `cmacs-c-unpatch-all` (panic button; returns the count restored).
-- `cmacs-c-patch-function`, `cmacs-c-unpatch-function` and `cmacs-c-patch-diff` are Phase 3 stubs (trampoline detours) and signal.
+- `cmacs-c-patch-function NAME ADDR` / `cmacs-c-unpatch-function NAME` install and remove a trampoline detour on any C function; `cmacs-c-patch-diff` previews it. An unpatch that fails is an error and the patch stays in `cmacs-c-patch-list` (`cmacs-c-unpatch-all` reports and skips it).
 - `M-x cmacs-c-list-patches-buffer` → `*cmacs-c-patches*`: `u` unpatches one row, `U` unpatches all.
 - MCP `cmacs.c.patch_defun` (`symbol`, `addr`), `cmacs.c.unpatch_defun`, `cmacs.c.patch_log` and `cmacs.c.unpatch_all` are BLOCKED until the user sets `cmacs-mcp-cintrospect-enable-patching` to t.
   - They are in the brigade **privileged** set (`cmacs/ai-brigade/cmacs-brigade-allowlist.c`), along with `compile_snippet` and `call_handle`.

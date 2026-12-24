@@ -54,7 +54,7 @@ make -j"$(nproc)"
 | C in `cmacs/` | `make -j$(nproc)`; if it did not relink: `rm -f src/temacs && make -j$(nproc)` (or `just relink`) |
 | `configure.ac` | `./autogen.sh` then `./configure` again. Bare `autoconf` produces a broken configure (gcc detected as clang, year-2038 failure). |
 | New subsystem | `git add src/cmacs-<name>-*.c` symlinks (tracked; `gl-stamp` needs them) |
-| `cmacs/api/` | `make -C cmacs/api all` — top-level make only builds `libcmacs-api.so` when absent |
+| `cmacs/api/` | `make` (or only it: `make -C cmacs/api all`) |
 | `cmacs/bacon/modules/` | `make -C cmacs/bacon/modules BACON_DIR=$PWD/deps/bacon API_DIR=$PWD/cmacs/api` |
 | gowl modules | `just gowl-modules` (builds the debug tree `just gowl` loads); `make build/.../x.so` is a no-op |
 | `lisp/cmacs/*.el` | clear compiled caches (below) |
@@ -128,7 +128,7 @@ Gotchas: mtime ordering (step 3+5), absolute paths in Makefiles (step 4), and ab
 | Command | Purpose |
 |---------|---------|
 | `./build-container [TARGET]` / `just container TARGET` | Build a `FROM scratch` image holding `/usr` + `/etc`. TARGET: `44` (Fedora, default), `24.04`, `26.04`, `arch`, `freebsd-15.1`. `--push`, `--only-push`, `--jobs N`, `-- BUILDAH ARGS`. |
-| `sudo ./install-from-container [TARGET]` | Install AND update (same command). Prunes files the previous image had via `/usr/share/cmacs/container-manifest`. `--check`, `--dry-run`, `--local`, `--prefix DIR`, `--no-prune`, `--force`, `--tag`. Refuses distro/arch mismatch read from the machine. |
+| `sudo ./install-from-container [TARGET]` | Install AND update (same command). Prunes files the previous image had via `/usr/share/cmacs/container-manifest`. `--check`, `--dry-run`, `--local`, `--prefix DIR`, `--no-prune`, `--force`, `--tag`. Refuses distro/arch mismatch read from the machine. Files are unlinked and rewritten, so it is safe under a running session. An edited `/etc` file is kept, the new one goes beside it as `NAME.cmacs-new`. |
 | `just distrobox TARGET` (`dbox`) | Build + install into a long-lived `cmacs-<distro>-<ver>` box from a sources-only copy under `build/distrobox/<box>/`; exports binaries to `~/bin/export`. |
 
 `/usr/share/cmacs/container-release` records distro/release/libdir/arch/version. Use podman + `Containerfile`, never docker.

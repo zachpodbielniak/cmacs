@@ -308,13 +308,15 @@ embedded Doom config.
 - Subsystem static libraries (e.g. =libgsurf.a=, =liborgex-1.0.a=) are
   whole-archived into temacs.
 - *Static-library dedup* (the critical invariant): crispy and yaml-glib
-  objects are vendored in several archives, possibly from different
-  commits.  The =_bacon_strip= / =_gowl_strip= / =_libreclaw_strip= /
-  =_gsurf_strip= machinery runs =ar d= to delete duplicate objects from
-  the downstream archives before linking, and strips any
-  =-Wl,-z,muldefs= from the per-lib LIBS.  *Never* re-add
-  =-Wl,-z,muldefs= --- it silently picks one implementation, giving an ABI
-  mismatch and non-deterministic crashes.
+  objects are embedded in several archives, possibly from different
+  commits.  The =_bacon_strip= / =_gowl_strip= / =_gsurf_strip= /
+  =_libregnum_strip= machinery runs =ar d= on copies of the downstream
+  archives (=*-dedup.a=) so one archive keeps each library, taking the
+  object names from the canonical sources.  *Never* add =-Wl,-z,muldefs=
+  or =--allow-multiple-definition= --- they silently pick one
+  implementation, giving an ABI mismatch and non-deterministic crashes.
+- Every bundled archive's rule has =FORCE=, so the dep's own make decides
+  whether it is current.
 - =make-docfile= / =gl-stamp= need the cmacs =.c= files visible from
   =srcdir=; a =cmacs-symlinks= prerequisite + the
   =/* CMACS: make-docfile needs .c files visible from srcdir. */= hunk

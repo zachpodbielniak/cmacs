@@ -70,13 +70,14 @@ Then restart Emacs.
 
 @subsection Duplicate-symbol link errors after updating libreclaw
 
-Libreclaw vendors yaml-glib and podomation inside
-@file{liblc-1.0.a}.  The dedup logic in @file{src/Makefile.in}
-(@code{_libreclaw_strip}) strips duplicates before linking.  If a
-new libreclaw release vendors additional objects, extend
-@code{_dup_yaml} / @code{_dup_podomation_objs}.
+@file{liblc-1.0.a} holds only libreclaw's own objects: yaml-glib, crispy
+and podomation come from cmacs's one copy of each.  A @samp{multiple
+definition of 'yaml_*'} after updating libreclaw therefore means its
+archive started to embed one; give it a dedup rule in
+@file{src/Makefile.in} beside the four that are there.
 
-Do NOT add @code{-Wl,-z,muldefs} — that leads to non-deterministic
+Do NOT add @code{-Wl,-z,muldefs} or
+@code{--allow-multiple-definition} — that leads to non-deterministic
 ABI mismatches.
 
 @subsection Crash with ``Fatal error 6: Aborted'' in @code{signal_or_quit}

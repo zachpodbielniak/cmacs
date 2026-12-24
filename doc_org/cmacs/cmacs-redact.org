@@ -186,7 +186,7 @@ What it does not do:
 
 * LQL sources
 
-An agent that can run a query can read the editor-state sources, so they are redacted where every query passes: the snapshot. A Lisp source's rows are turned into JSON on the editor thread just before a query is submitted, inside the dynamic extent of whoever submitted it. When that is a model-facing caller the rows go through the rules first; your own queries (=M-x cmacs-lql-query=, the REPL, a results buffer) never do.
+An agent that can run a query can read the editor-state sources, so they are redacted where every query passes: the snapshot. A Lisp source's rows are turned into JSON on the editor thread just before a query is submitted, inside the dynamic extent of whoever submitted it. When that is a model-facing caller the rows go through the rules first; your own queries (=M-x cmacs-lql-query=, the REPL, a results buffer) never do.  A query that may name a source counts as reading it, and the rows are dropped when the query ends.
 
 A source says what its columns /are/, and the rules do the rest. The declaration is the fifth argument of ~cmacs-lql-define-source~, or ~cmacs-lql-set-source-redaction~ afterwards:
 

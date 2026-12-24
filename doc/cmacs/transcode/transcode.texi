@@ -261,7 +261,11 @@ Concurrent ffmpeg processes (default @code{1}, i.e.@: sequential).
 @item cmacs-transcode-poll-interval
 Seconds between live redraws (default @code{2}; @code{nil} disables).
 @item cmacs-transcode-overwrite
-Pass @option{-y} to overwrite outputs (default @code{t}).
+Pass @option{-y} to overwrite outputs (default @code{t}).  Two inputs
+never share an output: a second @file{a.*} becomes @file{a.mov.mkv}, then
+@file{a.mov-2.mkv}, and an output is never a queued input.  Starting
+interactively asks before replacing files not made in this session; from
+Lisp it only logs.
 @item cmacs-transcode-max-retries
 Attempts per video job before it fails (default @code{3}; audio is tried once).
 @item cmacs-transcode-process-filter

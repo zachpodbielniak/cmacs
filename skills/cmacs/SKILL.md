@@ -179,7 +179,7 @@ It is now `my_word_count` over MCP, `emacsctl tool my word-count --buffer notes.
 - Never invent a function, variable, tool or key: grep `lisp/cmacs/`, `cmacs/`, or ask the live instance (`fboundp`, `describe_function`).
 - Never pattern-kill processes, run `bootc usr-overlay`, or install host packages without asking.
 - Never test GUI or compositor behaviour on the live session — use the rig or a private headless gowl.
-- Never `DEFSYM` a name another file already DEFSYMs, never use `-Wl,-z,muldefs`, never store an unprotected `Lisp_Object` in GLib memory (see `AGENTS.md`).
+- Never `DEFSYM` a name another file already DEFSYMs, never use `-Wl,-z,muldefs` or `--allow-multiple-definition`, never store an unprotected `Lisp_Object` in GLib memory (see `AGENTS.md`).
 
 ## Sync point
 

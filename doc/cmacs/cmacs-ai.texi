@@ -764,6 +764,9 @@ is fired with the buffer prefix + suffix as FIM context; the result
 renders as a @code{shadow}-faced after-string overlay.  @kbd{TAB}
 accepts; any other key dismisses.
 
+The request is asynchronous, so typing never waits for it.  An answer
+that comes after you moved point or changed the buffer is dropped.
+
 Default provider is @code{claude-code} (CLI wrapper) so per-keystroke
 HTTP costs are avoided; override with
 @code{cmacs-ai-completion-provider}.
@@ -858,6 +861,11 @@ output valid UTF-8.
 Custom Elisp tools are registered via
 @code{cmacs-ai-tools-register}; the callback is invoked with
 @code{(NAME INPUT-JSON ID)} on each model call and must return a string.
+
+@defun cmacs-ai-tools-callback executor name
+Return the Lisp function registered on @var{executor} for the tool
+@var{name}, the last one when several were, or @code{nil} for a built-in.
+@end defun
 
 Callbacks may safely touch buffers and Emacs state.  On the synchronous
 @code{cmacs-ai-call} path they run on the main thread directly; on the

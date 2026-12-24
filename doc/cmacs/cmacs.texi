@@ -236,7 +236,21 @@ without dispatching.
 
 @noindent
 All GLib callbacks fire on the Emacs main thread.  No additional
-threads are created.
+threads are created, and a Lisp thread never dispatches the context.
+
+C code that calls Lisp from a GLib callback uses
+@code{cmacs_dispatch_safe_callN} or
+@code{cmacs_dispatch_safe_callN_value}: errors and throws stop there.  A
+dropped @code{throw} leaves a line in @file{*Messages*}; the one
+@code{while-no-input} makes is put back as the pending quit and takes
+effect once GLib has returned.
+
+What only a person may do (unlock the session, approve a paid job, fill a
+secret) asks @code{cmacs_dispatch_asked_from_aside_p ()}; never write a
+second copy of the test.  It is true while a dispatch is on the C stack,
+on a Lisp thread, in a timer, and in an RPC or agent context, so Lisp
+sent by a client cannot bind its way past it.  It does not see code left
+behind for your own next command, such as a hook.
 
 @section Elisp Primitives
 
@@ -245,7 +259,8 @@ threads are created.
 Return non-nil if the GMainContext exists.
 
 @item cmacs-glib-iteration &optional BLOCK
-Run one iteration of the GLib main loop.
+Run one iteration of the GLib main loop.  Signals an error in a thread
+other than the main one.
 
 @item cmacs-glib-pending-p
 Return non-nil if any GLib sources are pending.
@@ -331,7 +346,7 @@ The bridge automatically converts between GValues and elisp:
 @multitable @columnfractions .3 .3 .4
 @headitem GType @tab Elisp Type @tab Notes
 @item @code{G_TYPE_BOOLEAN} @tab @code{t}/@code{nil} @tab
-@item @code{G_TYPE_INT} etc. @tab fixnum @tab All integer types
+@item @code{G_TYPE_INT} etc. @tab integer @tab @code{long} and 64-bit types may be bignums
 @item @code{G_TYPE_FLOAT/DOUBLE} @tab float @tab
 @item @code{G_TYPE_STRING} @tab string @tab
 @item any enum or flags type @tab fixnum @tab Matched by @code{G_TYPE_IS_ENUM}/@code{G_TYPE_IS_FLAGS}
@@ -341,7 +356,11 @@ The bridge automatically converts between GValues and elisp:
 
 One converter serves property reads and signal parameters, so a
 handler sees the same value @code{gobject-get} returns.  An integer is
-accepted where a float or double property is set.
+accepted where a float or double property is set.  An integer outside the
+range of its GLib type, of any width from 8 to 64 bits, signals
+@code{args-out-of-range} instead of being cut down, so -1 for a
+@code{guint} is an error.  Flags alone also accept a negative 32-bit
+mask, because @code{gi-enum} returns some that way.
 
 @section GClosure Integration
 
@@ -393,7 +412,9 @@ Call a method on a GObject instance or a wrapped boxed value.
 Registered boxed structs returned by GI calls (@code{GMainContext},
 @code{GDateTime}, @code{GBytes}) arrive as boxed values and go back in
 as struct parameters.  Returns the callee gives away (@code{transfer
-full}) are released once the Lisp wrapper holds its own reference.
+full}) are released once the Lisp wrapper holds its own reference, and
+arguments it takes over are its own: strings and registered boxed values
+are copied, objects referenced.
 
 @item gi-enum NAMESPACE ENUM MEMBER
 Resolve an enum value.
@@ -1639,7 +1660,8 @@ Execute C @var{CODE}, capturing stdout as a string.
 @item crispy-run FILE &rest ARGS
 Compile and execute a @file{.c} file with arguments.
 @item crispy-compile FILE
-Compile @var{FILE}, return the cached binary path.
+Compile @var{FILE} and return the path of the compiled @file{.so} in the
+cache, without running it.
 @item crispy-repl-eval CODE
 Evaluate in the persistent REPL; returns the exit code.  Preprocessor
 directives, function definitions, and type declarations accumulate in
@@ -2749,7 +2771,7 @@ accepts either the integer code (0--7) or one of the canonical names
 Discover output names via @kbd{M-x cmacs-gowl-list-monitors} or
 @code{cmacsgi monitor list}.
 
-Changes take effect live on @kbd{M-x cmacs-gowl-reload-config},
+Changes take effect live on @code{(gowl-reload-config-from-search-path)},
 @code{cmacsgi compositor reload}, or the @kbd{Mod+R} keybind --- no
 compositor restart needed.
 
@@ -3615,7 +3637,8 @@ The module counts every use of every match
 @file{$XDG_STATE_HOME/gowl/gabbrev-stats.tsv}).
 @code{cmacs-gowl-gabbrev-list} has @samp{Uses} and @samp{Last used}
 columns, and @kbd{U} narrows it to the matches that never fired;
-@code{cmacs-gowl-gabbrev-stats-reset} forgets the counts.
+@code{cmacs-gowl-gabbrev-stats-reset} forgets the counts, and asks first
+when that means all of them.
 
 @vindex cmacs-gowl-gabbrev-learn
 @findex cmacs-gowl-gabbrev-suggestions
@@ -4443,21 +4466,26 @@ Move client to position.
 @item gowl-resize-client CLIENT W H
 Resize client.
 @item gowl-set-tags CLIENT MASK
-Set tag bitmask on client.  Bits past the configured @code{tag-count}
+Set tag bitmask on client and re-tile its monitor.  Bits past the configured @code{tag-count}
 are dropped; a mask with no real tag does nothing.
 @item gowl-view-tags MASK
 Switch tag view (only tags up to @code{tag-count}).
+@item gowl-toggle-tag-view TAG &optional MONITOR
+Show or hide one tag, a 0-based index, and re-tile.  The last visible tag
+stays visible.
+@item gowl-toggle-client-tag CLIENT TAG
+Add or remove one tag, a 0-based index, on client and re-tile its monitor.
 @item gowl-set-layout NAME
 Set layout on current monitor.
 @item gowl-get-layout &optional MONITOR
 Get the current layout on a monitor.
 @item gowl-set-mfact FACTOR &optional MONITOR
 Set the master-area ratio (0.05--0.95).  In vsplit mode this sizes the
-master area height instead of its width.
+master area height instead of its width.  Re-tiles the monitor.
 @item gowl-get-mfact &optional MONITOR
 Get the master-area ratio.
 @item gowl-set-nmaster N &optional MONITOR
-Set the master window count.
+Set the master window count and re-tile the monitor.
 @item gowl-get-nmaster &optional MONITOR
 Get the master window count.
 @item gowl-set-vsplit VSPLIT &optional MONITOR
@@ -6249,17 +6277,16 @@ What is registered, and what is being held back.
 @item M-x cmacs-gowl-bar-plugin-load
 Load one into the running session.
 @item M-x cmacs-gowl-bar-plugin-reload
-Recompile and swap in an edit, without a restart.
+Rebuild and swap in an edit, without a restart.
 @item M-x cmacs-gowl-bar-plugin-unload
 Drop it and every widget using it.
 @item M-x cmacs-gowl-bar-plugin-clear
 Let a quarantined plugin load again.
 @end table
 
-Compiling a @file{.c} plugin pauses the compositor for as long as the
-compiler takes --- around a hundred milliseconds.  That is a
-deliberate, rare action; registering off-thread would mean mutating the
-registry from a thread that does not own it.
+A @file{.c} plugin is compiled on the bar's own thread; the reply says
+@samp{building ...}, and the plugin is loaded when the compiler is done.
+The result comes as a log line, and a failure as a toast as well.
 
 Unloading removes the plugin and its widgets but leaves the shared
 object mapped.  Unmapping code a queued worker or a pending callback
@@ -6267,7 +6294,9 @@ may still point into is how a hot-unload becomes a crash somewhere
 else, and the memory saved is a few tens of kilobytes.  It is also why
 the vtable form is the one to use: a @code{GType} cannot be
 unregistered, so a plugin that defines its own class can be dropped but
-a recompiled version cannot re-register the same class name.
+not replaced.  Reloading a rebuilt one is refused with an error, and the
+old one keeps running until a restart; a vtable plugin is really
+reloaded.
 
 @subsubsection Bar Plugin Containment
 @anchor{Bar Containment}
@@ -6385,8 +6414,8 @@ working PAM service, and engages the lock so the password prompt is
 drawn.  Use @code{gowl-configure-screenlock} to set colors, font, PAM
 service, and auto-lock timeout; @code{gowl-locked-p} queries state and
 @code{gowl-unlock} force-unlocks (administrative override, no password).
-It is the user's own escape hatch only: it signals in an RPC or agent
-context (D-Bus @code{Compositor.Unlock}, @samp{emacsctl compositor
+It is the user's own escape hatch only: it signals in a timer, a GLib
+callback, a Lisp thread, and an RPC or agent context (D-Bus @code{Compositor.Unlock}, @samp{emacsctl compositor
 unlock}, @samp{cmacsctl gowl unlock}, bacon @code{GowlUnlock},
 podomation @code{unlock}, MCP), and gowl's own socket has no
 @code{unlock} command.
@@ -6401,13 +6430,27 @@ podomation @code{unlock}, MCP), and gowl's own socket has no
     ("bg-color" . "#1e1e2e")))
 @end example
 
+One holder has the lock at a time: this module or a lock program
+speaking @code{ext-session-lock-v1}.  A second lock is refused while the
+first is held.  What a lock program that died leaves behind stays sealed,
+and only another lock program can take it over.  The auto-lock timeout
+starts whatever @code{cmacs-gowl-lock-command} names, and this module's
+own screen only when that is @code{nil}.
+
 @strong{PAM is required to unlock.}  @code{gowl-lock} refuses to engage
 (signalling @code{gowl-error}) unless a usable service exists under
 @file{/etc/pam.d} --- it never drops you onto a blank, unopenable
 screen.  It looks for @file{/etc/pam.d/gowl} first, then falls back to
 @code{system-auth} and @code{login}.  Install the bundled profile with
 @samp{sudo make install-cmacs-pam} (it also runs as part of
-@samp{sudo make install}).
+@samp{sudo make install}).  There are two, because distributions name
+the shared stack differently: @file{etc/pam.d/gowl} includes
+@code{system-auth} (Fedora, Arch), @file{etc/pam.d/gowl.debian} includes
+@code{common-auth} and @code{common-account} (Debian, Ubuntu).
+@file{admin/cmacs-install-pam.sh} installs the one this machine has as
+@file{/etc/pam.d/gowl}; the other would refuse the right password.  An
+existing profile is left alone, unless it is our unmodified
+@code{system-auth} one on a machine without @code{system-auth}.
 
 When the screensaver subsystem is built (@option{--with-cmacs-screensaver})
 and @code{cmacs-screensaver-lock-config} names a config, @code{gowl-lock}
@@ -7133,7 +7176,8 @@ Both are DUAL modules implementing @code{PodEventSource} and
 The cmacs module's @code{eval} and @code{eval_async} handlers use
 @code{g_idle_add()} to post work to the GMainContext.  This avoids the
 @code{waiting_for_input} SIGABRT crash that would occur if Lisp were
-evaluated synchronously from a GLib dispatch callback.
+evaluated synchronously from a GLib dispatch callback.  Every handler that
+uses Lisp runs on the main thread, whatever thread the event came from.
 
 The gowl module's handlers call @code{cmacs_dispatch_gowl_*()} functions
 directly --- no idle dispatch needed since they don't evaluate Lisp.
@@ -7648,7 +7692,7 @@ available when built with @option{--with-cmacs-gowl}.
 @item @code{monitor_modes}
   @tab @code{(name)} @tab Available modes for monitor
 @item @code{set_monitor_mode}
-  @tab @code{(name, mode)} @tab Set monitor resolution
+  @tab @code{(name, width, height [, refresh_mhz])} @tab Set monitor mode
 @item @code{set_monitor_position}
   @tab @code{(name, x, y)} @tab Set monitor position
 @item @code{set_monitor_enabled}
@@ -7656,7 +7700,7 @@ available when built with @option{--with-cmacs-gowl}.
 @item @code{set_monitor_scale}
   @tab @code{(name, scale)} @tab Set monitor scale factor
 @item @code{set_monitor_transform}
-  @tab @code{(name, transform)} @tab Set monitor transform
+  @tab @code{(name, transform)} @tab Set monitor transform, 0 to 7
 @item @code{view_tags}
   @tab @code{(tagmask)} @tab View tags by bitmask
 @item @code{set_mfact}
@@ -7664,7 +7708,7 @@ available when built with @option{--with-cmacs-gowl}.
 @item @code{set_nmaster}
   @tab @code{(n)} @tab Set master window count
 @item @code{set_layout}
-  @tab @code{(name)} @tab Set tiling layout
+  @tab @code{(layout)} @tab Set tiling layout
 @item @code{set_split}
   @tab @code{("vsplit"|"normal")} @tab Set tile split orientation
 @item @code{add_keybind}
@@ -7672,9 +7716,9 @@ available when built with @option{--with-cmacs-gowl}.
 @item @code{list_keybinds}
   @tab (none) @tab List all keybindings
 @item @code{add_rule}
-  @tab @code{(rule_spec)} @tab Add a client rule
+  @tab @code{(app_id, title [, tags, floating, monitor])} @tab Add a client rule
 @item @code{list_rules}
-  @tab (none) @tab List all client rules
+  @tab (none) @tab List all client rules as JSON
 @item @code{lock}
   @tab (none) @tab Lock the session
 @item @code{unlock}
@@ -7815,7 +7859,7 @@ Return engine statistics as a plist with keys
 @subsection Event Emission
 
 @defun cmacs-podomation-emit-event event-name data
-Emit an event through the cmacs module.  @var{event-name} is a string
+Emit an event on every pod of the cmacs module.  @var{event-name} is a string
 (e.g.@: @code{"on_buffer_save"}).  @var{data} is an alist of
 @code{(KEY . VALUE)} string pairs.
 @end defun
@@ -7861,6 +7905,10 @@ Start engine, install hook bridge, and load configured pod files.
 
 @defun cmacs-podomation-hook hook-name
 Register any Emacs hook as a podomation event source.
+@end defun
+
+@defun cmacs-podomation-unhook hook-name
+Undo @code{cmacs-podomation-hook}.
 @end defun
 
 @defun cmacs-podomation--install-hooks
@@ -8325,8 +8373,8 @@ Search a buffer for a regexp; return up to 200 matching lines.
 Move point to a 1-based line number, updating any window showing
 the buffer.
 @item project_grep
-Recursively grep for a pattern under a directory (defaults to the
-current @code{default-directory}; @file{.git} is excluded).
+Recursively grep for a pattern under a directory in the workspace
+(@file{.git} is excluded).
 @end table
 
 @subsection project
@@ -8765,7 +8813,7 @@ Pick @samp{cmacs} as the printer in any application's print dialog,
 or invoke programmatically:
 
 @example
-M-x cmacs-print-import-pdf-interactive
+M-x cmacs-print-import-pdf
 @end example
 
 @noindent
@@ -8780,11 +8828,15 @@ gdbus call --session \
 @end example
 
 @noindent
-or to drain prints that arrived while cmacs was down:
+or to drain prints that arrived while cmacs was down, or whose import
+failed (a failed print is moved to the inbox):
 
 @example
 M-x cmacs-print-reprocess-inbox
 @end example
+
+@noindent
+Each PDF leaves the inbox when its own import has succeeded.
 
 @section File Reference
 
@@ -9041,21 +9093,17 @@ The TLS validation flags follow @code{GTlsCertificateFlags}:
 
 @table @code
 @item :insecure t
-Accept any certificate.  Sets @code{tls-validation-flags=0}.
-Use only during initial setup of self-signed NVRs; pin the cert
-afterwards.
+Check nothing.  Sets @code{tls-validation-flags=0}.  A camera or NVR
+with a self-signed certificate, as most have, needs it.
 @item default
-Accept @code{UNKNOWN_CA}, @code{BAD_IDENTITY}, @code{INSECURE}.
-Strict on @code{EXPIRED} / @code{REVOKED}.
+Check everything: the issuer, the host name, the algorithms, the expiry
+and the revocation.  Any problem refuses the connection.
 @end table
 
 Unifi Protect feeds look like
 @code{rtsps://NVR-IP:7441/<random-key>?enableSrtp}.  The
 @code{enableSrtp} query parameter triggers SDP-driven SRTP key
-exchange.  Set @code{:insecure t} for first connection, then
-extract the cert with @code{openssl s_client -connect
-NVR:7441 -showcerts} and switch to a pinned cert via
-@code{tls-database}.
+exchange.
 
 The stall watchdog (default 5 s threshold + 3 s grace) is
 mandatory for live streams: older @code{gst-plugins-good}
@@ -9082,7 +9130,7 @@ minimal @code{unifi-cam.el} sketch:
 @end example
 
 See @file{doc_org/cmacs/cmacs-video.org} for an extended recipe
-covering certificate pinning, multi-camera grid layout, snapshot
+covering multi-camera grid layout, snapshot
 thumbnails, and reconnect behaviour.
 
 @section Troubleshooting
@@ -9094,8 +9142,8 @@ Missing @code{plugins-bad}.  Install it; restart cmacs.
 Codec missing.  Install @code{libav} or the relevant decoder
 plugin and retry.
 @item @strong{TLS handshake failure}
-For self-signed NVRs, set @code{:insecure t} first.  Pin the
-certificate afterwards via @code{tls-database}.
+The certificate did not pass.  A self-signed one, as NVRs and cameras
+have, needs @code{:insecure t}.
 @item @strong{No audio with @code{:audio t}}
 @code{autoaudiosink} silently falls back to @code{fakesink} when
 no session bus is reachable.  Verify @code{XDG_RUNTIME_DIR} /
@@ -9187,6 +9235,11 @@ Where recordings + sidecar WAVs land
 @item cmacs-audio-mode-line-indicator
 Show a per-stream count in the mode-line when audio is live.
 @end table
+
+@code{cmacs-audio-capturing-p} says whether a handle is a capture stream
+that is recording.  Recordings are kept whole, whatever their length.  If
+writing fails the microphone is released and the recording can be saved
+again with @code{cmacs-audio-finish-recording}.
 
 @section Build Requirements
 
@@ -10489,8 +10542,8 @@ List of plists for the current C stack.
 @itemx cmacs-c-call HANDLE &rest ARGS
 @itemx cmacs-c-handle-info HANDLE
 @itemx cmacs-c-handle-dispose HANDLE
-JIT (Phase 2) DEFUNs.  In Phase 1 these signal
-@code{cmacs-cintrospect-not-implemented}.
+Compile C at run time and call it.  Disposing of a handle is an error
+while a patch uses its code.
 @end table
 
 @section Interactive buffers
@@ -10609,12 +10662,16 @@ Return list of currently-applied patches with original/patched
 addresses.
 
 @item cmacs-c-unpatch-all
-Panic button.  Restores every patched DEFUN.  Returns the count.
+Panic button.  Restores every patched DEFUN and function.  Returns the
+count.  One that cannot be removed is reported, skipped and stays listed.
 
 @item cmacs-c-patch-function NAME ADDR
 @itemx cmacs-c-unpatch-function NAME
-@itemx cmacs-c-patch-diff SYM SOURCE
-Phase-3 stubs.
+Install and remove a trampoline detour on any C function.  A detour that
+cannot be removed is an error, and the patch stays listed.
+
+@item cmacs-c-patch-diff SYM SOURCE
+Preview what would be installed.
 @end table
 
 @section MCP gating
@@ -11256,14 +11313,12 @@ The block requires @option{--with-cmacs-glib} and
 @option{--with-pgtk}.  Configure probes for a system
 @file{libregnum-1.0.pc}; otherwise it falls back to the bundled
 @file{deps/libregnum} submodule.  Emacs links the libregnum static
-archive with @option{-Wl,--whole-archive} and
-@option{-Wl,--allow-multiple-definition}: the whole-archive pull-in
-lets a buffer host an arbitrary game module (a host-agnostic module
-resolves its libregnum symbols from Emacs, so every symbol -- not
-just the ones cmacs itself calls -- must be present and, via
-@option{--export-dynamic}, exported), and
-@option{--allow-multiple-definition} absorbs raylib's inline raymath,
-which the headers emit without @code{static} into multiple objects.
+archive with @option{-Wl,--whole-archive}: that lets a buffer host an
+arbitrary game module (a host-agnostic module resolves its libregnum
+symbols from Emacs, so every symbol -- not just the ones cmacs itself
+calls -- must be present and, via @option{--export-dynamic}, exported).
+The crispy and yaml-glib objects the archive embeds are stripped from
+Emacs's copy; no duplicate definition is permitted on the link line.
 
 The archive keeps libregnum's defaults @code{BUILD_EDITOR=1} and
 @code{BUILD_EDITOR_UI=1}, so the editor application behind
@@ -11506,8 +11561,8 @@ The general approach for headless level authoring from Elisp:
 The snippet above illustrates the approach.  Exact GI function names follow
 the C symbols with the @code{lrg_} prefix and class-name portion stripped per
 typelib convention.  When in doubt, use
-@code{(cmacs-gi-list-functions "Libregnum")} to enumerate what is available,
-or @code{(cmacs-gi-describe "Libregnum" "editor_new")} to inspect a specific
+@code{(gi-list-functions "Libregnum")} to enumerate what is available,
+or @code{(gi-function-info "Libregnum" "editor_new")} to inspect a specific
 function's signature.
 
 Play-in-editor is reachable from Elisp too: @code{lrg_level_instantiate}
@@ -11782,7 +11837,7 @@ actual tileset art: the tile sub-rect is sliced
 a textured unit-plane @code{GrlModel} drawn on the ground (the mesh path that
 composites in the FBO batch), cached per tile index, with a colour-sampled cell
 fallback.  DEFUNs: @code{...-tilemap-config}/@code{-set-tile}/@code{-info}.
-@item @strong{Dedicated MCP tools} --- @file{cmacs/mcp/cmacs-mcp-tools-libregnum.c}
+@item @strong{Dedicated MCP tools} --- @file{lisp/cmacs/cmacs-libregnum-tools.el}
 registers @code{lrg_editor_object_tree}/@code{_add_primitive}/@code{_add_visual}/
 @code{_move}/@code{_select}/@code{_delete}/@code{_open}/@code{_save}/@code{_play}/
 @code{_stop}.
@@ -12279,7 +12334,8 @@ the session; customize that variable to persist it.
 
 @deffn Command cmacs-gsurf-snapshot buffer file &optional callback full-page
 Save a PNG snapshot of @var{buffer}'s view to @var{file} (the whole
-document when @var{full-page}, else the visible region).  Asynchronous:
+document when @var{full-page}, else the visible region).  Under
+@option{--lrg}, @var{full-page} is an error.  Asynchronous:
 @var{callback} (or nil) receives the path on success, nil on failure.
 @end deffn
 
@@ -12937,8 +12993,21 @@ through the libregnum editor (via cad-glib's OBJ import + the CAD_PART
 bake path), with @kbd{]}/@kbd{[} to scrub the top visible layer and the
 slicer-footer time/filament estimates in the mode-line.
 
-Visiting a @file{.cad}/@file{.ccad} file automatically opens the
-workbench (set @code{cmacs-cad-auto-workbench} to nil for bare text):
+A @file{.ccad} part is C that runs inside Emacs with your rights and no
+sandbox, so opening one shows only its text.  @kbd{C-c C-c} or
+@kbd{C-c C-v} shows you the code and asks.  A yes covers that text at
+that path and is remembered in @code{cmacs-cad-trust-file}; your own
+edits stay covered, any other change asks again.  Agents, RPC and batch
+are never asked and are refused.  The yes does not cover files the part
+@code{#include}s.  @kbd{M-x cmacs-cad-forget-code} takes every yes back.
+
+A @file{.cad} part runs in an evaluator compiled with nothing in it that
+opens, reads or runs a file, under step and time budgets that hold even
+in a pure loop.  Only its @code{import} form reads a file, a mesh, by
+path.
+
+Visiting a @file{.cad} file, or a @file{.ccad} one you let run,
+automatically opens the workbench (set @code{cmacs-cad-auto-workbench} to nil for bare text):
 the libregnum-rendered 3-D view is the primary way to see a part, with
 the text buffer as its source.  @kbd{C-c C-v} (@code{cmacs-cad-workbench})
 opens or re-focuses it: the source buffer and a 3D viewport side by side, with a feature-tree panel (RET jumps to and
@@ -12996,7 +13065,7 @@ model conversationally: the inner loop is @code{cad_set_source} /
 @code{cad_slice}, @code{cad_printers} and @code{cad_print} (which starts a
 print only when both @code{start} and @code{confirm} are set).  Org Babel
 @code{cad} (s-expression) and @code{ccad} (crispy) source blocks execute
-a part body: no output yields a mass-property table, @code{:file} inlines
+a part body, a @code{ccad} one only after asking you: no output yields a mass-property table, @code{:file} inlines
 a snapshot, @code{:export} writes an artifact, and @code{:var} supplies
 parameter overrides.
 
@@ -14342,7 +14411,8 @@ overlapping clips, per-clip volume / trim / fades, and mux into the exported
 video or export a standalone track.
 @item @strong{Save/load}: a @file{.vstudio} S-expression
 (@code{auto-mode-alist}) that round-trips clips, transitions + easing,
-opacity/blend, transform, effect chains, keyframes, and both file and
+opacity/blend, transform, effect chains, keyframes, shape, caption,
+gradient, rich-text, loop and freeze clips, and both file and
 clip-extracted audio (the latter re-extracted from the source video path via
 @code{cmacs-vidstudio-add-audio-extract-file}).
 @item @strong{Viewport}: a graphical @strong{timeline strip} (coloured clip
@@ -14601,8 +14671,14 @@ Every operation is reachable through MCP tools (@code{db_query},
 @dots{}), the @code{org.cmacs.Editor1.DbExplorer} D-Bus interface, and
 @command{emacsctl db}.  Connections are addressed by saved @emph{name},
 never by URL, so no caller can bring up a database with credentials of its
-own.  @code{db_query} is classified as a read whatever it is handed and is
-row- and character-capped; @code{db_execute} is destructive, goes through
+own.  @code{db_query} and @code{db_export} are read-only on every
+connection, and the database itself enforces it: SQLite with
+@code{query_only}, the others with a @code{READ ONLY} transaction.  A
+statement that cannot be classified is refused.  From Lisp,
+@code{cmacs-dbexplorer--query-async} and
+@code{cmacs-dbexplorer--export-async} do the same with
+@code{:read-only t}.  Replies are row- and character-capped;
+@code{db_execute} is destructive, goes through
 the brigade approval flow, and is refused outright on a read-only
 connection.
 
@@ -14892,7 +14968,8 @@ composer: @kbd{C-c C-c} sends (@code{grok.send}; with @kbd{C-u}, it
 also asks for context), and @kbd{C-c C-k} abandons it.  The tab reads
 @samp{Grok (N)} when N jobs need somebody: the daemon's
 @code{attention} count, kept current by @code{grok.job_updated} and
-@code{grok.bots_changed}.
+@code{grok.bots_changed}.  @kbd{S} in the section's menu
+(@code{cmacs-clawtilla-grok-setup}) sets a bot up in one step.
 
 @subheading Routines
 
@@ -14985,6 +15062,11 @@ removes the one at point, saying how many agents still name it.  Logging
 in is the CLI's own business, and no credential passes through cmacs.
 The panel reloads when another client changes the accounts.
 
+Matrix is under Integrations: @kbd{M} signs in, @kbd{L} lists rooms,
+@kbd{m v} verifies an agent's device, @kbd{m x} sets up cross-signing
+(with @kbd{C-u}, it replaces the keys) and @kbd{m s} shows the
+verification status.
+
 @include clawtilla-parity.texi
 
 @include clawtilla-080.texi
@@ -15029,6 +15111,11 @@ and a TLS handshake take.
 Connecting and subscribing are asynchronous for the same reason.  Both
 needed adding to clawtilla for this: @code{clawt_client_connect_async()}
 and @code{clawt_client_subscribe_async()}.
+
+A request nobody answers is given up after
+@code{cmacs-clawtilla-request-timeout} seconds (120; 0 means no limit).
+Those that wait for a person, a homeserver or a command have longer
+limits of their own.
 
 @node CMacs Stickers
 @chapter CMacs Stickers: A Sticker Library
@@ -15513,7 +15600,8 @@ thread, through @code{cmacs_glib_invoke_on_main}, or a caller polls
 @code{cmacs-lql--poll}.  Editor state is never read from the worker:
 Lisp snapshots the Elisp sources a query names to JSON first, and the
 worker installs them as memory-source tables under the environment
-lock.
+lock and drops the rows when the query ends.  A query that may name a
+source counts as reading it, for redaction.
 
 @strong{The editor never waits on a query.}  Completion, hover,
 signature, diagnostics, describe, explain and format only @emph{try} the
@@ -16073,13 +16161,19 @@ fully-featured build matching Fedora defaults, use:
   --with-cmacs-sherpa \
   --with-cmacs-cintrospect \
   --with-cmacs-libregnum \
+  --with-cmacs-gnuseye \
+  --with-cmacs-roamgraph \
   --with-cmacs-secondbrain \
+  --with-cmacs-office \
   --with-cmacs-lrgscript \
   --with-cmacs-screensaver \
   --with-cmacs-gsurf \
+  --with-cmacs-gsurf-lrg \
   --with-cmacs-emacsctl \
   --with-cmacs-lrgterm \
   --with-cmacs-lrgvr \
+  --with-cmacs-imgedit \
+  --with-cmacs-vidstudio \
   --with-cmacs-transcode \
   --with-cmacs-transcribe \
   --with-cmacs-journal \
@@ -16194,31 +16288,34 @@ system-installed @code{bacon-1.0} via pkg-config instead.
   requires @option{--with-cmacs-audio}
 @end multitable
 
-@subsection Pinned dependency versions (2026-12)
+@subsection Pinned dependency versions (2026-12-24)
 
-The four deps cmacs exposes most directly, and what each pin requires of
-the build.  Bump them by checking out the tag in the submodule
-@emph{after} @file{admin/cmacs-submodules.sh} (which resets pins), then
-update the nested submodules each parent pins by hand.
+What each pin requires of the build.  Bump them by checking out the tag
+in the submodule @emph{after} @file{admin/cmacs-submodules.sh} (which
+resets pins), then update the nested submodules each parent pins by hand.
 
 @multitable @columnfractions .15 .12 .73
 @headitem Dep @tab Pin @tab Build notes
-@item libregnum @tab v0.14.1
-  @tab graylib a36019ce (v0.14.0).  Colour emoji in paint text
-  @code{dlopen}s @file{libcairo.so.2}, @file{libharfbuzz.so.0} and
+@item libregnum @tab v0.33.2
+  @tab graylib v0.33.0.  Colour emoji in paint text @code{dlopen}s
+  @file{libcairo.so.2}, @file{libharfbuzz.so.0} and
   @file{libfontconfig.so.1} at run time; nothing new is linked, and
   emoji stay monochrome when one is missing.
-@item ai-glib @tab v0.18.3
-  @tab @code{AiCliClientClass} grew a field; cmacs subclasses nothing,
-  so a rebuild is enough.  @code{jansson} is optional and only for one
-  ai-glib test.
-@item clawtilla @tab v0.83.10
-  @tab Nests libreclaw 0.32.3, which needs ai-glib >= 0.18.3 and
-  podomation v1.0.7 (@file{deps/podomation} is pinned there too).  No
-  new link libraries.
+@item ai-glib @tab v0.26.0
+  @tab Links onnxruntime when @code{pkg-config libonnxruntime} finds it;
+  @command{configure} repeats the probe.  @code{jansson} is optional and
+  only for one ai-glib test.
+@item clawtilla @tab v0.102.0
+  @tab Nests libreclaw v0.47.0, whose @file{deps/matrix-glib} is not
+  cloned: it is opt-in, linked only into libreclaw's own executable, and
+  its SQLCipher would shadow the SQLite cmacs links.
+@item podomation @tab v1.2.2 @tab
+@item mcp-glib @tab v1.0.5 @tab
+@item yaml-glib @tab v1.0.4 @tab
+@item crispy @tab v0.2.2 @tab
 @item gsurf @tab v0.7.4
-  @tab The typelib is now @file{Gsurf-0.7}
-  (@code{(gi-require "Gsurf" "0.7")}).  The new @code{frames} module
+  @tab The typelib is @file{Gsurf-0.7}
+  (@code{(gi-require "Gsurf" "0.7")}).  The @code{frames} module
   builds a WebKit web-process extension against
   @code{webkit2gtk-web-extension-4.1}, which @code{webkit2gtk4.1-devel}
   (Fedora) / @code{libwebkit2gtk-4.1-dev} (Debian) already provide;
@@ -16226,8 +16323,7 @@ update the nested submodules each parent pins by hand.
   ``not supported''.
 @end multitable
 
-No new Fedora package is required by these pins.  Optional:
-@code{jansson-devel} (ai-glib's @code{test-cursor-jansson}).
+Optional: @code{jansson-devel} (ai-glib's @code{test-cursor-jansson}).
 
 @section One Copy of Each Dependency
 
@@ -16778,8 +16874,11 @@ derivatives resolve to their base.
 
 @subsubsection Updating Is the Same Command
 
-There is no separate update path.  A second run copies the new image
-over the top and then @emph{removes the files the previous image had
+There is no separate update path, and it is safe from inside the session
+being updated.  A second run writes the new image's files --- each one
+unlinked and created again, never written in place, so a running
+@command{emacs --gowl} and the libraries it has mapped keep the old ones
+until they exit --- and then @emph{removes the files the previous image had
 and this one does not}.
 
 That prune step is why the install keeps a manifest at
@@ -16799,7 +16898,20 @@ Only paths from our own manifest are ever considered for deletion, and
 only regular files and symlinks --- never directories, and never
 recursively.  An empty directory left behind is harmless; an installer
 that removes directories recursively eventually removes something it
-does not own.
+does not own.  A path that left the manifest as @file{/usr/lib64/@dots{}}
+and joined it as @file{/usr/lib/@dots{}} is not deleted where the two are
+one directory (Arch).
+
+@subsubsection Files in @file{/etc}
+
+An update replaces a file in @file{/etc} only while it still is what the
+last install wrote; @file{/usr/share/cmacs/container-etc-sums} holds the
+checksums.  One you edited, or made a symlink, stays as it is, and the
+image's version is put beside it as @file{@var{name}.cmacs-new}.  Move
+that over yours and later updates replace the file again.
+@code{--dry-run} names the files that would be kept.
+
+@subsubsection Asking Without Installing
 
 @code{--check} answers ``is there anything new?'' and touches nothing,
 exiting 0 when up to date and 1 when an update is available, so it
@@ -16987,7 +17099,7 @@ A test that runs against a stale artifact does not fail.  It passes, or
 fails somewhere unrelated, against code that is no longer on disk:
 @file{test/cmacs/*.elc} older than the @file{src/emacs} that should have
 recompiled them, @file{lisp/cmacs/*.elc} older than their @file{.el},
-@file{libcmacs-api.so} and the bacon modules (built only when absent),
+@file{libcmacs-api.so} and the bacon modules (once built only when absent),
 gowl module @file{.so} files and @file{xdg-desktop-portal-gowl}, a
 bundled @file{libwhisper.a} linked against new headers, a
 @file{src/temacs} never relinked after a dep archive it links changed.
@@ -17636,12 +17748,16 @@ Subsystem static libraries (e.g.@: @file{libgsurf.a},
 @item
 @strong{Static-library dedup} (critical invariant): crispy and yaml-glib
 objects are vendored in several archives, possibly from different commits.
-The @code{_bacon_strip} / @code{_gowl_strip} / @code{_libreclaw_strip} /
-@code{_gsurf_strip} machinery runs @code{ar d} to delete duplicate objects
-from the downstream archives before linking, and strips any
-@option{-Wl,-z,muldefs} from the per-lib LIBS.  @strong{Never} re-add
-@option{-Wl,-z,muldefs} --- it silently picks one implementation, giving an
-ABI mismatch and non-deterministic crashes.
+The @code{_bacon_strip} / @code{_gowl_strip} / @code{_gsurf_strip} /
+@code{_libregnum_strip} machinery runs @code{ar d} on copies of the
+downstream archives (@file{*-dedup.a}), so one archive keeps each
+library; the object names come from the canonical sources.
+@strong{Never} add @option{-Wl,-z,muldefs} or
+@option{--allow-multiple-definition} --- they silently pick one
+implementation, giving an ABI mismatch and non-deterministic crashes.
+@item
+Every bundled archive's rule has @code{FORCE}, so the dep's own make
+decides whether it is current.
 @item
 @code{make-docfile} / @code{gl-stamp} need the cmacs @file{.c} files
 visible from @code{srcdir}; a @code{cmacs-symlinks} prerequisite plus the

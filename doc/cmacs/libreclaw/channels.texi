@@ -127,8 +127,11 @@ Send a message on any channel kind.
 @table @code
 @item cmacs-libreclaw-cmacs-channel-available-p
 @code{t} if the channel is bound.
+@item cmacs-libreclaw-cmacs-channel-connected-p
+@code{t} if it is bound and connected.
 @item cmacs-libreclaw-cmacs-channel-inject
-Inject an inbound message (room, sender, body).
+Inject an inbound message (room, sender, body); an error while the
+channel is not connected.
 @item cmacs-libreclaw-cmacs-channel-register-room
 Add a room to the known-rooms set.
 @item cmacs-libreclaw-cmacs-channel-unregister-room

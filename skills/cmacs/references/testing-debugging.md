@@ -16,7 +16,7 @@ admin/cmacs-verify-fresh.sh --list   # artifact classes (src-link, api-so, bacon
 
 - Test `.elc` load in preference to `.el` unless `TEST_LOAD_EL=yes`; symptom: `void-variable` on a macro-defined test symbol in suites you never touched. `rm -f test/cmacs/*.elc` is the manual escape. After an upstream merge, re-run `./config.status test/Makefile` if the `## CMACS:` hunk was dropped.
 - `git stash` does not revert Elisp (`.elc`/`.eln` survive). Prove "pre-existing" with a worktree at the older commit, or bind the feature off.
-- `libcmacs-api.so`, bacon modules and gowl module `.so` are only rebuilt when absent / by `make modules` — see `build-install.md`.
+- A new bundled archive or module rule in `src/Makefile.in` needs `FORCE`, or make only asks whether the file exists — see `build-install.md`.
 - A restored tarball keeps old mtimes, so make thinks objects are newer than sources.
 
 ## ERT suites (`test/cmacs/`)

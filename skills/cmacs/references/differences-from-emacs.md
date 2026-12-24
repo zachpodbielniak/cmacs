@@ -11,9 +11,10 @@ cmacs is GNU Emacs with GLib/GObject, a wlroots Wayland compositor (gowl), AI, a
 | Invariant | Why |
 |-----------|-----|
 | `cmacs_glib_dispatch` clears `waiting_for_input` before dispatch, restores after | A Lisp error from a GLib callback otherwise hits `signal_or_quit` -> `Fatal error 6: Aborted` |
-| `cmacs-glib-iteration` only when Emacs is not in input-wait | It bypasses that guard |
+| `cmacs-glib-iteration` only when Emacs is not in input-wait | It bypasses that guard; on a Lisp thread it signals |
+| C calls Lisp from a GLib callback through `cmacs_dispatch_safe_callN` | A `throw` across GLib's dispatch loop stops every GLib source until restart |
 | A `Lisp_Object` held in GLib memory is `staticpro`'d or on the specpdl | Otherwise GC frees it under you |
-| Never `-Wl,-z,muldefs`; `src/Makefile.in` dedups vendored crispy/yaml-glib objects | Silent ABI mismatch, random crashes |
+| Never `-Wl,-z,muldefs` or `--allow-multiple-definition`; `src/Makefile.in` dedups vendored crispy/yaml-glib objects | Silent ABI mismatch, random crashes |
 | Never `DEFSYM` a name another file already `DEFSYM`s | Creates a second interned symbol; `EQ` silently fails (`test/cmacs/cmacs-defsym-tests.el` guards) |
 | Lisp never runs off the main thread (gowl dispatch thread, worker pools) | specpdl corruption -> SIGSEGV; defer to main thread |
 | Under `--gowl`, compositor-touching DEFUNs take `cmacs_gowl_lock_scoped()` | The dispatch thread holds the same recursive mutex |

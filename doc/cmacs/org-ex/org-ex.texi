@@ -452,8 +452,8 @@ Scale factor for the image (optional, default 1.0).
 
 @noindent
 When Emacs native image support is available (built with image
-libraries), the image is displayed using the native image rendering
-path.  Otherwise, Org-Ex falls back to creating a @code{GtkImage}
+libraries), the image is displayed natively at its own size, capped to
+the window, unless @code{:width}/@code{:height} are given.  Otherwise, Org-Ex falls back to creating a @code{GtkImage}
 widget via GObject Introspection and embedding it through the
 @code{gtk-embed} xwidget path.
 
@@ -535,8 +535,8 @@ infinite update loops.
 When a widget specifies @code{:reactive t} together with
 @code{:subscribe @var{channel}}, it subscribes to reactive
 re-evaluation.  Each time a value is published on the subscribed
-channel, the widget is fully torn down and re-created from its block
-definition.  This is useful for widgets whose output depends on
+channel, the widget is re-created from its block definition and replaces
+the old one; if the rebuild fails the old one stays.  This is useful for widgets whose output depends on
 external state communicated via channels.
 
 @example
@@ -584,7 +584,8 @@ mode is disabled.
 
 @noindent
 @code{:interval} and @code{:reactive t} can be combined: the widget
-refreshes on both the timer schedule and channel messages.
+refreshes on both the timer schedule and channel messages.  If a rebuild
+fails the old widget stays.
 
 @anchor{Responsive Sizing}
 @section Responsive Sizing

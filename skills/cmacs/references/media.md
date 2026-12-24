@@ -79,7 +79,7 @@ Example: annotate a screenshot with a red arrow.
 This is a Reel-based editor. Each track is a transition series of clips. Durations and the playhead are in **frames**. Clips have stable integer ids.
 
 - Open with `M-x cmacs-vidstudio`.
-- Keys: `i` import, `C` colour clip, `T` title, `r` track, `t` transition, `e` effect, `s` split at the playhead, `p` play, `E` export MP4, `X` export GIF, `C-x C-s` save to `.vstudio`.
+- Keys: `i` import, `C` colour clip, `T` title, `r` track, `t` transition, `e` effect, `s` split at the playhead, `p` play, `E` export MP4, `X` export GIF, `C-x C-s` save to `.vstudio` (shape, caption, gradient, rich-text, loop and freeze clips included).
 - Menu hook: `cmacs-vidstudio-context-menu-functions`. Submenu ids: `effects`, `transition-in`, `export`, `audio`, `ai`, ...
 - Playback renders a low-resolution proxy (`cmacs-vidstudio-playback-scale` 0.4).
 
@@ -142,6 +142,8 @@ Queue buffer `*cmacs-transcode*` keys: `a`/`A` add file/directory, `RET` start, 
 
 Defaults: `cmacs-transcode-video-codec` `"h265"`, `-video-format` `"mkv"`, `-crf` 26, `-hwaccel` `off`, `-audio-format` `"mp3"` (max-quality presets), `-parallel-jobs` 1, `-output-dir` nil (`output/` under the project root), `-recursive` nil, `-execution` `auto` (a TRAMP input runs on its host).
 
+Two inputs never share an output: a second `a.*` becomes `a.mov.mkv`, then `a.mov-2.mkv`, and an output is never a queued input. An interactive start asks before replacing files not made in this session; from Lisp it only logs.
+
 Queue settings are seeded from these customs once per session. Changing a setting in the buffer never changes the custom.
 
 ## transcribe (pure Elisp over whisper/sherpa plus transcode's ffmpeg)
@@ -152,7 +154,7 @@ Queue settings are seeded from these customs once per session. Changing a settin
 
 **Queue keys:** `RET` start, `v` / `V` visit the `.txt` / `.org`, `s` toggle summaries, `S` summary type, `f` cycle srt/vtt/ts, `o` / `O` transcript / summary directory, `w` threads, `c` model, `i` language.
 
-**Outputs:** `<input>.txt` beside the input (`cmacs-transcribe-naming` `append`). Optional `.srt`, `.vtt` and `.ts.txt`.
+**Outputs:** `<input>.txt` beside the input (`cmacs-transcribe-naming` `append`). Optional `.srt`, `.vtt` and `.ts.txt`. Two inputs never share an output, an interactive start asks before replacing files not made in this session, and a summary never replaces an Org file that lacks this input's `- Source file:` line.
 
 **Summaries:** with `cmacs-transcribe-summarize`, a `.org` with sections Summary, Metadata and Transcript, made asynchronously via cmacs-ai. Templates are `cmacs-transcribe-summary-templates` (general, meeting, lecture, ...).
 
@@ -181,6 +183,7 @@ The single-file MCP tool is `transcribe` (`audio_path*`, `language backend model
 - Inline: `#+BEGIN_VIDEO :src URI :width :height :autoplay :loop :start :audio :volume :insecure :latency` in Org.
 - Standalone: `M-x cmacs-video-open-file` / `-open-url` open the buffer `*cmacs-video: NAME*` in `cmacs-video-mode`. Keys: `t` play/pause, `s` seek, `,`/`.` ±5 s, `m` mute, `p` snapshot, `q` close.
 - Lisp: `(cmacs-video-open URI &rest PLIST)`, which also takes `:on-state FN` with signature `(FN HANDLE STATE &optional DETAIL)`. Also `cmacs-video-list`, `cmacs-video-state`, `cmacs-video-snapshot-to-file HANDLE PATH`, `cmacs-video-close`.
+- An RTSPS certificate is checked in full: a self-signed camera or NVR needs `:insecure t`, which checks nothing. There is no pinning.
 - Defaults: `cmacs-video-default-latency-ms` and `cmacs-video-rtsps-insecure-by-default`.
 - MCP: `video_list` (no arguments) and `video_snapshot` (`handle*`), which returns the current frame as a PNG image.
 

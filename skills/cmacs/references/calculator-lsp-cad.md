@@ -105,6 +105,7 @@ The ERT `cmacs-lsp-tests-gnucalc-data-in-sync` fails on drift. For an external e
 - Needs `--with-cmacs-libregnum` and `--with-cmacs-glib`. It is in the Justfile/Containerfile flag set. Check `IS-CMACS-CAD` before assuming it is present.
 - Kernel is cad-glib (OpenCASCADE B-rep by default, Manifold mesh, SolveSpace sketches).
 - Part languages: `.cad` (s-expression DSL, `cmacs-cad-mode`) and `.ccad` (crispy C calling `cad_*`, `cmacs-cad-crispy-mode`).
+- `.ccad` is unsandboxed C: tools write it but cannot run it until the user agrees (`C-c C-c`). Agents should write `.cad`. The yes covers that text at that path (`cmacs-cad-trust-file`; `M-x cmacs-cad-forget-code` takes every yes back), not what it `#include`s. A `.cad` part can read files only through `(import "...")`.
 - `.stl`/`.obj`/`.step`/`.iges`/`.3mf` files open in `cmacs-cad-model-mode`, a print-prep workbench.
 
 | Key | Command |
@@ -113,11 +114,11 @@ The ERT `cmacs-lsp-tests-gnucalc-data-in-sync` fails on drift. For an external e
 | `C-c C-p` / `C-c C-i` | `cmacs-cad-show-params` / `cmacs-cad-show-inspect` |
 | `C-c C-m` / `C-c C-s` | `cmacs-cad-measure` / `cmacs-cad-section-at` |
 | `C-c C-e` | `cmacs-cad-export-part` (STL/OBJ/STEP/IGES) |
-| `C-c C-v` | `cmacs-cad-workbench` (opens on its own unless `cmacs-cad-auto-workbench` is nil) |
+| `C-c C-v` | `cmacs-cad-workbench` (opens on its own, for a `.ccad` only once the user let it run, unless `cmacs-cad-auto-workbench` is nil) |
 
 - Lisp DEFUNs: `cmacs-cad-eval`, `cmacs-cad-params`, `cmacs-cad-inspect`, `cmacs-cad-section`, `cmacs-cad-export`. Errors signal `cmacs-cad-error` with a source location.
 - Evaluation is debounced by `cmacs-cad-eval-debounce`. `cmacs-cad-after-eval-hook` runs after each evaluation.
-- Org Babel: `cad` and `ccad` src blocks take `:var`, `:file out.png`, `:export out.stl` and `:bom NAME`.
+- Org Babel: `cad` and `ccad` src blocks take `:var`, `:file out.png`, `:export out.stl` and `:bom NAME`. A `ccad` block asks before it runs.
 
 ### Vibe-CAD tools (MCP, brigade, `emacsctl tool cad …`)
 

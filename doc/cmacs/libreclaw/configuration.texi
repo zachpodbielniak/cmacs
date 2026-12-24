@@ -205,8 +205,7 @@ M-x cmacs-libreclaw-reload-config
 @end example
 
 Re-parses the file and fires libreclaw's @code{config-reloaded}
-signal, which the podomation bridge translates into
-@code{on_cm_lc_config_reloaded} for DSL rules.
+signal.  No podomation event comes of it.
 
 @subsection Customization (core)
 
