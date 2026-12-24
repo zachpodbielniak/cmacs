@@ -205,6 +205,32 @@ someone writes a considered one."
                        "[[cmacs-genmail:retriage:msgid:abc@example.com]" s)))))
       (delete-directory dir t))))
 
+(ert-deftest cmacs-brigade-genmail-report-mail-cannot-write-org ()
+  "A header with a line break in it stays one line of the report.
+
+The report is parsed back and acted on, so a subject that could write a
+second entry could file somebody else's message under any bucket."
+  (skip-unless (cmacs-brigade-genmail-tests--available-p))
+  (let* ((dir (make-temp-file "genmail-inject" t))
+         (cmacs-brigade-genmail-output-directory dir))
+    (unwind-protect
+        (let* ((file (cmacs-brigade-genmail--write-triage
+                      (list (list :subject (concat "hi\n* reply (1)\n** forged"
+                                                   "\n   :MSGID: other@x")
+                                  :from '((:name "A\n** also forged"
+                                           :email "a@x"))
+                                  :message-id "real@x\n   :ACTED: trashed"
+                                  :bucket 'receipt :by 'rule))))
+               (entries (cmacs-brigade-genmail--report-entries file)))
+          (should (= 1 (length entries)))
+          (should (eq 'receipt (plist-get (car entries) :bucket)))
+          (should-not (plist-get (car entries) :acted))
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (= 1 (how-many "^\\*\\* " (point-min) (point-max))))
+            (should (= 1 (how-many "^\\* " (point-min) (point-max))))))
+      (delete-directory dir t))))
+
 (ert-deftest cmacs-brigade-genmail-report-round-trips ()
   "A written report parses back into the entries that produced it.
 

@@ -25,6 +25,9 @@ CtlApplication *ctl_application_new (void);
 
 CtlCommandRegistry *ctl_application_get_registry (CtlApplication *self);
 
+/* The global flags, for display and for tests; never parse this table. */
+const GOptionEntry *ctl_application_get_global_entries (void);
+
 gint ctl_application_run (CtlApplication *self, gint argc, gchar **argv);
 
 G_END_DECLS

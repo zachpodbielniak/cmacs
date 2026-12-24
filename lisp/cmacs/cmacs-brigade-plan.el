@@ -126,6 +126,11 @@ task actually is; this table only says what was asked for.")
 
 ;;;; Reading intent out of the buffer
 
+(defconst cmacs-brigade-plan--body-property "BRIGADE-BODY"
+  "Property saying how an entry's body is written.
+`verbatim' means by `cmacs-brigade-plan--verbatim-text'; without it the
+body is ordinary Org text, as a person writes it.")
+
 (defun cmacs-brigade-plan--entry-id (&optional create)
   "Return this entry's stable id, creating one with CREATE.
 
@@ -150,11 +155,19 @@ keep working; falls back to :BRIGADE-ID: when org-id is unavailable."
         :budget   (org-entry-get nil "BUDGET")
         :tools    (org-entry-get nil "TOOLS")
         :isolation (org-entry-get nil "ISOLATION")
+        :verbatim (cmacs-brigade-plan--verbatim-p)
         :depends  (org-entry-get nil "DEPENDS")
         :prompt   (cmacs-brigade-plan--entry-body)))
 
+(defun cmacs-brigade-plan--verbatim-p ()
+  "Non-nil when the entry at point holds its body as `:verbatim' text."
+  (equal (org-entry-get nil cmacs-brigade-plan--body-property) "verbatim"))
+
 (defun cmacs-brigade-plan--entry-body ()
-  "Return the entry's body text, without drawers or child headlines."
+  "Return the entry's body text, without drawers or child headlines.
+
+A body written with `cmacs-brigade-plan--verbatim-text' comes back as
+the text that was given to it, unchanged."
   (save-excursion
     (org-back-to-heading t)
     (let ((end (save-excursion (org-end-of-subtree t t)))
@@ -172,7 +185,10 @@ keep working; falls back to :BRIGADE-ID: when org-id is unavailable."
         (let ((stop (if (re-search-forward "^\\*+ " nil t)
                         (match-beginning 0)
                       (point-max))))
-          (string-trim (buffer-substring-no-properties (point-min) stop)))))))
+          (let ((text (buffer-substring-no-properties (point-min) stop)))
+            (if (cmacs-brigade-plan--verbatim-p)
+                (cmacs-brigade-plan--verbatim-decode text)
+              (string-trim text))))))))
 
 
 ;;;; Adopt: org -> C
@@ -396,16 +412,23 @@ on the reader\='s global `org-todo-keywords\='."
               cmacs-brigade-plan-todo-line "\n\n")))
   file)
 
+(defun cmacs-brigade-plan-one-line (text)
+  "TEXT on one line that starts no headline, whatever it held.
+
+Every run of white space and control characters becomes a space and
+leading stars are dropped."
+  (string-trim
+   (replace-regexp-in-string
+    "\\` *\\*+" ""
+    (replace-regexp-in-string "[\x00-\x20\x7f]+" " " (or text "")))))
+
 (defun cmacs-brigade-plan--headline-text (title)
   "TITLE reduced to something that can be one org headline.
 
 Newlines and leading stars are the two characters that would turn a
 title into structure rather than text; a title long enough to hide the
 properties after it is truncated."
-  (let ((one (string-trim
-              (replace-regexp-in-string
-               "\\`\\*+" "" (replace-regexp-in-string
-                             "[ \t\n\r]+" " " (or title ""))))))
+  (let ((one (cmacs-brigade-plan-one-line title)))
     (cond ((string-empty-p one) "Untitled task")
           ((<= (length one) 70) one)
           (t (concat (substring one 0 67) "...")))))
@@ -421,19 +444,79 @@ separate task."
              (split-string (string-trim (or prompt "")) "\n")
              "\n"))
 
+;; Text from an agent is not prose somebody typed and will look at: it is
+;; whatever a model produced, in a file whose headlines are tasks to run
+;; and whose properties say with which tools.  Indenting is enough for a
+;; stray bullet but not for a `:TOOLS: *' line, a drawer or a `#+TODO:'
+;; keyword, all of which Org reads at any indentation.  So a value is one
+;; line or it is refused, and a body is fixed-width text, in which Org
+;; sees no structure at all.
+
+(defun cmacs-brigade-plan-property-value (property value)
+  "Return VALUE as the text of PROPERTY, or signal if it is not one line.
+
+A line break in a value ends the property and starts whatever the next
+line spells: another property, the end of the drawer, a new task.  It is
+refused rather than flattened, because no real model name, agent or tool
+list has one."
+  (let ((text (format "%s" value)))
+    (when (string-match-p "[\x00-\x08\n-\x1f\x7f]" text)
+      (signal 'cmacs-brigade-plan-error
+              (list (format "%s must be a single line of text" property))))
+    text))
+
+(defun cmacs-brigade-plan--verbatim-text (text)
+  "TEXT as an Org fixed-width block, one `: ' line per line of TEXT.
+
+`cmacs-brigade-plan--verbatim-decode' gives TEXT back exactly.  The
+words that open an Emacs file-variables block are broken with a
+backslash, or a prompt could set variables in whoever opens the plan."
+  (mapconcat (lambda (line)
+               (if (string-empty-p line) "  :" (concat "  : " line)))
+             (split-string
+              (let ((case-fold-search t))
+                (replace-regexp-in-string "local\\(\\\\*\\) variables:"
+                                          (lambda (m)
+                                            (concat (substring m 0 5) "\\"
+                                                    (substring m 5)))
+                                          (or text "") t t))
+              "\n")
+             "\n"))
+
+(defun cmacs-brigade-plan--verbatim-decode (body)
+  "Return the text `cmacs-brigade-plan--verbatim-text' wrote as BODY.
+Lines a person has since added without the colon are kept, trimmed."
+  (let ((case-fold-search t))
+    (replace-regexp-in-string
+     "local\\\\\\(\\\\*\\) variables:"
+     (lambda (m) (concat (substring m 0 5) (substring m 6)))
+     (mapconcat (lambda (line)
+                  (if (string-match "\\`[ \t]*:\\(?: \\(.*\\)\\)?\\'" line)
+                      (or (match-string 1 line) "")
+                    (string-trim line)))
+                (split-string (string-trim-right body "\n[ \t\n]*") "\n")
+                "\n")
+     t t)))
+
 (defun cmacs-brigade-plan-append-task (file spec)
   "Append SPEC to plan FILE as a new task, adopt it, and return its id.
 
 SPEC is a plist of intent: :title and :prompt, plus any of :agent,
 :model, :budget, :tools, :isolation, :cwd, and :properties (an alist of
-further PROPERTY . VALUE pairs written verbatim).  :tools may be a list
-or an already-joined string.
+further PROPERTY . VALUE pairs).  :tools may be a list or an
+already-joined string.  Every value must be a single line; one that is
+not is an error, and nothing is written.
+
+:verbatim non-nil is for a :prompt that came from an agent: it is written
+so that no line of it can be Org structure, and reads back unchanged.
 
 The id is minted by org, so the task is addressable by `org-id-goto\=' and
 survives a refile."
-  (cmacs-brigade-plan-ensure-file file (plist-get spec :title))
   (let ((props (cmacs-brigade-plan--task-properties spec))
         (id nil))
+    (cmacs-brigade-plan-ensure-file
+     file (and (plist-get spec :title)
+               (cmacs-brigade-plan--headline-text (plist-get spec :title))))
     (with-current-buffer (find-file-noselect file)
       (unless (derived-mode-p 'org-mode)
         (signal 'cmacs-brigade-plan-error (list "not an org file" file)))
@@ -448,7 +531,11 @@ survives a refile."
           (dolist (p props)
             (insert (format "  :%s:  %s\n" (car p) (cdr p))))
           (insert "  :END:\n"))
-        (let ((body (cmacs-brigade-plan--body-text (plist-get spec :prompt))))
+        (let ((body (if (plist-get spec :verbatim)
+                        (cmacs-brigade-plan--verbatim-text
+                         (plist-get spec :prompt))
+                      (cmacs-brigade-plan--body-text
+                       (plist-get spec :prompt)))))
           (unless (string-empty-p (string-trim body))
             (insert body "\n")))
         (org-back-to-heading t)
@@ -487,6 +574,10 @@ absent one as \"whatever the agent definition says\"."
     (dolist (extra (plist-get spec :properties))
       (when (and (cdr extra) (not (equal (cdr extra) "")))
         (push (cons (car extra) (format "%s" (cdr extra))) out)))
+    (when (plist-get spec :verbatim)
+      (push (cons cmacs-brigade-plan--body-property "verbatim") out))
+    (dolist (pair out)
+      (cmacs-brigade-plan-property-value (car pair) (cdr pair)))
     (nreverse out)))
 
 (defun cmacs-brigade-plan-read-task (plan id)
@@ -604,7 +695,11 @@ are never moved or reordered -- order is the human's."
                      (format-time-string "%FT%T%z"
                                          (plist-get record :started-at))))
     (if (plist-get record :error)
-        (org-entry-put nil "BRIGADE-ERROR" (plist-get record :error))
+        ;; One line: an error is often a program's whole stderr, and
+        ;; `org-entry-put' writes a line break into the drawer as it is.
+        (org-entry-put nil "BRIGADE-ERROR"
+                       (cmacs-brigade-plan-one-line
+                        (format "%s" (plist-get record :error))))
       (org-entry-delete nil "BRIGADE-ERROR"))
     (let ((want (cmacs-brigade-plan--keyword-for state)))
       (unless (equal want (org-get-todo-state))

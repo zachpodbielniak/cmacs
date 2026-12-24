@@ -13,6 +13,46 @@
 #include "cmacs-mcp-tools.h"
 #include "cmacs-eval-dispatch.h"
 
+/* ── Helpers ──────────────────────────────────────────────────────── */
+
+/* EXPR's value as text, or NULL when it signalled.  Every section of a
+   prompt is optional, so an error only leaves its section out; it is
+   dropped here because one GError shared by several evals is set twice
+   by the second failure.  A string comes back verbatim, not printed.  */
+static gchar *
+prompt_eval (const gchar *expr)
+{
+  g_autoptr (GError) error = NULL;
+
+  return cmacs_dispatch_eval_string (expr, &error);
+}
+
+/* BUFFER described by BODY, a Lisp form evaluated inside it, or NULL.
+
+   BUFFER is a name a client sent, or NULL for the current buffer.  It is
+   data: it reaches the form only through cmacs_dispatch_lisp_escape.
+
+   CMACS redact: the same question the buffer:// resource asks, before
+   anything is read, in the same form -- so whatever goes wrong with the
+   rules is a refusal.  An excluded buffer reads like one that does not
+   exist.  */
+static gchar *
+prompt_buffer (const gchar *buffer, const gchar *body)
+{
+  g_autofree gchar *ename = cmacs_dispatch_lisp_escape (buffer);
+  g_autofree gchar *expr = g_strdup_printf (
+    "(let ((buf %s%s%s))"
+    "  (require 'cmacs-redact)"
+    "  (cmacs-redact-resource-guard \"buffer\" buf)"
+    "  (with-current-buffer buf %s))",
+    buffer != NULL ? "\"" : "",
+    buffer != NULL ? ename : "(buffer-name (current-buffer))",
+    buffer != NULL ? "\"" : "",
+    body);
+
+  return prompt_eval (expr);
+}
+
 /* ── debug_session ────────────────────────────────────────────────── */
 
 static McpPromptResult *
@@ -25,7 +65,6 @@ handle_debug_session (McpServer  *server,
   GString *text;
   McpPromptResult *result;
   McpPromptMessage *msg;
-  g_autoptr (GError) err = NULL;
 
   (void) server;
   (void) name;
@@ -43,24 +82,27 @@ handle_debug_session (McpServer  *server,
   if (error_message != NULL)
     g_string_append_printf (text, "Error: %s\n\n", error_message);
 
-  /* Backtrace */
+  /* Backtrace.  Its frames print their arguments, which is free text
+     from anywhere, so the free-text rules apply to it.  */
   {
-    g_autofree gchar *bt = cmacs_dispatch_eval (
-      "(with-output-to-string (backtrace))", &err);
+    g_autofree gchar *bt = prompt_eval (
+      "(progn (require 'cmacs-redact)"
+      "  (cmacs-redact-text (with-output-to-string (backtrace))))");
     if (bt != NULL)
       g_string_append_printf (text, "Backtrace:\n%s\n\n", bt);
   }
 
-  /* Recent messages */
+  /* Recent messages, under the rules of the messages:// resource.  */
   {
-    g_autofree gchar *msgs = cmacs_dispatch_eval (
-      "(with-current-buffer \"*Messages*\""
-      "  (let ((s (max (- (point-max) 1) (point-min))))"
+    g_autofree gchar *msgs = prompt_eval (
+      "(progn (require 'cmacs-redact)"
+      "  (cmacs-redact-resource-guard \"messages\")"
+      "  (cmacs-redact-text"
+      "   (with-current-buffer \"*Messages*\""
       "    (save-excursion"
       "      (goto-char (point-max))"
       "      (forward-line -30)"
-      "      (buffer-substring-no-properties (point) (point-max)))))",
-      &err);
+      "      (buffer-substring-no-properties (point) (point-max))))))");
     if (msgs != NULL)
       g_string_append_printf (text, "Recent messages:\n%s\n\n", msgs);
   }
@@ -68,26 +110,22 @@ handle_debug_session (McpServer  *server,
   /* Buffer content if specified */
   if (buffer != NULL)
     {
-      g_autofree gchar *expr = g_strdup_printf (
-        "(with-current-buffer \"%s\""
-        "  (format \"Buffer: %%s\\nMode: %%s\\nFile: %%s\\n\\n%%s\""
-        "    (buffer-name)"
-        "    (symbol-name major-mode)"
-        "    (or (buffer-file-name) \"(no file)\")"
-        "    (buffer-substring-no-properties (point-min)"
-        "      (min (point-max) (+ (point-min) 10000)))))",
-        buffer);
-      g_autofree gchar *buf_info = cmacs_dispatch_eval (expr, &err);
+      g_autofree gchar *buf_info = prompt_buffer (buffer,
+        "(format \"Buffer: %s\\nMode: %s\\nFile: %s\\n\\n%s\""
+        "  (buffer-name)"
+        "  (symbol-name major-mode)"
+        "  (or (buffer-file-name) \"(no file)\")"
+        "  (buffer-substring-no-properties (point-min)"
+        "    (min (point-max) (+ (point-min) 10000))))");
       if (buf_info != NULL)
         g_string_append_printf (text, "%s\n\n", buf_info);
     }
 
   /* Process status */
   {
-    g_autofree gchar *status = cmacs_dispatch_eval (
+    g_autofree gchar *status = prompt_eval (
       "(format \"PID: %d, Uptime: %s, Version: %s\""
-      "  (emacs-pid) (emacs-uptime) emacs-version)",
-      &err);
+      "  (emacs-pid) (emacs-uptime) emacs-version)");
     if (status != NULL)
       g_string_append_printf (text, "Process: %s\n", status);
   }
@@ -116,7 +154,6 @@ handle_code_review (McpServer  *server,
   GString *text;
   McpPromptResult *result;
   McpPromptMessage *msg;
-  g_autoptr (GError) err = NULL;
 
   (void) server;
   (void) name;
@@ -126,21 +163,15 @@ handle_code_review (McpServer  *server,
     ? g_hash_table_lookup (arguments, "buffer")
     : NULL;
 
-  if (buffer == NULL)
-    buffer = "(current-buffer)";
-
   text = g_string_new ("Review the following code.\n\n");
 
   {
-    g_autofree gchar *expr = g_strdup_printf (
-      "(with-current-buffer \"%s\""
-      "  (format \"File: %%s\\nMode: %%s\\nSize: %%d bytes\\n\\n%%s\""
-      "    (or (buffer-file-name) (buffer-name))"
-      "    (symbol-name major-mode)"
-      "    (buffer-size)"
-      "    (buffer-substring-no-properties (point-min) (point-max))))",
-      buffer);
-    g_autofree gchar *content = cmacs_dispatch_eval (expr, &err);
+    g_autofree gchar *content = prompt_buffer (buffer,
+      "(format \"File: %s\\nMode: %s\\nSize: %d bytes\\n\\n%s\""
+      "  (or (buffer-file-name) (buffer-name))"
+      "  (symbol-name major-mode)"
+      "  (buffer-size)"
+      "  (buffer-substring-no-properties (point-min) (point-max)))");
     if (content != NULL)
       g_string_append (text, content);
     else
@@ -171,7 +202,6 @@ handle_gowl_layout (McpServer  *server,
   GString *text;
   McpPromptResult *result;
   McpPromptMessage *msg;
-  g_autoptr (GError) err = NULL;
 
   (void) server;
   (void) name;
@@ -182,27 +212,31 @@ handle_gowl_layout (McpServer  *server,
     "Current gowl Wayland compositor state.\n\n");
 
   {
-    g_autofree gchar *layout = cmacs_dispatch_eval (
-      "(prin1-to-string (gowl-get-layout))", &err);
+    g_autofree gchar *layout = prompt_eval (
+      "(prin1-to-string (gowl-get-layout))");
     if (layout != NULL)
       g_string_append_printf (text, "Layout: %s\n\n", layout);
   }
 
   {
-    g_autofree gchar *clients = cmacs_dispatch_gowl_list_clients (&err);
-    if (clients != NULL)
+    /* CMACS redact: the tool of the same name, not the raw list, so a
+       window the rules hide is not named here either.  */
+    g_autofree gchar *clients = prompt_eval (
+      "(progn (require 'cmacs-gowl-tools)"
+      "  (cmacs-brigade-call-tool \"gowl_list_clients\" nil))");
+    if (clients != NULL && !g_str_has_prefix (clients, "Error: "))
       g_string_append_printf (text, "Clients:\n%s\n\n", clients);
   }
 
   {
-    g_autofree gchar *monitors = cmacs_dispatch_gowl_list_monitors (&err);
+    g_autofree gchar *monitors = cmacs_dispatch_gowl_list_monitors (NULL);
     if (monitors != NULL)
       g_string_append_printf (text, "Monitors:\n%s\n\n", monitors);
   }
 
   {
-    g_autofree gchar *workspaces = cmacs_dispatch_eval (
-      "(prin1-to-string (gowl-workspace-list))", &err);
+    g_autofree gchar *workspaces = prompt_eval (
+      "(prin1-to-string (gowl-workspace-list))");
     if (workspaces != NULL)
       g_string_append_printf (text, "Workspaces:\n%s\n", workspaces);
   }
@@ -232,7 +266,6 @@ handle_automation_author (McpServer  *server,
   GString *text;
   McpPromptResult *result;
   McpPromptMessage *msg;
-  g_autoptr (GError) err = NULL;
 
   (void) server;
   (void) name;
@@ -244,23 +277,22 @@ handle_automation_author (McpServer  *server,
     "events with pods written in its DSL.\n\n");
 
   {
-    g_autofree gchar *modules = cmacs_dispatch_eval (
-      "(prin1-to-string (cmacs-podomation-list-modules))", &err);
+    g_autofree gchar *modules = prompt_eval (
+      "(prin1-to-string (cmacs-podomation-list-modules))");
     if (modules != NULL)
       g_string_append_printf (text, "Loaded modules:\n%s\n\n", modules);
   }
 
   {
-    g_autofree gchar *pods = cmacs_dispatch_eval (
-      "(prin1-to-string (cmacs-podomation-list-pods))", &err);
+    g_autofree gchar *pods = prompt_eval (
+      "(prin1-to-string (cmacs-podomation-list-pods))");
     if (pods != NULL)
       g_string_append_printf (text, "Active pods:\n%s\n\n", pods);
   }
 
   {
-    g_autofree gchar *running = cmacs_dispatch_eval (
-      "(if (cmacs-podomation-running-p) \"running\" \"stopped\")",
-      &err);
+    g_autofree gchar *running = prompt_eval (
+      "(if (cmacs-podomation-running-p) \"running\" \"stopped\")");
     if (running != NULL)
       g_string_append_printf (text, "Engine: %s\n", running);
   }

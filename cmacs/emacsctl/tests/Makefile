@@ -12,7 +12,7 @@ PKG_LIBS   := $(shell pkg-config --libs $(PKGS))
 # Statically vendored yaml-glib, mirroring ../Makefile --- wildcarded
 # there and here so a submodule bump that adds a source file cannot go
 # stale into an undefined-reference link failure.
-YAMLGLIB_DIR ?= ../../../deps/bacon/deps/yaml-glib
+YAMLGLIB_DIR ?= ../../../deps/yaml-glib
 YAMLGLIB_SRCS := $(sort $(wildcard $(YAMLGLIB_DIR)/src/*.c))
 
 HAVE_READLINE := $(shell pkg-config --exists readline && echo yes)

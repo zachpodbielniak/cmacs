@@ -45,63 +45,50 @@ cmacs_gi_lisp_to_arg (Lisp_Object obj, GITypeInfo *type_info,
       return TRUE;
 
     case GI_TYPE_TAG_INT8:
-      CHECK_FIXNUM (obj);
-      arg->v_int8 = (gint8)XFIXNUM (obj);
+      arg->v_int8 = (gint8)cmacs_lisp_to_signed (obj, G_MININT8,
+                                                 G_MAXINT8);
       return TRUE;
 
     case GI_TYPE_TAG_UINT8:
-      CHECK_FIXNUM (obj);
-      arg->v_uint8 = (guint8)XFIXNUM (obj);
+      arg->v_uint8 = (guint8)cmacs_lisp_to_unsigned (obj, G_MAXUINT8);
       return TRUE;
 
     case GI_TYPE_TAG_INT16:
-      CHECK_FIXNUM (obj);
-      arg->v_int16 = (gint16)XFIXNUM (obj);
+      arg->v_int16 = (gint16)cmacs_lisp_to_signed (obj, G_MININT16,
+                                                   G_MAXINT16);
       return TRUE;
 
     case GI_TYPE_TAG_UINT16:
-      CHECK_FIXNUM (obj);
-      arg->v_uint16 = (guint16)XFIXNUM (obj);
+      arg->v_uint16 = (guint16)cmacs_lisp_to_unsigned (obj, G_MAXUINT16);
       return TRUE;
 
     case GI_TYPE_TAG_INT32:
-      CHECK_FIXNUM (obj);
-      arg->v_int32 = (gint32)XFIXNUM (obj);
+      arg->v_int32 = (gint32)cmacs_lisp_to_signed (obj, G_MININT32,
+                                                   G_MAXINT32);
       return TRUE;
 
     case GI_TYPE_TAG_UINT32:
-      CHECK_FIXNUM (obj);
-      arg->v_uint32 = (guint32)XFIXNUM (obj);
+      arg->v_uint32 = (guint32)cmacs_lisp_to_unsigned (obj, G_MAXUINT32);
       return TRUE;
 
     case GI_TYPE_TAG_INT64:
-      CHECK_FIXNUM (obj);
-      arg->v_int64 = (gint64)XFIXNUM (obj);
+      arg->v_int64 = cmacs_lisp_to_signed (obj, G_MININT64, G_MAXINT64);
       return TRUE;
 
     case GI_TYPE_TAG_UINT64:
-      CHECK_FIXNUM (obj);
-      arg->v_uint64 = (guint64)XFIXNUM (obj);
+      arg->v_uint64 = cmacs_lisp_to_unsigned (obj, G_MAXUINT64);
       return TRUE;
 
     case GI_TYPE_TAG_FLOAT:
-      if (FIXNUMP (obj))
-        arg->v_float = (gfloat)XFIXNUM (obj);
-      else
-        {
-          CHECK_NUMBER (obj);
-          arg->v_float = (gfloat)XFLOAT_DATA (obj);
-        }
+      /* XFLOATINT: CHECK_NUMBER admits integers of either kind, and
+         XFLOAT_DATA reads a bignum's bytes as a double. */
+      CHECK_NUMBER (obj);
+      arg->v_float = (gfloat)XFLOATINT (obj);
       return TRUE;
 
     case GI_TYPE_TAG_DOUBLE:
-      if (FIXNUMP (obj))
-        arg->v_double = (gdouble)XFIXNUM (obj);
-      else
-        {
-          CHECK_NUMBER (obj);
-          arg->v_double = XFLOAT_DATA (obj);
-        }
+      CHECK_NUMBER (obj);
+      arg->v_double = XFLOATINT (obj);
       return TRUE;
 
     case GI_TYPE_TAG_UTF8:
@@ -147,9 +134,12 @@ cmacs_gi_lisp_to_arg (Lisp_Object obj, GITypeInfo *type_info,
         if (iface_type == GI_INFO_TYPE_ENUM
             || iface_type == GI_INFO_TYPE_FLAGS)
           {
-            CHECK_FIXNUM (obj);
-            arg->v_int32 = (gint32)XFIXNUM (obj);
             g_base_info_unref (iface_info);
+            if (iface_type == GI_INFO_TYPE_FLAGS)
+              arg->v_uint32 = cmacs_lisp_to_flags (obj);
+            else
+              arg->v_int32 = (gint32)cmacs_lisp_to_signed (obj, G_MININT32,
+                                                           G_MAXINT32);
             return TRUE;
           }
 
@@ -173,6 +163,87 @@ cmacs_gi_lisp_to_arg (Lisp_Object obj, GITypeInfo *type_info,
 
     default:
       return FALSE;
+    }
+}
+
+/* Make ARG, just marshalled from Lisp, the callee's to keep.
+
+   cmacs_gi_lisp_to_arg lends: a Lisp string's own bytes, the object or
+   boxed value the wrapper holds.  An in-argument annotated
+   `transfer full' is one the callee frees, or unrefs, when it is done --
+   so it freed string data in the middle of the Lisp heap, and dropped a
+   reference the wrapper's finalizer drops again.  Called only once every
+   argument has been marshalled, since that can signal and would leak the
+   copies.  */
+static void
+cmacs_gi_arg_give (GIArgument *arg, GITypeInfo *type_info)
+{
+  switch (g_type_info_get_tag (type_info))
+    {
+    case GI_TYPE_TAG_UTF8:
+    case GI_TYPE_TAG_FILENAME:
+      arg->v_string = g_strdup (arg->v_string);
+      break;
+
+    case GI_TYPE_TAG_INTERFACE:
+      if (arg->v_pointer != NULL)
+        {
+          GIBaseInfo *iface_info = g_type_info_get_interface (type_info);
+
+          switch (g_base_info_get_type (iface_info))
+            {
+            case GI_INFO_TYPE_OBJECT:
+            case GI_INFO_TYPE_INTERFACE:
+              g_object_ref (G_OBJECT (arg->v_pointer));
+              break;
+
+            case GI_INFO_TYPE_STRUCT:
+            case GI_INFO_TYPE_BOXED:
+            case GI_INFO_TYPE_UNION:
+              {
+                GType gtype = g_registered_type_info_get_g_type (
+                  (GIRegisteredTypeInfo *) iface_info);
+                if (gtype != G_TYPE_NONE && gtype != G_TYPE_INVALID
+                    && G_TYPE_IS_BOXED (gtype))
+                  arg->v_pointer = g_boxed_copy (gtype, arg->v_pointer);
+              }
+              break;
+
+            default:
+              break;
+            }
+          g_base_info_unref (iface_info);
+        }
+      break;
+
+    default:
+      break;
+    }
+}
+
+/* cmacs_gi_arg_give for every `transfer full' in-argument of CALLABLE.
+   ARGS holds the in-arguments in order, without a method's instance.  */
+static void
+cmacs_gi_give_args (GICallableInfo *callable, GIArgument *args)
+{
+  gint n = g_callable_info_get_n_args (callable);
+
+  for (gint i = 0; i < n; i++)
+    {
+      GIArgInfo *ai = g_callable_info_get_arg (callable, i);
+
+      if (g_arg_info_get_direction (ai) != GI_DIRECTION_OUT)
+        {
+          if (g_arg_info_get_ownership_transfer (ai)
+              == GI_TRANSFER_EVERYTHING)
+            {
+              GITypeInfo *ti = g_arg_info_get_type (ai);
+              cmacs_gi_arg_give (args, ti);
+              g_base_info_unref ((GIBaseInfo *) ti);
+            }
+          args++;
+        }
+      g_base_info_unref ((GIBaseInfo *) ai);
     }
 }
 
@@ -214,9 +285,9 @@ cmacs_gi_arg_to_lisp (GIArgument *arg, GITypeInfo *type_info,
     case GI_TYPE_TAG_UINT32:
       return make_fixnum ((EMACS_INT)arg->v_uint32);
     case GI_TYPE_TAG_INT64:
-      return make_fixnum ((EMACS_INT)arg->v_int64);
+      return make_int (arg->v_int64);
     case GI_TYPE_TAG_UINT64:
-      return make_fixnum ((EMACS_INT)arg->v_uint64);
+      return make_uint (arg->v_uint64);
 
     case GI_TYPE_TAG_FLOAT:
       return make_float ((double)arg->v_float);
@@ -428,6 +499,8 @@ usage: (gi-call NAMESPACE FUNCTION &rest ARGS) */)
 
       g_base_info_unref ((GIBaseInfo *)ai);
     }
+
+  cmacs_gi_give_args (callable, in_args);
 
   /* Invoke the function. */
   memset (&retval, 0, sizeof (retval));
@@ -660,6 +733,17 @@ usage: (gi-method OBJECT METHOD &rest ARGS) */)
       g_base_info_unref ((GIBaseInfo *)ai);
     }
 
+  cmacs_gi_give_args (callable, in_args + 1);
+  /* A method can take its instance over as well.  */
+  if (g_callable_info_get_instance_ownership_transfer (callable)
+      == GI_TRANSFER_EVERYTHING)
+    {
+      if (obj != NULL)
+        g_object_ref (obj);
+      else
+        in_args[0].v_pointer = g_boxed_copy (bv->type, bv->data);
+    }
+
   /* Invoke. */
   memset (&retval, 0, sizeof (retval));
   ok = g_function_info_invoke (method_info, in_args, in_count,
@@ -733,7 +817,7 @@ Returns the integer value. */)
           gint64 val = g_value_info_get_value (vi);
           g_base_info_unref ((GIBaseInfo *)vi);
           g_base_info_unref (info);
-          return make_fixnum ((EMACS_INT)val);
+          return make_int (val);
         }
       g_base_info_unref ((GIBaseInfo *)vi);
     }

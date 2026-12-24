@@ -324,7 +324,7 @@ The =sb= group is the notes repository from a shell — the =emacsctl= face of =
 
 #+begin_src sh
   emacsctl sb ingest https://youtu.be/dQw4w9WgXcQ            # captions -> summary -> note
-  emacsctl sb ingest -p resources -c technical/linux notes.pdf
+  emacsctl sb ingest -p resources --category technical/linux notes.pdf
   emacsctl sb ingest -w -t "meeting,work" -T meeting call.mp3 # wait for the note
   emacsctl sb ingest --crawl --depth 2 --max-pages 30 https://docs.example.com/
   git log -5 | emacsctl sb ingest -f text --title "Recent commits" -p inbox
@@ -333,7 +333,7 @@ The =sb= group is the notes repository from a shell — the =emacsctl= face of =
 
   emacsctl sb jobs                                            # the queue
   emacsctl sb status sbi-3
-  emacsctl sb tree -p resources -c technical                  # sbi --list
+  emacsctl sb tree -p resources --category technical          # sbi --list
   emacsctl sb tree -f -o raw | fzf                            # every note, pickable
   emacsctl sb find zfs snapshots                              # sbf
   emacsctl sb doctor                                          # what this host can read
@@ -392,12 +392,12 @@ comes from the argument or stdin; =-e= expands escapes like
 | =-H=, =--heading PATH= | exact title (any depth), or slash path like =Projects/cmacs/Log= |
 | =-C=, =--create=      | create missing path components                |
 | =-p=, =--position POS= | =top=, =bottom= (default: end of the entry's own body, before child headings), =subtree-end=, =point= |
-| =-q=, =--quote=       | wrap in =#+begin_quote=                       |
+| =--quote=             | wrap in =#+begin_quote=                       |
 | =-s=, =--src LANG=    | wrap in =#+begin_src LANG=                    |
 | =--example= / =--verse= / =--center= | the other standard blocks      |
 | =--block NAME=        | any custom =#+begin_NAME= block               |
 | =--drawer NAME=       | wrap in a =:NAME:= drawer (e.g. LOGBOOK)      |
-| =-c=, =--child TITLE= | new child headline; the text becomes its body |
+| =--child TITLE=       | new child headline; the text becomes its body |
 | =--todo KEYWORD=      | TODO keyword for the child                    |
 | =--tags TAGS=         | colon-separated tags for the child            |
 | =-t=, =--timestamp=   | prepend an inactive org timestamp             |

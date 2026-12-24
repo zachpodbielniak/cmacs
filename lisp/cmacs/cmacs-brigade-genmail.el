@@ -28,6 +28,7 @@
 
 (require 'cmacs-brigade)
 (require 'cmacs-brigade-registry)
+(autoload 'cmacs-brigade-plan-one-line "cmacs-brigade-plan")
 (require 'cl-lib)
 (require 'subr-x)
 ;; Built in, and small: the part decoder reads a charset off every
@@ -1353,13 +1354,21 @@ the model answered is the path that gets written."
                        "  [[cmacs-genmail:retriage:bucket:%s][ask the model about these]]\n"
                        bucket)))
             (dolist (m in-bucket)
-              (insert (format "** %s\n" (or (plist-get m :subject) "(no subject)")))
+              ;; Whoever sent the mail chose these three.  A decoded
+              ;; header can hold a line break, and the report is parsed
+              ;; back: a second line would be an entry of its own.
+              (insert (format "** %s\n"
+                              (cmacs-brigade-plan-one-line
+                               (or (plist-get m :subject) "(no subject)"))))
               (insert "   :PROPERTIES:\n")
               (insert (format "   :FROM: %s\n"
-                              (cmacs-brigade-genmail--format-addr
-                               (car (plist-get m :from)))))
+                              (cmacs-brigade-plan-one-line
+                               (cmacs-brigade-genmail--format-addr
+                                (car (plist-get m :from))))))
               (when (plist-get m :message-id)
-                (insert (format "   :MSGID: %s\n" (plist-get m :message-id))))
+                (insert (format "   :MSGID: %s\n"
+                                (cmacs-brigade-plan-one-line
+                                 (plist-get m :message-id)))))
               (insert (format "   :BY: %s\n" (plist-get m :by)))
               (when (and (plist-get m :action) (not (eq bucket 'pending)))
                 (insert (format "   :SUGGEST: %s\n" (plist-get m :action))))
@@ -1372,7 +1381,8 @@ the model answered is the path that gets written."
               ;; it.  A message already acted on keeps only its record:
               ;; the buttons' work is done.
               (when (plist-get m :message-id)
-                (let ((id (plist-get m :message-id)))
+                (let ((id (cmacs-brigade-plan-one-line
+                           (plist-get m :message-id))))
                   (insert (format "   [[mu4e:msgid:%s][open]]" id))
                   (cond
                    ((plist-get m :acted)
@@ -1708,8 +1718,11 @@ inserted into someone's own outline structure."
   (interactive "sMessage id: ")
   (let* ((file (or file (cmacs-brigade-genmail--context-report)))
          (msg (cmacs-brigade-genmail--entry-for msgid file))
-         (subject (or (plist-get msg :subject) "(no subject)"))
-         (from (cmacs-brigade-genmail--format-addr (car (plist-get msg :from))))
+         (subject (cmacs-brigade-plan-one-line
+                   (or (plist-get msg :subject) "(no subject)")))
+         (from (cmacs-brigade-plan-one-line
+                (cmacs-brigade-genmail--format-addr
+                 (car (plist-get msg :from)))))
          (todo-file (cmacs-brigade-genmail--todo-file)))
     (with-current-buffer (find-file-noselect todo-file)
       (when (= (point-min) (point-max))
@@ -1719,7 +1732,8 @@ inserted into someone's own outline structure."
       (goto-char (point-max))
       (unless (bolp) (insert "\n"))
       (insert (format "* TODO %s\n:PROPERTIES:\n:CREATED: %s\n:END:\n[[mu4e:msgid:%s][mail]] from %s\n"
-                      subject (format-time-string "[%F %a %H:%M]") msgid from))
+                      subject (format-time-string "[%F %a %H:%M]")
+                      (cmacs-brigade-plan-one-line msgid) from))
       (save-buffer))
     (cmacs-brigade-genmail--mark-acted msgid 'todo file)
     (message "cmacs-brigade: TODO logged to %s"

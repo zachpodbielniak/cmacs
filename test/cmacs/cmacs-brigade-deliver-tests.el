@@ -110,6 +110,43 @@ that gets an exception cannot."
               "{\"kind\":\"clip\",\"source\":\"/nonexistent/x.mp4\"}")))
     (should (string-match-p "Refused\\|Error" out))))
 
+;; Captured at load: `load-file-name' is nil when a test body runs.
+(defconst cmacs-brigade-deliver-tests--lisp
+  (expand-file-name "../../lisp/cmacs"
+                    (file-name-directory
+                     (or load-file-name buffer-file-name))))
+
+(ert-deftest cmacs-brigade-deliver-export-options-reach-the-exporter ()
+  "A report with a broken link exports, the first time too.
+
+The two options were bound before ox was loaded, in a file with lexical
+binding that did not declare them, so the exporter never saw them and
+the first export of a session failed on a link it could not resolve.
+In a child, because in this one something may have loaded ox."
+  (skip-unless (cmacs-brigade-deliver-tests--available-p))
+  (let ((dir (make-temp-file "deliver-link" t)))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((status
+                 (call-process
+                  (expand-file-name invocation-name invocation-directory)
+                  nil t nil "-Q" "--batch"
+                  "-L" cmacs-brigade-deliver-tests--lisp "--eval"
+                  (prin1-to-string
+                   `(progn
+                      (require 'cmacs-brigade-deliver)
+                      (when (featurep 'ox) (error "ox is loaded already"))
+                      (with-current-buffer (get-buffer-create "r")
+                        (org-mode)
+                        (insert "* A\nsee [[#nowhere][this]]\n")
+                        (let ((cmacs-brigade-deliver-directory ,dir))
+                          (cmacs-brigade-deliver--render-sparkpage
+                           (current-buffer)))))))))
+            (ert-info ((buffer-string))
+              (should (equal status 0))
+              (should (directory-files dir nil "\\.html\\'")))))
+      (delete-directory dir t))))
+
 (provide 'cmacs-brigade-deliver-tests)
 
 ;;; cmacs-brigade-deliver-tests.el ends here

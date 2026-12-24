@@ -147,7 +147,8 @@ static const GOptionEntry sb_ingest_entries[] = {
   { "para", 'p', 0, G_OPTION_ARG_STRING, &sb_opt_para,
     "PARA category: inbox, projects, areas, resources, or detect "
     "(default: the editor's configured placement)", "CATEGORY" },
-  { "category", 'c', 0, G_OPTION_ARG_STRING, &sb_opt_category,
+  /* No -c: that is the global --context, which is parsed first. */
+  { "category", 0, 0, G_OPTION_ARG_STRING, &sb_opt_category,
     "Sub path under the PARA category, e.g. technical/linux", "PATH" },
   { "directory", 'd', 0, G_OPTION_ARG_STRING, &sb_opt_directory,
     "Exact directory under the root, overriding -p/-c", "PATH" },
@@ -207,8 +208,10 @@ static const GOptionEntry sb_ingest_entries[] = {
     "Use the worktree ROOT/trees/NAME", "NAME" },
   { "web", 0, 0, G_OPTION_ARG_STRING, &sb_opt_web,
     "Page fetcher: url, or gsurf (JavaScript runs, logins apply)", "BACKEND" },
-  { "wait", 'w', 0, G_OPTION_ARG_NONE, &sb_opt_wait,
-    "Poll until every job finishes and print the final statuses", NULL },
+  /* -w is the global --watch, parsed first; cmd_sb_ingest reads it. */
+  { "wait", 0, 0, G_OPTION_ARG_NONE, &sb_opt_wait,
+    "Poll until every job finishes and print the final statuses "
+    "(also -w)", NULL },
   { "wait-timeout", 0, 0, G_OPTION_ARG_INT, &sb_opt_wait_timeout,
     "Give up waiting after this many seconds (default 900)", "SECONDS" },
   { NULL, 0, 0, 0, NULL, NULL, NULL }
@@ -508,7 +511,7 @@ cmd_sb_ingest (CtlCommand *self, CtlInvocation *inv, GError **error)
   if (reply == NULL)
     return ctl_exit_code_for_error (error != NULL ? *error : NULL);
 
-  if (sb_opt_wait && !sb_opt_dry_run)
+  if ((sb_opt_wait || ctl_invocation_get_watch (inv)) && !sb_opt_dry_run)
     {
       gchar **ids = sb_job_ids (reply);
       gchar *final;
@@ -545,7 +548,8 @@ static const GOptionEntry sb_tree_entries[] = {
   { "para", 'p', 0, G_OPTION_ARG_STRING, &sb_tree_para,
     "Only this category: inbox, projects, areas, resources, archives",
     "CATEGORY" },
-  { "category", 'c', 0, G_OPTION_ARG_STRING, &sb_tree_category,
+  /* No -c: that is the global --context, which is parsed first. */
+  { "category", 0, 0, G_OPTION_ARG_STRING, &sb_tree_category,
     "Only this sub path under the category", "PATH" },
   { "files", 'f', 0, G_OPTION_ARG_NONE, &sb_tree_files,
     "List .org files as well as directories", NULL },

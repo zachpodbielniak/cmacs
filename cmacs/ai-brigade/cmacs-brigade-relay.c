@@ -159,14 +159,22 @@ relay_reader_line (RelayReader *r)
 static gboolean
 relay_write (GOutputStream *out, const gchar *line)
 {
+  /* The agent's stream has two writers: the downstream thread forwarding
+   * cmacs, and the main thread answering what the allowlist refuses.  A
+   * line has to reach it whole, so one writer at a time, and a line is
+   * the text AND its newline.  Both streams share the lock; only the
+   * main thread writes to cmacs.  */
+  static GMutex lock;
+  g_autofree gchar *framed = g_strconcat (line, "\n", NULL);
   gsize written;
+  gboolean ok;
 
-  if (!g_output_stream_write_all (out, line, strlen (line), &written,
-                                  NULL, NULL))
-    return FALSE;
-  if (!g_output_stream_write_all (out, "\n", 1, &written, NULL, NULL))
-    return FALSE;
-  return g_output_stream_flush (out, NULL, NULL);
+  g_mutex_lock (&lock);
+  ok = g_output_stream_write_all (out, framed, strlen (framed), &written,
+                                  NULL, NULL)
+       && g_output_stream_flush (out, NULL, NULL);
+  g_mutex_unlock (&lock);
+  return ok;
 }
 
 /* Emit a JSON-RPC error for ID without troubling cmacs. */

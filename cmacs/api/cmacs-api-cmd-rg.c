@@ -72,10 +72,35 @@ rg_parse_flags(gint argc, gchar **argv, gint *pos,
 }
 
 /*
+ * The shell command for one run: OPTIONS is ours, everything else came
+ * from the command line.  compilation-start hands the string to a shell,
+ * so TYPE and PATTERN go through g_shell_quote; escaping them for the
+ * Lisp reader is rg_run_grep's business and says nothing to a shell
+ * ("foo|bar" used to run bar).  -e keeps a pattern that starts with a
+ * dash a pattern.
+ *
+ * The directory is not here.  rg_run_grep makes it default-directory and
+ * rg searches ".", which is what the caller's DIR means and leaves one
+ * less string to quote.
+ * Caller must g_free() the returned string.
+ */
+static gchar *
+rg_command(const gchar *options, const gchar *type, const gchar *pattern)
+{
+    g_autofree gchar *q_pat  = g_shell_quote(pattern);
+    g_autofree gchar *q_type = type != NULL ? g_shell_quote(type) : NULL;
+
+    return g_strdup_printf("rg %s%s%s -e %s .", options,
+                           q_type != NULL ? " --type " : "",
+                           q_type != NULL ? q_type : "",
+                           q_pat);
+}
+
+/*
  * Launch ripgrep via compilation-start in grep-mode.
- * cmd is the full shell command string (already built).
- * dir is the working directory (NULL = default-directory).
- * Caller must g_free() both cmd and dir.
+ * cmd is the full shell command string (already built and shell-quoted).
+ * dir is the directory to search (NULL = default-directory); "~" and a
+ * relative name are expanded by Emacs.
  */
 static gint
 rg_run_grep(CmacsApiTransport *transport,
@@ -91,7 +116,8 @@ rg_run_grep(CmacsApiTransport *transport,
     {
         esc_dir = cmacs_api_lisp_escape(dir);
         elisp = g_strdup_printf(
-            "(let ((default-directory \"%s\"))"
+            "(let ((default-directory"
+            "       (file-name-as-directory (expand-file-name \"%s\"))))"
             " (compilation-start \"%s\" 'grep-mode"
             "  (lambda (_) \"*rg*\")))",
             esc_dir, esc_cmd);
@@ -116,7 +142,7 @@ rg_run_grep(CmacsApiTransport *transport,
 /*
  * rg search [-i] [-w] PATTERN [DIR]
  *
- * Runs: rg --color=never --line-number --no-heading [flags] PATTERN [DIR]
+ * Runs: rg --color=never --line-number --no-heading [flags] -e PATTERN .  (in DIR)
  * Opens results in *rg* buffer in grep-mode.
  */
 static gint
@@ -124,7 +150,7 @@ rg_search(CmacsApiTransport *transport, gint argc, gchar **argv)
 {
     gint      pos;
     gboolean  icase, whole_word;
-    gchar    *flags, *esc_pat, *cmd;
+    gchar    *flags, *cmd;
     const gchar *pattern, *dir;
     gint      rc;
 
@@ -140,22 +166,9 @@ rg_search(CmacsApiTransport *transport, gint argc, gchar **argv)
     pattern = argv[pos++];
     dir     = (pos < argc) ? argv[pos] : NULL;
 
-    flags   = rg_build_flags(icase, whole_word);
-    esc_pat = cmacs_api_lisp_escape(pattern);
-
-    if (dir != NULL)
-    {
-        gchar *esc_dir = cmacs_api_lisp_escape(dir);
-        cmd = g_strdup_printf("rg %s %s %s", flags, esc_pat, esc_dir);
-        g_free(esc_dir);
-    }
-    else
-    {
-        cmd = g_strdup_printf("rg %s %s .", flags, esc_pat);
-    }
-
+    flags = rg_build_flags(icase, whole_word);
+    cmd   = rg_command(flags, NULL, pattern);
     g_free(flags);
-    g_free(esc_pat);
 
     rc = rg_run_grep(transport, cmd, dir);
     g_free(cmd);
@@ -165,7 +178,7 @@ rg_search(CmacsApiTransport *transport, gint argc, gchar **argv)
 /*
  * rg files [-i] [-w] PATTERN [DIR]
  *
- * Runs: rg --files-with-matches [flags] PATTERN [DIR]
+ * Runs: rg --files-with-matches [flags] -e PATTERN .  (in DIR)
  * Opens matching file list in *rg* buffer.
  */
 static gint
@@ -173,7 +186,7 @@ rg_files(CmacsApiTransport *transport, gint argc, gchar **argv)
 {
     gint      pos;
     gboolean  icase, whole_word;
-    gchar    *flags, *esc_pat, *cmd;
+    gchar    *flags, *cmd;
     const gchar *pattern, *dir;
     gint      rc;
 
@@ -189,35 +202,13 @@ rg_files(CmacsApiTransport *transport, gint argc, gchar **argv)
     pattern = argv[pos++];
     dir     = (pos < argc) ? argv[pos] : NULL;
 
-    flags   = rg_build_flags(icase, whole_word);
-    esc_pat = cmacs_api_lisp_escape(pattern);
-
-    /*
-     * --files-with-matches (-l) outputs file paths only.
-     * We still use --line-number and --no-heading from the base flags
-     * but override with -l which suppresses line numbers.
-     */
-    if (dir != NULL)
-    {
-        gchar *esc_dir = cmacs_api_lisp_escape(dir);
-        cmd = g_strdup_printf(
-            "rg --color=never --files-with-matches %s%s %s %s",
-            icase ? "--ignore-case " : "",
-            whole_word ? "--word-regexp " : "",
-            esc_pat, esc_dir);
-        g_free(esc_dir);
-    }
-    else
-    {
-        cmd = g_strdup_printf(
-            "rg --color=never --files-with-matches %s%s %s .",
-            icase ? "--ignore-case " : "",
-            whole_word ? "--word-regexp " : "",
-            esc_pat);
-    }
-
+    /* --files-with-matches (-l) outputs file paths only, so the line
+     * number flags of rg_build_flags do not belong here.  */
+    flags = g_strdup_printf("--color=never --files-with-matches%s%s",
+                            icase ? " --ignore-case" : "",
+                            whole_word ? " --word-regexp" : "");
+    cmd   = rg_command(flags, NULL, pattern);
     g_free(flags);
-    g_free(esc_pat);
 
     rc = rg_run_grep(transport, cmd, dir);
     g_free(cmd);
@@ -227,7 +218,7 @@ rg_files(CmacsApiTransport *transport, gint argc, gchar **argv)
 /*
  * rg type [-i] [-w] TYPE PATTERN [DIR]
  *
- * Runs: rg --type TYPE [flags] PATTERN [DIR]
+ * Runs: rg [flags] --type TYPE -e PATTERN .  (in DIR)
  * TYPE is a ripgrep file type: c, rust, py, js, html, etc.
  * See `rg --type-list` for all supported types.
  */
@@ -236,7 +227,7 @@ rg_type(CmacsApiTransport *transport, gint argc, gchar **argv)
 {
     gint      pos;
     gboolean  icase, whole_word;
-    gchar    *flags, *esc_pat, *esc_type, *cmd;
+    gchar    *flags, *cmd;
     const gchar *type, *pattern, *dir;
     gint      rc;
 
@@ -254,28 +245,9 @@ rg_type(CmacsApiTransport *transport, gint argc, gchar **argv)
     pattern = argv[pos++];
     dir     = (pos < argc) ? argv[pos] : NULL;
 
-    flags    = rg_build_flags(icase, whole_word);
-    esc_type = cmacs_api_lisp_escape(type);
-    esc_pat  = cmacs_api_lisp_escape(pattern);
-
-    if (dir != NULL)
-    {
-        gchar *esc_dir = cmacs_api_lisp_escape(dir);
-        cmd = g_strdup_printf(
-            "rg %s --type %s %s %s",
-            flags, esc_type, esc_pat, esc_dir);
-        g_free(esc_dir);
-    }
-    else
-    {
-        cmd = g_strdup_printf(
-            "rg %s --type %s %s .",
-            flags, esc_type, esc_pat);
-    }
-
+    flags = rg_build_flags(icase, whole_word);
+    cmd   = rg_command(flags, type, pattern);
     g_free(flags);
-    g_free(esc_type);
-    g_free(esc_pat);
 
     rc = rg_run_grep(transport, cmd, dir);
     g_free(cmd);

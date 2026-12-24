@@ -23,25 +23,6 @@
 #include "cmacs-mcp-tools.h"
 #include "cmacs-eval-dispatch.h"
 
-/* Render STR as an Elisp string literal, or `nil' when STR is NULL. */
-static gchar *
-cad_lisp_str (const gchar *str)
-{
-  GString *s;
-  const gchar *p;
-  if (str == NULL)
-    return g_strdup ("nil");
-  s = g_string_new ("\"");
-  for (p = str; *p; p++)
-    {
-      if (*p == '"' || *p == '\\')
-        g_string_append_c (s, '\\');
-      g_string_append_c (s, *p);
-    }
-  g_string_append_c (s, '"');
-  return g_string_free (s, FALSE);
-}
-
 /* Wrap BODY so the cmacs-cad-mcp helper library is loaded first.  Takes
  * ownership of BODY. */
 static gchar *
@@ -57,8 +38,11 @@ cad_wrap (gchar *body)
 static gchar *
 cad_path_arg (JsonObject *a)
 {
-  return cad_lisp_str (json_object_has_member (a, "path")
-    ? json_object_get_string_member_with_default (a, "path", NULL) : NULL);
+  const gchar *path = json_object_has_member (a, "path")
+    ? json_object_get_string_member_with_default (a, "path", NULL) : NULL;
+  g_autofree gchar *epath = cmacs_dispatch_lisp_escape (path);
+
+  return path ? g_strdup_printf ("\"%s\"", epath) : g_strdup ("nil");
 }
 
 static McpToolResult *
@@ -68,7 +52,9 @@ handle_snapshot (McpServer *s, const gchar *n, JsonObject *a, gpointer u)
   g_autoptr (GError) error = NULL;
   g_autofree gchar *elisp =
     cad_wrap (g_strdup_printf ("(cmacs-cad-mcp-snapshot %s)", p));
-  g_autofree gchar *out = cmacs_dispatch_eval (elisp, &error);
+  /* The _string form: plain cmacs_dispatch_eval prints the value, and a
+     path with quotes around it is neither a file nor an "error:".  */
+  g_autofree gchar *out = cmacs_dispatch_eval_string (elisp, &error);
   McpToolResult *result;
   (void) s; (void) n; (void) u;
 

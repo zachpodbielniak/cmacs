@@ -156,11 +156,16 @@ it; nil asks, which in practice means declines.
 
 What this switches off is the *confirmation prompt*, not the gate.  What
 an agent may reach at all is its tool allowlist, enforced in C at the
-dispatch point, and that is unaffected: an agent asking for `*\\=' still
-cannot call `eval\\=', `shell\\=', `bash\\=', `execute_command\\=', `send_keys\\=',
-`crispy_eval\\=' or the C-patching tools.  Those have to be named outright
-in the agent's definition, which is a deliberate act by whoever wrote it.
-So `t\\=' means \"do not interrupt me about the tools I already granted\",
+dispatch point, and that is unaffected.
+
+An allowlist of `*\\=' does cover the privileged tools -- `eval\\=', `shell\\=',
+`bash\\=', `execute_command\\=', `send_keys\\=', `crispy_eval\\=', the
+C-patching tools and the rest -- because
+`cmacs-brigade-restrict-privileged-tools\\=' is nil by default.  Set that
+to t and `*\\=' leaves them out, so an agent has them only when its
+definition names them outright.
+
+So `t\\=' here means \"do not interrupt me about the tools I already granted\",
 not \"grant everything\".
 
 Default because the prompt was mostly unanswerable anyway.  A tool call

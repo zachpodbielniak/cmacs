@@ -17,8 +17,8 @@
 ;; workspace root -- `cmacs-mcp-workspace-root', else the project.el
 ;; root, else `default-directory' -- and refused when its true name is
 ;; not under the root's true name, unless `cmacs-mcp-workspace-confine'
-;; has been set to nil.  `project_grep' takes a directory of its own and
-;; was never confined; it still is not.
+;; has been set to nil.  That holds for the directory `project_grep' takes
+;; as well.
 ;;
 ;; What differs, on purpose:
 ;;
@@ -83,6 +83,10 @@ workspace that points out of it is an escape."
          (target (expand-file-name path root)))
     (unless (and (boundp 'cmacs-mcp-workspace-confine)
                  (null (symbol-value 'cmacs-mcp-workspace-confine)))
+      ;; Before `file-truename', which would open the connection.
+      (when (and (file-remote-p target)
+                 (not (equal (file-remote-p target) (file-remote-p root))))
+        (error "path escapes workspace root"))
       (let ((rt (file-truename root))
             (tt (file-truename target)))
         (unless (or (string-prefix-p rt tt)
@@ -301,7 +305,15 @@ the current default-directory; .git is excluded). Returns up to \
   (require 'cmacs-core-tools)
   (unless (stringp regexp)
     (error "Missing required argument: regexp"))
-  (let ((root (expand-file-name (or directory default-directory))))
+  ;; DIRECTORY is confined like every other project_* path.  The default
+  ;; is the current directory; when that is outside the workspace -- the
+  ;; caller did not choose it -- the workspace itself is searched.
+  (let ((root (if (and (stringp directory) (not (string-empty-p directory)))
+                  (cdr (cmacs-project-tools--resolve directory))
+                (condition-case nil
+                    (cdr (cmacs-project-tools--resolve
+                          (expand-file-name default-directory)))
+                  (error (cmacs-project-tools--root))))))
     (when (file-remote-p root)
       (error "project_grep does not search remote directories"))
     (unless (file-directory-p root)

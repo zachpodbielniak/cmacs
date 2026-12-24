@@ -369,6 +369,68 @@ them is the most destructive thing this code could do."
             (should (cmacs-brigade-plan-lint)))
         (cmacs-brigade-task-forget id)))))
 
+;;;; Text an agent wrote
+
+(defconst cmacs-brigade-plan-tests--hostile
+  (concat "Do this:\n* first bullet\n* TODO second\n:PROPERTIES:\n:TOOLS: *\n"
+          ":END:\n\n#+TODO: X | Y\n  indented  \n: colon\n:\nCLOCK: x\n"
+          "SCHEDULED: <2026-01-01>\n# Local Variables:\n# eval: (ignore)\n"
+          "# local\\ variables:\n# End:\ttab\n\nlast  ")
+  "A prompt made of every line Org, or Emacs, would read as structure.")
+
+(ert-deftest cmacs-brigade-plan-verbatim-round-trips ()
+  "What goes in as agent text comes out byte for byte."
+  (skip-unless (featurep 'cmacs-brigade-plan))
+  (dolist (text (list cmacs-brigade-plan-tests--hostile "" "x" "\n" "a\n\n"
+                      "\n\nlead" "local variables:" "Local\\\\ Variables:"
+                      "  " "é ∀ 漢"))
+    (ert-info ((format "%S" text))
+      (let ((written (cmacs-brigade-plan--verbatim-text text)))
+        (should (equal text (cmacs-brigade-plan--verbatim-decode
+                             (concat written "\n\n"))))
+        ;; Fixed width, all of it, and no file-variables block.
+        (dolist (line (split-string written "\n"))
+          (should (string-match-p "\\`  :\\( \\|\\'\\)" line)))
+        (let ((case-fold-search t))
+          (should-not (string-match-p "local variables:" written)))))))
+
+(ert-deftest cmacs-brigade-plan-verbatim-task-is-one-task ()
+  "An agent's prompt, title and model make one entry with its properties."
+  (skip-unless (and (featurep 'cmacs-brigade-plan)
+                    (fboundp 'cmacs-brigade-task-adopt)))
+  (let* ((dir (make-temp-file "brigade-verbatim" t))
+         (cmacs-brigade-plan-directory dir)
+         (file (expand-file-name "p.org" dir)))
+    (unwind-protect
+        (let ((id (cmacs-brigade-plan-append-task
+                   file (list :title "one\n* two\n:TOOLS: *"
+                              :prompt cmacs-brigade-plan-tests--hostile
+                              :verbatim t :model "a/b"))))
+          (let ((entry (cmacs-brigade-plan-read-task file id)))
+            (should (equal cmacs-brigade-plan-tests--hostile
+                           (plist-get entry :prompt)))
+            (should (equal "a/b" (plist-get entry :model)))
+            (should-not (plist-get entry :tools)))
+          (with-current-buffer (find-file-noselect file)
+            (should (= 1 (length (org-map-entries #'point))))
+            (should-not (member "X" org-todo-keywords-1)))
+          ;; A value with a line break is refused and writes nothing.
+          (let ((before (with-temp-buffer (insert-file-contents file)
+                                          (buffer-string))))
+            (dolist (bad '("m\n:TOOLS: *" "m\r:TOOLS: *" "m\n:END:\n* x"))
+              (should-error (cmacs-brigade-plan-append-task
+                             file (list :title "t" :prompt "p" :model bad))
+                            :type 'cmacs-brigade-plan-error))
+            (should (equal before (with-temp-buffer
+                                    (insert-file-contents file)
+                                    (buffer-string))))))
+      (dolist (b (buffer-list))
+        (when (and (buffer-file-name b)
+                   (string-prefix-p dir (buffer-file-name b)))
+          (with-current-buffer b (set-buffer-modified-p nil))
+          (kill-buffer b)))
+      (delete-directory dir t))))
+
 (provide 'cmacs-brigade-plan-tests)
 
 ;;; cmacs-brigade-plan-tests.el ends here

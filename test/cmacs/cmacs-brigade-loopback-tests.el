@@ -112,6 +112,39 @@ that context is long gone."
       (setq-local cmacs-ai-chat--pending-tool-uses nil))
     (should (cmacs-brigade-loopback-ready-p target))))
 
+(ert-deftest cmacs-brigade-loopback-waits-for-a-request-in-flight ()
+  "A chat that is still answering refuses a send, so the message waits.
+
+It is in the queue until the turn is over and then goes out once."
+  (skip-unless (cmacs-brigade-loopback-tests--available-p))
+  (skip-unless (boundp 'cmacs-ai-chat--busy))
+  (cmacs-brigade-loopback-tests--with-chat
+    (let ((cmacs-brigade-loopback--queue nil)
+          (cmacs-brigade-loopback--timer nil)
+          (sent nil))
+      (unwind-protect
+          (cmacs-brigade-loopback-tests--capturing sent
+            (with-current-buffer buf
+              (setq cmacs-ai-chat--busy (list 'turn)))
+            (should-not (cmacs-brigade-loopback-ready-p target))
+            (should-not (cmacs-brigade-loopback-deliver target "wake up"))
+            (cmacs-brigade-loopback--drain)
+            (should-not sent)
+            (should (= 1 (length cmacs-brigade-loopback--queue)))
+            (should cmacs-brigade-loopback--timer)
+            ;; Nothing was typed into the chat on the way.
+            (with-current-buffer buf
+              (should (string-empty-p
+                       (string-trim
+                        (buffer-substring-no-properties
+                         cmacs-ai-chat--compose-marker (point-max)))))
+              (setq cmacs-ai-chat--busy nil))
+            (cmacs-brigade-loopback--drain)
+            (should (equal sent "wake up"))
+            (should-not cmacs-brigade-loopback--queue))
+        (when cmacs-brigade-loopback--timer
+          (cancel-timer cmacs-brigade-loopback--timer))))))
+
 (ert-deftest cmacs-brigade-loopback-drops-a-dead-target ()
   "A chat that was closed is not queued for forever."
   (skip-unless (cmacs-brigade-loopback-tests--available-p))

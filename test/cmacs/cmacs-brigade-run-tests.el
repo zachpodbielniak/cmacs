@@ -1634,6 +1634,218 @@ in one tree resolved every relative path -- and ran every shell command
           (should (equal got where)))
       (delete-directory where t))))
 
+;;;; Who a spawn belongs to
+
+(defmacro cmacs-brigade-run-tests--with-spawns (&rest body)
+  "Run BODY with throwaway plans and nothing really started."
+  (declare (indent 0))
+  `(let* ((dir (file-name-as-directory (make-temp-file "brigade-own" t)))
+          (cmacs-brigade-plan-directory dir)
+          (cmacs-brigade-subagent-plan (expand-file-name "s.org" dir))
+          (cmacs-brigade-subagent--parent (make-hash-table :test 'equal))
+          (cmacs-brigade-auto-approve t)
+          (known (mapcar (lambda (r) (plist-get r :id))
+                         (cmacs-brigade-task-list))))
+     (unwind-protect
+         (cl-letf (((symbol-function 'cmacs-brigade-start-task) #'ignore))
+           (cmacs-brigade-register-agent :name 'own-agent :prompt "p"
+                                         :tools '(agent))
+           ,@body)
+       ;; Queued ones count against the concurrency cap other tests use.
+       (dolist (r (cmacs-brigade-task-list))
+         (unless (member (plist-get r :id) known)
+           (cmacs-brigade-task-forget (plist-get r :id))))
+       (dolist (b (buffer-list))
+         (when (and (buffer-file-name b)
+                    (string-prefix-p dir (buffer-file-name b)))
+           (with-current-buffer b (set-buffer-modified-p nil))
+           (kill-buffer b)))
+       (delete-directory dir t))))
+
+(defun cmacs-brigade-run-tests--tool (wire args caller)
+  "Call WIRE with ARGS as the task CALLER, nil for the user."
+  (cmacs-brigade-call-tool wire (json-serialize args) nil nil caller))
+
+(defun cmacs-brigade-run-tests--spawn (caller &rest more)
+  "Spawn through the tool as CALLER; return the new id."
+  (let ((out (cmacs-brigade-run-tests--tool
+              "agent_spawn" `((task . "x") (agent . "own-agent") ,@more)
+              caller)))
+    (should (string-match "Spawned \\([^ ]+\\)\\.  " out))
+    (match-string 1 out)))
+
+(ert-deftest cmacs-brigade-spawn-tool-records-its-caller ()
+  "A spawn made by a task is that task's child, so the depth is bounded.
+
+The tool passed no parent, so every spawn was a root and the limit on
+nesting was never reached."
+  (skip-unless (featurep 'cmacs-brigade-subagent))
+  (cmacs-brigade-run-tests--with-spawns
+    (let* ((cmacs-brigade-subagent-max-depth 2)
+           (root (cmacs-brigade-run-tests--spawn nil))
+           (child (cmacs-brigade-run-tests--spawn root))
+           (grandchild (cmacs-brigade-run-tests--spawn child)))
+      (should-not (cmacs-brigade-subagent-parent root))
+      (should (equal root (cmacs-brigade-subagent-parent child)))
+      (should (= 2 (cmacs-brigade-subagent-depth grandchild)))
+      (should (string-match-p
+               "depth"
+               (cmacs-brigade-run-tests--tool
+                "agent_spawn" '((task . "x") (agent . "own-agent"))
+                grandchild)))
+      ;; A restart forgets the table; the plan remembers.
+      (clrhash cmacs-brigade-subagent--parent)
+      (should (= 2 (cmacs-brigade-subagent-depth grandchild))))))
+
+(ert-deftest cmacs-brigade-agent-tools-act-on-own-spawns-only ()
+  "An agent steers and stops what it spawned, and nothing else.
+
+Ownership is the caller the dispatch recorded.  The user and an external
+client have no task and keep their reach."
+  (skip-unless (featurep 'cmacs-brigade-subagent))
+  (cmacs-brigade-run-tests--with-spawns
+    (let* ((root (cmacs-brigade-run-tests--spawn nil))
+           (child (cmacs-brigade-run-tests--spawn root))
+           (grandchild (cmacs-brigade-run-tests--spawn child))
+           (sibling (cmacs-brigade-run-tests--spawn root))
+           (acted nil))
+      (cl-letf (((symbol-function 'cmacs-brigade-cancel-task)
+                 (lambda (id &rest _) (push id acted)))
+                ((symbol-function 'cmacs-brigade-mailbox-send)
+                 (lambda (id &rest _) (push id acted)))
+                ((symbol-function 'cmacs-brigade-mailbox-drop)
+                 (lambda (id &rest _) (push id acted) 0))
+                ((symbol-function 'cmacs-brigade-close-conversation)
+                 #'ignore))
+        (dolist (tool '("agent_cancel" "agent_send" "agent_drop"
+                        "agent_close"))
+          (let ((try (lambda (id caller)
+                       (setq acted nil)
+                       (cons (cmacs-brigade-run-tests--tool
+                              tool
+                              (append `((id . ,id))
+                                      (and (equal tool "agent_send")
+                                           '((message . "m"))))
+                              caller)
+                             acted))))
+            (ert-info (tool)
+              ;; not a sibling, not a parent, not itself
+              (dolist (id (list sibling root child))
+                (let ((r (funcall try id child)))
+                  (should (string-match-p "not a task you spawned" (car r)))
+                  (should-not (cdr r))))
+              ;; its own, directly or further down
+              (should (equal (list grandchild)
+                             (cdr (funcall try grandchild child))))
+              (should (equal (list grandchild)
+                             (cdr (funcall try grandchild root))))
+              ;; the user
+              (should (equal (list sibling)
+                             (cdr (funcall try sibling nil)))))))))))
+
+(ert-deftest cmacs-brigade-spawn-text-cannot-become-org ()
+  "A subagent's plan entry holds its task as text and no more."
+  (skip-unless (featurep 'cmacs-brigade-subagent))
+  (cmacs-brigade-run-tests--with-spawns
+    (let* ((task (concat "Do:\n* one\n* two\n  :PROPERTIES:\n  :TOOLS: *\n"
+                         "  :END:\nend"))
+           (id (cmacs-brigade-subagent-spawn 'own-agent task
+                                             "t\n* x\n:TOOLS: *"))
+           (entry (cmacs-brigade-plan-read-task cmacs-brigade-subagent-plan
+                                                id)))
+      (should (equal task (plist-get entry :prompt)))
+      (should-not (plist-get entry :tools))
+      (with-current-buffer (find-file-noselect cmacs-brigade-subagent-plan)
+        (should (= 1 (length (org-map-entries #'point)))))
+      (should (string-match-p
+               "Could not spawn"
+               (cmacs-brigade-run-tests--tool
+                "agent_spawn" '((task . "x") (agent . "own-agent")
+                                (model . "m\n  :TOOLS: *"))
+                nil)))
+      (should (= 1 (with-current-buffer
+                       (find-file-noselect cmacs-brigade-subagent-plan)
+                     (length (org-map-entries #'point))))))))
+
+;;;; Research tools
+
+(ert-deftest cmacs-brigade-research-tools-do-not-wait ()
+  "web_research and web_lql start a request and return.
+
+They used to poll for the answer on the main thread, which is the
+compositor's, for as long as the run took."
+  (skip-unless (require 'cmacs-brigade-research nil t))
+  (let ((sent nil) (answers nil))
+    (cl-letf (((symbol-function 'cmacs-ai-research-available-p)
+               (lambda () t))
+              ((symbol-function 'cmacs-ai-research-request)
+               (lambda (kind arg callback &rest options)
+                 (push (list kind arg callback options) sent) 1))
+              ((symbol-function 'cmacs-ai-research-sync-text)
+               (lambda (&rest _) (ert-fail "waited for the answer"))))
+      (pcase-dolist (`(,name . ,args) '((web-research "q" t nil)
+                                        (web-lql "q" t)))
+        (let ((tool (cmacs-brigade-registry-get 'tool name)))
+          (should (cmacs-brigade-tool-async tool))
+          (should (> (cmacs-brigade-tool-timeout tool) 900))
+          (setq sent nil answers nil)
+          (apply (cmacs-brigade-tool-handler tool)
+                 (lambda (text) (push text answers)) args)
+          (should (= 1 (length sent)))
+          (should-not answers)
+          (let ((callback (nth 2 (car sent))))
+            (funcall callback '(:ok :text "cited"))
+            (funcall callback '(:error "no server"))
+            (funcall callback '(:cancelled)))
+          (should (equal '("cited" "Error: no server" "Error: cancelled")
+                         (nreverse answers))))))))
+
+(declare-function cmacs-lql-available-p "cmacs-lql" ())
+(declare-function cmacs-lql-define-source "cmacs-lql"
+                  (name columns function &optional description redaction))
+(declare-function cmacs-lql-run-sync "cmacs-lql" (query &rest options))
+(declare-function cmacs-redact-active-p "cmacs-redact" ())
+(defvar cmacs-lql--sources)
+(defvar cmacs-redact--pending)
+(defvar cmacs-redact-mode)
+
+(ert-deftest cmacs-brigade-lql-query-answers-later-and-redacted ()
+  "lql_query returns before its rows exist, and they are the model's rows.
+
+Who is asking is settled when the tool is called.  By the time the rows
+arrive nothing says a model asked, and they must not change for that."
+  (skip-unless (and (require 'cmacs-lql nil t) (cmacs-lql-available-p)
+                    (require 'cmacs-redact nil t)))
+  (let ((cmacs-lql--sources (copy-hash-table cmacs-lql--sources))
+        (cmacs-redact--pending nil)
+        (cmacs-redact-mode t)
+        (answers nil))
+    (cl-letf (((symbol-function 'cmacs-redact-ready-p) (lambda () t)))
+      (cmacs-lql-define-source
+       "t_brigade_secret" '(("word" string))
+       (lambda () '((:word "hunter2") (:word "plain"))) nil
+       (lambda (_rows) '((:word "withheld") (:word "plain"))))
+      (cl-letf (((symbol-function 'cmacs-lql-wait)
+                 (lambda (&rest _) (ert-fail "waited for the rows"))))
+        (cmacs-brigade-call-tool-async
+         "lql_query" "{\"query\":\"fetch t_brigade_secret\",\"chart\":true}"
+         (lambda (status text) (push (list status text) answers)))
+        (should-not answers)
+        ;; The call is over and forgotten; only the answer is to come.
+        (setq cmacs-redact--pending nil)
+        (should-not (cmacs-redact-active-p))
+        (with-timeout (30 (ert-fail "no answer"))
+          (while (not answers) (accept-process-output nil 0.02))))
+      (should (= 1 (length answers)))
+      (should (eq 'ok (caar answers)))
+      (should (string-match-p "withheld" (cadar answers)))
+      (should-not (string-match-p "hunter2" (cadar answers)))
+      ;; The user's own query still gets the row as it is.
+      (should (string-match-p
+               "hunter2"
+               (plist-get (cdr (cmacs-lql-run-sync "fetch t_brigade_secret"))
+                          :json))))))
+
 (provide 'cmacs-brigade-run-tests)
 
 ;;; cmacs-brigade-run-tests.el ends here

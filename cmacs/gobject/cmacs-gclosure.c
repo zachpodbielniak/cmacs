@@ -85,8 +85,19 @@ cmacs_deferred_call_free (gpointer data)
 
   for (i = 0; i < call->n_values; i++)
     {
-      if (G_IS_VALUE (&call->values[i]))
-        g_value_unset (&call->values[i]);
+      GValue *value = &call->values[i];
+      GObject *obj;
+
+      if (!G_IS_VALUE (value))
+        continue;
+      /* The copy's reference may be the last one -- the emission is long
+         over, and a window can close before its title hook runs.  Take
+         one more, so that unsetting never finalizes, and give it back
+         under the lock a gowl object needs.  */
+      obj = G_VALUE_HOLDS_OBJECT (value) ? g_value_dup_object (value) : NULL;
+      g_value_unset (value);
+      if (obj != NULL)
+        cmacs_gobject_release (obj);
     }
   g_free (call->values);
   g_closure_unref (call->closure);
@@ -223,23 +234,27 @@ cmacs_gclosure_invoke (GClosure     *closure,
                                             args + 1);
 
   /* If the signal expects a return value, marshal it back.  Only
-   * non-signalling conversions: this is a GLib callback frame. */
+   * non-signalling conversions: this is a GLib callback frame.  A number
+   * the type cannot hold is no answer, like a value of the wrong type. */
   if (return_value != NULL && G_VALUE_TYPE (return_value) != G_TYPE_NONE)
     {
       GType rtype = G_VALUE_TYPE (return_value);
 
       if (rtype == G_TYPE_BOOLEAN)
         g_value_set_boolean (return_value, !NILP (result));
-      else if (rtype == G_TYPE_INT && FIXNUMP (result))
+      else if (rtype == G_TYPE_INT
+               && RANGED_FIXNUMP (G_MININT, result, G_MAXINT))
         g_value_set_int (return_value, (gint)XFIXNUM (result));
-      else if (rtype == G_TYPE_UINT && FIXNATP (result))
-        g_value_set_uint (return_value, (guint)XFIXNAT (result));
+      else if (rtype == G_TYPE_UINT && RANGED_FIXNUMP (0, result, G_MAXUINT))
+        g_value_set_uint (return_value, (guint)XFIXNUM (result));
       else if (rtype == G_TYPE_DOUBLE && NUMBERP (result))
         g_value_set_double (return_value, XFLOATINT (result));
-      else if (G_TYPE_IS_ENUM (rtype) && FIXNUMP (result))
+      else if (G_TYPE_IS_ENUM (rtype)
+               && RANGED_FIXNUMP (G_MININT, result, G_MAXINT))
         g_value_set_enum (return_value, (gint)XFIXNUM (result));
-      else if (G_TYPE_IS_FLAGS (rtype) && FIXNATP (result))
-        g_value_set_flags (return_value, (guint)XFIXNAT (result));
+      else if (G_TYPE_IS_FLAGS (rtype)
+               && RANGED_FIXNUMP (G_MININT32, result, G_MAXUINT32))
+        g_value_set_flags (return_value, (guint)XFIXNUM (result));
       else if (rtype == G_TYPE_STRING && STRINGP (result))
         g_value_set_string (return_value, SSDATA (result));
     }

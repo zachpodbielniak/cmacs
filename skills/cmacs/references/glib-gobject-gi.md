@@ -18,7 +18,7 @@ The GLib default context is pumped by Emacs's `pselect()` (`cmacs_glib_prepare` 
 |-------|-----|
 | `(cmacs-glib-context-p)` | `t` when the GLib integration is active |
 | `(cmacs-glib-pending-p)` | pending GLib events? |
-| `(cmacs-glib-iteration &optional MAY-BLOCK)` | run one iteration — only when Emacs is NOT in input-wait (bypasses the guard) |
+| `(cmacs-glib-iteration &optional MAY-BLOCK)` | run one iteration — only when Emacs is NOT in input-wait (bypasses the guard), main thread only (signals elsewhere) |
 | `(cmacs-glib-timeout-add MS CALLBACK)` | GLib timeout; CALLBACK (no args) repeats every MS until it returns nil; returns source id |
 | `(cmacs-glib-idle-add CALLBACK)` | GLib idle source; removed when CALLBACK returns nil |
 | `(cmacs-glib-source-remove ID)` | remove a timeout/idle source |
@@ -60,7 +60,7 @@ Callbacks are rooted per source (staticpro'd cell), so a bare `lambda` is safe u
 
 Elisp helpers (`cmacs-gobject.el`): `cmacs-gobject-create`, `cmacs-gobject-get-properties`, `cmacs-gobject-set-properties`, `cmacs-gobject-with-properties`, `cmacs-gobject-connect-once`, `cmacs-gobject-connect-all`, `cmacs-gobject-disconnect-all`, `cmacs-gobject-describe`, `cmacs-gobject-is-a`, `cmacs-gobject-type-of`.
 
-Marshalling: boolean <-> `t`/`nil`; int/long/int64/char and unsigned <-> integer (negative into unsigned signals); float/double <-> float (integers accepted on set); string <-> string (`nil` = NULL); enums and flags <-> integers; objects <-> wrapped GObjects. Emissions from other threads are queued to the cmacs context with copied params — handlers always run on the Lisp thread.
+Marshalling: boolean <-> `t`/`nil`; int/long/int64/char and unsigned <-> integer (long/64-bit may be bignums; out of range for the type, any width from 8 to 64 bits, signals `args-out-of-range`); float/double <-> float (integers accepted on set); string <-> string (`nil` = NULL); enums and flags <-> integers; objects <-> wrapped GObjects. Emissions from other threads are queued to the cmacs context with copied params — handlers always run on the Lisp thread.
 
 ```elisp
 ;;; -*- lexical-binding: t; -*-
@@ -88,7 +88,7 @@ Marshalling: boolean <-> `t`/`nil`; int/long/int64/char and unsigned <-> integer
 | `(gi-list-functions NS)` | function names |
 | `(gi-function-info NS FUNCTION)` | signature info |
 
-Values: objects/interfaces are wrapped GObjects; registered boxed structs (`GDateTime`, `GBytes`, `GMainContext`, ...) are wrapped boxed values usable as method instances or struct params; a plain C struct with no GType comes back `nil`. Enums/flags are integers, `GType` is a type-name string, `gunichar` a character. Ownership follows annotations (`transfer full` returns are released once wrapped).
+Values: objects/interfaces are wrapped GObjects; registered boxed structs (`GDateTime`, `GBytes`, `GMainContext`, ...) are wrapped boxed values usable as method instances or struct params; a plain C struct with no GType comes back `nil`. Enums/flags are integers, `GType` is a type-name string, `gunichar` a character. Ownership follows annotations (`transfer full` returns are released once wrapped; `transfer full` arguments are copied or referenced). 64-bit integers may be bignums. An integer outside its type's range, 8 to 64 bits wide, signals `args-out-of-range` (-1 for a `guint` is an error); flags alone also accept a negative 32-bit mask.
 
 `cmacs-gi.el` layer: `(cmacs-gi-require NS &optional VERSION)` additionally defines `ns-function-name` wrappers for every function (`GLib.get_user_name` -> `glib-get-user-name`), plus `cmacs-gi-call`, `cmacs-gi-method-call`, `cmacs-gi-enum-value`, `cmacs-gi-describe-function`, `cmacs-gi-list-namespace-functions`, `cmacs-gi-with-namespace`, `cmacs-gi-loaded-p`.
 

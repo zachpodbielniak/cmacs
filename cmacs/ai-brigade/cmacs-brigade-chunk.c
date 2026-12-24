@@ -231,23 +231,29 @@ cmacs_brigade_chunk_text (const gchar *text, const gchar *path,
 
   for (i = 0; lines[i] != NULL; i++)
     {
+      /* LINE is as written; BARE is past its indentation.  Drawers and
+       * blocks may be indented, a headline may not: `  * foo' is a list
+       * item, and only LINE can say so.  Stripping LINE in place made
+       * every indented bullet a headline.  */
       const gchar *line = lines[i];
+      const gchar *bare = line;
       gsize linelen = strlen (line) + 1;   /* + the newline we split on */
       gint level;
 
       st.cursor += linelen;
+      while (g_ascii_isspace (*bare)) bare++;
 
       /* Drawers: skipped wholesale.  :LOGBOOK: is clock noise and
        * :PROPERTIES: is metadata; neither is prose anyone searches for
        * in words, and both would dilute the surrounding section. */
       if (in_drawer)
         {
-          if (g_ascii_strncasecmp (g_strchug ((gchar *) line), ":END:", 5) == 0)
+          if (g_ascii_strncasecmp (bare, ":END:", 5) == 0)
             in_drawer = FALSE;
           continue;
         }
-      if (g_str_has_prefix (g_strchug ((gchar *) line), ":LOGBOOK:")
-          || g_str_has_prefix (g_strchug ((gchar *) line), ":PROPERTIES:"))
+      if (g_str_has_prefix (bare, ":LOGBOOK:")
+          || g_str_has_prefix (bare, ":PROPERTIES:"))
         {
           in_drawer = TRUE;
           continue;
@@ -257,7 +263,7 @@ cmacs_brigade_chunk_text (const gchar *text, const gchar *path,
        * illustrative and belong with their prose), dropped if long. */
       if (in_src)
         {
-          if (g_ascii_strncasecmp (line, "#+end_", 6) == 0)
+          if (g_ascii_strncasecmp (bare, "#+end_", 6) == 0)
             {
               in_src = FALSE;
               if (src_lines <= CHUNK_MAX_SRC_LINES)
@@ -270,14 +276,14 @@ cmacs_brigade_chunk_text (const gchar *text, const gchar *path,
             }
           else
             {
-              g_string_append (src_buf, line);
+              g_string_append (src_buf, bare);
               g_string_append_c (src_buf, '\n');
               src_lines++;
             }
           continue;
         }
-      if (g_ascii_strncasecmp (line, "#+begin_src", 11) == 0
-          || g_ascii_strncasecmp (line, "#+begin_example", 15) == 0)
+      if (g_ascii_strncasecmp (bare, "#+begin_src", 11) == 0
+          || g_ascii_strncasecmp (bare, "#+begin_example", 15) == 0)
         {
           in_src = TRUE;
           src_lines = 0;
@@ -308,7 +314,7 @@ cmacs_brigade_chunk_text (const gchar *text, const gchar *path,
         }
 
       mark_start (&st);
-      g_string_append (st.buf, line);
+      g_string_append (st.buf, bare);
       g_string_append_c (st.buf, '\n');
 
       if (st.buf->len > st.target * 2) flush_oversized (&st);

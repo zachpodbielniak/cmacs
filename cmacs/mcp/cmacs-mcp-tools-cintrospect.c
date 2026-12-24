@@ -38,26 +38,19 @@ eval_tool (const gchar *expr)
   return result;
 }
 
-/* Defensive: pull a string from arg JSON, escape it for Elisp. */
+/* A string argument exactly as the client sent it, or NULL.  It is NOT
+ * safe to put in a form: every handler passes it through
+ * cmacs_dispatch_lisp_escape first, and exactly once.  (This used to
+ * escape as well, which handed a name holding a backslash or a quote to
+ * the DEFUN with the escapes still in it, and made the one handler that
+ * did not escape again look as if it had.)  */
 static gchar *
 arg_string (JsonObject *args, const gchar *key)
 {
   if (args == NULL || !json_object_has_member (args, key))
     return NULL;
-  const gchar *raw = json_object_get_string_member (args, key);
-  if (raw == NULL)
-    return NULL;
-  /* Escape backslashes and double-quotes for embedding in an Elisp
-   * string literal.  We deliberately do not implement full quoting
-   * (no control chars expected from MCP clients in symbol names). */
-  GString *s = g_string_new (NULL);
-  for (const gchar *p = raw; *p; p++)
-    {
-      if (*p == '\\' || *p == '"')
-        g_string_append_c (s, '\\');
-      g_string_append_c (s, *p);
-    }
-  return g_string_free (s, FALSE);
+  return g_strdup (json_object_get_string_member_with_default (args, key,
+                                                               NULL));
 }
 
 static gint64
@@ -67,6 +60,13 @@ arg_int (JsonObject *args, const gchar *key, gint64 dflt)
     return dflt;
   return json_object_get_int_member (args, key);
 }
+
+/* The kinds `cmacs-c-list' knows.  KIND is spliced into the form as a
+ * bare symbol, where no escaping can help -- "x) (delete-file ...)"
+ * reads as more forms -- so it has to be one of these to get there.  */
+static const gchar *const list_kinds[] = {
+  "symbol", "defun", "type", "object", NULL
+};
 
 /* ── Read-only tools (Tier 0) ────────────────────────────────────── */
 
@@ -83,13 +83,21 @@ handle_list (McpServer *s, const gchar *n, JsonObject *args, gpointer u)
       mcp_tool_result_add_text (r, "missing required arg: kind");
       return r;
     }
+  if (!g_strv_contains (list_kinds, kind))
+    {
+      McpToolResult *r = mcp_tool_result_new (TRUE);
+      mcp_tool_result_add_text (r,
+        "unknown kind: must be one of symbol, defun, object");
+      return r;
+    }
+  g_autofree gchar *eglob = glob ? cmacs_dispatch_lisp_escape (glob) : NULL;
+  g_autofree gchar *qglob = eglob
+    ? g_strdup_printf ("\"%s\"", eglob) : g_strdup ("nil");
+  g_autofree gchar *qlimit = limit >= 0
+    ? g_strdup_printf ("%ld", (long) limit) : g_strdup ("nil");
   g_autofree gchar *expr = g_strdup_printf (
-    "(prin1-to-string (cmacs-c-list (quote %s) %s%s%s %s))",
-    kind,
-    glob ? "\"" : "",
-    glob ? glob : "nil",
-    glob ? "\"" : "",
-    limit >= 0 ? g_strdup_printf ("%ld", (long) limit) : g_strdup ("nil"));
+    "(prin1-to-string (cmacs-c-list (quote %s) %s %s))",
+    kind, qglob, qlimit);
   return eval_tool (expr);
 }
 

@@ -288,6 +288,8 @@ is the shape a model's proposal usually arrives in."
         :budget (cmacs-brigade-compose--get :budget)
         :tools (cmacs-brigade-compose--get :tools)
         :cwd (cmacs-brigade-compose--get :cwd)
+        ;; Set on a clone of a task an agent wrote: still its words.
+        :verbatim (cmacs-brigade-compose--get :verbatim)
         ;; Where to report back to when it finishes.  A property rather
         ;; than a field of its own, so it is visible in the plan and
         ;; editable like every other piece of intent.
@@ -400,6 +402,7 @@ and from Lisp as well as from a key."
           :tools (plist-get entry :tools)
           :budget (plist-get entry :budget)
           :cwd (plist-get entry :cwd)
+          :verbatim (plist-get entry :verbatim)
           :notify (cmacs-brigade-plan-task-property
                    plan (plist-get record :id) "NOTIFY")
           :plan plan

@@ -38,6 +38,20 @@ extern bool cmacs_gobject_p (Lisp_Object obj);
    that thread's lock.  gowl sets it (cmacs-gowl.c).  */
 extern void (*cmacs_gobject_release_hook) (GObject *obj);
 
+/* Drop one reference to OBJ through that hook.  For any reference cmacs
+   took from another thread's object and gives back on Emacs's thread: it
+   may be the last.  */
+extern void cmacs_gobject_release (GObject *obj);
+
+/* OBJ, a Lisp integer (bignums included), as a C integer.  Signals when
+   it is no integer, or is outside MIN..MAX (0..MAX).  */
+extern intmax_t cmacs_lisp_to_signed (Lisp_Object obj, intmax_t min,
+                                      intmax_t max);
+extern uintmax_t cmacs_lisp_to_unsigned (Lisp_Object obj, uintmax_t max);
+
+/* OBJ as a set of flags: 32 bits, the top one spelled either way.  */
+extern guint cmacs_lisp_to_flags (Lisp_Object obj);
+
 /* ── Boxed type wrapper ─────────────────────────────────────────────── */
 
 /* A boxed value carries its GType so GI can look up methods. */
@@ -59,7 +73,7 @@ extern CmacsBoxedValue *cmacs_boxed_unwrap (Lisp_Object obj);
 extern bool cmacs_boxed_p (Lisp_Object obj);
 
 /* Convert a GValue to the Lisp value gobject-get would return for it:
- * booleans to t/nil, every integer and enum/flags type to a fixnum,
+ * booleans to t/nil, every integer and enum/flags type to an integer,
  * floats to a float, strings to a string, objects and boxed values to
  * wrapped user-ptrs, and anything else to its printed contents.  Shared
  * by property reads and signal-parameter marshalling so the two never

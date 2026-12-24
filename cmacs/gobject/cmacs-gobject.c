@@ -42,16 +42,20 @@
    lock; see cmacs-gobject.h.  NULL means a plain g_object_unref.  */
 void (*cmacs_gobject_release_hook) (GObject *obj) = NULL;
 
+void
+cmacs_gobject_release (GObject *obj)
+{
+  if (cmacs_gobject_release_hook != NULL)
+    cmacs_gobject_release_hook (obj);
+  else
+    g_object_unref (obj);
+}
+
 static void
 cmacs_gobject_finalizer (void *ptr)
 {
   if (ptr != NULL && G_IS_OBJECT (ptr))
-    {
-      if (cmacs_gobject_release_hook != NULL)
-        cmacs_gobject_release_hook (G_OBJECT (ptr));
-      else
-        g_object_unref (G_OBJECT (ptr));
-    }
+    cmacs_gobject_release (G_OBJECT (ptr));
 }
 
 Lisp_Object
@@ -164,21 +168,20 @@ cmacs_gvalue_to_lisp (const GValue *val)
   if (type == G_TYPE_UINT)
     return make_fixnum ((EMACS_INT)g_value_get_uint (val));
 
-  /* glong and gint64 are EMACS_INT's own width on an LP64 build, so
-     naming the cast is a -Wuseless-cast; the implicit conversion is
-     still correct where they differ.  The UNSIGNED ones keep theirs --
-     those genuinely change signedness. */
+  /* 64 bits do not fit a fixnum, which has 62: make_int and make_uint
+     give a bignum past its range, where make_fixnum dropped the top
+     bits and returned some other number. */
   if (type == G_TYPE_LONG)
-    return make_fixnum (g_value_get_long (val));
+    return make_int (g_value_get_long (val));
 
   if (type == G_TYPE_ULONG)
-    return make_fixnum ((EMACS_INT)g_value_get_ulong (val));
+    return make_uint (g_value_get_ulong (val));
 
   if (type == G_TYPE_INT64)
-    return make_fixnum (g_value_get_int64 (val));
+    return make_int (g_value_get_int64 (val));
 
   if (type == G_TYPE_UINT64)
-    return make_fixnum ((EMACS_INT)g_value_get_uint64 (val));
+    return make_uint (g_value_get_uint64 (val));
 
   if (type == G_TYPE_FLOAT)
     return make_float ((double)g_value_get_float (val));
@@ -227,6 +230,38 @@ cmacs_gvalue_to_lisp (const GValue *val)
   }
 }
 
+intmax_t
+cmacs_lisp_to_signed (Lisp_Object obj, intmax_t min, intmax_t max)
+{
+  intmax_t i;
+
+  CHECK_INTEGER (obj);
+  if (!integer_to_intmax (obj, &i) || i < min || i > max)
+    args_out_of_range_3 (obj, make_int (min), make_int (max));
+  return i;
+}
+
+uintmax_t
+cmacs_lisp_to_unsigned (Lisp_Object obj, uintmax_t max)
+{
+  uintmax_t u;
+
+  CHECK_INTEGER (obj);
+  if (!integer_to_uintmax (obj, &u) || u > max)
+    args_out_of_range_3 (obj, make_fixnum (0), make_uint (max));
+  return u;
+}
+
+/* A set of flags is 32 bits, and both spellings of a set with the top bit
+   in it are taken: introspection data gives some masks as a negative
+   number (GLib.LogLevelFlags.level_mask is -4, and `gi-enum' says so).
+   No bits are lost either way.  */
+guint
+cmacs_lisp_to_flags (Lisp_Object obj)
+{
+  return (guint)cmacs_lisp_to_signed (obj, G_MININT32, G_MAXUINT32);
+}
+
 static gboolean
 cmacs_lisp_to_gvalue (Lisp_Object obj, GValue *val)
 {
@@ -238,54 +273,65 @@ cmacs_lisp_to_gvalue (Lisp_Object obj, GValue *val)
       return TRUE;
     }
 
+  /* Any integer of the property's own width, bignums included; one
+     outside it is an error, not a truncated store. */
+  if (type == G_TYPE_CHAR)
+    {
+      g_value_set_schar (val, (gint8)cmacs_lisp_to_signed (obj, G_MININT8,
+                                                           G_MAXINT8));
+      return TRUE;
+    }
+
+  if (type == G_TYPE_UCHAR)
+    {
+      g_value_set_uchar (val, (guchar)cmacs_lisp_to_unsigned (obj,
+                                                              G_MAXUINT8));
+      return TRUE;
+    }
+
   if (type == G_TYPE_INT)
     {
-      CHECK_FIXNUM (obj);
-      g_value_set_int (val, (gint)XFIXNUM (obj));
+      g_value_set_int (val, (gint)cmacs_lisp_to_signed (obj, G_MININT,
+                                                        G_MAXINT));
       return TRUE;
     }
 
   if (type == G_TYPE_UINT)
     {
-      CHECK_FIXNUM (obj);
-      g_value_set_uint (val, (guint)XFIXNUM (obj));
+      g_value_set_uint (val, (guint)cmacs_lisp_to_unsigned (obj, G_MAXUINT));
       return TRUE;
     }
 
-  /* No casts, for the reason the reader above gives: XFIXNUM already
-     yields EMACS_INT, which is glong and gint64's own width here. */
   if (type == G_TYPE_LONG)
     {
-      CHECK_FIXNUM (obj);
-      g_value_set_long (val, XFIXNUM (obj));
+      g_value_set_long (val, cmacs_lisp_to_signed (obj, G_MINLONG,
+                                                   G_MAXLONG));
       return TRUE;
     }
 
   if (type == G_TYPE_INT64)
     {
-      CHECK_FIXNUM (obj);
-      g_value_set_int64 (val, XFIXNUM (obj));
+      g_value_set_int64 (val, cmacs_lisp_to_signed (obj, G_MININT64,
+                                                    G_MAXINT64));
       return TRUE;
     }
 
   if (type == G_TYPE_ULONG)
     {
-      CHECK_FIXNAT (obj);
-      g_value_set_ulong (val, (gulong)XFIXNAT (obj));
+      g_value_set_ulong (val, cmacs_lisp_to_unsigned (obj, G_MAXULONG));
       return TRUE;
     }
 
   if (type == G_TYPE_UINT64)
     {
-      CHECK_FIXNAT (obj);
-      g_value_set_uint64 (val, (guint64)XFIXNAT (obj));
+      g_value_set_uint64 (val, cmacs_lisp_to_unsigned (obj, G_MAXUINT64));
       return TRUE;
     }
 
   /* XFLOATINT, not XFLOAT_DATA: CHECK_NUMBER admits a fixnum, and
      XFLOAT_DATA on one reads the integer's tagged bits as a double --
-     (gobject-set obj "opacity" 1) stored garbage.  The double case
-     below already special-cased fixnums; this one did not. */
+     (gobject-set obj "opacity" 1) stored garbage.  The same goes for a
+     bignum, which the double case below read that way. */
   if (type == G_TYPE_FLOAT)
     {
       CHECK_NUMBER (obj);
@@ -295,13 +341,8 @@ cmacs_lisp_to_gvalue (Lisp_Object obj, GValue *val)
 
   if (type == G_TYPE_DOUBLE)
     {
-      if (FIXNUMP (obj))
-        g_value_set_double (val, (gdouble)XFIXNUM (obj));
-      else
-        {
-          CHECK_NUMBER (obj);
-          g_value_set_double (val, XFLOAT_DATA (obj));
-        }
+      CHECK_NUMBER (obj);
+      g_value_set_double (val, XFLOATINT (obj));
       return TRUE;
     }
 
@@ -319,15 +360,14 @@ cmacs_lisp_to_gvalue (Lisp_Object obj, GValue *val)
 
   if (G_TYPE_IS_ENUM (type))
     {
-      CHECK_FIXNUM (obj);
-      g_value_set_enum (val, (gint)XFIXNUM (obj));
+      g_value_set_enum (val, (gint)cmacs_lisp_to_signed (obj, G_MININT,
+                                                         G_MAXINT));
       return TRUE;
     }
 
   if (G_TYPE_IS_FLAGS (type))
     {
-      CHECK_FIXNUM (obj);
-      g_value_set_flags (val, (guint)XFIXNUM (obj));
+      g_value_set_flags (val, cmacs_lisp_to_flags (obj));
       return TRUE;
     }
 
@@ -628,6 +668,12 @@ usage: (gobject-new TYPE &rest PROPERTIES) */)
 
   if (!g_type_is_a (type, G_TYPE_OBJECT))
     error ("GType '%s' is not a GObject type", SSDATA (args[0]));
+
+  /* GLib aborts the process for this one (g_error in
+     g_type_create_instance).  */
+  if (G_TYPE_IS_ABSTRACT (type))
+    error ("GType '%s' is abstract and cannot be instantiated",
+           SSDATA (args[0]));
 
   obj = g_object_new (type, NULL);
   if (obj == NULL)

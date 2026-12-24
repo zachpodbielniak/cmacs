@@ -28,6 +28,11 @@
 (require 'subr-x)
 (require 'org)
 
+;; Bound around an export below.  Without these a `let' on a library not
+;; loaded yet is a lexical variable the exporter never sees.
+(defvar org-html-htmlize-output-type)    ; ox-html
+(defvar org-export-with-broken-links)    ; ox
+
 (defgroup cmacs-brigade-deliver nil
   "Artifacts produced from agent output."
   :group 'cmacs-brigade

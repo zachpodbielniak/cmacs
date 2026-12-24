@@ -143,7 +143,7 @@ is reachable through it.
 | =replace_in_buffer=   | Regexp search-and-replace across a buffer          |
 | =search_buffer=       | Search a buffer for a regexp, return matching lines |
 | =goto_line=           | Move point to a 1-based line number                |
-| =project_grep=        | Recursively grep a directory tree (=.git= excluded) |
+| =project_grep=        | Recursively grep a directory in the workspace (=.git= excluded) |
 
 ** project --- Workspace Files
 
@@ -451,17 +451,18 @@ bridge.
 | =cmacs/mcp/cmacs-mcp.h=                | Public API header                      |
 | =cmacs/mcp/cmacs-mcp-tools.c=          | Master tool registration, schema helper |
 | =cmacs/mcp/cmacs-mcp-tools.h=          | Tool registration declarations         |
-| =cmacs/mcp/cmacs-mcp-tools-eval.c=     | eval, describe, apropos, completions   |
-| =cmacs/mcp/cmacs-mcp-tools-buffer.c=   | Buffer management tools                |
-| =cmacs/mcp/cmacs-mcp-tools-window.c=   | Window and frame tools                 |
+| =lisp/cmacs/cmacs-*-tools.el=          | Most tools, one file per family; see [[file:cmacs-capability.org][Capabilities]] |
+| =cmacs/mcp/cmacs-mcp-tools-brigade.c=  | Publishes those to every session and scoped socket |
+| =cmacs/mcp/cmacs-mcp-tools-eval.c=     | The tools still in C, by family: eval  |
 | =cmacs/mcp/cmacs-mcp-tools-input.c=    | Key sequence and command tools         |
 | =cmacs/mcp/cmacs-mcp-tools-process.c=  | Subprocess tools                       |
-| =cmacs/mcp/cmacs-mcp-tools-debug.c=    | Debugging and profiler tools           |
 | =cmacs/mcp/cmacs-mcp-tools-gi.c=       | GObject Introspection tools            |
 | =cmacs/mcp/cmacs-mcp-tools-gowl.c=     | Wayland compositor tools               |
-| =cmacs/mcp/cmacs-mcp-tools-edit.c=     | Editing and search tools               |
-| =cmacs/mcp/cmacs-mcp-tools-shell.c=    | Shell, scripting and media tools       |
-| =cmacs/mcp/cmacs-mcp-tools-project.c=  | Workspace file tools                   |
+| =cmacs/mcp/cmacs-mcp-tools-shell.c=    | Shell and scripting tools              |
+| =cmacs/mcp/cmacs-mcp-tools-cintrospect.c= | C introspection and patching        |
+| =cmacs/mcp/cmacs-mcp-tools-cad.c=      | =cad_snapshot= (returns an image)      |
+| =cmacs/mcp/cmacs-mcp-tools-lql.c=      | =lql_chart= (returns an image)         |
+| =cmacs/mcp/cmacs-mcp-tools-lrgterm.c=  | =lrgterm_dump_screen= (returns an image) |
 | =cmacs/mcp/cmacs-mcp-resources.c=      | Resource handlers                      |
 | =cmacs/mcp/cmacs-mcp-prompts.c=        | Prompt templates                       |
 | =tools/cmacs-mcp/cmacs-mcp.c=          | Shim binary (stdio-to-socket relay)    |

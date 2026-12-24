@@ -31,7 +31,8 @@
  *
  * Use these helpers for every safe_calln from a GLib callback.  They
  * temporarily clear `waiting_for_input` around the call so signals
- * stay inside the condition-case.  Always-noop when fn is nil.  */
+ * stay inside the condition-case, and stop a `throw' as well, which would
+ * otherwise jump over GLib's dispatch loop.  Always-noop when fn is nil.  */
 extern void cmacs_dispatch_safe_callN (Lisp_Object fn, ptrdiff_t nargs,
                                        Lisp_Object *args);
 extern void cmacs_dispatch_safe_call1 (Lisp_Object fn, Lisp_Object a1);
@@ -42,10 +43,31 @@ extern void cmacs_dispatch_safe_call3 (Lisp_Object fn,
                                        Lisp_Object a3);
 
 /* Like cmacs_dispatch_safe_callN but returns the call's Lisp result
- * (Qnil on nil fn or on a signalled error).  Main thread only. */
+ * (Qnil on nil fn, a signalled error or a throw).  Main thread only. */
 extern Lisp_Object cmacs_dispatch_safe_callN_value (Lisp_Object fn,
                                                     ptrdiff_t nargs,
                                                     Lisp_Object *args);
+
+/* True while a Lisp form or function run by any function of this file is
+ * on the stack: an RPC, or a GLib callback.  Unlike the variables Lisp
+ * tests for that (`inhibit-interaction' and the like), no Lisp can rebind
+ * it, so a check that must hold against the form itself asks this.  It
+ * does not see work the form left behind to run later -- a timer, a hook,
+ * a redefined command.  */
+extern bool cmacs_dispatch_in_progress_p (void);
+
+/* Whether the code asking runs for something other than a command of the
+ * user's.  THE check for what only a person may do -- unlock the session,
+ * approve a paid job, fill a secret: ask this, never a copy of it.
+ *
+ * First what Lisp cannot fake: a dispatcher on the C stack, a Lisp thread
+ * and a timer (which a form that came over an RPC can start, and which
+ * outlive it).  Then the variables an agent's or a model's callers bind:
+ * `inhibit-interaction', and those of the brigade, the redaction and the
+ * journal.  They are a client's own to rebind, so they only ever add a
+ * refusal.  Like cmacs_dispatch_in_progress_p, it does not see code left
+ * where the user's next command runs it.  Any thread may ask.  */
+extern bool cmacs_dispatch_asked_from_aside_p (void);
 
 /* ── One-shot callback registry (cookie-keyed, GC-rooted) ─────────────
  *

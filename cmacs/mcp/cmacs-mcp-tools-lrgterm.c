@@ -21,6 +21,7 @@
 #if defined(HAVE_CMACS_MCP) && defined(HAVE_CMACS_LRGTERM)
 
 #include <glib.h>
+#include <glib/gstdio.h>
 #include "lisp.h"
 #include "cmacs-mcp-tools.h"
 #include "cmacs-eval-dispatch.h"
@@ -64,18 +65,28 @@ handle_dump_screen (McpServer *s, const gchar *n, JsonObject *a, gpointer u)
     ("(progn (require 'cmacs-redact)"
      " (cmacs-redact-capture-guard 'frame f)"
      " (redisplay t) (lrg-capture-screen \"%s\" f) \"ok\")", epath));
-  out = cmacs_dispatch_eval (elisp, &error);
+  /* The _string form: plain cmacs_dispatch_eval prints the value, so the
+     "ok" below came back with its quotes on and never matched.  */
+  out = cmacs_dispatch_eval_string (elisp, &error);
   if (out == NULL || g_strcmp0 (out, "ok") != 0
       || !g_file_test (path, G_FILE_TEST_EXISTS))
     {
       result = mcp_tool_result_new (TRUE);
       mcp_tool_result_add_text (result,
-        out ? out : (error ? error->message : "capture failed"));
+        out && g_strcmp0 (out, "ok") != 0 ? out
+        : (error ? error->message : "capture failed"));
+      g_unlink (path);
       return result;
     }
   result = mcp_tool_result_new (FALSE);
   mcp_tool_result_add_text (result, "lrg frame snapshot:");
-  cmacs_mcp_result_add_png_file (result, path);
+  if (!cmacs_mcp_result_add_png_file (result, path))
+    {
+      mcp_tool_result_unref (result);
+      result = mcp_tool_result_new (TRUE);
+      mcp_tool_result_add_text (result, "capture wrote an empty image");
+      g_unlink (path);
+    }
   return result;
 }
 

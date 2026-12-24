@@ -276,5 +276,114 @@ still arriving intact after the release was added."
     (should (gobject-p icon))
     (should (equal (gobject-type-name icon) "GThemedIcon"))))
 
+;;; Full-width integers and arguments given away
+
+(defun cmacs-gi-tests--child (form)
+  "Evaluate FORM in a child cmacs where a GLib critical is fatal.
+Return (STATUS . OUTPUT)."
+  (with-temp-buffer
+    (let* ((process-environment (cons "G_DEBUG=fatal-criticals"
+                                      process-environment))
+           (status (call-process
+                    (expand-file-name invocation-name invocation-directory)
+                    nil t nil "--batch" "-Q" "--eval" (prin1-to-string form))))
+      (cons status (buffer-string)))))
+
+(ert-deftest cmacs-gi-test-transfer-full-argument-is-copied ()
+  "An argument the callee keeps is not also freed by its wrapper.
+`json_builder_add_value' takes the node over.  It was handed the very
+node the Lisp value holds, so the tree and the finalizer both freed
+it."
+  (skip-unless (cmacs-feature-p 'gi))
+  (skip-unless (ignore-errors (gi-require "Json" "1.0") t))
+  (let ((result
+         (cmacs-gi-tests--child
+          '(progn
+             (gi-require "Json" "1.0")
+             (dotimes (_ 100)
+               (let ((builder (gobject-new "JsonBuilder"))
+                     (node (gi-call "Json" "from_string" "{\"a\":[1,2]}")))
+                 (gi-method builder "begin_array")
+                 (gi-method builder "add_value" node)
+                 (gi-method builder "end_array")
+                 (gi-method builder "get_root")
+                 ;; Still ours, and still whole.
+                 (gi-method node "get_object"))
+               (garbage-collect))
+             (princ "child: ok")))))
+    (ert-info ((cdr result) :prefix "child output: ")
+      (should (eql (car result) 0))
+      (should (string-search "child: ok" (cdr result))))))
+
+(ert-deftest cmacs-gi-test-int64-full-width ()
+  "64-bit integers past the fixnum range go both ways, or signal."
+  (skip-unless (cmacs-feature-p 'gi))
+  (skip-unless (ignore-errors (gi-require "Json" "1.0") t))
+  (let* ((root (gi-call "Json" "from_string" "[1]"))
+         (node (gi-method (gi-method root "get_array") "get_element" 0)))
+    (dolist (n (list 0 -1 (1+ most-positive-fixnum) (1- most-negative-fixnum)
+                     (1- (expt 2 63)) (- (expt 2 63))))
+      (gi-method node "set_int" n)
+      (should (= n (gi-method node "get_int"))))
+    (should-error (gi-method node "set_int" (expt 2 63))
+                  :type 'args-out-of-range)
+    ;; An integer for a double, of either kind.
+    (gi-method node "set_double" (expt 2 70))
+    (should (= (gi-method node "get_double") (expt 2.0 70)))))
+
+;; The arguments are marshalled before the call, so a stream with nothing
+;; below it is enough to see one refused.
+(ert-deftest cmacs-gi-test-narrow-integers-are-checked ()
+  "An integer the argument's type cannot hold signals; it is not cut down.
+-1 arrived as 4294967295 in a guint32, and 256 as 0 in a guint8."
+  (skip-unless (cmacs-feature-p 'gi))
+  (gi-require "Gio" "2.0")
+  (let ((stream (gobject-new "GDataOutputStream")))
+    (pcase-dolist (`(,method ,min ,max)
+                   `(("put_byte" 0 255)
+                     ("put_int16" -32768 32767)
+                     ("put_uint16" 0 65535)
+                     ("put_int32" ,(- (expt 2 31)) ,(1- (expt 2 31)))
+                     ("put_uint32" 0 ,(1- (expt 2 32)))))
+      (dolist (n (list (1- min) (1+ max) (expt 2 70)))
+        (ert-info ((format "%s %d" method n))
+          (should (equal (should-error (gi-method stream method n nil))
+                         (list 'args-out-of-range n min max)))))
+      (should-error (gi-method stream method 1.0 nil)
+                    :type 'wrong-type-argument)))
+  ;; gchar.
+  (should (= (gi-call "GLib" "ascii_toupper" ?a) ?A))
+  (should (= (gi-call "GLib" "ascii_toupper" -128) -128))
+  (should-error (gi-call "GLib" "ascii_toupper" 128) :type 'args-out-of-range)
+  ;; The ends of the range get through.
+  (should (gi-call "GLib" "date_valid_julian" (1- (expt 2 32))))
+  (should-not (gi-call "GLib" "date_valid_julian" 0))
+  (should-error (gi-call "GLib" "date_valid_julian" -1)
+                :type 'args-out-of-range))
+
+(ert-deftest cmacs-gi-test-enum-and-flags-range ()
+  "Enums are 32 bits signed; flags are 32 bits, spelled either way.
+What `gi-enum' returns is always accepted: some masks are negative in
+the introspection data."
+  (skip-unless (cmacs-feature-p 'gi))
+  (gi-require "GLib" "2.0")
+  (let ((mask (gi-enum "GLib" "LogLevelFlags" "level_mask")))
+    (dolist (flags (list mask (logand mask #xffffffff) 16))
+      (should (memq (gi-call "GLib" "log_writer_default_would_drop"
+                             flags nil)
+                    '(t nil))))
+    (dolist (flags (list (expt 2 32) (1- (- (expt 2 31)))))
+      (should-error (gi-call "GLib" "log_writer_default_would_drop"
+                             flags nil)
+                    :type 'args-out-of-range)))
+  (skip-unless (ignore-errors (gi-require "Json" "1.0") t))
+  (let ((builder (gi-call "Json" "from_string" "[1]"))
+        (value (gi-enum "Json" "NodeType" "value")))
+    (should-error (gi-method builder "init" (expt 2 32))
+                  :type 'args-out-of-range)
+    (should-error (gi-method builder "init" (1- (- (expt 2 31))))
+                  :type 'args-out-of-range)
+    (should (integerp value))))
+
 (provide 'cmacs-gi-tests)
 ;;; cmacs-gi-tests.el ends here

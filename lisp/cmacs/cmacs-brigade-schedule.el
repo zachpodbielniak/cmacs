@@ -126,12 +126,30 @@ rather than looping forever."
 ;; second definition of what a task's identity and prompt are.
 (declare-function cmacs-brigade-plan--entry-id "cmacs-brigade-plan")
 (declare-function cmacs-brigade-plan--entry-body "cmacs-brigade-plan")
+(declare-function cmacs-brigade-plan--verbatim-text "cmacs-brigade-plan"
+                  (text))
+(declare-function cmacs-brigade-plan-one-line "cmacs-brigade-plan" (text))
+(declare-function cmacs-brigade-plan-property-value "cmacs-brigade-plan"
+                  (property value))
+(defvar cmacs-brigade-plan--body-property)
+(declare-function org-get-todo-state "org")
+(declare-function org-in-commented-heading-p "org")
+(declare-function cmacs-brigade-tool-allowed-p "cmacs-brigade-allowlist.c"
+                  (allowlist name))
+(declare-function cmacs-brigade-tool-privileged-p "cmacs-brigade-allowlist.c"
+                  (name))
+(declare-function cmacs-brigade-allowlist-expand "cmacs-brigade-allowlist.c"
+                  (allowlist))
+(declare-function cmacs-brigade-agent-allowlist "cmacs-brigade-agent-def"
+                  (agent))
+(declare-function cmacs-brigade-subagent-caller "cmacs-brigade-subagent" ())
 (declare-function cmacs-brigade-task-transition "cmacs-brigade-state.c")
 (declare-function cmacs-brigade-agent-get "cmacs-brigade-agent-def")
 ;; Loaded rather than merely declared: the `fboundp' guard below would
 ;; otherwise report "cmacs-ai is not available in this build" for a build
 ;; that has it and simply had not loaded it yet.
 (require 'cmacs-ai-call nil t)
+(require 'org nil t)
 (require 'org-id nil t)
 (declare-function org-id-new "org-id")
 
@@ -660,12 +678,21 @@ overriding a model or a tool list means rather than two that drift."
         (goto-char (point-max))
         (unless (bolp) (insert "\n"))
         (insert (format "* TODO %s (%s)  :brigade:\n"
-                        (plist-get sched :title) stamp))
+                        (cmacs-brigade-plan-one-line
+                         (plist-get sched :title))
+                        stamp))
+        ;; The prompt was decoded on the way out of the schedule file, so
+        ;; it has to be made inert again on the way into this one.
         (insert "  :PROPERTIES:\n"
-                (format "  :AGENT:  %s\n" agent)
-                (format "  :SCHEDULE: %s\n" (plist-get sched :id))
+                (format "  :AGENT:  %s\n"
+                        (cmacs-brigade-plan-property-value "AGENT" agent))
+                (format "  :SCHEDULE: %s\n"
+                        (cmacs-brigade-plan-property-value
+                         "SCHEDULE" (plist-get sched :id)))
+                (format "  :%s: verbatim\n" cmacs-brigade-plan--body-property)
                 "  :END:\n")
-        (insert "  " (or (plist-get sched :prompt) "") "\n")
+        (insert (cmacs-brigade-plan--verbatim-text (plist-get sched :prompt))
+                "\n")
         ;; Mint the id while point is still on the new headline, so the
         ;; task can be started without having to work out which of the
         ;; file's entries was the one just added.
@@ -806,38 +833,64 @@ overriding a model or a tool list means rather than two that drift."
 
 ;;;; Writing a schedule
 
+(defun cmacs-brigade-schedule--drawer (cron props)
+  "The property lines of a schedule on CRON with PROPS, as one string.
+Signals when a value is not a single line."
+  (let ((tools (plist-get props :tools)))
+    (mapconcat
+     (lambda (pair)
+       (format "  :%s: %s\n" (car pair)
+               (cmacs-brigade-plan-property-value (car pair) (cdr pair))))
+     (cl-remove-if-not
+      #'cdr
+      `(("CRON" . ,cron)
+        ("AGENT" . ,(plist-get props :agent))
+        ("MODEL" . ,(plist-get props :model))
+        ("PROVIDER" . ,(plist-get props :provider))
+        ("BUDGET" . ,(plist-get props :budget))
+        ("ISOLATION" . ,(plist-get props :isolation))
+        ("WORKER" . ,(plist-get props :worker))
+        ("CATCHUP" . ,(plist-get props :catchup))
+        ("DESC" . ,(plist-get props :description))
+        ("TOOLS" . ,(and tools
+                         (mapconcat (lambda (x) (format "%s" x))
+                                    (if (listp tools) tools (list tools))
+                                    ", ")))
+        (,cmacs-brigade-plan--body-property . "verbatim")))
+     "")))
+
 (defun cmacs-brigade-schedule-add (title cron prompt &rest props)
   "Append a schedule to the schedule file and return its id.
 
 PROPS may carry :agent, :model, :tools, :budget, :isolation, :worker,
-:catchup and :description."
+:catchup and :description.  Each must be a single line, or nothing is
+written; TITLE is reduced to one and PROMPT may be any text."
   (unless (cmacs-brigade-schedule-valid-p cron)
     (signal 'cmacs-brigade-schedule-error
             (list (format "not a valid schedule: %s" cron))))
   (require 'cmacs-brigade-plan)
   (let ((file (cmacs-brigade-schedule--file))
+        ;; Checked before the file is touched.
+        (drawer (cmacs-brigade-schedule--drawer cron props))
         id)
     (with-current-buffer (find-file-noselect file)
       (save-excursion
         (goto-char (point-max))
         (unless (bolp) (insert "\n"))
-        (insert (format "* %s\n" title))
-        (insert "  :PROPERTIES:\n")
-        (insert (format "  :CRON:   %s\n" cron))
-        (dolist (pair '((:agent . "AGENT") (:model . "MODEL")
-                        (:provider . "PROVIDER") (:budget . "BUDGET")
-                        (:isolation . "ISOLATION") (:worker . "WORKER")
-                        (:catchup . "CATCHUP") (:description . "DESC")))
-          (when-let* ((v (plist-get props (car pair))))
-            (insert (format "  :%s: %s\n" (cdr pair) v))))
-        (when-let* ((tools (plist-get props :tools)))
-          (insert (format "  :TOOLS:  %s\n"
-                          (mapconcat (lambda (x) (format "%s" x))
-                                     (if (listp tools) tools (list tools))
-                                     ", "))))
-        (insert "  :END:\n")
-        (insert "  " (string-trim (or prompt "")) "\n")
+        (insert (format "* %s\n" (cmacs-brigade-plan-one-line title)))
+        (insert "  :PROPERTIES:\n" drawer "  :END:\n")
+        ;; What an agent wrote for the prompt is text, not Org: see
+        ;; `cmacs-brigade-plan--verbatim-text'.
+        (insert (cmacs-brigade-plan--verbatim-text
+                 (string-trim (or prompt "")))
+                "\n")
         (org-back-to-heading t)
+        ;; "DONE with mail" is a title here, not a finished task: a
+        ;; no-break space keeps its first word from being a keyword.
+        (when (and (or (org-get-todo-state) (org-in-commented-heading-p t))
+                   (looking-at "\\*+ [^ \n]+\\( \\)"))
+          (replace-match "\u00a0" t t nil 1)
+          (org-back-to-heading t))
         ;; Set through org rather than written into the headline text:
         ;; org tags may not contain a hyphen, so a hand-written
         ;; ":brigade-schedule:" is not a tag at all -- it is just words
@@ -859,7 +912,9 @@ PROPS may carry :agent, :model, :tools, :budget, :isolation, :worker,
            (when (equal id (org-entry-get nil "SCHEDULE-ID"))
              (setq found t)
              (if value
-                 (org-entry-put nil property (format "%s" value))
+                 (org-entry-put nil property
+                                (cmacs-brigade-plan-property-value
+                                 property value))
                (org-entry-delete nil property))))
          nil nil))
       (when found (save-buffer)))
@@ -966,6 +1021,46 @@ PROPS may carry :agent, :model, :tools, :budget, :isolation, :worker,
 
 ;;;; Tools, so the model can set these up
 
+(defun cmacs-brigade-schedule--check-tools (tools)
+  "Return TOOLS, or signal if the calling agent does not hold them all.
+
+A schedule is a run of its own, with its own allowlist, so an agent that
+could name any tool here could hand its next run what the user kept from
+this one.  A task gets at most the tools it has itself; a group has to be
+held whole, and `*' only by one that holds `*'.  The user, a chat and an
+external client are no brigade task and are not limited."
+  (require 'cmacs-brigade-subagent)
+  (when-let* ((task (cmacs-brigade-subagent-caller)))
+    (let* ((held (or (plist-get (cmacs-brigade-conversation-get task)
+                                :allowlist)
+                     (cmacs-brigade-agent-allowlist
+                      (cmacs-brigade-agent-get
+                       (or (plist-get (cmacs-brigade-task-get task) :agent)
+                           "")))))
+           (names (split-string (or held "") "[, \t\n]+" t))
+           (refused
+            (cl-remove-if
+             (lambda (tool)
+               (let ((wire (cmacs-brigade-wire-name (format "%s" tool))))
+                 (if (equal wire "*")
+                     (member "*" names)
+                   (cl-every
+                    (lambda (name)
+                      (or (cmacs-brigade-tool-allowed-p (or held "") name)
+                          ;; A group never carries its privileged tools,
+                          ;; so naming one asks for the others only.
+                          (and (not (equal name wire))
+                               (cmacs-brigade-tool-privileged-p name))))
+                    (split-string (cmacs-brigade-allowlist-expand wire)
+                                  "[, \t\n]+" t)))))
+             tools)))
+      (when refused
+        (signal 'cmacs-brigade-schedule-error
+                (list (format "you do not have these tools yourself: %s"
+                              (mapconcat (lambda (x) (format "%s" x))
+                                         refused ", ")))))))
+  tools)
+
 (when (fboundp 'cmacs-brigade-deftool)
 
   (cmacs-brigade-deftool schedule-list
@@ -1033,7 +1128,9 @@ means before creating it."
                             (list :model model))
                           (when (and tools (not (string-empty-p tools)))
                             (list :tools
-                                  (cmacs-brigade-schedule--split-tools tools)))
+                                  (cmacs-brigade-schedule--check-tools
+                                   (cmacs-brigade-schedule--split-tools
+                                    tools))))
                           (when (and budget (not (string-empty-p budget)))
                             (list :budget budget))))))
           (format "Created %s (%s): %s\nNext run: %s"

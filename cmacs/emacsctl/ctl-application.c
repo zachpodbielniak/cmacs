@@ -120,16 +120,27 @@ fill_global_entries (GOptionEntry *entries, CtlGlobalOptions *opts)
 
 #define CTL_N_GLOBAL_ENTRIES 10   /* incl. NULL terminator */
 
-/* A display-only "Global Options" group for per-command help.  Its
- * arg_data points at static dummies; the group is never parsed. */
-static GOptionGroup *
-global_help_group (void)
+/* The global flags as a NULL-terminated table, to be read and never
+ * parsed: its arg_data points at static dummies.  No command may declare
+ * a flag that is in it, since the globals are taken off the command line
+ * before the command sees it. */
+const GOptionEntry *
+ctl_application_get_global_entries (void)
 {
   static CtlGlobalOptions dummies;
   static GOptionEntry entries[CTL_N_GLOBAL_ENTRIES];
-  GOptionGroup *group;
 
   fill_global_entries (entries, &dummies);
+  return entries;
+}
+
+/* A display-only "Global Options" group for per-command help. */
+static GOptionGroup *
+global_help_group (void)
+{
+  const GOptionEntry *entries = ctl_application_get_global_entries ();
+  GOptionGroup *group;
+
   group = g_option_group_new ("global", "Global Options:",
                               "Show global options", NULL, NULL);
   g_option_group_add_entries (group, entries);

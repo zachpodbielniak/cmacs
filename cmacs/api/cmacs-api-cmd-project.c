@@ -20,7 +20,7 @@
 gint
 cmd_grep(CmacsApiTransport *transport, gint argc, gchar **argv)
 {
-    gchar *esc_pat, *esc_dir, *elisp;
+    gchar *q_pat, *esc_pat, *esc_dir, *elisp;
     gint rc;
 
     if (argc < 3)
@@ -29,15 +29,20 @@ cmd_grep(CmacsApiTransport *transport, gint argc, gchar **argv)
         return 1;
     }
 
-    esc_pat = cmacs_api_lisp_escape(argv[2]);
+    /* Twice quoted for two readers: grep-find gives the command to a
+     * shell, and the command is a Lisp string.  */
+    q_pat = g_shell_quote(argv[2]);
+    esc_pat = cmacs_api_lisp_escape(q_pat);
+    g_free(q_pat);
 
     if (argc >= 4)
     {
         esc_dir = cmacs_api_lisp_escape(argv[3]);
         elisp = g_strdup_printf(
-            "(let ((default-directory \"%s\"))"
+            "(let ((default-directory"
+            "       (file-name-as-directory (expand-file-name \"%s\"))))"
             " (grep-find"
-            "  (format \"grep -rn --color=never %%s .\" \"%s\")))",
+            "  (format \"grep -rn --color=never -e %%s .\" \"%s\")))",
             esc_dir, esc_pat);
         g_free(esc_dir);
     }
@@ -45,7 +50,7 @@ cmd_grep(CmacsApiTransport *transport, gint argc, gchar **argv)
     {
         elisp = g_strdup_printf(
             "(grep-find"
-            " (format \"grep -rn --color=never %%s .\" \"%s\"))",
+            " (format \"grep -rn --color=never -e %%s .\" \"%s\"))",
             esc_pat);
     }
 

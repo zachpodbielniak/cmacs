@@ -28,6 +28,7 @@
 #include "cmacs-glib-screenshot.h"
 #include "cmacs-ink-overlay.h"
 #include "cmacs-yaml.h"
+#include "cmacs-eval-dispatch.h"
 
 #include <glib.h>
 #include <stdlib.h>
@@ -101,7 +102,11 @@ cmacs_glib_prepare (fd_set *readable, fd_set *writeable,
   gint i;
   int max_glib_fd = -1;
 
-  if (cmacs_context == NULL)
+  /* A Lisp thread waits in pselect too.  The context is the main
+   * thread's: its callbacks touch GTK and gowl state only that thread
+   * may, and the acquired flag and poll_fds below are one set, which the
+   * main thread is using while it waits. */
+  if (cmacs_context == NULL || !cmacs_glib_on_main_thread ())
     return -1;
 
   /* Acquire and prepare — tells GLib sources to report readiness.
@@ -174,7 +179,22 @@ cmacs_glib_prepare (fd_set *readable, fd_set *writeable,
 bool
 cmacs_glib_wants_write (void)
 {
-  return cmacs_context_acquired && poll_wants_write;
+  return (cmacs_glib_on_main_thread ()
+          && cmacs_context_acquired && poll_wants_write);
+}
+
+/* End a dispatch: give the context back.  Through the specpdl, because
+ * these flags staying set is the end of every GLib source until restart.
+ * The callbacks contain their own signals and throws
+ * (cmacs-eval-dispatch.c); this is for one that does not.
+ * `waiting_for_input' is not put back here: on such an exit nobody is
+ * waiting any more, and a stale true makes the next error an abort. */
+static void
+cmacs_glib_dispatch_done (void)
+{
+  g_main_context_release (cmacs_context);
+  cmacs_context_acquired = false;
+  cmacs_context_dispatching = false;
 }
 
 void
@@ -182,7 +202,10 @@ cmacs_glib_dispatch (fd_set *readable, fd_set *writeable, int nfds)
 {
   gint i;
 
-  if (cmacs_context == NULL || !cmacs_context_acquired)
+  /* The main thread's only, as in cmacs_glib_prepare: the acquire this
+   * would act on is the main thread's, still inside its own pselect. */
+  if (cmacs_context == NULL || !cmacs_context_acquired
+      || !cmacs_glib_on_main_thread ())
     return;
 
   /* Reentry guard.  cmacs_glib_prepare already blocks the inner
@@ -266,16 +289,17 @@ cmacs_glib_dispatch (fd_set *readable, fd_set *writeable, int nfds)
   g_main_context_check (cmacs_context, poll_max_priority,
                         poll_fds, poll_fds_count);
   {
+    specpdl_ref count = SPECPDL_INDEX ();
     bool was_waiting = waiting_for_input;
+
+    record_unwind_protect_void (cmacs_glib_dispatch_done);
     if (was_waiting)
       clear_waiting_for_input ();
     g_main_context_dispatch (cmacs_context);
+    unbind_to (count, Qnil);
     if (was_waiting)
       set_waiting_for_input (input_available_clear_time);
   }
-  g_main_context_release (cmacs_context);
-  cmacs_context_acquired = false;
-  cmacs_context_dispatching = false;
 }
 
 GMainContext *
@@ -334,7 +358,8 @@ DEFUN ("cmacs-glib-iteration", Fcmacs_glib_iteration,
        Scmacs_glib_iteration, 0, 1, 0,
        doc: /* Run one iteration of the GLib main loop.
 If BLOCK is non-nil, block until a source is ready.
-Return non-nil if any sources were dispatched. */)
+Return non-nil if any sources were dispatched.
+Signal an error in a thread other than the main one. */)
   (Lisp_Object block)
 {
   gboolean dispatched;
@@ -342,16 +367,21 @@ Return non-nil if any sources were dispatched. */)
   if (cmacs_context == NULL)
     return Qnil;
 
+  if (!cmacs_glib_on_main_thread ())
+    error ("The CMacs GLib context runs on the main thread only");
+
   dispatched = g_main_context_iteration (cmacs_context, !NILP (block));
   return dispatched ? Qt : Qnil;
 }
 
 DEFUN ("cmacs-glib-pending-p", Fcmacs_glib_pending_p,
        Scmacs_glib_pending_p, 0, 0, 0,
-       doc: /* Return non-nil if GLib sources are pending dispatch. */)
+       doc: /* Return non-nil if GLib sources are pending dispatch.
+Always nil in a thread other than the main one, which dispatches none. */)
   (void)
 {
-  if (cmacs_context == NULL)
+  /* Asking acquires the context and prepares its sources.  */
+  if (cmacs_context == NULL || !cmacs_glib_on_main_thread ())
     return Qnil;
 
   return g_main_context_pending (cmacs_context) ? Qt : Qnil;
@@ -379,18 +409,15 @@ static gboolean
 cmacs_glib_timer_cb (gpointer user_data)
 {
   CmacsGlibTimerData *data = (CmacsGlibTimerData *)user_data;
-  Lisp_Object result;
 
-  /* Call the elisp function.  If it returns nil, remove the source. */
+  /* Call the elisp function.  If it returns nil, remove the source;
+   * one that signalled or threw counts as nil. */
   /* Same hazard as the dispatch wrappers: this runs Lisp from a GLib
    * callback inside Emacs's pselect hook, so a prompt here would enter a
    * recursive edit underneath the dispatch and wedge the editor.  See
    * cmacs-eval-dispatch.c for the full account. */
-  specpdl_ref timer_count = SPECPDL_INDEX ();
-  specbind (intern ("inhibit-interaction"), Qt);
-  result = safe_calln (XCAR (data->cell));
-  unbind_to (timer_count, Qnil);
-  return !NILP (result);
+  return !NILP (cmacs_dispatch_safe_callN_value (XCAR (data->cell), 0,
+                                                 NULL));
 }
 
 static void

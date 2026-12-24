@@ -784,6 +784,41 @@ with the restriction on, `*' no longer sweeps them in."
     (let ((cmacs-brigade-restrict-privileged-tools t))
       (should-not (cmacs-brigade-tool-allowed-p "*" tool)))))
 
+(ert-deftest cmacs-brigade-gate-arbitrary-execution-is-privileged ()
+  "A tool that runs any program or code is privileged, whatever its name.
+
+Each of these reaches a shell, a compiler or a program of the caller's
+choosing: a spawn, LQL's `exec' source, C in a `.ccad' part, a prompt on
+a timer, a rule's own actions.  A group grant must not carry them."
+  (skip-unless (fboundp 'cmacs-brigade-tool-allowed-p))
+  (dolist (tool '("gowl_spawn" "stage_spawn" "desktop_launch"
+                  "lql_query" "lql_watch" "lql_chart"
+                  "cad_eval" "cad_set_source" "cad_patch_source"
+                  "schedule_create" "podomation_emit_event"))
+    (ert-info (tool)
+      (should (cmacs-brigade-tool-privileged-p tool))
+      (should (cmacs-brigade-tool-allowed-p tool tool))
+      (should (cmacs-brigade-tool-allowed-p "*" tool))
+      (let ((cmacs-brigade-restrict-privileged-tools t))
+        (should-not (cmacs-brigade-tool-allowed-p "*" tool)))))
+  ;; Reading beside them is not.
+  (dolist (tool '("lql_sources" "schedule_list" "schedule_preview"
+                  "cad_params" "stage_windows" "gowl_list_clients"))
+    (should-not (cmacs-brigade-tool-privileged-p tool))))
+
+(ert-deftest cmacs-brigade-auto-approve-doc-tells-the-truth-about-star ()
+  "The docstring agrees with the gate about what `*' covers by default."
+  (skip-unless (fboundp 'cmacs-brigade-tool-allowed-p))
+  (let ((doc (replace-regexp-in-string
+              "[ \n]+" " "
+              (documentation-property 'cmacs-brigade-auto-approve
+                                      'variable-documentation t))))
+    (should-not (default-value 'cmacs-brigade-restrict-privileged-tools))
+    (should (cmacs-brigade-tool-allowed-p "*" "eval"))
+    (should-not (string-search "asking for `*\\='  still cannot call" doc))
+    (should-not (string-match-p "still cannot call" doc))
+    (should (string-match-p "cmacs-brigade-restrict-privileged-tools" doc))))
+
 (ert-deftest cmacs-brigade-gate-pseudo-tools-follow-the-allowlist ()
   "`resources' and `prompts' are granted by `*' or by name, never for free.
 

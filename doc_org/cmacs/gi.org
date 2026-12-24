@@ -49,7 +49,8 @@ functions with =gi-call=.
 
 - Objects and interfaces are wrapped GObjects; registered boxed structs (=GMainContext=, =GDateTime=, =GBytes=, ...) are wrapped boxed values that =gi-method= accepts as an instance and any GI function accepts as a struct parameter.  A plain C struct with no GType stays =nil=.
 - Enums and flags are integers; =GType= parameters and returns are type-name strings; =gunichar= is a character.
-- Ownership follows the annotation.  A =transfer full= return -- every constructor's -- is released once the Lisp wrapper holds its own reference, and a returned string's buffer is freed after it is copied.  Before this, every object a GI call returned kept one reference for the life of the process.
+- Ownership follows the annotation.  A =transfer full= return -- every constructor's -- is released once the Lisp wrapper holds its own reference, and a returned string's buffer is freed after it is copied.  Before this, every object a GI call returned kept one reference for the life of the process.  An argument the callee takes over (=transfer full=) is its own: strings and registered boxed values are copied, objects referenced.
+- 64-bit integers are bignums where needed.  An integer outside the range of its GLib type, of any width from 8 to 64 bits, signals =args-out-of-range= instead of being cut down, so -1 for a =guint= is an error.  Flags alone also accept a negative 32-bit mask, because =gi-enum= returns some that way.
 - =gobject-new= and =gi-method= find a type's typelib entry by stripping the namespace's own C prefix (=g_irepository_get_c_prefix=), which is =G= for Gio, GLib and GObject rather than the namespace name; the name-based strip remains a fallback.
 
 * High-Level Elisp Interface
@@ -70,6 +71,5 @@ call GI functions as =(gio-get-default)= etc.
 
 | File                        | Purpose                               |
 |-----------------------------+---------------------------------------|
-| =cmacs/gi/cmacs-gi.c=      | Core GI bridge (require, call, enum)  |
-| =cmacs/gi/cmacs-gi-info.c= | Function info introspection           |
+| =cmacs/gi/cmacs-gi.c=      | GI bridge: require, call, method, enum, function info |
 | =lisp/cmacs/cmacs-gi.el=   | High-level wrappers, auto-generation  |

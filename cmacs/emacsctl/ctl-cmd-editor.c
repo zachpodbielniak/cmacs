@@ -252,7 +252,8 @@ static const GOptionEntry org_ins_entries[] = {
   { "position", 'p', 0, G_OPTION_ARG_STRING, &org_ins_opt_position,
     "Where in the entry: top, bottom (default), subtree-end, "
     "or point", "POS" },
-  { "quote", 'q', 0, G_OPTION_ARG_NONE, &org_ins_opt_quote,
+  /* No -q or -c here: those are the global --quiet and --context. */
+  { "quote", 0, 0, G_OPTION_ARG_NONE, &org_ins_opt_quote,
     "Wrap in #+begin_quote", NULL },
   { "src", 's', 0, G_OPTION_ARG_STRING, &org_ins_opt_src,
     "Wrap in #+begin_src LANG", "LANG" },
@@ -266,7 +267,7 @@ static const GOptionEntry org_ins_entries[] = {
     "Wrap in a custom #+begin_NAME block", "NAME" },
   { "drawer", 0, 0, G_OPTION_ARG_STRING, &org_ins_opt_drawer,
     "Wrap in a :NAME: drawer (e.g. LOGBOOK)", "NAME" },
-  { "child", 'c', 0, G_OPTION_ARG_STRING, &org_ins_opt_child,
+  { "child", 0, 0, G_OPTION_ARG_STRING, &org_ins_opt_child,
     "File as a new child headline with this title; the text "
     "becomes its body", "TITLE" },
   { "todo", 0, 0, G_OPTION_ARG_STRING, &org_ins_opt_todo,

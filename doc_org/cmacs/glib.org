@@ -21,12 +21,18 @@ and restore it after.  Failing to do this causes non-deterministic
 =Fatal error 6: Aborted= crashes.
 #+end_quote
 
+** Rules for C
+
+- *Main thread only.*  The cmacs context is prepared and dispatched on the main thread; on a Lisp thread =cmacs-glib-iteration= signals and =cmacs-glib-pending-p= returns nil.
+- *Call Lisp through =cmacs_dispatch_safe_callN= or =cmacs_dispatch_safe_callN_value=* (or the fixed-arity =cmacs_dispatch_safe_call1= to =3=) from a GLib callback.  Errors and throws stop there.  A =throw= that crossed GLib's dispatch loop used to leave the context acquired, and no GLib source ran again until a restart.  A dropped throw leaves a line in =*Messages*=; the one =while-no-input= makes is put back as the pending quit and takes effect once GLib has returned.
+- *What only a person may do asks =cmacs_dispatch_asked_from_aside_p ()=.*  Unlocking the session, approving a paid job and filling a secret all do; never write a second copy of the test.  It is true while a dispatch is on the C stack, on a Lisp thread, in a timer, and in an RPC or agent context, so Lisp sent by a client cannot bind its way past it.  It does not see code left behind for your own next command, such as a hook.
+
 * Elisp Primitives
 
 | Function                                    | Description                                         |
 |---------------------------------------------+-----------------------------------------------------|
 | =(cmacs-glib-context-p)=                    | Return =t= if the GLib context is active            |
-| =(cmacs-glib-iteration &optional MAY-BLOCK)= | Run one GMainContext iteration                       |
+| =(cmacs-glib-iteration &optional MAY-BLOCK)= | Run one GMainContext iteration; main thread only     |
 | =(cmacs-glib-pending-p)=                    | Return =t= if pending GLib events exist             |
 | =(cmacs-glib-timeout-add MS CALLBACK)=      | Schedule CALLBACK after MS milliseconds; return id  |
 | =(cmacs-glib-idle-add CALLBACK)=            | Schedule CALLBACK as a GLib idle handler; return id |
@@ -60,9 +66,9 @@ A callback handed to =cmacs-glib-timeout-add= or =cmacs-glib-idle-add= is rooted
 
 | File                            | Purpose                                     |
 |---------------------------------+---------------------------------------------|
-| =cmacs/glib/cmacs-glib-loop.c= | pselect() hook, prepare/dispatch             |
-| =cmacs/glib/cmacs-glib-core.c= | Timeout, idle, iteration primitives          |
+| =cmacs/glib/cmacs-glib-loop.c= | pselect() hook, prepare/dispatch; timeout, idle and iteration primitives |
 | =cmacs/glib/cmacs-eval-dispatch.c= | Safe Lisp evaluation from GLib callbacks |
 | =cmacs/glib/cmacs-eval-dispatch.h= | Dispatch function signatures             |
-| =cmacs/glib/cmacs-dbus.c=      | D-Bus service (org.cmacs.Editor1)            |
-| =lisp/cmacs/cmacs-glib.el=     | Elisp layer                                  |
+| =cmacs/glib/cmacs-yaml.c=      | =cmacs-yaml-parse-file=                      |
+| =cmacs/gobject/cmacs-gobject.c= | GObject ↔ Lisp bridge                       |
+| =cmacs/dbus/=                  | D-Bus service (org.cmacs.Editor1)            |

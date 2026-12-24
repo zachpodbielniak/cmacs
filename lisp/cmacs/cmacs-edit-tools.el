@@ -357,6 +357,10 @@ exactly once unless replace_all is true. Errors if not found."
   (require 'cmacs-core-tools)
   (unless (and (stringp old-string) (stringp new-string))
     (error "Missing required arguments: buffer, old_string, new_string"))
+  ;; The empty string is found everywhere without point moving, so the
+  ;; count below would never end; and it names no place to edit.
+  (when (string-empty-p old-string)
+    (error "old_string is empty; give the exact text to replace"))
   (with-current-buffer (cmacs-core-tools-buffer buffer)
     (let ((case-fold-search nil) (cnt 0))
       ;; Counted before anything is touched, so an ambiguous edit
@@ -392,10 +396,20 @@ number of matches replaced."
   (with-current-buffer (cmacs-core-tools-buffer buffer)
     (save-excursion
       (goto-char (point-min))
-      (let ((c 0))
-        (while (re-search-forward regexp nil t)
-          (replace-match replacement t nil)
-          (setq c (1+ c)))
+      ;; A match may be empty (`$', `x*').  It leaves point where it was,
+      ;; so without a step past the next character the same place matches
+      ;; for ever and the buffer grows until memory runs out.  As in
+      ;; `query-replace', an empty match right after the previous one is
+      ;; not a match of its own.
+      (let ((c 0) (last nil) (more t))
+        (while (and more (re-search-forward regexp nil t))
+          (let ((empty (= (match-beginning 0) (match-end 0))))
+            (unless (and empty (eql (point) last))
+              (replace-match replacement t nil)
+              (setq c (1+ c)))
+            (setq last (point))
+            (when empty
+              (if (eobp) (setq more nil) (forward-char 1)))))
         (cmacs-core-tools-print (format "replaced %d match(es)" c))))))
 
 (cmacs-brigade-deftool search-buffer
@@ -412,6 +426,7 @@ number of matches replaced."
       (goto-char (point-min))
       (let ((out '()) (n 0))
         (while (and (< n cmacs-edit-tools-search-limit)
+                    (not (eobp))
                     (re-search-forward regexp nil t))
           (push (format "%d: %s" (line-number-at-pos)
                         (buffer-substring-no-properties

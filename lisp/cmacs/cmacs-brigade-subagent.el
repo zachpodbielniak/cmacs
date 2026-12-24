@@ -72,12 +72,15 @@ tree is expensive in a way that is hard to notice until the bill.  Depth
 (defvar cmacs-brigade-subagent--parent (make-hash-table :test 'equal)
   "Task id -> the task that spawned it.")
 
-(declare-function cmacs-brigade-plan-adopt "cmacs-brigade-plan")
 (declare-function cmacs-ai-providers "cmacs-ai-defuns.c")
 (declare-function cmacs-ai-list-models "cmacs-ai-stream.c")
 (declare-function cmacs-ai-client-new "cmacs-ai-client.c")
 (declare-function cmacs-ai-client-cli-p "cmacs-ai-client.c")
-(declare-function cmacs-brigade-plan--entry-id "cmacs-brigade-plan")
+(declare-function cmacs-brigade-plan-append-task "cmacs-brigade-plan"
+                  (file spec))
+(declare-function cmacs-brigade-plan-task-property "cmacs-brigade-plan"
+                  (plan id property))
+(defvar cmacs-brigade-current-call)     ; cmacs-brigade-tools.el
 (defvar cmacs-brigade-plan-todo-line)
 (defvar cmacs-brigade-plan-directory)
 
@@ -98,7 +101,7 @@ tree is expensive in a way that is hard to notice until the bill.  Depth
   "How many spawns deep TASK-ID is."
   (let ((depth 0) (cur task-id))
     (while (and cur (< depth 100))
-      (setq cur (gethash cur cmacs-brigade-subagent--parent))
+      (setq cur (cmacs-brigade-subagent-parent cur))
       (when cur (setq depth (1+ depth))))
     depth))
 
@@ -111,8 +114,49 @@ tree is expensive in a way that is hard to notice until the bill.  Depth
     (nreverse out)))
 
 (defun cmacs-brigade-subagent-parent (task-id)
-  "The task that spawned TASK-ID, or nil."
-  (gethash task-id cmacs-brigade-subagent--parent))
+  "The task that spawned TASK-ID, or nil.
+
+Known in memory for a spawn of this session; for one from an earlier
+session, read from the `:SPAWNED-BY:' its plan entry was written with, so
+that a restart neither resets the depth limit nor disowns a task."
+  (or (gethash task-id cmacs-brigade-subagent--parent)
+      (when-let* ((plan (plist-get (cmacs-brigade-task-get task-id) :plan))
+                  ((require 'cmacs-brigade-plan nil 'noerror))
+                  (parent (ignore-errors
+                            (cmacs-brigade-plan-task-property
+                             plan task-id "SPAWNED-BY")))
+                  ((not (string-empty-p parent))))
+        (puthash task-id parent cmacs-brigade-subagent--parent))))
+
+(defun cmacs-brigade-subagent-descendant-p (task-id ancestor)
+  "Non-nil when TASK-ID was spawned by ANCESTOR, directly or further down."
+  (let ((cur (cmacs-brigade-subagent-parent task-id))
+        (steps 0))
+    (while (and cur (< steps 100) (not (equal cur ancestor)))
+      (setq cur (cmacs-brigade-subagent-parent cur)
+            steps (1+ steps)))
+    (and cur (equal cur ancestor))))
+
+(defun cmacs-brigade-subagent-caller ()
+  "The task on whose behalf the current tool call runs, or nil.
+
+From the dispatch's own record of the call, never from an argument: an
+agent that could state its task could state another agent's.  nil for the
+user, a chat buffer and an external MCP client."
+  (let ((task (plist-get (bound-and-true-p cmacs-brigade-current-call)
+                         :task)))
+    (and (stringp task) (not (string-empty-p task)) task)))
+
+(defun cmacs-brigade-subagent-refusal (task-id)
+  "Return why the current caller may not act on TASK-ID, or nil if it may.
+
+An agent may steer and stop what it spawned, and what that spawned in
+turn; not its siblings, its own parent or the tasks the user started.
+The user, and an external client that is no brigade task, may act on
+anything."
+  (when-let* ((caller (cmacs-brigade-subagent-caller)))
+    (unless (cmacs-brigade-subagent-descendant-p task-id caller)
+      (format "%s is not a task you spawned" task-id))))
 
 (defun cmacs-brigade-subagent-spawn (agent task &optional title parent model
                                            directory)
@@ -153,36 +197,28 @@ says, which is the usual case."
       (signal 'cmacs-brigade-error
               (list (format "spawn depth %d exceeds %d"
                             depth cmacs-brigade-subagent-max-depth))))
-    (let ((file (cmacs-brigade-subagent--plan))
-          task-id)
-      (with-current-buffer (find-file-noselect file)
-        (save-excursion
-          (goto-char (point-max))
-          (unless (bolp) (insert "\n"))
-          (insert (format "* TODO %s  :brigade:\n"
-                          (or title
-                              (cmacs-brigade-subagent--summarize task))))
-          (insert "  :PROPERTIES:\n"
-                  (format "  :AGENT:  %s\n" agent)
+    (let ((task-id
+           ;; TITLE, TASK and MODEL are the spawning agent's own words, so
+           ;; the entry is written by the one function that keeps them from
+           ;; being Org structure.  It also adopts the plan.
+           (cmacs-brigade-plan-append-task
+            (cmacs-brigade-subagent--plan)
+            (list :title (or title (cmacs-brigade-subagent--summarize task))
+                  :prompt task :verbatim t
+                  :agent agent
                   ;; Written as a property so the override is visible in
                   ;; the plan and survives a restart, the same way a
                   ;; hand-written one does.
-                  (if (and model (not (string-empty-p model)))
-                      (format "  :MODEL:  %s\n" model) "")
-                  (format "  :CWD:    %s\n" (abbreviate-file-name cwd))
+                  :model model
+                  :cwd cwd
+                  :properties
                   ;; Where to report back to when this finishes.  Captured
                   ;; at spawn because that is the only moment the origin
                   ;; is knowable: the chat's tool loop runs with its own
                   ;; buffer current, and by the time the subagent ends
                   ;; that context is long gone.
-                  (if notify (format "  :NOTIFY: %s\n" notify) "")
-                  (if parent (format "  :SPAWNED-BY: %s\n" parent) "")
-                  "  :END:\n")
-          (insert "  " task "\n")
-          (org-back-to-heading t)
-          (setq task-id (cmacs-brigade-plan--entry-id 'create)))
-        (save-buffer)
-        (cmacs-brigade-plan-adopt))
+                  (list (cons "NOTIFY" notify)
+                        (cons "SPAWNED-BY" parent))))))
       (when parent (puthash task-id parent cmacs-brigade-subagent--parent))
       ;; Queued rather than started: `cmacs-brigade-start-task' respects
       ;; the concurrency cap, and a spawn storm must not get to walk past
@@ -233,7 +269,7 @@ choose one." :optional t)
                  (and agent (not (string-empty-p agent)) (intern agent))
                  task
                  (and title (not (string-empty-p title)) title)
-                 nil
+                 (cmacs-brigade-subagent-caller)
                  (and model (not (string-empty-p model)) model))))
         (format "Spawned %s.  Poll it with agent_status(\"%s\")." id id))
     (error (format "Could not spawn: %s" (error-message-string err)))))
@@ -311,10 +347,13 @@ argument.  The value to pass is \"provider/model\"."
   ((id string "Task id returned by agent_spawn"))
   :group 'agent
   :destructive t
-  (if (null (cmacs-brigade-task-get id))
-      (format "No such task: %s" id)
-    (cmacs-brigade-cancel-task id)
-    (format "Cancelled %s." id)))
+  (cond
+   ((null (cmacs-brigade-task-get id))
+    (format "No such task: %s" id))
+   ((cmacs-brigade-subagent-refusal id)
+    (format "Could not cancel: %s" (cmacs-brigade-subagent-refusal id)))
+   (t (cmacs-brigade-cancel-task id)
+      (format "Cancelled %s." id))))
 
 (cmacs-brigade-deftool agent-list
   "List the agent definitions available to spawn, and every task

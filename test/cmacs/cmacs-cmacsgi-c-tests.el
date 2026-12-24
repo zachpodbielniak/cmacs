@@ -110,6 +110,45 @@ on the exit status alone."
   (cmacs-cmacsgi-c--with-bacon
     (should (= 0 (cmacs-cmacsgi-c--rc "cmacsgi c unpatch-all")))))
 
+;;; Patterns are data
+
+(ert-deftest cmacs-cmacsgi-search-patterns-are-shell-quoted ()
+  "`cmacsgi rg' and `grep' pass the pattern to the program, not the shell."
+  (skip-unless (cmacs-feature-p 'bacon))
+  (require 'grep)
+  (require 'compile)
+  (let ((ran nil)
+        (pattern "a'b; touch PWNED $(id) `id` \"q"))
+    (cl-letf (((symbol-function 'compilation-start)
+               (lambda (command &rest _)
+                 (push (cons command default-directory) ran)
+                 (current-buffer)))
+              ((symbol-function 'grep-find)
+               (lambda (command) (push (cons command default-directory) ran))))
+      (cmacs-cmacsgi-c--with-bacon
+        (dolist (line (list "cmacsgi rg %s '/tmp/a b;c'"
+                            "cmacsgi grep %s '/tmp/a b;c'"))
+          (setq ran nil)
+          (bacon-eval (format line (shell-quote-argument pattern)))
+          (ert-info ((format "%s -> %S" line ran))
+            (should (= 1 (length ran)))
+            ;; What a shell makes of the command line holds the pattern
+            ;; whole, as one argument.
+            (let* ((command (caar ran))
+                   (words (let ((default-directory temporary-file-directory))
+                            (with-temp-buffer
+                              (call-process
+                               "sh" nil t nil "-c"
+                               (concat "rg () { printf '%s\\n' \"$@\"; }\n"
+                                       "grep () { printf '%s\\n' \"$@\"; }\n"
+                                       "find () { printf '%s\\n' \"$@\"; }\n"
+                                       "xargs () { cat; }\n"
+                                       command))
+                              (split-string (buffer-string) "\n")))))
+              (should (member pattern words)))))))
+    (should-not (file-exists-p
+                 (expand-file-name "PWNED" temporary-file-directory)))))
+
 (provide 'cmacs-cmacsgi-c-tests)
 
 ;;; cmacs-cmacsgi-c-tests.el ends here

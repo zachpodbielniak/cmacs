@@ -86,11 +86,17 @@ cmd_search(CmacsApiTransport *transport, gint argc, gchar **argv)
 
     if (count_only)
     {
+        /* Past an empty match ("$", "x*", "") by one character: the
+         * search leaves point where the match is and would find it again
+         * for ever, on the editor's main thread.  */
         body = g_strdup_printf(
-            "(let ((n 0))"
+            "(let ((n 0) (pos (point-min)))"
             " (save-excursion"
-            "  (goto-char (point-min))"
-            "  (while (%s \"%s\" nil t) (setq n (1+ n))))"
+            "  (while (and (<= pos (point-max)) (goto-char pos)"
+            "              (%s \"%s\" nil t))"
+            "   (setq n (1+ n)"
+            "         pos (if (= (match-beginning 0) (match-end 0))"
+            "                 (1+ (point)) (point)))))"
             " (number-to-string n))",
             search_fn, esc_pat);
     }
@@ -168,13 +174,16 @@ cmd_replace(CmacsApiTransport *transport, gint argc, gchar **argv)
     esc_repl = cmacs_api_lisp_escape(repl);
     search_fn = use_regex ? "re-search-forward" : "search-forward";
 
+    /* Steps past an empty match as cmd_search does; without it this one
+     * also grows the buffer until memory runs out.  */
     body = g_strdup_printf(
-        "(let ((n 0))"
+        "(let ((n 0) (pos (point-min)) empty)"
         " (save-excursion"
-        "  (goto-char (point-min))"
-        "  (while (%s \"%s\" nil t)"
+        "  (while (and (<= pos (point-max)) (goto-char pos)"
+        "              (%s \"%s\" nil t))"
+        "   (setq empty (= (match-beginning 0) (match-end 0)))"
         "   (replace-match \"%s\" %s)"
-        "   (setq n (1+ n))))"
+        "   (setq n (1+ n) pos (if empty (1+ (point)) (point)))))"
         " (number-to-string n))",
         search_fn, esc_pat, esc_repl,
         use_regex ? "nil" : "t");
@@ -230,7 +239,7 @@ cmd_occur(CmacsApiTransport *transport, gint argc, gchar **argv)
         "(let (lines)"
         " (save-excursion"
         "  (goto-char (point-min))"
-        "  (while (re-search-forward \"%s\" nil t)"
+        "  (while (and (not (eobp)) (re-search-forward \"%s\" nil t))"
         "   (push (format \"%%d:%%s\""
         "           (line-number-at-pos (match-beginning 0))"
         "           (buffer-substring"

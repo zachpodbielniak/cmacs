@@ -221,7 +221,7 @@ is C-side only in Phase 1; Phase 2 adds an elisp wrapper.
 
 * Why a separate cmacs/dbus/ directory
 
-The pre-Phase-1 =cmacs/glib/cmacs-dbus-service.c= was 838 lines and
+The single =cmacs-dbus-service.c= that preceded it was 838 lines and
 already mixed:
 
 - Connection lifecycle

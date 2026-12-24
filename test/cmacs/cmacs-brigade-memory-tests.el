@@ -63,6 +63,22 @@ label is embedded."
     (should (cl-some (lambda (h) (equal h "n/t.org > Gamma")) heads))
     (should-not (cl-some (lambda (h) (string-search "Beta > Gamma" h)) heads))))
 
+(ert-deftest cmacs-brigade-chunk-indented-star-is-a-bullet ()
+  "Only a star at column zero starts a headline.
+
+An indented one is a list item.  Read as a headline it replaced the
+breadcrumb of the text under it with the item's own words."
+  (skip-unless (cmacs-brigade-memory-tests--available-p))
+  (let* ((pad (make-string 300 ?x))
+         (doc (concat "* Alpha\n" pad "\n  * an item\n" pad "\n"))
+         (chunks (cmacs-brigade-chunk-string doc "n/t.org" 120 20))
+         (heads (mapcar (lambda (c) (plist-get c :heading)) chunks)))
+    (should (> (length chunks) 2))
+    (should (equal '("n/t.org > Alpha") (delete-dups heads)))
+    ;; and its text is indexed, which a headline's is not
+    (should (cl-some (lambda (c) (string-search "an item" (plist-get c :text)))
+                     chunks))))
+
 (ert-deftest cmacs-brigade-chunk-skips-drawers ()
   "LOGBOOK and PROPERTIES drawers never reach the index.
 

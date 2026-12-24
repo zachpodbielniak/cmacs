@@ -335,5 +335,75 @@ GThemedIcon's `names' is a GStrv; its methods are reachable via
     (should (gobject-p icon))
     (should-not (stringp (gobject-get icon "names")))))
 
+(ert-deftest cmacs-gobject-test-new-abstract-type-signals ()
+  "An abstract type is a Lisp error.
+`g_object_new' treats it as fatal, so this ran in a child: before the
+fix it killed the Emacs that evaluated it."
+  (skip-unless (and (fboundp 'gobject-new) (fboundp 'gi-require)))
+  (with-temp-buffer
+    (let ((status
+           (call-process
+            (expand-file-name invocation-name invocation-directory)
+            nil t nil "--batch" "-Q" "--eval"
+            (prin1-to-string
+             '(progn
+                (gi-require "Gio" "2.0")
+                (condition-case err (gobject-new "GInputStream")
+                  (error (princ (error-message-string err)))))))))
+      (ert-info ((buffer-string) :prefix "child output: ")
+        (should (eql status 0))
+        (should (string-search "GInputStream" (buffer-string)))
+        (should (string-search "abstract" (buffer-string)))))))
+
+(ert-deftest cmacs-gobject-test-int64-property-full-width ()
+  "A guint64 property past the fixnum range is read and written whole."
+  (skip-unless (and (fboundp 'gobject-new) (fboundp 'gi-require)))
+  (skip-unless (ignore-errors
+                 (gi-require "Gst" "1.0") (gi-require "GstApp" "1.0")
+                 (or (gi-call "Gst" "is_initialized")
+                     (progn (gi-call "Gst" "init" nil) t))))
+  (let ((src (gobject-new "GstAppSrc")))
+    (dolist (n (list 7 (1+ most-positive-fixnum) (1- (expt 2 64))))
+      (gobject-set src "max-bytes" n)
+      (should (= n (gobject-get src "max-bytes"))))
+    (should-error (gobject-set src "max-bytes" (expt 2 64))
+                  :type 'args-out-of-range)))
+
+(ert-deftest cmacs-gobject-test-narrow-integer-properties-are-checked ()
+  "A value the property's type cannot hold signals and stores nothing.
+-1 became 4294967295 in a guint, and 2^32 + 5 became 5."
+  (skip-unless (and (fboundp 'gobject-new) (fboundp 'gi-require)))
+  (gi-require "Gio" "2.0")
+  (let ((client (gobject-new "GSocketClient"))
+        (operation (gobject-new "GMountOperation")))
+    ;; guint
+    (gobject-set client "timeout" (1- (expt 2 32)))
+    (should (= (gobject-get client "timeout") (1- (expt 2 32))))
+    (gobject-set client "timeout" 7)
+    (dolist (n (list -1 (expt 2 32) (+ 5 (expt 2 32)) (expt 2 70)))
+      (should (equal (should-error (gobject-set client "timeout" n))
+                     (list 'args-out-of-range n 0 (1- (expt 2 32))))))
+    (should-error (gobject-set client "timeout" 1.0)
+                  :type 'wrong-type-argument)
+    (should (= (gobject-get client "timeout") 7))
+    ;; gint
+    (gobject-set operation "choice" (1- (expt 2 31)))
+    (should (= (gobject-get operation "choice") (1- (expt 2 31))))
+    (dolist (n (list (expt 2 31) (1- (- (expt 2 31)))))
+      (should-error (gobject-set operation "choice" n)
+                    :type 'args-out-of-range))
+    ;; enum: 2^32 + 2 was taken for 2.
+    (gobject-set client "type" 1)
+    (should-error (gobject-set client "type" (+ 2 (expt 2 32)))
+                  :type 'args-out-of-range)
+    (should (= (gobject-get client "type") 1))
+    ;; flags: a mask, so -1 is every flag there is; 33 bits are too many.
+    (gobject-set client "tls-validation-flags" -1)
+    (let ((all (gobject-get client "tls-validation-flags")))
+      (should (= (logand all 2) 2))
+      (should-error (gobject-set client "tls-validation-flags" (expt 2 32))
+                    :type 'args-out-of-range)
+      (should (= (gobject-get client "tls-validation-flags") all)))))
+
 (provide 'cmacs-gobject-tests)
 ;;; cmacs-gobject-tests.el ends here

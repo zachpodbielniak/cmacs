@@ -37,6 +37,9 @@ static const gchar *iface_xml =
 
 static GDBusNodeInfo *iface_info = NULL;
 
+/* Both loops below step one character past an empty match (`$', `x*').
+   re-search-forward leaves point where such a match is, so searching on
+   from there finds it again for ever -- on the editor's main thread.  */
 static void
 on_method_call (GDBusConnection *c, const gchar *s, const gchar *o,
                 const gchar *i, const gchar *m, GVariant *p,
@@ -58,9 +61,13 @@ on_method_call (GDBusConnection *c, const gchar *s, const gchar *o,
       args[0] = pat;
       cmacs_dbus_eval_to_reply (iv,
         "(save-excursion"
-        " (goto-char (point-min))"
-        " (let ((c 0))"
-        "  (while (re-search-forward \"%s\" nil t) (cl-incf c))"
+        " (let ((c 0) (pos (point-min)))"
+        "  (while (and (<= pos (point-max))"
+        "              (goto-char pos)"
+        "              (re-search-forward \"%s\" nil t))"
+        "    (setq c (1+ c)"
+        "          pos (if (= (match-beginning 0) (match-end 0))"
+        "                  (1+ (point)) (point))))"
         "  (format \"%%d match(es)\" c)))",
         args, 1);
     }
@@ -72,10 +79,13 @@ on_method_call (GDBusConnection *c, const gchar *s, const gchar *o,
       args[0] = pat; args[1] = rep;
       cmacs_dbus_eval_to_reply (iv,
         "(save-excursion"
-        " (goto-char (point-min))"
-        " (let ((c 0))"
-        "  (while (re-search-forward \"%s\" nil t)"
-        "    (replace-match \"%s\" t nil) (cl-incf c))"
+        " (let ((c 0) (pos (point-min)) empty)"
+        "  (while (and (<= pos (point-max))"
+        "              (goto-char pos)"
+        "              (re-search-forward \"%s\" nil t))"
+        "    (setq empty (= (match-beginning 0) (match-end 0)))"
+        "    (replace-match \"%s\" t nil)"
+        "    (setq c (1+ c) pos (if empty (1+ (point)) (point))))"
         "  (format \"%%d replacement(s)\" c)))",
         args, 2);
     }

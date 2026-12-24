@@ -148,6 +148,181 @@ complaining."
                       offenders))))))
       (should (equal nil offenders)))))
 
+;;;; Client strings are data
+
+(defun cmacs-mcp-tests--exchange (requests)
+  "Send REQUESTS, (METHOD . PARAMS) conses, to a real server.
+Return their results in order, as alists; an error reply as (error ...)."
+  (let ((out "") (id 1) (path nil) (proc nil))
+    (cmacs-mcp-start)
+    (setq path (cmacs-mcp-socket-path))
+    (unwind-protect
+        (progn
+          (setq proc (make-network-process
+                      :name "mcp-test" :family 'local :service path
+                      :noquery t :coding 'utf-8-unix
+                      :filter (lambda (_p s) (setq out (concat out s)))))
+          (process-send-string
+           proc
+           (concat
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+            "\"params\":{\"protocolVersion\":\"2024-11-05\","
+            "\"capabilities\":{},\"clientInfo\":{\"name\":\"ert\","
+            "\"version\":\"0\"}}}\n"
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+            (mapconcat
+             (lambda (r)
+               (concat (json-serialize
+                        `((jsonrpc . "2.0") (id . ,(setq id (1+ id)))
+                          (method . ,(car r)) (params . ,(cdr r))))
+                       "\n"))
+             requests "")))
+          (let* ((deadline (+ (float-time) 30))
+                 (replies
+                  (lambda ()
+                    (delq nil
+                          (mapcar (lambda (line)
+                                    (ignore-errors
+                                      (json-parse-string
+                                       line :object-type 'alist
+                                       :array-type 'list)))
+                                  (split-string out "\n" t)))))
+                 (find (lambda (n)
+                         (seq-find (lambda (r) (equal n (alist-get 'id r)))
+                                   (funcall replies)))))
+            (while (and (< (float-time) deadline)
+                        (not (seq-every-p find (number-sequence 2 id))))
+              (accept-process-output proc 0.1))
+            (mapcar (lambda (n)
+                      (let ((r (funcall find n)))
+                        (should r)
+                        (or (alist-get 'result r) r)))
+                    (number-sequence 2 id))))
+      (ignore-errors (delete-process proc))
+      (ignore-errors (cmacs-mcp-stop)))))
+
+(defun cmacs-mcp-tests--call (tool args)
+  "The tools/call request for TOOL with ARGS, an alist."
+  `("tools/call" (name . ,tool)
+    (arguments . ,(or args (make-hash-table)))))
+
+(defun cmacs-mcp-tests--prompt (prompt args)
+  "The prompts/get request for PROMPT with ARGS, an alist."
+  `("prompts/get" (name . ,prompt)
+    (arguments . ,(or args (make-hash-table)))))
+
+(defun cmacs-mcp-tests--content (result)
+  "The first content item of a tools/call RESULT."
+  (car (alist-get 'content result)))
+
+(defun cmacs-mcp-tests--prompt-text (result)
+  "All the text of a prompts/get RESULT."
+  (mapconcat (lambda (m)
+               (mapconcat (lambda (item) (or (alist-get 'text item) ""))
+                          (alist-get 'content m) "\n"))
+             (alist-get 'messages result) "\n"))
+
+(defvar cmacs-mcp-tests--pwned nil "Set by a string that was evaluated.")
+
+(ert-deftest cmacs-mcp-c-list-evaluates-nothing-it-is-sent ()
+  "cmacs.c.list takes a known kind and a glob, and runs neither."
+  (skip-unless (cmacs-mcp-tests--available-p))
+  (skip-unless (fboundp 'cmacs-c-list-defuns))
+  (setq cmacs-mcp-tests--pwned nil)
+  (let* ((set "(setq cmacs-mcp-tests--pwned t)")
+         (r (cmacs-mcp-tests--exchange
+             (list
+              (cmacs-mcp-tests--call
+               "cmacs.c.list" `((kind . ,(format "defuns nil) %s (list" set))))
+              (cmacs-mcp-tests--call
+               "cmacs.c.list" `((kind . "defun")
+                                (glob . ,(format "x\") %s (list \"" set))))
+              (cmacs-mcp-tests--call
+               "cmacs.c.list" '((kind . "defun") (glob . "car") (limit . 5)))
+              (cmacs-mcp-tests--call
+               "cmacs.c.defun_info"
+               `((name . ,(format "car\") %s (list \"" set))))))))
+    (should-not cmacs-mcp-tests--pwned)
+    (should (eq t (alist-get 'isError (nth 0 r))))
+    (should (string-match-p "unknown kind"
+                            (alist-get 'text (cmacs-mcp-tests--content
+                                              (nth 0 r)))))
+    ;; An ordinary call still answers.
+    (should-not (eq t (alist-get 'isError (nth 2 r))))
+    (should (string-match-p "car" (alist-get 'text (cmacs-mcp-tests--content
+                                                    (nth 2 r)))))))
+
+(ert-deftest cmacs-mcp-prompts-evaluate-nothing-and-withhold ()
+  "A prompt's `buffer' is a name, under the rules of buffer://."
+  (skip-unless (cmacs-mcp-tests--available-p))
+  (skip-unless (require 'cmacs-redact nil t))
+  (setq cmacs-mcp-tests--pwned nil)
+  (let ((open (get-buffer-create "mcp \"open\" \\ buf"))
+        (hidden (get-buffer-create "mcp-hidden-buf"))
+        ;; Made here: the backtrace in the prompt quotes this test, so a
+        ;; text spelled out in it would be found either way.
+        (secret (format "hidden-%s" (emacs-pid)))
+        (evil "x\")) (setq cmacs-mcp-tests--pwned t) ((\""))
+    (unwind-protect
+        (progn
+          (with-current-buffer open (insert "open text"))
+          (with-current-buffer hidden (insert secret))
+          (cl-letf (((symbol-function 'cmacs-redact-resource-guard)
+                     (lambda (kind &optional name &rest _)
+                       (when (and (equal kind "buffer")
+                                  (equal name "mcp-hidden-buf"))
+                         (error "No such buffer")))))
+            (let ((r (with-current-buffer open
+                       (cmacs-mcp-tests--exchange
+                        (append
+                         (mapcan
+                          (lambda (prompt)
+                            (mapcar (lambda (b)
+                                      (cmacs-mcp-tests--prompt
+                                       prompt `((buffer . ,b))))
+                                    (list evil (buffer-name open)
+                                          (buffer-name hidden))))
+                          '("debug_session" "code_review"))
+                         ;; `buffer' is optional: the current one.
+                         (list (cmacs-mcp-tests--prompt "code_review" nil)))))))
+              (should-not cmacs-mcp-tests--pwned)
+              (dolist (n '(1 4))
+                (should (string-match-p
+                         "open text"
+                         (cmacs-mcp-tests--prompt-text (nth n r)))))
+              (dolist (n '(2 5))
+                (should-not (string-match-p
+                             (regexp-quote secret)
+                             (format "%S" (nth n r)))))
+              (should (alist-get 'messages (nth 6 r))))))
+      (kill-buffer open)
+      (kill-buffer hidden))))
+
+(ert-deftest cmacs-mcp-snapshot-answers-with-an-image ()
+  "cad_snapshot returns the PNG it made.
+
+It, and lrgterm_dump_screen, which needs an lrg frame to test, compared the printed form of the Lisp result, quotes and all, with
+what they expected, so neither ever got as far as reading the file."
+  (skip-unless (cmacs-mcp-tests--available-p))
+  (skip-unless (fboundp 'cmacs-cad-assembly-names))
+  ;; Before the stub: the tool's own `require' would undo it.
+  (skip-unless (require 'cmacs-cad-mcp nil t))
+  (let ((png (make-temp-file "mcp-snap" nil ".png"))
+        (bytes (unibyte-string #x89 ?P ?N ?G 13 10 26 10 1 2 3)))
+    (unwind-protect
+        (let ((coding-system-for-write 'binary))
+          (write-region bytes nil png nil 'silent)
+          (cl-letf (((symbol-function 'cmacs-cad-mcp-snapshot)
+                     (lambda (&rest _) png)))
+            (let ((c (cmacs-mcp-tests--content
+                      (car (cmacs-mcp-tests--exchange
+                            (list (cmacs-mcp-tests--call
+                                   "cad_snapshot" nil)))))))
+              (should (equal "image" (alist-get 'type c)))
+              (should (equal bytes (base64-decode-string
+                                    (alist-get 'data c)))))))
+      (ignore-errors (delete-file png)))))
+
 (provide 'cmacs-mcp-tests)
 
 ;;; cmacs-mcp-tests.el ends here

@@ -274,6 +274,17 @@ undelivered.  Whichever of the two runs second does the waking."
 
 ;;;; Tools
 
+(declare-function cmacs-brigade-subagent-refusal "cmacs-brigade-subagent"
+                  (task-id))
+
+(defun cmacs-brigade-mailbox--check-owner (id)
+  "Signal unless whoever is making the current tool call may act on task ID.
+See `cmacs-brigade-subagent-refusal'.  Loaded here because that file
+requires, by way of the runner, this one."
+  (require 'cmacs-brigade-subagent)
+  (when-let* ((why (cmacs-brigade-subagent-refusal id)))
+    (signal 'cmacs-brigade-error (list why))))
+
 (defun cmacs-brigade-mailbox--describe (id)
   "A short listing of task ID's queue."
   (let ((msgs (cmacs-brigade-mailbox-list id)))
@@ -307,6 +318,7 @@ so you do not need to repeat context you already gave it."))
   :destructive t :confirm 'ask
   (condition-case err
       (progn
+        (cmacs-brigade-mailbox--check-owner id)
         (cmacs-brigade-mailbox-send id message "agent")
         (format "Queued for %s (%d waiting).  Poll agent_status(\"%s\")."
                 id (cmacs-brigade-mailbox-count id) id))
@@ -329,7 +341,8 @@ the whole queue." :optional t))
   :group 'mailbox
   :destructive t
   (condition-case err
-      (let ((n (cmacs-brigade-mailbox-drop id index)))
+      (let ((n (progn (cmacs-brigade-mailbox--check-owner id)
+                      (cmacs-brigade-mailbox-drop id index))))
         (format "Dropped %d message(s) from %s." n id))
     (error (format "Could not drop: %s" (error-message-string err)))))
 
@@ -368,12 +381,15 @@ with, so it is not holding a session open indefinitely."
   (if (not (and (fboundp 'cmacs-brigade-close-conversation)
                 (cmacs-brigade-task-get id)))
       (format "No such task: %s" id)
-    (let ((dropped (cmacs-brigade-mailbox-drop id)))
-      (cmacs-brigade-close-conversation id)
-      (format "Closed %s%s." id
-              (if (> dropped 0)
-                  (format ", dropping %d undelivered message(s)" dropped)
-                "")))))
+    (condition-case err
+        (let ((dropped (progn (cmacs-brigade-mailbox--check-owner id)
+                              (cmacs-brigade-mailbox-drop id))))
+          (cmacs-brigade-close-conversation id)
+          (format "Closed %s%s." id
+                  (if (> dropped 0)
+                      (format ", dropping %d undelivered message(s)" dropped)
+                    "")))
+      (error (format "Could not close: %s" (error-message-string err))))))
 
 (provide 'cmacs-brigade-mailbox)
 

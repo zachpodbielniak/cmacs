@@ -986,6 +986,104 @@ It holds plain.txt, secret.txt, sub/inner.el and sub/secret.el."
             (accept-process-output nil 0.05)))
         (should (string-match-p "plain.txt:1:needle plain" answer))))))
 
+;;;; Patterns that match nothing, and paths outside
+
+(defun cmacs-core-tools-tests--child (form)
+  "Evaluate FORM in a batch child with a 20 second limit; return its output.
+The bugs these guard against never return, so they cannot run here."
+  (let ((root (cmacs-core-tools-tests--root)))
+    (unless (and root (executable-find "timeout"))
+      (ert-skip "no source tree, or no `timeout'"))
+    (with-temp-buffer
+      (let ((status (call-process
+                     "timeout" nil t nil "20"
+                     (expand-file-name invocation-name invocation-directory)
+                     "-Q" "--batch" "-L" (expand-file-name "lisp/cmacs" root)
+                     "--eval"
+                     (prin1-to-string
+                      `(let ((load-prefer-newer t))
+                         (require 'cmacs-brigade-tools)
+                         (require 'cmacs-edit-tools)
+                         ,form)))))
+        (should (equal status 0))
+        (buffer-string)))))
+
+(ert-deftest cmacs-core-tools-test-edit-buffer-empty-old-string ()
+  "An empty old_string is refused; counting its matches never ended."
+  (should (string-match-p
+           "old_string is empty.*|abc|"
+           (cmacs-core-tools-tests--child
+            '(with-current-buffer (get-buffer-create "t")
+               (insert "abc")
+               (princ (cmacs-brigade-call-tool
+                       "edit_buffer"
+                       (json-serialize '((buffer . "t") (old_string . "")
+                                         (new_string . "x")))))
+               (princ (format "|%s|" (buffer-string))))))))
+
+(ert-deftest cmacs-core-tools-test-replace-empty-matches-end ()
+  "A regexp that can match nothing replaces each place once."
+  (dolist (row '(("$" "!" "ab\ncd\n" "ab!\ncd!\n!")
+                 ("^" "> " "ab\ncd" "> ab\n> cd")
+                 ("x*" "-" "abxxc" "-a-b-c-")
+                 ("b" "bb" "abab" "abbabb")))
+    (pcase-let ((`(,regexp ,to ,text ,want) row))
+      (ert-info (regexp)
+        (should (string-suffix-p
+                 (format "|%s|" want)
+                 (cmacs-core-tools-tests--child
+                  `(with-current-buffer (get-buffer-create "t")
+                     (insert ,text)
+                     (cmacs-brigade-call-tool
+                      "replace_in_buffer"
+                      ,(json-serialize `((buffer . "t") (regexp . ,regexp)
+                                         (replacement . ,to))))
+                     (cmacs-brigade-call-tool
+                      "search_buffer"
+                      ,(json-serialize `((buffer . "t") (regexp . ,regexp))))
+                     (princ (format "|%s|" (buffer-string)))))))))))
+
+(ert-deftest cmacs-core-tools-test-project-grep-is-confined ()
+  "project_grep searches the workspace, as the other project tools do."
+  (skip-unless (executable-find "grep"))
+  (cmacs-core-tools-tests--with-tools
+    (cmacs-core-tools-tests--with-workspace
+      (let ((outside (make-temp-file "grep-outside" t)))
+        (unwind-protect
+            (progn
+              (write-region "needle outside\n" nil
+                            (expand-file-name "o.txt" outside) nil 'silent)
+              (dolist (d (list outside "../" "/"
+                               (progn
+                                 (make-symbolic-link
+                                  outside (expand-file-name "link" dir))
+                                 "link")))
+                (ert-info (d)
+                  (should (string-match-p
+                           "escapes workspace"
+                           (cmacs-core-tools-tests--error
+                            "project_grep" "regexp" "needle"
+                            "directory" d)))))
+              ;; A relative one is read from the workspace root.
+              (should (string-match-p
+                       "inner.el" (cmacs-core-tools-tests--call
+                                   "project_grep" "regexp" "needle"
+                                   "directory" "sub")))
+              ;; Called from elsewhere with no directory: the workspace.
+              (let* ((default-directory (file-name-as-directory outside))
+                     (out (cmacs-core-tools-tests--call
+                           "project_grep" "regexp" "needle")))
+                (should (string-match-p "plain.txt" out))
+                (should-not (string-match-p "o.txt" out)))
+              ;; Off is off.
+              (let ((cmacs-mcp-workspace-confine nil))
+                (should (string-match-p
+                         "o.txt" (cmacs-core-tools-tests--call
+                                  "project_grep" "regexp" "needle"
+                                  "directory" outside)))))
+          (delete-directory outside t))))))
+
+
 
 ;;;; GObject Introspection
 

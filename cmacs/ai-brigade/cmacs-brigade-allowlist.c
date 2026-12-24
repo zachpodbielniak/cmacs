@@ -102,6 +102,30 @@ static const gchar *const cmacs_brigade__privileged[] = {
   "gowl_hotkey_add",
   /* JavaScript in the user's logged-in browser sessions. */
   "gsurf_eval_js",
+  /* `shell' by another name: each starts a program of the caller's
+   * choosing -- in the session, on a window that is on no screen, or on
+   * the agent's own desktop.  All three run as the user. */
+  "gowl_spawn",
+  "stage_spawn",
+  "desktop_launch",
+  /* LQL has an `exec' source, so a query is a command line.  A watch is
+   * a query on a timer that outlives the call, and a chart runs the
+   * query it draws. */
+  "lql_query",
+  "lql_watch",
+  "lql_chart",
+  /* A `.ccad' part is C compiled and run inside the editor by crispy:
+   * `crispy_eval' with a file in between.  Writing a part evaluates it.
+   * The tools that only read an evaluated part stay out. */
+  "cad_eval",
+  "cad_set_source",
+  "cad_patch_source",
+  /* A schedule entry names its own agent and tools and fires after this
+   * caller is gone. */
+  "schedule_create",
+  /* An event starts whatever pod listens for it, with arguments the
+   * caller chose; the shell module's pods are the ordinary case. */
+  "podomation_emit_event",
   NULL
 };
 

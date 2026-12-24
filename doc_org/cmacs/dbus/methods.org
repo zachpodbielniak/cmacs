@@ -164,9 +164,9 @@ resolve at all.
 | =SetClientGeometry=        | =(ssiiii) -> (s)= | pattern, by, x, y, width, height             |
 | =Spawn=                    | =(s) -> (s)=    | Launch a command with =$WAYLAND_DISPLAY= set   |
 | =SetLayout=                | =(s) -> (s)=    | ="tile"= / ="float"= / ="monocle"=             |
-| =SetMfact=                 | =(d) -> (s)=    | Master-area split                              |
-| =SetNmaster=               | =(i) -> (s)=    | Master-window count                            |
-| =ViewTags=                 | =(u) -> (s)=    | Visible tag mask                               |
+| =SetMfact=                 | =(d) -> (s)=    | Master-area split of the focused monitor       |
+| =SetNmaster=               | =(i) -> (s)=    | Master-window count of the focused monitor     |
+| =ViewTags=                 | =(u) -> (s)=    | Visible tag mask of the focused monitor        |
 | =WorkspaceList=            | =() -> (s)=     | Workspaces, as JSON                            |
 | =WorkspaceSwitch=          | =(i) -> (s)=    | Switch to workspace by id                      |
 | =AddRule=                  | =(ssubi) -> (s)= | app_id, title, tags, floating, monitor        |
@@ -181,7 +181,7 @@ resolve at all.
 | =Lock= / =Unlock=          | =() -> (s)=     | =Lock= locks the session.  =Unlock= always returns an error: a passwordless unlock is not offered over RPC (unlock with your password, or =M-x gowl-unlock= in the session) |
 | =PointerConfine=           | =(s) -> (s)=    | Keep the pointer in the focused window: =on=, =off=, =toggle=, or =state= / =""= to only ask; answers =on= or =off=.  Signal =PointerConfineChanged= =(bss)= (active, app-id, reason) on every change |
 | =Screenshot=               | =(ssss) -> (s)= | mode, client, by, file                         |
-| =ReloadConfig=             | =() -> (s)=     | Reload the gowl config                         |
+| =ReloadConfig=             | =() -> (s)=     | Reload the gowl config; an error when the file does not load |
 | =ConfigGet=                | =(s) -> (s)=    | Read a top-level config property               |
 | =SetScreensaverWallpaper=  | =(s) -> (s)=    | Animated screensaver wallpaper (config name)   |
 | =StopScreensaverWallpaper= | =() -> (s)=     | Stop the animated wallpaper                    |
@@ -290,7 +290,7 @@ The same surface is reachable as =emacsctl compositor ...= and
 * AI methods (when =--with-cmacs-ai=)
 
 On =org.cmacs.Editor1.Ai=, mirroring the MCP tool surface in
-=cmacs/mcp/cmacs-mcp-tools-ai.c= -- the two are kept in sync
+=lisp/cmacs/cmacs-ai-tools.el= -- the two are kept in sync
 deliberately, so a method here has a tool there and vice versa.
 
 Every one of these blocks the target's main thread for the whole call.

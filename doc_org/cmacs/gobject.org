@@ -51,15 +51,19 @@ Conversion between Emacs Lisp types and GValue types:
 | GType           | Lisp type        | Notes                              |
 |-----------------+------------------+------------------------------------|
 | =G_TYPE_BOOLEAN= | =t= / =nil=     |                                    |
-| =G_TYPE_INT=, =G_TYPE_LONG=, =G_TYPE_INT64=, =G_TYPE_CHAR= | integer |                          |
-| =G_TYPE_UINT=, =G_TYPE_ULONG=, =G_TYPE_UINT64=, =G_TYPE_UCHAR= | integer | Negative values signal error |
+| =G_TYPE_LONG=, =G_TYPE_INT64= | integer | A bignum where needed |
+| =G_TYPE_ULONG=, =G_TYPE_UINT64= | integer | A bignum where needed |
+| =G_TYPE_INT=, =G_TYPE_UINT= | integer | |
+| =G_TYPE_CHAR=, =G_TYPE_UCHAR= | integer | |
 | =G_TYPE_FLOAT=  | float            | An integer is accepted on set      |
 | =G_TYPE_DOUBLE= | float            | An integer is accepted on set      |
 | =G_TYPE_STRING= | string           | =nil= sets NULL                    |
 | any enum type   | integer          | Matched by =G_TYPE_IS_ENUM=, so every registered enum, not just the fundamental type |
-| any flags type  | integer          | Likewise =G_TYPE_IS_FLAGS=         |
+| any flags type  | integer          | Likewise =G_TYPE_IS_FLAGS=; a negative 32-bit mask is accepted |
 | =G_TYPE_OBJECT= | user-ptr         | Ref'd on wrap, unref'd on finalize |
 | any boxed type  | boxed user-ptr   | Copied on wrap, freed on finalize; usable with =gi-method= |
+
+An integer outside the range of its GLib type, of any width from 8 to 64 bits, signals =args-out-of-range= instead of being cut down, so -1 for a =guint= is an error.  Flags alone also accept a negative 32-bit mask, because =gi-enum= returns some that way.
 
 One converter, =cmacs_gvalue_to_lisp=, serves both property reads and signal parameters, so a handler sees the same Lisp value for a type that =gobject-get= returns.  Anything the table does not name comes back as its printed contents.
 
@@ -79,7 +83,6 @@ When you connect a Lisp function as a signal handler via
 
 | File                                  | Purpose                       |
 |---------------------------------------+-------------------------------|
-| =cmacs/gobject/cmacs-gobject.c=      | GObject wrapping, properties  |
-| =cmacs/gobject/cmacs-gobject-signal.c= | Signal connection, GClosure |
-| =cmacs/gobject/cmacs-gvalue.c=       | GValue <-> Lisp marshalling    |
+| =cmacs/gobject/cmacs-gobject.c=      | GObject wrapping, properties, GValue <-> Lisp marshalling |
+| =cmacs/gobject/cmacs-gclosure.c=     | Signal connection, GClosure   |
 | =lisp/cmacs/cmacs-gobject.el=        | Elisp layer                   |

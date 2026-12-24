@@ -18,6 +18,7 @@
 #include "keyboard.h"
 #include "coding.h"
 #include "cmacs-eval-dispatch.h"
+#include "cmacs-glib-loop.h"
 #ifdef HAVE_CMACS_GOWL
 #include "cmacs-gowl.h"
 #endif
@@ -46,66 +47,206 @@
  *
  * With this bound, a prompt signals `inhibited-interaction' instead,
  * which the surrounding condition-case turns into an ordinary error the
- * caller can report. */
+ * caller can report.
+ *
+ * Every dispatcher here goes through dispatch_enter for all of that, and
+ * through internal_catch_all so that no `throw' crosses GLib.  */
+
+/* How many of the dispatchers in this file are on the C stack: a Lisp
+   form or function run for D-Bus, MCP, emacsctl, bacon, podomation or
+   any GLib callback, as opposed to one the user ran.  C only, so no Lisp
+   can rebind it, which `inhibit-interaction' does not promise: the form
+   a client sends may bind that to nil itself.  */
+static int dispatch_depth;
+
+bool
+cmacs_dispatch_in_progress_p (void)
+{
+  return dispatch_depth > 0;
+}
+
+/* Whether an Emacs timer is on the Lisp call stack.  */
+static bool
+in_timer_p (void)
+{
+  ptrdiff_t size = specpdl_ref_to_count (SPECPDL_INDEX ());
+  Lisp_Object *frames;
+  bool found = false;
+  USE_SAFE_ALLOCA;
+
+  /* All of it: a frame on the backtrace is an entry of the specpdl, so
+     no depth of recursion puts the timer out of reach.  */
+  SAFE_ALLOCA_LISP (frames, size + 1);
+  get_backtrace (frames, size + 1);
+  for (ptrdiff_t i = 0; i <= size && !found; i++)
+    found = EQ (frames[i], Qtimer_event_handler);
+  SAFE_FREE ();
+  return found;
+}
+
+bool
+cmacs_dispatch_asked_from_aside_p (void)
+{
+  /* Bound around brigade tool calls and by `cmacs-redact-as-model'.  The
+     human-only commands ask the same in Lisp
+     (`cmacs-gsurf-page--model-facing-p', `cmacs-journal-agent-context-p').
+     One that is not defined, its package not being loaded, is nil.  */
+  static const char *const vars[] = {
+    "cmacs-brigade-current-call",
+    "cmacs-redact--as-model",
+    "cmacs-redact--in-tool-call",
+    "cmacs-journal--in-tool-call",
+  };
+
+  /* The thread before anything that touches Lisp.  */
+  if (!cmacs_glib_on_main_thread () || cmacs_dispatch_in_progress_p ()
+      || in_timer_p () || inhibit_interaction)
+    return true;
+  for (size_t i = 0; i < G_N_ELEMENTS (vars); i++)
+    {
+      Lisp_Object value = find_symbol_value (intern_c_string (vars[i]));
+
+      if (!BASE_EQ (value, Qunbound) && !NILP (value))
+        return true;
+    }
+  return false;
+}
+
+/* Undo dispatch_enter.  A decrement, not a restore of the old value:
+   while a callback sleeps, a Lisp thread may enter and leave a
+   dispatcher of its own, in any order.  */
+static void
+dispatch_leave (int was_waiting)
+{
+  dispatch_depth--;
+  if (was_waiting)
+    set_waiting_for_input (input_available_clear_time);
+}
+
+/* Everything a Lisp call from a GLib callback needs, undone by an
+   unbind_to of the value returned -- and so on a non-local exit too.  */
+static specpdl_ref
+dispatch_enter (void)
+{
+  specpdl_ref count = SPECPDL_INDEX ();
+  bool was_waiting = waiting_for_input;
+
+  record_unwind_protect_int (dispatch_leave, was_waiting);
+  dispatch_depth++;
+  if (was_waiting)
+    clear_waiting_for_input ();
+  specbind (intern ("inhibit-interaction"), Qt);
+  return count;
+}
+
+/* ── No `throw' leaves a GLib callback ─────────────────────────────────
+ *
+ * A condition-case catches signals, not throws.  Lisp run from a GLib
+ * callback can throw to a `catch' that is still on the stack below the
+ * dispatch -- the callback runs inside whatever called sit-for or
+ * accept-process-output -- and the longjmp then went straight over
+ * g_main_context_dispatch.  GLib was left with the context acquired and
+ * its dispatch list half walked, and cmacs with its "dispatching" flag
+ * set, so no D-Bus call, no GLib timer and no deferred gowl signal ran
+ * again until a restart.
+ *
+ * So a throw stops here.  It is never carried on once GLib has
+ * returned: the caller's `catch' is about the caller's own code, not
+ * about whatever callback happened to run while it waited.  A callback's
+ * throw is reported in *Messages* and dropped, an RPC form's is the
+ * error the client gets.
+ *
+ * One throw is not the callback's: `while-no-input' waiting further
+ * down, for which typing makes process_quit_flag throw to
+ * `throw-on-input' from wherever Lisp is running.  That one is put back
+ * as the pending quit flag it came from, and Emacs throws again at the
+ * next quit check, after GLib has returned.
+ *
+ * C-g is a signal, `quit', and is caught here like any other: it ends
+ * the callback, or the RPC form with the error "Quit", not the command
+ * that was waiting.  */
+
+/* The name of the tag in VAL, the (TAG . VALUE) of a throw, for a
+   message.  Only a symbol is named: printing anything else can signal,
+   and this runs outside every handler.  */
+static Lisp_Object
+dispatch_throw_tag (Lisp_Object val)
+{
+  Lisp_Object tag = CONSP (val) ? XCAR (val) : Qnil;
+
+  return SYMBOLP (tag) ? SYMBOL_NAME (tag) : build_string ("(an object)");
+}
+
+/* True if VAL is the throw of a `while-no-input' below the callback,
+   which is then pending again.  */
+static bool
+dispatch_rearm_throw_on_input (Lisp_Object val)
+{
+  if (NILP (Vthrow_on_input) || !CONSP (val)
+      || !EQ (XCAR (val), Vthrow_on_input))
+    return false;
+  Vquit_flag = Vthrow_on_input;
+  return true;
+}
+
+struct dispatch_call
+{
+  ptrdiff_t nargs;
+  Lisp_Object *args;
+};
+
+static Lisp_Object
+dispatch_contained_body (void *data)
+{
+  struct dispatch_call *call = data;
+
+  return safe_funcall (call->nargs, call->args);
+}
+
+static Lisp_Object
+dispatch_contained_exit (enum nonlocal_exit type, Lisp_Object val)
+{
+  if (type == NONLOCAL_EXIT_THROW && !dispatch_rearm_throw_on_input (val))
+    add_to_log ("cmacs: `throw' to %s out of a GLib callback dropped",
+                dispatch_throw_tag (val));
+  return Qnil;
+}
+
+/* Call FN with the NARGS arguments ARGS and return its value, nil if FN
+   is nil or its call signalled or threw.  Must run on the Emacs main
+   thread.  */
+Lisp_Object
+cmacs_dispatch_safe_callN_value (Lisp_Object fn, ptrdiff_t nargs,
+                                 Lisp_Object *args)
+{
+  struct dispatch_call call;
+  Lisp_Object *full, result;
+  specpdl_ref count;
+  USE_SAFE_ALLOCA;
+
+  if (NILP (fn))
+    return Qnil;
+
+  SAFE_ALLOCA_LISP (full, nargs + 1);
+  full[0] = fn;
+  if (nargs > 0)
+    memcpy (full + 1, args, nargs * sizeof (Lisp_Object));
+  call.nargs = nargs + 1;
+  call.args = full;
+
+  count = dispatch_enter ();
+  result = internal_catch_all (dispatch_contained_body, &call,
+                               dispatch_contained_exit);
+  unbind_to (count, Qnil);
+  SAFE_FREE ();
+  return result;
+}
 
 void
 cmacs_dispatch_safe_callN (Lisp_Object fn, ptrdiff_t nargs,
                            Lisp_Object *args)
 {
-  if (NILP (fn))
-    return;
-  /* Build a single-argument-vector layout for safe_funcall: [fn, a0, ...].
-   * Stack-allocate for the common small-N case; spill to malloc for
-   * pathologically large N.  Most call sites are <= 4 args. */
-  enum { STK_MAX = 8 };
-  Lisp_Object stkbuf[STK_MAX + 1];
-  Lisp_Object *full =
-    nargs + 1 <= STK_MAX + 1 ? stkbuf : xmalloc ((nargs + 1) * sizeof (Lisp_Object));
-  full[0] = fn;
-  if (nargs > 0)
-    memcpy (full + 1, args, nargs * sizeof (Lisp_Object));
-  bool was_waiting = waiting_for_input;
-  if (was_waiting)
-    clear_waiting_for_input ();
-  specpdl_ref count = SPECPDL_INDEX ();
-  specbind (intern ("inhibit-interaction"), Qt);
-  safe_funcall (nargs + 1, full);
-  unbind_to (count, Qnil);
-  if (was_waiting)
-    set_waiting_for_input (input_available_clear_time);
-  if (full != stkbuf)
-    xfree (full);
-}
-
-/* Like cmacs_dispatch_safe_callN, but returns the Lisp result of the
- * call (Qnil if fn is nil, or if the call signalled -- safe_funcall
- * catches the error via its internal condition-case).  Must run on the
- * Emacs main thread. */
-Lisp_Object
-cmacs_dispatch_safe_callN_value (Lisp_Object fn, ptrdiff_t nargs,
-                                 Lisp_Object *args)
-{
-  if (NILP (fn))
-    return Qnil;
-  enum { STK_MAX = 8 };
-  Lisp_Object stkbuf[STK_MAX + 1];
-  Lisp_Object *full =
-    nargs + 1 <= STK_MAX + 1 ? stkbuf : xmalloc ((nargs + 1) * sizeof (Lisp_Object));
-  full[0] = fn;
-  if (nargs > 0)
-    memcpy (full + 1, args, nargs * sizeof (Lisp_Object));
-  bool was_waiting = waiting_for_input;
-  if (was_waiting)
-    clear_waiting_for_input ();
-  specpdl_ref count = SPECPDL_INDEX ();
-  specbind (intern ("inhibit-interaction"), Qt);
-  Lisp_Object result = safe_funcall (nargs + 1, full);
-  unbind_to (count, Qnil);
-  if (was_waiting)
-    set_waiting_for_input (input_available_clear_time);
-  if (full != stkbuf)
-    xfree (full);
-  return result;
+  cmacs_dispatch_safe_callN_value (fn, nargs, args);
 }
 
 void
@@ -238,20 +379,46 @@ dispatch_eval_error (Lisp_Object err)
  * Callers that genuinely supply their own input (the MCP send_keys
  * tool, which drives a keyboard macro) opt back in by binding
  * `inhibit-interaction' to nil inside the form they submit. */
+struct dispatch_form
+{
+  Lisp_Object (*body) (Lisp_Object);
+  Lisp_Object arg;
+};
+
+static Lisp_Object
+dispatch_guarded_body (void *data)
+{
+  struct dispatch_form *form = data;
+
+  return internal_condition_case_1 (form->body, form->arg, Qt,
+                                    dispatch_eval_error);
+}
+
+static Lisp_Object
+dispatch_guarded_exit (enum nonlocal_exit type, Lisp_Object val)
+{
+  /* A signal gets this far only when putting the first one into words
+     signalled too.  */
+  if (type != NONLOCAL_EXIT_THROW)
+    return Fcons (Qerror, build_string ("The form signalled an error that "
+                                        "cannot be printed"));
+  if (dispatch_rearm_throw_on_input (val))
+    return Fcons (Qerror, build_string ("Interrupted by user input"));
+  return Fcons (Qerror,
+                CALLN (Fformat,
+                       build_string ("No catch for tag in this form: %s"),
+                       dispatch_throw_tag (val)));
+}
+
 static Lisp_Object
 dispatch_guarded (Lisp_Object (*body) (Lisp_Object), Lisp_Object arg)
 {
-  Lisp_Object result;
-  specpdl_ref count = SPECPDL_INDEX ();
-  bool was_waiting = waiting_for_input;
-  if (was_waiting)
-    clear_waiting_for_input ();
-  specbind (intern ("inhibit-interaction"), Qt);
-  result = internal_condition_case_1 (body, arg, Qt, dispatch_eval_error);
-  unbind_to (count, Qnil);
-  if (was_waiting)
-    set_waiting_for_input (input_available_clear_time);
-  return result;
+  struct dispatch_form form = { body, arg };
+  specpdl_ref count = dispatch_enter ();
+  Lisp_Object result = internal_catch_all (dispatch_guarded_body, &form,
+                                           dispatch_guarded_exit);
+
+  return unbind_to (count, result);
 }
 
 static Lisp_Object
@@ -260,25 +427,35 @@ dispatch_safe_eval (Lisp_Object form)
   return dispatch_guarded (dispatch_eval_body, form);
 }
 
-/* Read the first form of STRING and evaluate it.  Runs INSIDE the
-   condition-case, which is the point: the reader signals on unbalanced
-   parens or a bad escape exactly like `eval' signals on a bad form, and
-   every caller here is an RPC gateway feeding it text from a client.
-   Reading before the guard was installed let a malformed expression
-   escape through g_main_context_dispatch -- an emacs_abort when
-   waiting_for_input was set (signal_or_quit's "impossible" branch), a
-   non-local exit through GLib's dispatch loop otherwise.  */
+/* Read the first form of STRING, evaluate it and return the value
+   printed.  All three run INSIDE the condition-case, which is the point.
+   The reader signals on unbalanced parens or a bad escape exactly like
+   `eval' signals on a bad form, and every caller here is an RPC gateway
+   feeding it text from a client.  Reading before the guard was installed
+   let a malformed expression escape through g_main_context_dispatch --
+   an emacs_abort when waiting_for_input was set (signal_or_quit's
+   "impossible" branch), a non-local exit through GLib's dispatch loop
+   otherwise.  The printer signals too, on a value nested too deeply, and
+   printing after the guard was gone did the same.  Returning the text
+   also keeps a VALUE shaped like (error . X) from being taken for the
+   error reply.  */
 static Lisp_Object
-dispatch_read_eval_body (Lisp_Object string)
+dispatch_read_eval_print_body (Lisp_Object string)
 {
-  return Feval (Fcar (Fread_from_string (string, Qnil, Qnil)), Qnil);
+  return Fprin1_to_string (Feval (Fcar (Fread_from_string (string, Qnil,
+                                                           Qnil)),
+                                  Qnil),
+                           Qnil, Qnil);
 }
 
+/* The same, except that a string is returned as it is.  */
 static Lisp_Object
-dispatch_safe_read_eval (const gchar *expression)
+dispatch_read_eval_text_body (Lisp_Object string)
 {
-  return dispatch_guarded (dispatch_read_eval_body,
-                           build_string (expression));
+  Lisp_Object value = Feval (Fcar (Fread_from_string (string, Qnil, Qnil)),
+                             Qnil);
+
+  return STRINGP (value) ? value : Fprin1_to_string (value, Qnil, Qnil);
 }
 
 static gboolean
@@ -324,12 +501,13 @@ dispatch_error_message (Lisp_Object result)
 
 /* ── Public API ────────────────────────────────────────────────────── */
 
-gchar *
-cmacs_dispatch_eval (const gchar *expression, GError **error)
+/* Run BODY on ARG under the guard.  Its value is a string, returned as
+   UTF-8; NULL with *ERROR set when it did not finish.  */
+static gchar *
+dispatch_guarded_text (Lisp_Object (*body) (Lisp_Object), Lisp_Object arg,
+                       GError **error)
 {
-  Lisp_Object result, printed;
-
-  result = dispatch_safe_read_eval (expression);
+  Lisp_Object result = dispatch_guarded (body, arg);
 
   if (dispatch_result_is_error (result))
     {
@@ -337,32 +515,23 @@ cmacs_dispatch_eval (const gchar *expression, GError **error)
       g_set_error (error, CMACS_DISPATCH_ERROR_DOMAIN, 1, "%s", msg);
       return NULL;
     }
-
-  printed = Fprin1_to_string (result, Qnil, Qnil);
-  return cmacs_dispatch_string_to_utf8 (printed);
+  return cmacs_dispatch_string_to_utf8 (result);
 }
 
 gchar *
+cmacs_dispatch_eval (const gchar *expression, GError **error)
+{
+  return dispatch_guarded_text (dispatch_read_eval_print_body,
+                                build_string (expression), error);
+}
+
+/* Strings are returned verbatim so callers get raw text; any other
+   value type falls back to its printed representation. */
+gchar *
 cmacs_dispatch_eval_string (const gchar *expression, GError **error)
 {
-  Lisp_Object result, printed;
-
-  result = dispatch_safe_read_eval (expression);
-
-  if (dispatch_result_is_error (result))
-    {
-      g_autofree gchar *msg = dispatch_error_message (result);
-      g_set_error (error, CMACS_DISPATCH_ERROR_DOMAIN, 1, "%s", msg);
-      return NULL;
-    }
-
-  /* Strings are returned verbatim so callers get raw text; any other
-     value type falls back to its printed representation. */
-  if (STRINGP (result))
-    return cmacs_dispatch_string_to_utf8 (result);
-
-  printed = Fprin1_to_string (result, Qnil, Qnil);
-  return cmacs_dispatch_string_to_utf8 (printed);
+  return dispatch_guarded_text (dispatch_read_eval_text_body,
+                                build_string (expression), error);
 }
 
 /* ── String quoting for generated Lisp and JSON ───────────────────────
@@ -718,32 +887,22 @@ cmacs_dispatch_org_insert (const gchar *buffer, const gchar *text,
   return result;
 }
 
-/* Same waiting_for_input guard as dispatch_safe_eval -- see the
-   comment there.  safe_calln's internal condition-case is still
-   entered too late to catch an error signaled while
-   waiting_for_input is set. */
-#define DISPATCH_WITH_INPUT_GUARD(body)                         \
-  do {                                                          \
-    bool _was_waiting = waiting_for_input;                      \
-    if (_was_waiting)                                           \
-      clear_waiting_for_input ();                               \
-    body;                                                       \
-    if (_was_waiting)                                           \
-      set_waiting_for_input (input_available_clear_time);       \
-  } while (0)
-
+/* Both through the guarded call, so neither can prompt: `find-file' on a
+   file with unsafe local variables, or one another Emacs has locked,
+   asked its question in a recursive edit under the GLib dispatch and
+   wedged the editor.  Such a file now reports an error in *Messages*. */
 void
 cmacs_dispatch_find_file (const gchar *path)
 {
-  DISPATCH_WITH_INPUT_GUARD (
-    safe_calln (intern ("find-file"), build_string (path)));
+  cmacs_dispatch_safe_call1 (intern ("find-file"), build_string (path));
 }
 
+/* TEXT is the client's, not a format string.  */
 void
 cmacs_dispatch_message (const gchar *text)
 {
-  DISPATCH_WITH_INPUT_GUARD (
-    safe_calln (intern ("message"), build_string (text)));
+  cmacs_dispatch_safe_call2 (intern ("message"), build_string ("%s"),
+                             build_string (text));
 }
 
 gboolean
@@ -767,8 +926,9 @@ cmacs_dispatch_gi_require (const gchar *ns, const gchar *ver,
 }
 
 /* SPEC is (NS FUNC ARG-STRING...).  Each argument string is read as one
-   Lisp expression, then (gi-call NS FUNC ARG...) is evaluated -- all
-   inside the guard, see dispatch_read_eval_body.  */
+   Lisp expression, then (gi-call NS FUNC ARG...) is evaluated and the
+   value printed -- all inside the guard, see
+   dispatch_read_eval_print_body.  */
 static Lisp_Object
 dispatch_gi_call_body (Lisp_Object spec)
 {
@@ -781,8 +941,10 @@ dispatch_gi_call_body (Lisp_Object spec)
     args = Fcons (Fcar (Fread_from_string (XCAR (tail), Qnil, Qnil)), args);
   args = Fnreverse (args);
 
-  return Feval (Fcons (intern ("gi-call"), Fcons (ns, Fcons (func, args))),
-                Qnil);
+  return Fprin1_to_string (Feval (Fcons (intern ("gi-call"),
+                                         Fcons (ns, Fcons (func, args))),
+                                  Qnil),
+                           Qnil, Qnil);
 }
 
 gchar *
@@ -790,29 +952,19 @@ cmacs_dispatch_gi_call (const gchar *ns, const gchar *func,
                         const gchar *const *args, gint n_args,
                         GError **error)
 {
-  Lisp_Object args_list, spec, result, printed;
+  Lisp_Object args_list, spec;
   gint i;
 
   /* The argument strings are Lisp source from the client; they are read
      inside the guard (dispatch_gi_call_body), not here, for the reason
-     dispatch_read_eval_body gives. */
+     dispatch_read_eval_print_body gives. */
   args_list = Qnil;
   for (i = n_args - 1; i >= 0; i--)
     args_list = Fcons (build_string (args[i] ? args[i] : "nil"), args_list);
 
   spec = Fcons (build_string (ns),
                 Fcons (build_string (func), args_list));
-  result = dispatch_guarded (dispatch_gi_call_body, spec);
-
-  if (dispatch_result_is_error (result))
-    {
-      g_autofree gchar *msg = dispatch_error_message (result);
-      g_set_error (error, CMACS_DISPATCH_ERROR_DOMAIN, 1, "%s", msg);
-      return NULL;
-    }
-
-  printed = Fprin1_to_string (result, Qnil, Qnil);
-  return cmacs_dispatch_string_to_utf8 (printed);
+  return dispatch_guarded_text (dispatch_gi_call_body, spec, error);
 }
 
 gchar **
@@ -1320,71 +1472,60 @@ cmacs_dispatch_gowl_add_rule (const gchar *app_id, const gchar *title,
   return g_strdup ("t");
 }
 
+/* The monitor the three below act on is the one the DEFUNs take for a
+   nil MONITOR, the focused one.  It used to be the head of the monitor
+   list, which is the output that was plugged in first.  Each re-tiles, or
+   the change stays unseen until something else does.  */
+
 gchar *
 cmacs_dispatch_gowl_set_mfact (gdouble mfact, GError **error)
 {
-  GList *monitors;
   GowlMonitor *mon;
 
   GOWL_DISPATCH_CHECK ();
 
   cmacs_gowl_lock ();
-  monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
-  if (monitors == NULL)
+  mon = cmacs_gowl_focused_monitor ();
+  if (mon != NULL)
     {
-      cmacs_gowl_unlock ();
-      return g_strdup ("nil");
+      gowl_monitor_set_mfact (mon, mfact);
+      gowl_compositor_arrange (cmacs_gowl_compositor, mon);
     }
-
-  /* Set on the first (focused) monitor. */
-  mon = GOWL_MONITOR (monitors->data);
-  gowl_monitor_set_mfact (mon, mfact);
   cmacs_gowl_unlock ();
-  return g_strdup ("t");
+  return g_strdup (mon != NULL ? "t" : "nil");
 }
 
 gchar *
 cmacs_dispatch_gowl_set_nmaster (gint n, GError **error)
 {
-  GList *monitors;
   GowlMonitor *mon;
 
   GOWL_DISPATCH_CHECK ();
 
   cmacs_gowl_lock ();
-  monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
-  if (monitors == NULL)
+  mon = cmacs_gowl_focused_monitor ();
+  if (mon != NULL)
     {
-      cmacs_gowl_unlock ();
-      return g_strdup ("nil");
+      gowl_monitor_set_nmaster (mon, n);
+      gowl_compositor_arrange (cmacs_gowl_compositor, mon);
     }
-
-  mon = GOWL_MONITOR (monitors->data);
-  gowl_monitor_set_nmaster (mon, n);
   cmacs_gowl_unlock ();
-  return g_strdup ("t");
+  return g_strdup (mon != NULL ? "t" : "nil");
 }
 
 gchar *
 cmacs_dispatch_gowl_view_tags (guint32 tagmask, GError **error)
 {
-  GList *monitors;
   GowlMonitor *mon;
 
   GOWL_DISPATCH_CHECK ();
 
   cmacs_gowl_lock ();
-  monitors = gowl_compositor_get_monitors (cmacs_gowl_compositor);
-  if (monitors == NULL)
-    {
-      cmacs_gowl_unlock ();
-      return g_strdup ("nil");
-    }
-
-  mon = GOWL_MONITOR (monitors->data);
-  gowl_monitor_set_tags (mon, tagmask);
+  mon = cmacs_gowl_focused_monitor ();
+  if (mon != NULL)
+    gowl_compositor_view_tags (cmacs_gowl_compositor, mon, tagmask);
   cmacs_gowl_unlock ();
-  return g_strdup ("t");
+  return g_strdup (mon != NULL ? "t" : "nil");
 }
 
 /* The D-Bus `Lock' method, `emacsctl compositor lock', bacon's
@@ -1429,6 +1570,7 @@ gchar *
 cmacs_dispatch_gowl_reload_config (GError **error)
 {
   GowlConfig *config;
+  gboolean ok = FALSE;
 
   GOWL_DISPATCH_CHECK ();
 
@@ -1437,17 +1579,21 @@ cmacs_dispatch_gowl_reload_config (GError **error)
      live outputs; both belong under the lock.  */
   cmacs_gowl_lock ();
   config = gowl_compositor_get_config (cmacs_gowl_compositor);
-  if (config != NULL)
-    {
-      gowl_config_load_yaml_from_search_path (config, NULL);
-      /* Apply per-output YAML overrides (transform/scale/mode/...)
-       * to live monitors so the reload's effect is visible without
-       * a compositor restart. */
-      gowl_compositor_apply_monitor_configs (cmacs_gowl_compositor);
-    }
+  if (config == NULL)
+    g_set_error_literal (error, CMACS_DISPATCH_ERROR_DOMAIN, 1,
+                         "No gowl config loaded");
+  else
+    ok = gowl_config_load_yaml_from_search_path (config, error);
+  /* Apply per-output YAML overrides (transform/scale/mode/...)
+   * to live monitors so the reload's effect is visible without
+   * a compositor restart. */
+  if (ok)
+    gowl_compositor_apply_monitor_configs (cmacs_gowl_compositor);
   cmacs_gowl_unlock ();
 
-  return g_strdup ("t");
+  /* A file that does not load is the caller's to know about; this used
+     to answer "t" for it.  */
+  return ok ? g_strdup ("t") : NULL;
 }
 
 /* ── Input recording ─────────────────────────────────────────────── */

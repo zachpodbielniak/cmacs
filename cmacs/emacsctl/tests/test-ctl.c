@@ -19,6 +19,7 @@
 #include "ctl-cmd-tool.h"
 #include "ctl-completion.h"
 #include "ctl-ifaces.h"
+#include "ctl-application.h"
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
@@ -1173,6 +1174,39 @@ test_alias_registry (void)
   g_object_unref (registry);
 }
 
+/* The global flags are taken off the command line first, so a command
+ * that declares one of them, short or long, documents a flag it never
+ * gets: `sb ingest -w' did not wait and `-c DIR' was a context name. */
+static void
+test_options_not_shadowed (void)
+{
+  CtlCommandRegistry *registry = full_registry ();
+  const GOptionEntry *globals = ctl_application_get_global_entries ();
+  guint n = ctl_command_registry_get_n_commands (registry);
+  guint k;
+
+  g_assert_cmpstr (globals[0].long_name, ==, "context");
+  for (k = 0; k < n; k++)
+    {
+      CtlCommand *cmd = ctl_command_registry_get_nth (registry, k);
+      const GOptionEntry *e = ctl_command_get_option_entries (cmd);
+      const GOptionEntry *g;
+
+      for (; e != NULL && e->long_name != NULL; e++)
+        for (g = globals; g->long_name != NULL; g++)
+          {
+            if (e->short_name != 0 && e->short_name == g->short_name)
+              g_error ("'%s' declares -%c, which is the global --%s",
+                       ctl_command_get_name (cmd), e->short_name,
+                       g->long_name);
+            if (g_str_equal (e->long_name, g->long_name))
+              g_error ("'%s' declares --%s, which is a global flag",
+                       ctl_command_get_name (cmd), e->long_name);
+          }
+    }
+  g_object_unref (registry);
+}
+
 /* Shell completion is generated from the registry, so the aliased
  * verbs are still offered under their old names. */
 static void
@@ -1225,6 +1259,7 @@ main (int argc, char **argv)
   g_test_add_func ("/alias/help", test_alias_help);
   g_test_add_func ("/alias/registry", test_alias_registry);
   g_test_add_func ("/alias/completion", test_alias_completion);
+  g_test_add_func ("/options/not-shadowed", test_options_not_shadowed);
 
   return g_test_run ();
 }

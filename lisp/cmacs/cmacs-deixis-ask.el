@@ -121,7 +121,7 @@
 (declare-function cmacs-gsurf-run-javascript-async "cmacs-gsurf-defuns.c"
                   (buffer script callback))
 (declare-function cmacs-ai-textops-stream "cmacs-ai-textops"
-                  (title subtitle system prompt &optional retry))
+                  (title subtitle system prompt &optional retry images))
 (declare-function cmacs-ai-output-send-followup "cmacs-ai-output" ())
 (declare-function cmacs-ai-output-append "cmacs-ai-output" (buf text))
 (declare-function cmacs-ai-chat-cancel "cmacs-ai-stream.c" (session))

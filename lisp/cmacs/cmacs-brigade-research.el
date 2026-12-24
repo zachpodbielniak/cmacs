@@ -17,14 +17,35 @@
 ;; The tools wait for their answer rather than returning a job id: a
 ;; research run is minutes, which is long, but an agent that asked a
 ;; question wants the answer and has nothing better to do meanwhile.
-;; The request runs on a worker thread, and the wait polls instead of
-;; reading events, so it neither freezes the editor's I/O nor trips
-;; `inhibit-interaction' when the call arrives over MCP.
+;; The request runs on a worker thread and its answer is delivered to a
+;; callback on the Lisp thread, so web_research, web_lql and lql_query are
+;; `:async' tools: a run takes minutes, and waiting for one inside the call would
+;; hold the thread the compositor's keys and every other agent need.
 
 ;;; Code:
 
 (require 'cmacs-brigade-registry)
 (require 'cmacs-ai-research)
+
+(defun cmacs-brigade-research--request (done kind arg &rest options)
+  "Start a libresearch request of KIND for ARG; DONE gets the answer.
+
+DONE is called once with text for the model, \"Error: ...\" for a
+request that failed or never started.  OPTIONS are those of
+`cmacs-ai-research-request'."
+  (if (not (cmacs-ai-research-available-p))
+      (funcall done "Error: libresearch is not available in this cmacs build.")
+    (condition-case err
+        (apply #'cmacs-ai-research-request kind arg
+               (lambda (payload)
+                 (funcall done
+                          (pcase (car-safe payload)
+                            (:ok (or (plist-get (cdr payload) :text) ""))
+                            (:error (format "Error: %s" (cadr payload)))
+                            (_ "Error: cancelled"))))
+               options)
+      (error
+       (funcall done (format "Error: %s" (error-message-string err)))))))
 
 (cmacs-brigade-deftool web-research
   "Research a question on the web and return a cited answer.  A
@@ -38,15 +59,13 @@ minutes, longer with deep."
          :optional t)
    (pages integer "Pages to read, 1-20; omit for the server's default"
           :optional t))
-  :group 'web
-  (if (not (cmacs-ai-research-available-p))
-      "Error: libresearch is not available in this cmacs build."
-    (condition-case err
-        (apply #'cmacs-ai-research-sync-text 'research question
-               (append (and deep (not (eq deep :false)) (list :deep t))
-                       (and (integerp pages) (> pages 0)
-                            (list :pages (min pages 20)))))
-      (error (format "Error: %s" (error-message-string err))))))
+  ;; A little over `cmacs-ai-libresearch-research-timeout', so the
+  ;; request reports its own deadline rather than the registry's.
+  :group 'web :async t :timeout 960
+  (apply #'cmacs-brigade-research--request done 'research question
+         (append (and deep (not (eq deep :false)) (list :deep t))
+                 (and (integerp pages) (> pages 0)
+                      (list :pages (min pages 20))))))
 
 (cmacs-brigade-deftool web-lql
   "Run an LQL query on the libresearch metasearch server and return the
@@ -57,15 +76,10 @@ explain, return the plan without running it.  Use web_research instead
 for a plain question."
   ((query string "The LQL query")
    (explain boolean "Plan the query without running it" :optional t))
-  :group 'web
-  (if (not (cmacs-ai-research-available-p))
-      "Error: libresearch is not available in this cmacs build."
-    (condition-case err
-        (apply #'cmacs-ai-research-sync-text 'lql query
-               (append (and explain (not (eq explain :false))
-                            (list :explain t))
-                       (list :max-rows 100)))
-      (error (format "Error: %s" (error-message-string err))))))
+  :group 'web :async t :timeout 960
+  (apply #'cmacs-brigade-research--request done 'lql query
+         (append (and explain (not (eq explain :false)) (list :explain t))
+                 (list :max-rows 100))))
 
 (declare-function cmacs-libresearch-search "cmacs-libresearch" (query &optional category))
 
@@ -94,7 +108,6 @@ Use it when the user asks to see or browse search results."
 ;;;; editor's own state.  Read-only by construction.
 
 (declare-function cmacs-lql-available-p "cmacs-lql" ())
-(declare-function cmacs-lql-run-sync "cmacs-lql" (query &rest options))
 (declare-function cmacs-lql-source-names "cmacs-lql" ())
 (declare-function cmacs-lql--sources "cmacs-lql-defuns.c" ())
 
@@ -102,22 +115,8 @@ Use it when the user asks to see or browse search results."
   "Non-nil when local LQL is built in and loadable."
   (and (require 'cmacs-lql nil t) (cmacs-lql-available-p)))
 
-(declare-function cmacs-lql-chart-adopt "cmacs-lql-chart" (id))
-(declare-function cmacs-lql-chart-release "cmacs-lql-chart" (chart))
-(declare-function cmacs-lql-chart-text "cmacs-lql-chart"
-                  (chart &optional width height plain))
-
-(defun cmacs-brigade-research--chart-text (id)
-  "Chart ID as text to put above a table, or nothing."
-  (if (null id)
-      ""
-    (require 'cmacs-lql-chart)
-    (let ((chart (cmacs-lql-chart-adopt id)))
-      (condition-case err
-          (prog1 (concat (cmacs-lql-chart-text chart 100 18 t) "\n")
-            (cmacs-lql-chart-release chart))
-        (cmacs-lql-error (cmacs-lql-chart-release chart)
-                         (format "(no chart: %s)\n\n" (cadr err)))))))
+(declare-function cmacs-lql-query-text-async "cmacs-lql-chart-tools"
+                  (done query &optional chart max-rows))
 
 (cmacs-brigade-deftool lql-query
   "Run an LQL query inside the editor and return the rows as a text
@@ -138,21 +137,15 @@ picture, use lql_chart).  Read-only."
   ((query string "The LQL query")
    (chart boolean "Draw the rows as a text chart too" :optional t)
    (max_rows integer "Most rows to return (default 100)" :optional t))
-  :group 'data
+  ;; The query reports its own deadline first, hence the margin.  What
+  ;; the caller may see is settled when the sources are snapshotted, which
+  ;; is before the handler returns (`cmacs-lql-query-text-async').
+  :group 'data :async t
+  :timeout (+ (or (bound-and-true-p cmacs-lql-timeout) 120) 15)
   (if (not (cmacs-brigade-research--lql-available-p))
-      "Error: LQL is not built into this cmacs (--with-cmacs-lql)."
-    (let ((p (cmacs-lql-run-sync query
-                                 :max-rows (if (and (integerp max_rows) (> max_rows 0))
-                                               (min max_rows 2000) 100)
-                                 :text-width 160
-                                 :chart (if (eq chart t) 'always t))))
-      (pcase (car p)
-        (:ok (format "%s%s\n(%d rows, %.3fs)"
-                     (cmacs-brigade-research--chart-text (plist-get (cdr p) :chart))
-                     (or (plist-get (cdr p) :text) "")
-                     (plist-get (cdr p) :rows) (plist-get (cdr p) :elapsed)))
-        (:error (concat "Error: " (cadr p)))
-        (_ "Error: cancelled")))))
+      (funcall done "Error: LQL is not built into this cmacs (--with-cmacs-lql).")
+    (require 'cmacs-lql-chart-tools)
+    (cmacs-lql-query-text-async done query chart max_rows)))
 
 (cmacs-brigade-deftool lql-sources
   "List every LQL source lql_query can fetch from, including the
