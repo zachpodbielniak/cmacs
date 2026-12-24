@@ -43,6 +43,10 @@ SKIP=(
 	"deps/libre-query-language=deps/yaml-glib"
 	"deps/clawtilla/deps/libreclaw=deps/yaml-glib"
 	"deps/clawtilla/deps/libreclaw=deps/mcp-glib"
+	# libreclaw's encrypted Matrix channel, opt-in (MATRIX_GLIB=1) and only
+	# ever linked into its own executable: its SQLCipher would shadow the
+	# SQLite cmacs uses.  liblc, which cmacs links, never refers to it.
+	"deps/clawtilla/deps/libreclaw=deps/matrix-glib"
 	"deps/clawtilla/deps/libreclaw/deps/podomation=deps/crispy"
 	"deps/clawtilla/deps/libreclaw/deps/podomation=deps/yaml-glib"
 	"deps/clawtilla/deps/libreclaw/deps/podomation=deps/mcp-glib"
