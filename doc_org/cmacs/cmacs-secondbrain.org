@@ -591,11 +591,11 @@ When the model is unavailable, or =--no-ai= is given, the note is still written:
 
 Transcripts get =* Transcript= with =[M:SS]= paragraph stamps; a YouTube video also gets =* Description= and =* Chapters=; a crawl gets a site directory with a =00_index.org= carrying the summary and one note per page. Paragraphs are one line each, never hard-wrapped.
 
-File names are the title's slug (=cmacs-secondbrain-ingest-filename-style= adds a date prefix). A collision uniquifies by default; =--append= adds a dated section to the existing note instead, which is what =sbi= did.
+File names are the title's slug (=cmacs-secondbrain-ingest-filename-style= adds a date prefix). A collision uniquifies by default; =--append= adds a dated section to the existing note instead, which is what =sbi= did. A crawl or export never writes into an existing directory: it adds =_2=, or fails when =cmacs-secondbrain-ingest-on-collision= is =error=.
 
 ** Redaction
 
-=--sanitize= redacts before the model sees the material and before it is stored. The rules are the old =sanitize_data= set, ported, but the ones that cannot tell a secret from a number are *off by default*: the old "bank account" rule was =\b\d{8,17}\b=, which redacted every Unix timestamp and every eight-digit ticket id. =--sanitize-rules email,phone,bank-account= names rules; =cmacs-secondbrain-ingest-redaction-rules= is the table.
+=--sanitize= redacts before the model sees the material and before it is stored: the text, and the title, description, source, metadata and warnings too. The rules are the old =sanitize_data= set, ported, but the ones that cannot tell a secret from a number are *off by default*: the old "bank account" rule was =\b\d{8,17}\b=, which redacted every Unix timestamp and every eight-digit ticket id. =--sanitize-rules email,phone,bank-account= names rules; =cmacs-secondbrain-ingest-redaction-rules= is the table.
 
 ** Driving it
 
@@ -607,6 +607,8 @@ File names are the title's slug (=cmacs-secondbrain-ingest-filename-style= adds 
 - =(cmacs-secondbrain-ingest-run INPUTS &rest OPTS)= — from Elisp; =cmacs-secondbrain-ingest-wait= for scripts.
 
 Every stage that takes time is asynchronous — a subprocess with a sentinel, a fetch callback, a whisper callback, a model stream — because the same code runs when a D-Bus call arrives on the main thread of a cmacs that may be someone's Wayland compositor. The queue is global, not buffer-local, because jobs are addressed by id from outside Emacs.
+
+A program reading a document is killed after =cmacs-secondbrain-ingest-command-timeout= seconds (300) and the next extraction strategy is tried; downloads and speech recognition have no such limit. A strategy of your own should start programs with =cmacs-secondbrain-ingest--run= in its =:run= function, which may be called again from the top: when a result is not there yet the call does not return, and the function is run again once it is.
 
 ** The drop folder
 
@@ -627,7 +629,7 @@ Both end in one function, =cmacs-secondbrain-ingest-drop=, which is the only pla
 
 ** Migrating the old Markdown
 
-=M-x cmacs-secondbrain-ingest-migrate= (or =emacsctl sb migrate [DIR]=, or the =secondbrain_migrate= tool) converts the =.md= files still in the tree into Org nodes *in place*: same directory, same base name, YAML front matter mapped onto the header (=title=, =tags=, =created=; the rest kept in a =Front matter= section so a ticket loses nothing), and links rewritten. Every note in the batch has its id minted up front, so =[[people/bob.md]]= becomes =[[id:…][Bob]]= before =bob.org= exists; a link to an org note that is already there resolves through its =:ID:=; =![[path.md]]= transclusions keep their form with the path re-pointed to =.org=; a link to nothing is left alone and reported.
+=M-x cmacs-secondbrain-ingest-migrate= (or =emacsctl sb migrate [DIR]=, or the =secondbrain_migrate= tool) converts the =.md= files still in the tree into Org nodes *in place*: same directory, exactly the same base name, YAML front matter mapped onto the header (title, description, tags, creation date, aliases), and links rewritten. Other simple keys become a list under =Front matter=, and anything structured is kept there as a YAML block, so a ticket loses nothing. Every note that will be written has its id minted up front, so =[[people/bob.md]]= becomes =[[id:…][Bob]]= before =bob.org= exists; a link to an org note that is already there resolves through its =:ID:=, or by file when it has none; =![[path.md]]= transclusions keep their form with the path re-pointed to =.org=; a link to nothing is left alone and reported.
 
 It *plans by default*. The plan lists every file, its target, and every link target that would not resolve; nothing is written until =:apply t= (=--apply=). The archive is skipped unless asked (=:include-archives=), the model is not used unless asked (=:ai=), and the originals are kept unless =:remove 'trash= (=--remove trash=), which moves them to the system trash. A note whose =.org= twin already exists is skipped.
 

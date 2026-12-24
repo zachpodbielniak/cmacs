@@ -64,7 +64,8 @@ blocks tagged =#+ATTR_ORGEX: :eval t=, =elisp= widgets (Lisp in
 =wayland= widgets (a program to spawn).  All of them run when the buffer
 is scanned -- with =#+ORGEX: t= in the header, that is when the file is
 opened, so a file that arrived by mail, from a clone, or from the second
-brain's ingester would otherwise run whatever it carries.
+brain's ingester would otherwise run whatever it carries.  =:eval= runs
+only for =t= or =yes=.
 
 | Variable | Default | Meaning |
 |----------+---------+---------|
@@ -127,6 +128,9 @@ All widget types accept these properties:
 | =:reactive=  | If =t=, re-evaluate the widget when bindings change |     =nil= |
 | =:interval=  | Re-evaluate every N seconds (polling mode)       |         |
 | =:bridge=    | If =t=, enable JS bridge for =web= widgets       |     =nil= |
+
+=:reactive= and =:interval= redraw the widget; if a rebuild fails the old
+one stays.
 
 ** Responsive Sizing
 
@@ -317,8 +321,9 @@ escape-hatch described in the Gowl manual.
 ** image
 
 Displays an image file inline in the Org document.  The image is
-rendered natively via GdkPixbuf and displayed as a GTK =GtkImage=
-widget.
+shown natively at its own size, capped to the window, unless =:width= /
+=:height= are given.  Without Emacs image support a GTK =GtkImage= widget
+is used.
 
 | Property   | Description                                    | Default |
 |------------+------------------------------------------------+---------|

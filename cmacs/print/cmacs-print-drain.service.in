@@ -5,9 +5,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Triggered by cmacs-print-drain.path.  Runs cmacs in batch mode just
-# long enough to call (cmacs-print-drain-spool) — which rasterises any
-# PDFs sitting in /tmp/cmacs-print-<uid>/ and writes the output
-# directories.  No interactive emacs required.
+# long enough to call (cmacs-print-drain-and-wait) — which rasterises any
+# PDFs sitting in /tmp/cmacs-print-<uid>/, and any that arrive meanwhile,
+# writes the output directories, and returns a few seconds after the last
+# one.  It must not outlive its work: the path unit cannot start a service
+# that is still running, so a print would sit in the spool until it ended.
+# No interactive emacs required.
 #
 # Why batch + per-trigger spawn (vs. a long-running emacs daemon)?
 #   - Resource: idle batch process holds nothing; daemon would.
@@ -37,9 +40,7 @@ ExecStart=@CMACS@ --batch \
               (require 'cmacs-print) \
               (setq cmacs-print-auto-open nil \
                     cmacs-print-watch-spool nil) \
-              (cmacs-print-drain-spool) \
-              (let ((deadline (+ (float-time) 240))) \
-                (while (< (float-time) deadline) (sit-for 0.5))))"
+              (cmacs-print-drain-and-wait 240))"
 
 # Light hardening — the drain only needs to read /tmp/, write to
 # ~/Documents/notes/.../cmacs-print/, spawn pdftocairo + pdfinfo.

@@ -270,6 +270,9 @@ filename (typically \"source.pdf\") or nil when `pdf' is not in
 ;; Rasterisation (async)
 ;; ---------------------------------------------------------------------
 
+(defvar cmacs-print--rasterizers nil
+  "Rasteriser processes whose import has not finished yet.")
+
 (defun cmacs-print--rasterize-async (pdf out-dir on-done on-error)
   "Spawn `pdftocairo' on PDF into OUT-DIR; call ON-DONE or ON-ERROR.
 ON-DONE is called with the page count.  ON-ERROR is called with a
@@ -296,6 +299,8 @@ descriptive string."
                 :sentinel
                 (lambda (proc _event)
                   (when (memq (process-status proc) '(exit signal))
+                    (setq cmacs-print--rasterizers
+                          (delq proc cmacs-print--rasterizers))
                     (let* ((rc (process-exit-status proc))
                            (out (with-current-buffer (process-buffer proc)
                                   (buffer-string))))
@@ -308,6 +313,7 @@ descriptive string."
                         (funcall on-error
                                  (format "rasterise failed (rc=%s): %s"
                                          rc (string-trim out))))))))))
+    (push proc cmacs-print--rasterizers)
     (cmacs-print--log "rasterise pid=%d %s -> %s"
                       (process-id proc) pdf out-dir)))
 
@@ -322,12 +328,30 @@ descriptive string."
     (when (display-graphic-p)
       (select-frame-set-input-focus (selected-frame)))))
 
+(defun cmacs-print--make-job-dir (target stem)
+  "Create and return a new directory for one print job under TARGET.
+It is named STEM, or STEM-2, STEM-3 ... when that is taken: two jobs
+with one title in the same second must not share a directory, because
+the second would write over the first one's pages."
+  (let ((dir (file-name-concat target stem))
+        (n 1))
+    (while (file-exists-p dir)
+      (setq n (1+ n)
+            dir (file-name-concat target (format "%s-%d" stem n))))
+    (make-directory dir t)
+    dir))
+
 ;;;###autoload
 (defun cmacs-print-import-pdf (pdf-path &optional title)
   "Import PDF-PATH per `cmacs-print-output-formats'.
 TITLE seeds the doc filename and `#+TITLE' line.  When TITLE is nil
 or blank, use the PDF's metadata title (via `pdfinfo'), falling back
 to the file's basename.
+
+The pages are rendered asynchronously.  A PDF in a print spool or in
+the inbox is removed once its import has succeeded, and only then; a
+spooled PDF whose import fails is moved to the inbox, where
+`cmacs-print-reprocess-inbox' can try it again.
 
 Called by the CUPS backend over D-Bus; also `M-x'-able directly."
   (interactive (list (read-file-name "PDF: " nil nil t nil
@@ -351,11 +375,8 @@ Called by the CUPS backend over D-Bus; also `M-x'-able directly."
                         (file-name-base pdf-path)))
          (target (cmacs-print--ensure-target-dir))
          (stem (concat (cmacs-print--timestamp) "-" effective-title))
-         ;; One directory per print job; everything goes inside it.
-         (job-dir  (file-name-concat target stem))
-         (org-path (file-name-concat job-dir "index.org"))
-         (pdf-dst  (file-name-concat job-dir "source.pdf"))
-         (formats cmacs-print-output-formats))
+         (formats cmacs-print-output-formats)
+         job-dir org-path pdf-dst)
     (cmacs-print--log
      "import %s pages=%s title=%S formats=%S"
      pdf-path (or pages "?") doc-title formats)
@@ -366,71 +387,132 @@ Called by the CUPS backend over D-Bus; also `M-x'-able directly."
                      (format "PDF has %d pages (> %d).  Continue? "
                              pages cmacs-print-max-pages))))
       (user-error "cmacs-print: aborted (page count > max-pages)"))
-    ;; Always create the job dir — both PDF copy and org pages live inside.
+    ;; One directory per print job; everything goes inside it.  Always
+    ;; created -- both the PDF copy and the org pages live there.
     (when (or (memq 'pdf formats) (memq 'org formats))
-      (make-directory job-dir t))
+      (setq job-dir (cmacs-print--make-job-dir target stem)
+            org-path (file-name-concat job-dir "index.org")
+            pdf-dst (file-name-concat job-dir "source.pdf")))
     ;; PDF copy (sibling of the org / page PNGs).
     (when (memq 'pdf formats)
       (copy-file pdf-path pdf-dst t))
     ;; Org rasterise + write + open.
     (cond
      ((memq 'org formats)
-      (cmacs-print--rasterize-async
-       pdf-path job-dir
-       (lambda (page-count)
-         (cmacs-print--write-org
-          org-path page-count
-          (and (memq 'pdf formats) "source.pdf")
-          doc-title)
-         (cmacs-print--log "wrote %s (%d pages)" org-path page-count)
-         (cmacs-print--cleanup-spool pdf-path)
-         (cmacs-print--open org-path))
-       (lambda (err)
-         (cmacs-print--log "rasterise error: %s" err)
-         (message "cmacs-print: %s" err)
-         (cmacs-print--cleanup-spool pdf-path))))
+      (let ((fail
+             (lambda (err)
+               (cmacs-print--log "import error: %s -- %s" pdf-path err)
+               (message "cmacs-print: %s" err)
+               ;; The original is kept, so the half-made job is not.
+               (ignore-errors (delete-directory job-dir t))
+               (cmacs-print--set-aside pdf-path))))
+        (cmacs-print--rasterize-async
+         pdf-path job-dir
+         (lambda (page-count)
+           (condition-case err
+               (progn
+                 (when (zerop page-count)
+                   (error "%s produced no pages"
+                          cmacs-print-rasterizer-program))
+                 (cmacs-print--write-org
+                  org-path page-count
+                  (and (memq 'pdf formats) "source.pdf")
+                  doc-title)
+                 (cmacs-print--log "wrote %s (%d pages)" org-path page-count)
+                 (cmacs-print--discard-original pdf-path)
+                 (cmacs-print--open org-path))
+             (error
+              (if (file-exists-p org-path)
+                  ;; The import is on disk; only what came after failed.
+                  (message "cmacs-print: %s" (error-message-string err))
+                (funcall fail (error-message-string err))))))
+         fail)))
      ;; PDF-only (no org).
      ((memq 'pdf formats)
-      (cmacs-print--cleanup-spool pdf-path)
+      (cmacs-print--discard-original pdf-path)
       (cmacs-print--open pdf-dst))
      (t
       (cmacs-print--log "no formats selected; nothing to do")))
     org-path))
 
-(defun cmacs-print--cleanup-spool (spool-pdf)
-  "Remove SPOOL-PDF if it lives under one of the spool directories.
-- System CUPS backend spools to /tmp/cmacs-print-<uid>/.
-- Per-user IPP handler spools to $XDG_RUNTIME_DIR/cmacs-print/.
-Interactive callers (`M-x') typically pass a PDF path outside any
-spool, in which case we leave it alone."
-  (when (and (stringp spool-pdf)
-             (file-exists-p spool-pdf)
-             (string-match-p
-              "\\(?:/cmacs-print-[0-9]+/\\|/cmacs-print/\\)"
-              spool-pdf))
-    (ignore-errors (delete-file spool-pdf))
-    (cmacs-print--log "cleaned spool %s" spool-pdf)))
+(defun cmacs-print--spooled-p (pdf)
+  "Non-nil when PDF is directly inside a print spool directory.
+- The system CUPS backend spools to /tmp/cmacs-print-<uid>/.
+- The per-user IPP handler spools to $XDG_RUNTIME_DIR/cmacs-print/.
+The target directory is called `cmacs-print' too, so the name alone
+does not make a spool: the PDFs in there are the user's."
+  (let ((dir (file-name-directory (expand-file-name pdf))))
+    (or (string-match-p "\\`/\\(?:var/\\)?tmp/cmacs-print\\(?:-[0-9]+\\)?/\\'" dir)
+        (member dir
+                (mapcar (lambda (d)
+                          (file-name-as-directory (expand-file-name d)))
+                        (delq nil
+                              (list cmacs-print-spool-dir
+                                    (let ((run (getenv "XDG_RUNTIME_DIR")))
+                                      (and run (file-name-concat
+                                                run "cmacs-print"))))))))))
+
+(defun cmacs-print--inbox-p (pdf)
+  "Non-nil when PDF is directly inside the inbox directory."
+  (equal (file-name-directory (expand-file-name pdf))
+         (file-name-as-directory
+          (file-name-concat (expand-file-name cmacs-print-target-dir)
+                            "inbox"))))
+
+(defun cmacs-print--discard-original (pdf)
+  "Remove PDF, which has been imported, if it was a delivered print job.
+That is one in a spool or in the inbox.  Interactive callers (`M-x')
+typically pass a PDF of their own, which is left alone."
+  (when (and (stringp pdf)
+             (file-exists-p pdf)
+             (or (cmacs-print--spooled-p pdf) (cmacs-print--inbox-p pdf)))
+    (ignore-errors (delete-file pdf))
+    (cmacs-print--log "removed original %s" pdf)))
+
+(defun cmacs-print--set-aside (pdf)
+  "Move PDF, whose import failed, from its spool to the inbox.
+The spool is a drop box: a file left there would start the systemd
+drain again and again.  A PDF anywhere else stays where it is."
+  (when (and (stringp pdf) (file-exists-p pdf) (cmacs-print--spooled-p pdf))
+    (condition-case err
+        (let* ((inbox (cmacs-print--inbox-dir))
+               (base (file-name-base pdf))
+               (dest (file-name-concat inbox (concat base ".pdf")))
+               (n 1))
+          (make-directory inbox t)
+          (while (file-exists-p dest)
+            (setq n (1+ n)
+                  dest (file-name-concat inbox (format "%s-%d.pdf" base n))))
+          (rename-file pdf dest)
+          (cmacs-print--log "kept %s as %s" pdf dest)
+          (message "cmacs-print: import failed; the print is in %s"
+                   (abbreviate-file-name dest)))
+      (error
+       (cmacs-print--log "could not move %s to the inbox: %S" pdf err)))))
 
 ;;;###autoload
 (defun cmacs-print-reprocess-inbox ()
-  "Process every PDF currently sitting in the inbox dir.
-Useful after starting cmacs when prints arrived while it was down —
-the CUPS backend's fallback path drops PDFs there."
+  "Import every PDF currently sitting in the inbox dir.
+Useful after starting cmacs when prints arrived while it was down --
+the CUPS backend's fallback path drops PDFs there -- and for prints
+whose import failed.  Rendering is asynchronous: each PDF leaves the
+inbox when its own import has succeeded, and stays there otherwise."
   (interactive)
   (let* ((inbox (cmacs-print--inbox-dir))
          (pdfs (and (file-directory-p inbox)
-                    (directory-files inbox t "\\.pdf\\'"))))
-    (cond
-     ((null pdfs)
-      (message "cmacs-print: inbox is empty"))
-     (t
+                    (directory-files inbox t "\\.pdf\\'")))
+         (started 0))
+    (if (null pdfs)
+        (message "cmacs-print: inbox is empty")
       (dolist (pdf pdfs)
-        (cmacs-print-import-pdf pdf)
-        ;; Move the inbox PDF aside; cmacs-print-import-pdf has either
-        ;; copied it to `<stem>.pdf' (when 'pdf in formats) or rendered
-        ;; it (when 'org).  Either way the inbox copy is now redundant.
-        (ignore-errors (delete-file pdf)))
-      (message "cmacs-print: processed %d inbox PDF(s)" (length pdfs))))))
+        (condition-case err
+            (progn
+              (cmacs-print-import-pdf pdf)
+              (setq started (1+ started)))
+          (error
+           (cmacs-print--log "inbox import failed: %s -- %S" pdf err))))
+      (message "cmacs-print: importing %d of %d inbox PDF(s)"
+               started (length pdfs)))))
 
 ;; ---------------------------------------------------------------------
 ;; Spool watcher
@@ -537,7 +619,8 @@ basename when the prefix doesn't match."
                            (cmacs-print-import-pdf path title)
                          (error
                           (cmacs-print--log
-                           "import failed: %s -- %S" path err)))))))))
+                           "import failed: %s -- %S" path err)
+                          (cmacs-print--set-aside path)))))))))
 
 ;;;###autoload
 (defun cmacs-print-drain-spool ()
@@ -557,9 +640,38 @@ started.  Safe to call any time."
             (cmacs-print-import-pdf
              pdf (cmacs-print--title-from-spool-name pdf))
           (error
-           (cmacs-print--log "drain failed: %s -- %S" pdf err)))))
+           (cmacs-print--log "drain failed: %s -- %S" pdf err)
+           (cmacs-print--set-aside pdf)))))
     (when (called-interactively-p 'interactive)
       (message "cmacs-print: drained %d spool PDF(s)" (length pdfs)))))
+
+(defun cmacs-print-drain-and-wait (&optional timeout linger)
+  "Import what is in the spool, and wait until it is done.
+
+For the batch process of cmacs-print-drain.service.  Goes on importing
+whatever arrives meanwhile, and returns once nothing has been left to do
+for LINGER seconds (default 3) or TIMEOUT seconds (default 240) have
+passed.  Not returning at once matters: systemd stops starting a service
+that is started too often, and prints often come in bursts.
+
+A rendering still running at TIMEOUT is killed, which moves its PDF to
+the inbox.  Returns non-nil when everything finished in time."
+  (let ((deadline (+ (float-time) (or timeout 240)))
+        (linger (or linger 3))
+        (idle-since (float-time))
+        (before -1))
+    (while (and (< (float-time) deadline)
+                (< (- (float-time) idle-since) linger))
+      (cmacs-print-drain-spool)
+      ;; A PDF just taken, or one still rendering, is work.
+      (unless (and (null cmacs-print--rasterizers)
+                   (= before (hash-table-count cmacs-print--processed-files)))
+        (setq idle-since (float-time)
+              before (hash-table-count cmacs-print--processed-files)))
+      (accept-process-output nil 0.2))
+    (let ((stuck cmacs-print--rasterizers))
+      (mapc #'delete-process stuck)
+      (null stuck))))
 
 ;;;###autoload
 (defun cmacs-print-start-watcher ()

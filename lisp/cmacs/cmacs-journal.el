@@ -842,8 +842,9 @@ range goes whole.  Each day file is rewritten through a temporary file
 and a rename, so an interruption leaves the old file or the new one,
 never half of one.
 
-Interactively, asks which, counts what would go, and asks again.
-Returns the number of events deleted."
+Interactively, asks which, counts what would go, and asks again; what
+the journal records while that question is open is not deleted.
+Returns the number of recorded events that matched."
   (interactive
    (let* ((how (read-multiple-choice
                 "Forget by"
@@ -858,43 +859,103 @@ Returns the number of events deleted."
     (user-error "Nothing to forget: give a time range or a regexp"))
   (when (and regexp (string-empty-p regexp)) (setq regexp nil))
   (cmacs-journal-flush)
-  (let ((plan nil) (count 0)
-        (from-day (and from (cmacs-journal--day (- from 86400))))
-        (to-day (and to (cmacs-journal--day to))))
-    (pcase-dolist (`(,day . ,file) (cmacs-journal--day-files))
-      (when (and (or (null from-day) (not (string< day from-day)))
-                 (or (null to-day) (not (string< to-day day))))
-        (let* ((events (cmacs-journal--read-file file))
-               (keep (cl-remove-if
-                      (lambda (e) (cmacs-journal--forget-p e from to regexp))
-                      events))
-               (gone (- (length events) (length keep))))
-          (when (> gone 0)
-            (setq count (+ count gone))
-            (push (cons file keep) plan)))))
+  ;; Decide first and delete afterwards.  The prompt between the two can
+  ;; wait for minutes while the journal goes on recording and writing, so
+  ;; what is remembered is WHICH events were counted; the files and the
+  ;; queue are looked at again once the answer is in.
+  (let* ((gone (cmacs-journal--forget-plan from to regexp))
+         (open (and cmacs-journal--open
+                    (cmacs-journal--forget-p
+                     (append (list :end (cmacs-journal--now))
+                             cmacs-journal--open)
+                     from to regexp)
+                    (copy-sequence cmacs-journal--open)))
+         (count (apply #'+ (mapcar (lambda (cell) (length (cdr cell)))
+                                   gone)))
+         (deleted 0))
     (when (or (not (called-interactively-p 'interactive))
-              (and (> count 0)
+              (and (or (> count 0) open)
                    (yes-or-no-p
-                    (format "Permanently delete %d journal event%s? "
-                            count (if (= count 1) "" "s")))))
-      (pcase-dolist (`(,file . ,keep) plan)
-        (cmacs-journal--rewrite file keep))
-      ;; Whatever was not written yet, and the span still open.
-      (setq cmacs-journal--queue
-            (cl-remove-if
-             (lambda (e) (cmacs-journal--forget-p e from to regexp))
-             cmacs-journal--queue))
-      (when (and cmacs-journal--open
-                 (cmacs-journal--forget-p
-                  (append (list :end (cmacs-journal--now))
-                          cmacs-journal--open)
-                  from to regexp))
-        (setq cmacs-journal--open nil))
+                    (format "Permanently delete %d journal event%s%s? "
+                            count (if (= count 1) "" "s")
+                            (if open " and the one still going on" "")))))
+      (pcase-dolist (`(,file . ,events) gone)
+        (if file
+            (cmacs-journal--forget-in-file file events)
+          ;; Not written when it was counted; perhaps it is by now.
+          (mapc #'cmacs-journal--forget-span events)))
+      ;; The span that was open may be closed since, or even written.
+      (when open
+        (cmacs-journal--forget-span open)
+        (setq deleted (1+ deleted)))
+      (setq deleted (+ deleted count))
       (cl-incf cmacs-journal--generation))
     (when (called-interactively-p 'interactive)
-      (message "cmacs-journal: %d event%s deleted" count
-               (if (= count 1) "" "s")))
+      (message "cmacs-journal: %d event%s deleted" deleted
+               (if (= deleted 1) "" "s")))
     count))
+
+(defun cmacs-journal--forget-plan (from to regexp)
+  "The events FROM, TO and REGEXP say to forget, as (FILE . EVENTS) cells.
+FILE nil holds the events still in the queue."
+  (let ((plan nil)
+        (from-day (and from (cmacs-journal--day (- from 86400))))
+        (to-day (and to (cmacs-journal--day to))))
+    (cl-flet ((matching (events)
+                (cl-remove-if-not
+                 (lambda (e) (cmacs-journal--forget-p e from to regexp))
+                 events)))
+      (pcase-dolist (`(,day . ,file) (cmacs-journal--day-files))
+        (when (and (or (null from-day) (not (string< day from-day)))
+                   (or (null to-day) (not (string< to-day day))))
+          (let ((events (matching (cmacs-journal--read-file file))))
+            (when events (push (cons file events) plan)))))
+      (let ((events (matching cmacs-journal--queue)))
+        (when events (push (cons nil events) plan))))
+    plan))
+
+(defun cmacs-journal--without (events gone)
+  "EVENTS less those in GONE: one for one, by what they say."
+  (let ((left (make-hash-table :test #'equal)))
+    (dolist (event gone)
+      (cl-incf (gethash event left 0)))
+    (cl-remove-if (lambda (event)
+                    (let ((n (gethash event left 0)))
+                      (when (> n 0)
+                        (puthash event (1- n) left)
+                        t)))
+                  events)))
+
+(defun cmacs-journal--forget-in-file (file gone)
+  "Delete the events GONE from day FILE as it is now."
+  (when (file-exists-p file)
+    (let* ((events (cmacs-journal--read-file file))
+           (keep (cmacs-journal--without events gone)))
+      (when (< (length keep) (length events))
+        (cmacs-journal--rewrite file keep)))))
+
+(defun cmacs-journal--forget-span (span)
+  "Delete SPAN, open or queued a moment ago, from the queue or its day file."
+  (let* ((stored (lambda (event)
+                   ;; As a day file gives it back: times in whole
+                   ;; seconds, strings without properties.
+                   (cmacs-journal--decode (cmacs-journal--encode event))))
+         (want (funcall stored span))
+         (same (lambda (event)
+                 (and (equal (plist-get event :time) (plist-get want :time))
+                      (equal (cmacs-journal--key event)
+                             (cmacs-journal--key want))))))
+    (when (and cmacs-journal--open
+               (funcall same (funcall stored cmacs-journal--open)))
+      (setq cmacs-journal--open nil))
+    (setq cmacs-journal--queue
+          (cl-remove-if (lambda (e) (funcall same (funcall stored e)))
+                        cmacs-journal--queue))
+    (let ((file (cmacs-journal--day-file
+                 (cmacs-journal--day (plist-get span :time)))))
+      (when (file-exists-p file)
+        (let ((gone (cl-remove-if-not same (cmacs-journal--read-file file))))
+          (when gone (cmacs-journal--forget-in-file file gone)))))))
 
 ;;;; The hash key
 

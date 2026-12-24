@@ -124,8 +124,8 @@ error -- the same trap `cmacs-office-preview' documents."
         cached
       (puthash app-id
                (and (executable-find "flatpak")
-                    (eq 0 (ignore-errors
-                            (call-process "flatpak" nil nil nil "info" app-id))))
+                    (eq 0 (car (cmacs-secondbrain-ingest--run
+                                (list "flatpak" "info" app-id)))))
                cmacs-secondbrain-ingest--flatpak-cache))))
 
 (defun cmacs-secondbrain-ingest-tool-command (name)
@@ -147,13 +147,64 @@ four-word `flatpak run' prefix.  Callers append their own arguments."
   "Non-nil when program NAME can be run."
   (and (cmacs-secondbrain-ingest-tool-command name) t))
 
-(defun cmacs-secondbrain-ingest--run (argv &optional input-file)
-  "Run ARGV synchronously; return (EXIT . OUTPUT).
+;;;; Running them ---------------------------------------------------------
+
+;; An extractor is ordinary straight-line code: run pandoc, look at what
+;; it printed, go on.  The pipeline, though, runs on Emacs's main thread,
+;; which under `--gowl' is the desktop, and may not wait for a program.
+;;
+;; `cmacs-secondbrain-ingest-call-async' squares the two.  It calls the
+;; extractor with a table of command results.  A command that is not in
+;; the table yet abandons the call (a `throw' to the driver), is run as an
+;; asynchronous process, and the extractor is called again from the top --
+;; this time finding that result and getting as far as the next command.
+;; So an extractor must do the same thing given the same results, which
+;; reading a file does; what is expensive to repeat is wrapped in
+;; `cmacs-secondbrain-ingest--memo', and temporary directories come from
+;; `cmacs-secondbrain-ingest--with-scratch-dir', which hands the same one
+;; back every time.  Called directly, outside that driver, everything
+;; simply runs synchronously.
+
+(defcustom cmacs-secondbrain-ingest-command-timeout 300
+  "Seconds an external program may take to read one document.
+A program that takes longer is killed, and the next extraction strategy
+is tried.  Does not apply to downloads and speech recognition, which can
+rightly take longer and can be cancelled."
+  :type 'number
+  :group 'cmacs-secondbrain-ingest)
+
+(defvar cmacs-secondbrain-ingest--async nil
+  "The state of the asynchronous call in progress, or nil when synchronous.
+A cons (RESULTS . DIR-FUNCTION): a hash table of what earlier attempts
+found out, and a function returning the directory for temporary files.")
+
+(defun cmacs-secondbrain-ingest--run (argv &optional input-file timeout)
+  "Run ARGV and return (EXIT . OUTPUT).
 INPUT-FILE, when given, is fed to stdin.  stderr is discarded into the
 output only on failure, so a successful conversion is not polluted by a
-tool's chatter."
+tool's chatter.  It is killed after TIMEOUT seconds (default
+`cmacs-secondbrain-ingest-command-timeout').
+
+Inside `cmacs-secondbrain-ingest-call-async' this does not wait: it
+returns the result if it is known and otherwise does not return."
+  (if cmacs-secondbrain-ingest--async
+      (let ((command (list argv input-file timeout)))
+        (or (gethash command (car cmacs-secondbrain-ingest--async))
+            (throw 'cmacs-secondbrain-ingest--need command)))
+    (cmacs-secondbrain-ingest--run-sync argv input-file timeout)))
+
+(defun cmacs-secondbrain-ingest--run-sync (argv input-file timeout)
+  "Run ARGV with INPUT-FILE and TIMEOUT, waiting; return (EXIT . OUTPUT)."
   (with-temp-buffer
-    (let* ((err-file (make-temp-file "cmacs-sbi-err-"))
+    (let* ((seconds (or timeout cmacs-secondbrain-ingest-command-timeout))
+           ;; coreutils' `timeout'; without it there is no limit here.
+           (limit (executable-find "timeout"))
+           (argv (if limit
+                     (append (list limit "-k" "5" (number-to-string seconds))
+                             argv)
+                   argv))
+           (coding-system-for-read (or coding-system-for-read 'utf-8))
+           (err-file (make-temp-file "cmacs-sbi-err-"))
            (code (condition-case e
                      (apply #'call-process (car argv) input-file
                             (list (current-buffer) err-file) nil (cdr argv))
@@ -161,11 +212,143 @@ tool's chatter."
            (out (buffer-string)))
       (when (and (not (eq code 0)) (file-exists-p err-file))
         (setq out (concat out
+                          (and limit (memq code '(124 137))
+                               (format "timed out after %s seconds\n" seconds))
                           (with-temp-buffer
                             (insert-file-contents err-file)
                             (buffer-string)))))
       (ignore-errors (delete-file err-file))
       (cons code out))))
+
+(defun cmacs-secondbrain-ingest--start-command (command callback)
+  "Start COMMAND, (ARGV INPUT-FILE TIMEOUT); call CALLBACK when it ends.
+CALLBACK gets (EXIT . OUTPUT) as `cmacs-secondbrain-ingest--run' returns
+it, always after this function has returned.  Returns the process, or
+nil when it could not be started."
+  (pcase-let* ((`(,argv ,input-file ,timeout) command)
+               (seconds (or timeout cmacs-secondbrain-ingest-command-timeout))
+               (out (generate-new-buffer " *sbi command*" t))
+               (err (generate-new-buffer " *sbi command stderr*" t))
+               (timer nil) (timed-out nil))
+    (condition-case e
+        (let* ((coding-system-for-read (or coding-system-for-read 'utf-8))
+               (default-directory (file-name-as-directory
+                                   (expand-file-name temporary-file-directory)))
+               (proc
+                (make-process
+                 :name "sbi-command" :buffer out :command argv
+                 :noquery t :connection-type 'pipe :stderr err
+                 :sentinel
+                 (lambda (p _event)
+                   (unless (process-live-p p)
+                     (when (timerp timer) (cancel-timer timer))
+                     (let* ((code (process-exit-status p))
+                            (ok (and (eq code 0) (eq (process-status p) 'exit)))
+                            (perr (and (buffer-live-p err) (get-buffer-process err)))
+                            (text (if (buffer-live-p out)
+                                      (with-current-buffer out (buffer-string))
+                                    "")))
+                       (unless ok
+                         ;; What it said last may still be in the pipe.
+                         (when perr (accept-process-output perr 0.1 nil t))
+                         (setq text
+                               (concat
+                                text
+                                (and timed-out
+                                     (format "timed out after %s seconds\n" seconds))
+                                (and (buffer-live-p err)
+                                     (with-current-buffer err (buffer-string))))))
+                       (when perr (delete-process perr))
+                       (when (buffer-live-p out) (kill-buffer out))
+                       (when (buffer-live-p err) (kill-buffer err))
+                       (funcall callback (cons (if ok 0 (if (eq code 0) 1 code))
+                                               text))))))))
+          (let ((perr (get-buffer-process err)))
+            (when perr (set-process-sentinel perr #'ignore)))
+          (setq timer (run-at-time seconds nil
+                                   (lambda ()
+                                     (when (process-live-p proc)
+                                       (setq timed-out t)
+                                       (delete-process proc)))))
+          (ignore-errors
+            (when input-file
+              (process-send-string
+               proc (with-temp-buffer
+                      (insert-file-contents input-file) (buffer-string))))
+            (process-send-eof proc))
+          proc)
+      (error
+       (when (buffer-live-p out) (kill-buffer out))
+       (when (buffer-live-p err) (kill-buffer err))
+       (run-at-time 0 nil callback (cons 1 (error-message-string e)))
+       nil))))
+
+(defun cmacs-secondbrain-ingest-call-async (function start dir callback)
+  "Call FUNCTION without ever waiting for the programs it runs.
+CALLBACK gets the value of FUNCTION, which takes no arguments and may be
+called several times; see the comment above.  A command it needs is
+passed to START, a function (COMMAND DONE), which runs it as
+`cmacs-secondbrain-ingest--start-command' does.  DIR is a function
+returning a directory for temporary files that outlives the call.  An
+error in FUNCTION escapes from here, or from the DONE that called it."
+  (let ((state (cons (make-hash-table :test 'equal) dir)))
+    (cl-labels
+        ((attempt ()
+           (let* ((value nil)
+                  (need (catch 'cmacs-secondbrain-ingest--need
+                          (let ((cmacs-secondbrain-ingest--async state))
+                            (setq value (funcall function)))
+                          nil)))
+             (if (null need)
+                 (funcall callback value)
+               (funcall start need
+                        (lambda (result)
+                          (puthash need result (car state))
+                          (attempt)))))))
+      (attempt))))
+
+(defmacro cmacs-secondbrain-ingest--memo (key &rest body)
+  "Value of BODY, a document or list, worked out once per asynchronous call.
+KEY says what it depends on.  Synchronously, just BODY."
+  (declare (indent 1) (debug t))
+  `(cmacs-secondbrain-ingest--memo-1 (lambda () ,key) (lambda () ,@body)))
+
+(defun cmacs-secondbrain-ingest--memo-1 (key body)
+  "Do the work of `cmacs-secondbrain-ingest--memo' for functions KEY and BODY."
+  (if (null cmacs-secondbrain-ingest--async)
+      (funcall body)
+    (let* ((results (car cmacs-secondbrain-ingest--async))
+           (key (cons 'memo (funcall key)))
+           (cell (gethash key results)))
+      (unless cell
+        (setq cell (puthash key (list (funcall body)) results)))
+      ;; A copy: callers put things into the documents they get.
+      (copy-tree (car cell)))))
+
+(defmacro cmacs-secondbrain-ingest--with-scratch-dir (spec &rest body)
+  "Run BODY with VAR bound to a temporary directory.  SPEC is (VAR KEY).
+Synchronously it is deleted afterwards.  In an asynchronous call the same
+KEY gives the same directory each time, and it goes with the job."
+  (declare (indent 1) (debug ((symbolp form) body)))
+  `(cmacs-secondbrain-ingest--call-with-scratch-dir
+    (lambda () ,(cadr spec)) (lambda (,(car spec)) ,@body)))
+
+(defun cmacs-secondbrain-ingest--call-with-scratch-dir (key body)
+  "Call BODY with the scratch directory for the value of KEY."
+  (if cmacs-secondbrain-ingest--async
+      (let* ((results (car cmacs-secondbrain-ingest--async))
+             (key (cons 'dir (funcall key))))
+        (funcall body
+                 (or (gethash key results)
+                     (puthash key
+                              (make-temp-file
+                               (expand-file-name
+                                "scratch-" (funcall (cdr cmacs-secondbrain-ingest--async)))
+                               t)
+                              results))))
+    (let ((dir (make-temp-file "cmacs-sbi-" t)))
+      (unwind-protect (funcall body dir)
+        (ignore-errors (delete-directory dir t))))))
 
 ;;;; Classification ------------------------------------------------------
 
@@ -644,14 +827,15 @@ Returns the Org string, cleaned of CUSTOM_ID drawers and leading
 metadata keywords, or signals when pandoc is missing or fails."
   (let ((cmd (cmacs-secondbrain-ingest-tool-command 'pandoc)))
     (unless cmd (error "pandoc is not installed"))
-    (let* ((tmp (and text (not file)
-                     (let ((f (make-temp-file "cmacs-sbi-pandoc-")))
-                       (with-temp-file f (insert text)) f)))
-           (res (cmacs-secondbrain-ingest--run
-                 (append cmd (list "-f" from "-t" "org")
-                         cmacs-secondbrain-ingest-pandoc-args
-                         (list (or file tmp))))))
-      (when tmp (ignore-errors (delete-file tmp)))
+    (let ((res (cmacs-secondbrain-ingest--with-scratch-dir (dir (list from file text))
+                 (let ((input (or file (expand-file-name "input" dir))))
+                   (unless (or file (file-exists-p input))
+                     (let ((coding-system-for-write 'utf-8))
+                       (write-region (or text "") nil input nil 'silent)))
+                   (cmacs-secondbrain-ingest--run
+                    (append cmd (list "-f" from "-t" "org")
+                            cmacs-secondbrain-ingest-pandoc-args
+                            (list input)))))))
       (unless (eq (car res) 0)
         (error "pandoc failed (%s): %s" (car res) (string-trim (cdr res))))
       (let ((org (cmacs-secondbrain-ingest-strip-custom-ids (cdr res))))
@@ -792,6 +976,11 @@ for the metadata and for resolving links), SOURCE what to record as the
 document's source.  The article is found heuristically, the page chrome
 removed, and the result converted with pandoc when available and shr
 otherwise."
+  (cmacs-secondbrain-ingest--memo (list 'html html base-url source)
+    (cmacs-secondbrain-ingest--html->doc html base-url source)))
+
+(defun cmacs-secondbrain-ingest--html->doc (html base-url source)
+  "Do the work of `cmacs-secondbrain-ingest-html->doc'."
   (let* ((dom (with-temp-buffer
                 (insert (or html ""))
                 (libxml-parse-html-region (point-min) (point-max) nil)))
@@ -1221,6 +1410,11 @@ STAMPS defaults to `cmacs-secondbrain-ingest-transcript-timestamps'."
   "Read the RFC 822 message in FILE (or TEXT) into a document plist.
 The text/plain part is preferred; an HTML-only message goes through the
 HTML reader.  Attachments are listed, never inlined."
+  (cmacs-secondbrain-ingest--memo (list 'eml file text)
+    (cmacs-secondbrain-ingest--eml->doc file text)))
+
+(defun cmacs-secondbrain-ingest--eml->doc (file text)
+  "Do the work of `cmacs-secondbrain-ingest-eml->doc'."
   (require 'mm-decode)
   (require 'mail-utils)
   (with-temp-buffer
@@ -1282,8 +1476,9 @@ HTML reader.  Attachments are listed, never inlined."
 
 (defun cmacs-secondbrain-ingest-mbox->doc (file)
   "Read every message in mbox FILE into one document with a section per message."
-  (let* ((text (with-temp-buffer (insert-file-contents file) (buffer-string)))
-         (msgs (cmacs-secondbrain-ingest-mbox-split text))
+  (let* ((msgs (cmacs-secondbrain-ingest--memo (list 'mbox file)
+                 (cmacs-secondbrain-ingest-mbox-split
+                  (with-temp-buffer (insert-file-contents file) (buffer-string)))))
          (docs (mapcar (lambda (m) (cmacs-secondbrain-ingest-eml->doc nil m)) msgs)))
     (list :kind 'email :source file
           :title (format "%s (%d messages)" (file-name-base file) (length docs))
@@ -1368,7 +1563,12 @@ HTML reader.  Attachments are listed, never inlined."
 
 PLIST keys: :needs, a list of program symbols that must be runnable (see
 `cmacs-secondbrain-ingest-programs') or a predicate function; :run, a
-function (FILE KIND) returning a document plist or nil; :doc, one line."
+function (FILE KIND) returning a document plist or nil; :doc, one line.
+
+A :run function that needs an external program should run it with
+`cmacs-secondbrain-ingest--run', which does not make the ingest pipeline
+wait -- at the price of the function being called again from the top once
+the program has finished."
   (unless (functionp (plist-get plist :run))
     (error "strategy %s needs a :run function" name))
   (puthash name plist cmacs-secondbrain-ingest--strategies)
@@ -1549,24 +1749,20 @@ itself because they are asynchronous."
   "Convert FILE with TOOL into a temp dir and re-extract as NEXT-KIND.
 ARGS-FN receives (FILE OUT-DIR) and returns the argv tail; the converted
 file is whatever appears in OUT-DIR."
-  (let* ((dir (make-temp-file "cmacs-sbi-convert-" t))
-         (res (cmacs-secondbrain-ingest--run
-               (append (cmacs-secondbrain-ingest-tool-command tool)
-                       (funcall args-fn file dir)))))
-    (unless (eq (car res) 0)
-      (ignore-errors (delete-directory dir t))
-      (error "%s failed: %s" tool (string-trim (cdr res))))
-    (let ((out (car (directory-files dir t "\\`[^.]"))))
-      (unless out
-        (ignore-errors (delete-directory dir t))
-        (error "%s produced no output" tool))
-      (unwind-protect
-          (let ((doc (cmacs-secondbrain-ingest-extract-file out next-kind)))
-            (plist-put doc :source file)
-            (plist-put doc :kind kind)
-            (plist-put doc :extractor (intern (format "%s+%s" tool (plist-get doc :extractor))))
-            doc)
-        (ignore-errors (delete-directory dir t))))))
+  (cmacs-secondbrain-ingest--with-scratch-dir (dir (list tool file))
+    (let ((res (cmacs-secondbrain-ingest--run
+                (append (cmacs-secondbrain-ingest-tool-command tool)
+                        (funcall args-fn file dir)))))
+      (unless (eq (car res) 0)
+        (error "%s failed: %s" tool (string-trim (cdr res))))
+      (let ((out (car (directory-files dir t "\\`[^.]"))))
+        (unless out
+          (error "%s produced no output" tool))
+        (let ((doc (cmacs-secondbrain-ingest-extract-file out next-kind)))
+          (plist-put doc :source file)
+          (plist-put doc :kind kind)
+          (plist-put doc :extractor (intern (format "%s+%s" tool (plist-get doc :extractor))))
+          doc)))))
 
 (defun cmacs-secondbrain-ingest--strategy-calibre (file kind)
   (cmacs-secondbrain-ingest--convert-with
@@ -1701,9 +1897,11 @@ run, or the last error when they all failed."
 
 ;;;; Archives and site exports --------------------------------------------
 
-(defun cmacs-secondbrain-ingest-unpack-archive (file)
-  "Extract archive FILE into a fresh temp directory and return its path."
-  (let ((dir (make-temp-file "cmacs-sbi-export-" t))
+(defun cmacs-secondbrain-ingest-unpack-archive (file &optional dir)
+  "Extract archive FILE into DIR and return its path.
+DIR, which is created, defaults to a fresh temporary directory."
+  (let ((dir (if dir (progn (make-directory dir t) dir)
+               (make-temp-file "cmacs-sbi-export-" t)))
         (ext (downcase (or (file-name-extension file) ""))))
     (let ((res (pcase ext
                  ("zip" (cmacs-secondbrain-ingest--run

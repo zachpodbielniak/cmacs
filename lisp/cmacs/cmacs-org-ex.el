@@ -240,36 +240,57 @@ Returns an alist of (KEY . VALUE) pairs where KEY is a string."
 
 ;;; Overlay management
 
-(defun cmacs-org-ex--make-overlay (element xw subtype props)
-  "Create an overlay spanning ELEMENT, displaying xwidget XW.
-SUBTYPE and PROPS are used for the fallback text description."
+(defun cmacs-org-ex--make-overlay (element text)
+  "Create the overlay that hides the widget block ELEMENT.
+TEXT says that the widget is drawn as text: that covers the blank lines
+after the block as well."
   (let* ((beg (org-element-property :begin element))
-         (end (save-excursion
-                (goto-char (org-element-property :end element))
-                (when (re-search-backward
-                       "^[ \t]*#\\+END_WIDGET"
-                       (org-element-property :begin element) t)
-                  (forward-line 1))
-                (point)))
+         (end (if text
+                  (org-element-property :end element)
+                (save-excursion
+                  (goto-char (org-element-property :end element))
+                  (when (re-search-backward
+                         "^[ \t]*#\\+END_WIDGET"
+                         (org-element-property :begin element) t)
+                    (forward-line 1))
+                  (point))))
          (ov (make-overlay beg end nil t nil)))
     ;; Hide the block text.
     (overlay-put ov 'invisible 'cmacs-org-ex)
-    ;; Display the xwidget via before-string with display spec,
-    ;; with newlines before and after so it sits on its own line.
-    (let ((str (concat "\n"
-                       (propertize " "
-                                   'display (list 'xwidget :xwidget xw))
-                       "\n")))
-      (overlay-put ov 'before-string str))
     (overlay-put ov 'cmacs-org-ex t)
     (overlay-put ov 'evaporate t)
     ov))
 
+(defun cmacs-org-ex--own-line (spec)
+  "Return a string showing the display SPEC on a line of its own."
+  (concat "\n" (propertize " " 'display spec) "\n"))
+
+(defun cmacs-org-ex--kill-xwidget (xw)
+  "Kill the xwidget XW, if it is one that still lives."
+  (when (and xw (fboundp 'kill-xwidget))
+    (ignore-errors (kill-xwidget xw))))
+
+(defun cmacs-org-ex--show-widget (ov display)
+  "Make the overlay OV show DISPLAY, from `cmacs-org-ex--render-widget'.
+An xwidget it showed before and no longer does is killed."
+  (let ((old (overlay-get ov 'cmacs-org-ex-xwidget))
+        (new (plist-get display :xwidget)))
+    (overlay-put ov 'before-string (plist-get display :string))
+    (overlay-put ov 'cmacs-org-ex-xwidget new)
+    (unless (eq old new)
+      (cmacs-org-ex--kill-xwidget old))))
+
+(defun cmacs-org-ex--delete-overlay (ov)
+  "Delete the widget overlay OV and the xwidget it shows."
+  (cmacs-org-ex--kill-xwidget (overlay-get ov 'cmacs-org-ex-xwidget))
+  (overlay-put ov 'cmacs-org-ex-xwidget nil)
+  (delete-overlay ov))
+
 (defun cmacs-org-ex--remove-overlays ()
-  "Remove all org-ex overlays from the current buffer."
-  (dolist (ov cmacs-org-ex--overlays)
-    (when (overlay-buffer ov)
-      (delete-overlay ov)))
+  "Remove all org-ex overlays from the current buffer.
+Whatever would rebuild their widgets goes with them."
+  (cmacs-org-ex--forget-all-widgets)
+  (mapc #'cmacs-org-ex--delete-overlay cmacs-org-ex--overlays)
   (setq cmacs-org-ex--overlays nil)
   (setq cmacs-org-ex--widget-ids nil))
 
@@ -287,19 +308,16 @@ SUBTYPE and PROPS are used for the fallback text description."
   "Return non-nil if SUBTYPE produces a native GTK widget."
   (member subtype '("slider" "elisp" "web")))
 
-(defun cmacs-org-ex--make-gtk-embed-overlay (element widget width height
-                                                     subtype props)
-  "Create an overlay embedding GTK WIDGET directly in the buffer.
-ELEMENT is the org element, WIDTH and HEIGHT set the xwidget size.
-SUBTYPE and PROPS are stored for later reference.
-WIDGET is an OrgExWidgetGtk — the underlying GtkWidget is extracted."
-  (let* ((gtk-widget (org-ex-widget-gtk-get-widget widget))
-         (xw (make-xwidget 'gtk-embed
-                            (format "org-ex-%s" subtype)
-                            width height)))
-    (xwidget-gtk-embed-set-widget xw gtk-widget)
+(defun cmacs-org-ex--make-gtk-embed (widget subtype width height)
+  "Return an xwidget holding the GTK widget of WIDGET.
+WIDGET is an OrgExWidgetGtk of SUBTYPE; the xwidget is WIDTH by HEIGHT
+pixels."
+  (let ((xw (make-xwidget 'gtk-embed
+                          (format "org-ex-%s" subtype)
+                          width height)))
+    (xwidget-gtk-embed-set-widget xw (org-ex-widget-gtk-get-widget widget))
     (xwidget-resize xw width height)
-    (cmacs-org-ex--make-overlay element xw subtype props)))
+    xw))
 
 ;;; Text fallback rendering (when WebKit is unavailable)
 
@@ -375,22 +393,11 @@ WIDGET is an OrgExWidgetGtk — the underlying GtkWidget is extracted."
               (value (or (cdr (assoc "value" props)) "50")))
           (propertize (format "│ [%s] (%s – %s)\n" value min-val max-val)
                       'face 'font-lock-constant-face)))
+       ("image"
+        (propertize (format "│ Image: %s\n" (or file "[no file]")) 'face 'link))
        (_ (format "│ [%s widget]\n" subtype)))
      (propertize "└────────────\n"
                  'face 'cmacs-org-ex-widget-border))))
-
-(defun cmacs-org-ex--make-text-overlay (element subtype props)
-  "Create a text-based overlay for ELEMENT when xwidgets are unavailable.
-SUBTYPE and PROPS describe the widget."
-  (let* ((beg (org-element-property :begin element))
-         (end (org-element-property :end element))
-         (ov (make-overlay beg end nil t nil))
-         (text (cmacs-org-ex--render-text subtype props)))
-    (overlay-put ov 'invisible 'cmacs-org-ex)
-    (overlay-put ov 'before-string text)
-    (overlay-put ov 'cmacs-org-ex t)
-    (overlay-put ov 'evaporate t)
-    ov))
 
 ;;; WebKit xwidget rendering
 
@@ -423,13 +430,16 @@ WIDGET is the OrgExWidget GObject."
     ((or "elisp" "crispy" "bacon")
      (let* ((code (cdr (assoc "code" props)))
             (output (cdr (assoc "_output" props)))
-            (html (concat
-                   "<pre style='margin:0;padding:8px;font-family:monospace;font-size:13px;background:#1e1e2e;color:#cdd6f4;'>"
-                   (xml-escape-string (or code ""))
-                   "</pre>"
-                   (when (and output (not (string-empty-p output)))
-                     (format "<pre style='margin:0;padding:8px;font-family:monospace;font-size:13px;background:#181825;color:#a6e3a1;border-top:1px solid #45475a;'>%s</pre>"
-                             (xml-escape-string output))))))
+            (html (if (cdr (assoc "_html" props))
+                      ;; An `elisp' widget whose value is the page.
+                      output
+                    (concat
+                     "<pre style='margin:0;padding:8px;font-family:monospace;font-size:13px;background:#1e1e2e;color:#cdd6f4;'>"
+                     (xml-escape-string (or code ""))
+                     "</pre>"
+                     (when (and output (not (string-empty-p output)))
+                       (format "<pre style='margin:0;padding:8px;font-family:monospace;font-size:13px;background:#181825;color:#a6e3a1;border-top:1px solid #45475a;'>%s</pre>"
+                               (xml-escape-string output)))))))
        (xwidget-webkit-goto-uri
         xw (concat "data:text/html;charset=utf-8,"
                    (url-hexify-string html)))))
@@ -448,6 +458,63 @@ oninput='document.getElementById(\"v\").textContent=this.value'>\
        (xwidget-webkit-goto-uri
         xw (concat "data:text/html;charset=utf-8,"
                    (url-hexify-string html)))))))
+
+;;; Showing a widget
+
+(defun cmacs-org-ex--render-widget (id subtype props width height widget
+                                       &optional old-xw)
+  "Return how to display WIDGET, a plist (:string STRING :xwidget XW).
+ID, SUBTYPE, PROPS, WIDTH and HEIGHT describe it.  XW is nil when it is
+drawn without one.  OLD-XW is the xwidget the block shows now; a page is
+loaded into it again rather than into a new one, which would flicker."
+  (cond
+   ;; GTK widget types: embed natively via gtk-embed.
+   ((and (cmacs-org-ex--gtk-embed-available-p)
+         (cmacs-org-ex--gtk-widget-subtype-p subtype)
+         (gobject-p widget)
+         (ignore-errors (org-ex-widget-gtk-get-widget widget)))
+    (let ((xw (cmacs-org-ex--make-gtk-embed widget subtype width height)))
+      (list :string (cmacs-org-ex--own-line (list 'xwidget :xwidget xw))
+            :xwidget xw)))
+   ;; Pictures: Emacs draws them itself.
+   ((and (equal subtype "image") (display-images-p))
+    (let ((image (cmacs-org-ex--image-spec props width height)))
+      ;; A rebuild is asked for because the file changed.
+      (image-flush image)
+      (list :string (cmacs-org-ex--own-line image))))
+   ;; WebKit rendering for web/buffer/code types.
+   ((and (cmacs-org-ex--webkit-available-p) (not (equal subtype "image")))
+    (let ((xw (if (and old-xw (xwidget-live-p old-xw)
+                       (eq (aref (xwidget-info old-xw) 0) 'webkit))
+                  old-xw
+                (make-xwidget 'webkit (format "org-ex-%s" id) width height))))
+      (cmacs-org-ex--load-xwidget-content xw subtype props widget)
+      (list :string (cmacs-org-ex--own-line (list 'xwidget :xwidget xw))
+            :xwidget xw)))
+   ;; Text fallback rendering.
+   (t (list :string (cmacs-org-ex--render-text subtype props)
+            :text t))))
+
+(defun cmacs-org-ex--track-wayland (ov props)
+  "Remember that OV waits for the Wayland client named in PROPS, if any.
+`cmacs-org-ex--wayland-check-pending' shows the client in it once the
+client has a window."
+  (when-let* ((pid-str (cdr (assoc "_wayland_pid" props))))
+    (push (cons (string-to-number pid-str) ov)
+          cmacs-org-ex--wayland-overlay-map)))
+
+(defun cmacs-org-ex--replace-widget (id subtype props width height widget)
+  "Register WIDGET as ID and show it where the block's old widget was.
+SUBTYPE, PROPS, WIDTH and HEIGHT are as for `cmacs-org-ex--render-widget'."
+  (when cmacs-org-ex--document
+    (org-ex-document-register-widget cmacs-org-ex--document id widget))
+  (when-let* ((ov (cdr (assoc id cmacs-org-ex--widget-ids)))
+              ((overlay-buffer ov)))
+    (cmacs-org-ex--show-widget
+     ov (cmacs-org-ex--render-widget
+         id subtype props width height widget
+         (overlay-get ov 'cmacs-org-ex-xwidget)))
+    (cmacs-org-ex--track-wayland ov props)))
 
 (defun cmacs-org-ex--instantiate-block (element)
   "Parse ELEMENT as a widget block and create the widget.
@@ -470,7 +537,7 @@ Returns the overlay, or nil on failure."
               ;; Set up bindings if requested.
               (when (fboundp 'cmacs-org-ex-setup-bindings)
                 (cmacs-org-ex-setup-bindings
-                 cmacs-org-ex--document widget props))
+                 cmacs-org-ex--document widget props id))
               ;; Set up reactive re-evaluation / timers.
               (when (fboundp 'cmacs-org-ex-setup-reactive)
                 (let ((create-fn (gethash subtype
@@ -483,40 +550,18 @@ Returns the overlay, or nil on failure."
                 (setf (alist-get id cmacs-org-ex--size-specs
                                  nil nil #'equal)
                       size-spec))
-              (let ((ov (cond
-                         ;; GTK widget types: embed natively via gtk-embed.
-                         ((and (cmacs-org-ex--gtk-embed-available-p)
-                               (cmacs-org-ex--gtk-widget-subtype-p subtype)
-                               (gobject-p widget)
-                               (condition-case nil
-                                   (org-ex-widget-gtk-get-widget widget)
-                                 (error nil)))
-                          (cmacs-org-ex--make-gtk-embed-overlay
-                           element widget width height subtype props))
-                         ;; WebKit rendering for web/buffer/code types.
-                         ((cmacs-org-ex--webkit-available-p)
-                          (let* ((xw (make-xwidget
-                                      'webkit
-                                      (format "org-ex-%s" id)
-                                      width height))
-                                 (o (cmacs-org-ex--make-overlay
-                                     element xw subtype props)))
-                            (cmacs-org-ex--load-xwidget-content
-                             xw subtype props widget)
-                            o))
-                         ;; Text fallback rendering.
-                         (t
-                          (cmacs-org-ex--make-text-overlay
-                           element subtype props)))))
+              (let* ((display (cmacs-org-ex--render-widget
+                               id subtype props width height widget))
+                     (ov (cmacs-org-ex--make-overlay
+                          element (plist-get display :text))))
+                (cmacs-org-ex--show-widget ov display)
                 (push ov cmacs-org-ex--overlays)
                 (push (cons id ov) cmacs-org-ex--widget-ids)
-                ;; Track wayland widget overlays by PID for async
-                ;; replacement when the client maps.
-                (when-let* ((pid-str (cdr (assoc "_wayland_pid" props))))
-                  (push (cons (string-to-number pid-str) ov)
-                        cmacs-org-ex--wayland-overlay-map))
+                (cmacs-org-ex--track-wayland ov props)
                 ov)))
         (error
+         ;; Nothing is on screen, so nothing may go on rebuilding it.
+         (cmacs-org-ex--forget-widget id)
          (message "org-ex: failed to create %s widget: %s"
                   subtype (error-message-string err))
          (warn "org-ex: failed to create %s widget: %s"
@@ -529,12 +574,15 @@ Returns the overlay, or nil on failure."
   "Return non-nil if src block ELEMENT should be auto-evaluated.
 A src block is auto-evaluated when it has the attribute
   #+ATTR_ORGEX: :eval t
-and its language is emacs-lisp."
+and its language is emacs-lisp.  Only `t' and `yes' ask for it: a block
+marked `:eval nil' or `:eval no' is not run."
   (and (string-equal-ignore-case
         (or (org-element-property :language element) "") "emacs-lisp")
        (let ((attrs (org-element-property :attr_orgex element)))
          (cl-some (lambda (attr)
-                    (string-match-p ":eval\\b" attr))
+                    (string-match-p
+                     "\\(?:^\\|[ \t]\\):eval[ \t]+\\(?:t\\|yes\\)\\(?:[ \t]\\|$\\)"
+                     attr))
                   attrs))))
 
 (defun cmacs-org-ex--eval-src-block (element)
@@ -569,7 +617,8 @@ widgets that depend on them are created."
 
 (defun cmacs-org-ex--after-change (beg end _len)
   "Handle buffer modifications between BEG and END.
-Rebuilds any widget blocks that overlap the changed region."
+Drops the widgets of blocks that overlap the changed region, and of
+blocks that are gone."
   (when (and cmacs-org-ex-mode
              (not cmacs-org-ex--inhibit-change)
              cmacs-org-ex--document)
@@ -583,17 +632,18 @@ Rebuilds any widget blocks that overlap the changed region."
               (value (match-string-no-properties 2)))
           (org-ex-document-notify-property-changed
            cmacs-org-ex--document name value))))
-    ;; Rebuild overlapping widget blocks.
+    ;; Drop the widgets of changed blocks.
     (let ((cmacs-org-ex--inhibit-change t))
       (dolist (pair (copy-sequence cmacs-org-ex--widget-ids))
         (let ((ov (cdr pair)))
-          (when (and (overlay-buffer ov)
-                     (< (overlay-start ov) end)
-                     (> (overlay-end ov) beg))
+          (when (or (not (overlay-buffer ov))
+                    (and (< (overlay-start ov) end)
+                         (> (overlay-end ov) beg)))
             (let ((id (car pair)))
+              (cmacs-org-ex--forget-widget id)
               (org-ex-document-remove-widget
                cmacs-org-ex--document id)
-              (delete-overlay ov)
+              (cmacs-org-ex--delete-overlay ov)
               (setq cmacs-org-ex--overlays
                     (delq ov cmacs-org-ex--overlays))
               (setq cmacs-org-ex--widget-ids
@@ -683,6 +733,7 @@ Requires the org-ex C subsystem to be compiled in.
       (cmacs-org-ex-state-save))
     (org-ex-document-teardown-all cmacs-org-ex--document))
   (cmacs-org-ex--remove-overlays)
+  (cmacs-org-ex-binding-teardown)
   (setq cmacs-org-ex--document nil)
   (remove-hook 'after-change-functions
                #'cmacs-org-ex--after-change t)

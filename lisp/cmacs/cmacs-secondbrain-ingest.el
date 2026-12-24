@@ -172,7 +172,10 @@ the date as 2026-09-05_title_as_slug.org."
 
 `unique' adds _2, _3 ...; `append' adds a dated section to the existing
 note (what `sbi' did); `overwrite' replaces it; `error' fails the job.
-A job's `:append' option forces `append'."
+A job's `:append' option forces `append'.
+
+A crawl or site export makes a directory rather than a file.  It never
+writes into one that exists: except with `error', it adds _2, _3 ..."
   :type '(choice (const unique) (const append) (const overwrite) (const error))
   :group 'cmacs-secondbrain-ingest)
 
@@ -461,7 +464,9 @@ Understood keys: :para :category :directory :scope :root :branch :tags
 :type :prompt :principle :no-summary :no-ai :sanitize :provider :model
 :name :title :description :format :text :crawl :depth :max-pages :include
 :exclude :wait :recursive :append :review :dry-run :keep-source :link
-:web-backend :whisper-model :language :callback."
+:web-backend :whisper-model :language :callback, and, for a note that
+already has an identity, :id :created :aliases and :file-name, the exact
+name of the file to write (an error when it exists)."
   (let ((out (copy-sequence opts)))
     (when (plist-member out :para)
       (setq out (plist-put out :para (cmacs-secondbrain-ingest--para-symbol (plist-get out :para)))))
@@ -717,10 +722,13 @@ Signals when an explicit option names somewhere unacceptable."
     (or (cmacs-secondbrain-ingest--opt job :title)
         (plist-get (cmacs-secondbrain-ingest-job-analysis job) :title)
         (let ((tt (plist-get doc :title))) (and tt (not (string-blank-p tt)) (string-trim tt)))
-        (let ((in (cmacs-secondbrain-ingest-job-input job)))
+        (let ((in (cmacs-secondbrain-ingest-job-input job))
+              (rules (cmacs-secondbrain-ingest--opt job :sanitize cmacs-secondbrain-ingest-sanitize)))
+          (when (and rules (stringp in))
+            (setq in (cmacs-secondbrain-ingest-redact in rules)))
           (cond ((cmacs-secondbrain-ingest-url-p in)
                  (replace-regexp-in-string "_" " " (cmacs-secondbrain-ingest-filename-from-url in)))
-                ((and (stringp in) (file-exists-p in))
+                ((and (stringp in) (file-name-absolute-p in))
                  (replace-regexp-in-string "[_-]+" " " (file-name-base in)))
                 (t (format "Ingested %s" (format-time-string "%F %R"))))))))
 
@@ -733,8 +741,14 @@ Signals when an explicit option names somewhere unacceptable."
                  slug))
          (file (expand-file-name (concat base ".org") dir))
          (mode (if (cmacs-secondbrain-ingest--opt job :append) 'append
-                 cmacs-secondbrain-ingest-on-collision)))
+                 cmacs-secondbrain-ingest-on-collision))
+         (exact (cmacs-secondbrain-ingest--opt job :file-name)))
     (cond
+     ;; Other notes already link to this very name: it, or nothing.
+     (exact
+      (setq file (expand-file-name exact dir))
+      (when (file-exists-p file) (error "%s already exists" file))
+      file)
      ((not (file-exists-p file)) file)
      ((eq mode 'append) (setf (cmacs-secondbrain-ingest-job-appended job) t) file)
      ((eq mode 'overwrite) file)
@@ -813,7 +827,11 @@ Signals when an explicit option names somewhere unacceptable."
       (when (cmacs-secondbrain-ingest--opt job :sanitize (and cmacs-secondbrain-ingest-sanitize t))
         (add "Redactions" (format "%d" (or (plist-get doc :redactions) 0))))
       (when (cmacs-secondbrain-ingest-job-warnings job)
-        (add "Warnings" (string-join (reverse (cmacs-secondbrain-ingest-job-warnings job)) "; "))))
+        (let ((warnings (string-join (reverse (cmacs-secondbrain-ingest-job-warnings job)) "; "))
+              (rules (cmacs-secondbrain-ingest--opt job :sanitize cmacs-secondbrain-ingest-sanitize)))
+          ;; A warning may quote an address that did not work.
+          (add "Warnings" (if rules (cmacs-secondbrain-ingest-redact warnings rules)
+                            warnings)))))
     (nreverse lines)))
 
 (defun cmacs-secondbrain-ingest--content-heading (job)
@@ -853,13 +871,20 @@ Signals when an explicit option names somewhere unacceptable."
             parts))
     (and parts (string-join (nreverse parts) "\n\n"))))
 
-(defun cmacs-secondbrain-ingest--header (id title description categories tags &optional created)
+(defun cmacs-secondbrain-ingest--header (id title description categories tags
+                                            &optional created aliases)
   "Return the file header: property drawer and the standard keywords.
 CREATED, when given, is the ISO 8601 timestamp for `#+created:' -- a
-migrated note keeps the date it was really written."
+migrated note keeps the date it was really written.  ALIASES are other
+titles for the node, as org-roam reads them."
   (let ((now (cmacs-secondbrain-ingest--timestamp)))
     (concat
-     ":PROPERTIES:\n:ID:       " id "\n:END:\n"
+     ":PROPERTIES:\n:ID:       " id "\n"
+     (if aliases
+         (concat ":ROAM_ALIASES: "
+                 (mapconcat (lambda (a) (format "\"%s\"" a)) aliases " ") "\n")
+       "")
+     ":END:\n"
      "#+title: " title "\n"
      "#+description: " (or description "") "\n"
      "#+authors: " cmacs-secondbrain-ingest-author "\n"
@@ -899,7 +924,8 @@ migrated note keeps the date it was really written."
              (cmacs-secondbrain-ingest-job-description job)
              (cmacs-secondbrain-ingest--categories job dir)
              (cmacs-secondbrain-ingest-job-tags job)
-             (cmacs-secondbrain-ingest--opt job :created))
+             (cmacs-secondbrain-ingest--opt job :created)
+             (cmacs-secondbrain-ingest--opt job :aliases))
             "\n"
             (string-join sections "\n\n")
             "\n")))
@@ -1183,6 +1209,27 @@ graph.  EXCLUDE is a list of paths to leave out (the note itself, indices)."
       (setf (cmacs-secondbrain-ingest-job-process job) proc)
       proc)))
 
+(defun cmacs-secondbrain-ingest--extracting (job function callback)
+  "Call CALLBACK with the value of FUNCTION, which reads something for JOB.
+The programs FUNCTION runs do not block, and each has a time limit; see
+`cmacs-secondbrain-ingest-call-async'.  FUNCTION may be called more than
+once, so it must leave changing JOB to CALLBACK."
+  (cmacs-secondbrain-ingest-call-async
+   function
+   (lambda (command done)
+     (cmacs-secondbrain-ingest--log
+      job "$ %s" (mapconcat #'shell-quote-argument (car command) " "))
+     (setf (cmacs-secondbrain-ingest-job-process job)
+           (cmacs-secondbrain-ingest--start-command
+            command
+            (lambda (result)
+              (setf (cmacs-secondbrain-ingest-job-process job) nil)
+              (unless (cmacs-secondbrain-ingest-job-cancelled job)
+                (cmacs-secondbrain-ingest--guard job
+                  (funcall done result)))))))
+   (lambda () (cmacs-secondbrain-ingest--tmpdir job))
+   callback))
+
 ;;;;; Acquire
 
 (defun cmacs-secondbrain-ingest--stage-acquire (job)
@@ -1227,8 +1274,11 @@ graph.  EXCLUDE is a list of paths to leave out (the note itself, indices)."
                      (error "%s: %s" url (plist-get res :error)))
                    (when (>= (plist-get res :status) 400)
                      (error "%s: HTTP %s" url (plist-get res :status)))
-                   (funcall on-doc (cmacs-secondbrain-ingest--response->doc
-                                    job url res))))))))))
+                   (cmacs-secondbrain-ingest--extracting
+                    job
+                    (lambda ()
+                      (cmacs-secondbrain-ingest--response->doc job url res))
+                    on-doc)))))))))
 
 (defun cmacs-secondbrain-ingest--response->doc (job url res)
   "Turn a fetch RES for URL into a document, by content type."
@@ -1291,8 +1341,12 @@ graph.  EXCLUDE is a list of paths to leave out (the note itself, indices)."
                                        (let ((final (or (ignore-errors (cmacs-gsurf-get-uri buf)) url)))
                                          (funcall finish
                                                   (lambda ()
-                                                    (funcall on-doc (cmacs-secondbrain-ingest-html->doc
-                                                                     html final url)))))))))))))
+                                                    (cmacs-secondbrain-ingest--extracting
+                                                     job
+                                                     (lambda ()
+                                                       (cmacs-secondbrain-ingest-html->doc
+                                                        html final url))
+                                                     on-doc))))))))))))
     (add-hook 'cmacs-gsurf-load-changed-functions hook)
     (setq timer (run-at-time cmacs-secondbrain-ingest-fetch-timeout nil
                              (lambda () (funcall finish (lambda () (error "gsurf: %s timed out" url))))))
@@ -1390,12 +1444,15 @@ graph.  EXCLUDE is a list of paths to leave out (the note itself, indices)."
 
 (defun cmacs-secondbrain-ingest--media-start (job file)
   (cmacs-secondbrain-ingest--require-whisper)
-  (let ((meta (or (cmacs-secondbrain-ingest-ffprobe file) nil)))
-    (cmacs-secondbrain-ingest--transcribe
-     job file
-     (lambda (segments)
-       (cmacs-secondbrain-ingest--got-doc
-        job (cmacs-secondbrain-ingest--transcript-doc job file meta segments 'ffmpeg+whisper))))))
+  (cmacs-secondbrain-ingest--extracting
+   job
+   (lambda () (cmacs-secondbrain-ingest-ffprobe file))
+   (lambda (meta)
+     (cmacs-secondbrain-ingest--transcribe
+      job file
+      (lambda (segments)
+        (cmacs-secondbrain-ingest--got-doc
+         job (cmacs-secondbrain-ingest--transcript-doc job file meta segments 'ffmpeg+whisper)))))))
 
 (defun cmacs-secondbrain-ingest--transcribe (job file on-segments)
   "Convert FILE to WAV, transcribe it, call ON-SEGMENTS with the segments.
@@ -1528,26 +1585,39 @@ feature: whisper (with this file's model setting) or sherpa-onnx."
                      (if (and (plist-get res :ok) (< (plist-get res :status) 400)
                               (string-match-p "\\`text/html" (or (plist-get res :content-type) "")))
                          (let* ((html (plist-get res :body))
-                                (final (or (plist-get res :url) url))
-                                (doc (cmacs-secondbrain-ingest-html->doc html final url)))
-                           (plist-put doc :depth depth)
-                           (plist-put state :pages (append (plist-get state :pages) (list doc)))
-                           (when (< depth (plist-get state :depth))
-                             (dolist (link (cmacs-secondbrain-ingest-html-links html final))
-                               (when (cmacs-secondbrain-ingest--crawl-wanted-p state link)
-                                 (puthash link t (plist-get state :seen))
-                                 (plist-put state :queue
-                                            (append (plist-get state :queue)
-                                                    (list (cons link (1+ depth)))))))))
+                                (final (or (plist-get res :url) url)))
+                           (cmacs-secondbrain-ingest--extracting
+                            job
+                            (lambda () (cmacs-secondbrain-ingest-html->doc html final url))
+                            (lambda (doc)
+                              (cmacs-secondbrain-ingest--crawl-page state doc html final depth)
+                              (cmacs-secondbrain-ingest--crawl-later job))))
                        (cmacs-secondbrain-ingest--warn job "skipped %s: %s" url
                                                        (or (plist-get res :error)
                                                            (format "HTTP %s %s" (plist-get res :status)
-                                                                   (plist-get res :content-type)))))
-                     (run-at-time (plist-get state :wait) nil
-                                  (lambda ()
-                                    (unless (cmacs-secondbrain-ingest-job-cancelled job)
-                                      (cmacs-secondbrain-ingest--guard job
-                                        (cmacs-secondbrain-ingest--crawl-next job)))))))))))))))
+                                                                   (plist-get res :content-type))))
+                       (cmacs-secondbrain-ingest--crawl-later job))))))))))))
+
+(defun cmacs-secondbrain-ingest--crawl-page (state doc html url depth)
+  "Add DOC, read from HTML at URL, to the crawl STATE, and queue its links.
+DEPTH is how many links away from the start the page is."
+  (plist-put doc :depth depth)
+  (plist-put state :pages (append (plist-get state :pages) (list doc)))
+  (when (< depth (plist-get state :depth))
+    (dolist (link (cmacs-secondbrain-ingest-html-links html url))
+      (when (cmacs-secondbrain-ingest--crawl-wanted-p state link)
+        (puthash link t (plist-get state :seen))
+        (plist-put state :queue
+                   (append (plist-get state :queue)
+                           (list (cons link (1+ depth)))))))))
+
+(defun cmacs-secondbrain-ingest--crawl-later (job)
+  "Go on with JOB's crawl after the configured pause."
+  (run-at-time (plist-get (cmacs-secondbrain-ingest-job-crawl job) :wait) nil
+               (lambda ()
+                 (unless (cmacs-secondbrain-ingest-job-cancelled job)
+                   (cmacs-secondbrain-ingest--guard job
+                     (cmacs-secondbrain-ingest--crawl-next job))))))
 
 (defun cmacs-secondbrain-ingest--crawl-wanted-p (state link)
   (and (not (gethash link (plist-get state :seen)))
@@ -1583,19 +1653,23 @@ feature: whisper (with this file's model setting) or sherpa-onnx."
 
 (defun cmacs-secondbrain-ingest--site-export-start (job file)
   "Unpack an archive of saved pages and treat it as a site."
-  (let* ((dir (cmacs-secondbrain-ingest-unpack-archive file))
-         (files (cmacs-secondbrain-ingest-find-html-files dir))
-         (pages nil))
-    (setf (cmacs-secondbrain-ingest-job-tmpdir job) dir)
-    (unless files (error "%s contains no HTML pages" (file-name-nondirectory file)))
-    (dolist (f (seq-take files cmacs-secondbrain-ingest-crawl-max-pages))
-      (let* ((html (cmacs-secondbrain-ingest--read-file f))
-             (saved (cmacs-secondbrain-ingest-html-saved-from html))
-             (d (cmacs-secondbrain-ingest-html->doc html saved (file-relative-name f dir))))
-        (push d pages)))
-    (setf (cmacs-secondbrain-ingest-job-kind job) 'site-export)
-    (cmacs-secondbrain-ingest--got-doc
-     job (cmacs-secondbrain-ingest--site-doc job file (nreverse pages)))))
+  (let ((dir (expand-file-name "export" (cmacs-secondbrain-ingest--tmpdir job))))
+    (cmacs-secondbrain-ingest--extracting
+     job
+     (lambda ()
+       (cmacs-secondbrain-ingest-unpack-archive file dir)
+       (let ((files (cmacs-secondbrain-ingest-find-html-files dir)))
+         (unless files (error "%s contains no HTML pages" (file-name-nondirectory file)))
+         (mapcar (lambda (f)
+                   (let ((html (cmacs-secondbrain-ingest--read-file f)))
+                     (cmacs-secondbrain-ingest-html->doc
+                      html (cmacs-secondbrain-ingest-html-saved-from html)
+                      (file-relative-name f dir))))
+                 (seq-take files cmacs-secondbrain-ingest-crawl-max-pages))))
+     (lambda (pages)
+       (setf (cmacs-secondbrain-ingest-job-kind job) 'site-export)
+       (cmacs-secondbrain-ingest--got-doc
+        job (cmacs-secondbrain-ingest--site-doc job file pages))))))
 
 ;;;;; Extract
 
@@ -1603,36 +1677,64 @@ feature: whisper (with this file's model setting) or sherpa-onnx."
   (if (cmacs-secondbrain-ingest-job-doc job)
       (cmacs-secondbrain-ingest--advance job 'analysing)
     (let ((text (cmacs-secondbrain-ingest--opt job :text)))
-      (cmacs-secondbrain-ingest--got-doc
+      (cmacs-secondbrain-ingest--extracting
        job
-       (if text
-           (cmacs-secondbrain-ingest-text->doc
-            text (or (cmacs-secondbrain-ingest--opt job :format)
-                     (cmacs-secondbrain-ingest-guess-text-format text))
-            (cmacs-secondbrain-ingest--opt job :source "text"))
-         (cmacs-secondbrain-ingest-extract-file (cmacs-secondbrain-ingest-job-input job)
-                                                (cmacs-secondbrain-ingest-job-kind job)))))))
+       (lambda ()
+         (if text
+             (cmacs-secondbrain-ingest-text->doc
+              text (or (cmacs-secondbrain-ingest--opt job :format)
+                       (cmacs-secondbrain-ingest-guess-text-format text))
+              (cmacs-secondbrain-ingest--opt job :source "text"))
+           (cmacs-secondbrain-ingest-extract-file (cmacs-secondbrain-ingest-job-input job)
+                                                  (cmacs-secondbrain-ingest-job-kind job))))
+       (lambda (doc) (cmacs-secondbrain-ingest--got-doc job doc))))))
 
 ;;;;; Analyse
+
+(defun cmacs-secondbrain-ingest--redact-meta (meta rules)
+  "Redact the values of META, a document's `:meta' alist, by RULES.
+Return (META . COUNT)."
+  (let ((total 0))
+    (cl-flet ((redact (value)
+                (let ((r (cmacs-secondbrain-ingest-redact-count value rules)))
+                  (cl-incf total (cdr r))
+                  (car r))))
+      (cons
+       (mapcar (lambda (kv)
+                 (let ((value (cdr kv)))
+                   (cons (car kv)
+                         (cond ((stringp value) (redact value))
+                               ;; Chapters: a list of (SECONDS . TITLE).
+                               ((consp value)
+                                (mapcar (lambda (c)
+                                          (if (and (consp c) (stringp (cdr c)))
+                                              (cons (car c) (redact (cdr c)))
+                                            c))
+                                        value))
+                               (t value)))))
+               meta)
+       total))))
 
 (defun cmacs-secondbrain-ingest--sanitize-doc (job)
   "Redact JOB's document in place when asked."
   (let ((rules (cmacs-secondbrain-ingest--opt job :sanitize cmacs-secondbrain-ingest-sanitize)))
     (when rules
-      (let* ((doc (cmacs-secondbrain-ingest-job-doc job))
-             (total 0))
-        ;; Every field is redacted; only the stored body is counted, so
-        ;; the note reports how many secrets IT would have carried.
-        (dolist (key '(:body :text :title))
-          (let ((r (cmacs-secondbrain-ingest-redact-count (plist-get doc key) rules)))
-            (plist-put doc key (car r))
-            (when (eq key :body) (cl-incf total (cdr r)))))
-        (dolist (p (cmacs-secondbrain-ingest-job-pages job))
-          (dolist (key '(:body :text :title))
-            (let ((r (cmacs-secondbrain-ingest-redact-count (plist-get p key) rules)))
-              (plist-put p key (car r))
-              (when (eq key :body) (cl-incf total (cdr r))))))
-        (plist-put doc :redactions total)
+      (let ((total 0))
+        ;; Every field is redacted: the metadata is written into the note
+        ;; and the source, title and text go to the model.  Only the
+        ;; stored body and metadata are counted, so the note reports how
+        ;; many secrets IT would have carried.
+        (dolist (doc (cons (cmacs-secondbrain-ingest-job-doc job)
+                           (cmacs-secondbrain-ingest-job-pages job)))
+          (dolist (key '(:body :text :title :description :source :filetags))
+            (when (stringp (plist-get doc key))
+              (let ((r (cmacs-secondbrain-ingest-redact-count (plist-get doc key) rules)))
+                (plist-put doc key (car r))
+                (when (eq key :body) (cl-incf total (cdr r))))))
+          (let ((r (cmacs-secondbrain-ingest--redact-meta (plist-get doc :meta) rules)))
+            (plist-put doc :meta (car r))
+            (cl-incf total (cdr r))))
+        (plist-put (cmacs-secondbrain-ingest-job-doc job) :redactions total)
         (cmacs-secondbrain-ingest--log job "redacted %d matches" total)))))
 
 (defun cmacs-secondbrain-ingest--ai-enabled-p (job)
@@ -1880,12 +1982,16 @@ Returns the copy's path, or nil when nothing was copied."
     (when (and (eq (cmacs-secondbrain-ingest--opt job :keep-source cmacs-secondbrain-ingest-keep-source) 'copy)
                (stringp in) (file-regular-p in))
       (let* ((adir (expand-file-name ".attachments" dir))
-             (dest (expand-file-name
-                    (concat (file-name-base (cmacs-secondbrain-ingest-job-target-file job))
-                            "." (or (file-name-extension in) "bin"))
-                    adir)))
+             (base (file-name-base (cmacs-secondbrain-ingest-job-target-file job)))
+             (ext (or (file-name-extension in) "bin"))
+             (dest (expand-file-name (concat base "." ext) adir))
+             (n 1))
+        ;; Appending to a note must not replace the source it already has.
+        (while (file-exists-p dest)
+          (setq n (1+ n)
+                dest (expand-file-name (format "%s_%d.%s" base n ext) adir)))
         (make-directory adir t)
-        (copy-file in dest t)
+        (copy-file in dest)
         (plist-put (cmacs-secondbrain-ingest-job-doc job) :meta
                    (append (plist-get (cmacs-secondbrain-ingest-job-doc job) :meta)
                            (list (cons "Copy" (format "[[file:%s]]" (file-relative-name dest dir))))))
@@ -1934,14 +2040,29 @@ Returns the copy's path, or nil when nothing was copied."
     (cmacs-secondbrain-ingest--roam-update file)
     (cmacs-secondbrain-ingest--after-note job file)))
 
+(defun cmacs-secondbrain-ingest--site-dir (job dir title)
+  "Return the directory under DIR for the site JOB read, called TITLE.
+It is always a new one: a directory that exists holds the user's notes,
+or an earlier ingest, and has an index of its own.  So a taken name gets
+a _2, _3 ... suffix, or is an error when
+`cmacs-secondbrain-ingest-on-collision' says so."
+  (let* ((slug (cmacs-secondbrain-ingest-slugify
+                (or (cmacs-secondbrain-ingest--opt job :name) title)
+                cmacs-secondbrain-ingest-slug-max-length))
+         (site-dir (expand-file-name slug dir))
+         (n 1))
+    (when (and (file-exists-p site-dir)
+               (eq cmacs-secondbrain-ingest-on-collision 'error))
+      (error "%s already exists" site-dir))
+    (while (file-exists-p site-dir)
+      (setq n (1+ n)
+            site-dir (expand-file-name (format "%s_%d" slug n) dir)))
+    (file-name-as-directory site-dir)))
+
 (defun cmacs-secondbrain-ingest--write-site (job root dir)
   "Write a crawl or export: a subdirectory with an index and one note per page."
   (let* ((title (cmacs-secondbrain-ingest-job-title job))
-         (site-dir (file-name-as-directory
-                    (expand-file-name (cmacs-secondbrain-ingest-slugify
-                                       (or (cmacs-secondbrain-ingest--opt job :name) title)
-                                       cmacs-secondbrain-ingest-slug-max-length)
-                                      dir)))
+         (site-dir (cmacs-secondbrain-ingest--site-dir job dir title))
          (index (progn (make-directory site-dir t)
                        (expand-file-name "00_index.org" site-dir)))
          (pages (cmacs-secondbrain-ingest-job-pages job))
@@ -2073,18 +2194,25 @@ asked for anything."
 
 (defvar cmacs-secondbrain-ingest--scheduling nil)
 
+(defun cmacs-secondbrain-ingest--next-queued ()
+  "The oldest job waiting to run, if there is room for it, or nil."
+  (and (< (cl-count-if #'cmacs-secondbrain-ingest--active-p cmacs-secondbrain-ingest--jobs)
+          cmacs-secondbrain-ingest-parallel-jobs)
+       (cl-find-if (lambda (job)
+                     (and (eq (cmacs-secondbrain-ingest-job-stage job) 'queued)
+                          (cmacs-secondbrain-ingest--opt job :started)))
+                   cmacs-secondbrain-ingest--jobs :from-end t)))
+
 (defun cmacs-secondbrain-ingest--schedule ()
-  "Start queued jobs while fewer than the parallel cap are active."
+  "Start queued jobs while fewer than the parallel cap are active.
+A job may be over before it is even started -- a file that cannot be
+read -- and the call its end makes here is ignored, being inside this
+one.  So the queue is looked at afresh for every job."
   (unless cmacs-secondbrain-ingest--scheduling
-    (let ((cmacs-secondbrain-ingest--scheduling t))
-      (let ((active (cl-count-if #'cmacs-secondbrain-ingest--active-p cmacs-secondbrain-ingest--jobs)))
-        (dolist (job (reverse cmacs-secondbrain-ingest--jobs))
-          (when (and (< active cmacs-secondbrain-ingest-parallel-jobs)
-                     (eq (cmacs-secondbrain-ingest-job-stage job) 'queued)
-                     (cmacs-secondbrain-ingest--opt job :started))
-            (cl-incf active)
-            (setf (cmacs-secondbrain-ingest-job-started job) (current-time))
-            (cmacs-secondbrain-ingest--advance job 'acquiring)))))))
+    (let ((cmacs-secondbrain-ingest--scheduling t) job)
+      (while (setq job (cmacs-secondbrain-ingest--next-queued))
+        (setf (cmacs-secondbrain-ingest-job-started job) (current-time))
+        (cmacs-secondbrain-ingest--advance job 'acquiring)))))
 
 ;;;; Public API -------------------------------------------------------------
 
@@ -2298,7 +2426,7 @@ exists and falls back to ripgrep/grep over ROOT."
                (args (if (string-suffix-p "rg" rg)
                          (list "--files-with-matches" "--smart-case" "--glob" "*.org" "--" query root)
                        (list "-r" "-l" "-i" "--include=*.org" "--" query root)))
-               (res (and rg (cmacs-secondbrain-ingest--run (cons rg args)))))
+               (res (and rg (cmacs-secondbrain-ingest--run (cons rg args) nil 20))))
           (when (and res (member (car res) '(0 1)))
             (mapcar (lambda (path)
                       (list :path path :title (cmacs-secondbrain-ingest-file-title path)

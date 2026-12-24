@@ -24,13 +24,28 @@
 
 (require 'cl-lib)
 
+(declare-function cmacs-org-ex--replace-widget "cmacs-org-ex"
+                  (id subtype props width height widget))
+(defvar cmacs-org-ex--document)
+
 ;;; Channel registry
 
 (defvar-local cmacs-org-ex--channels nil
   "Alist mapping channel name strings to OrgExChannel objects.")
 
 (defvar-local cmacs-org-ex--bindings nil
-  "List of active OrgExBinding objects in this buffer.")
+  "Alist of (ID . OrgExBinding) for the active bindings in this buffer.")
+
+(defvar-local cmacs-org-ex--handlers nil
+  "Alist of (ID OBJECT . HANDLER-ID): the signals connected for each widget.")
+
+(defvar-local cmacs-org-ex--reactive-widgets nil
+  "Alist of (ID . CONTEXT) for widgets with `:reactive t'.
+CONTEXT is a plist (:create-fn FN :props ALIST :width W :height H
+:subtype STR :widget W).")
+
+(defvar-local cmacs-org-ex--timers nil
+  "Alist of (ID . TIMER) for widgets with `:interval N'.")
 
 (defvar-local cmacs-org-ex--inhibit-notify nil
   "When non-nil, suppress binding notifications to prevent loops.")
@@ -46,8 +61,36 @@
 
 ;;; Binding setup
 
-(defun cmacs-org-ex-setup-bindings (document widget props)
-  "Set up bindings for WIDGET registered with DOCUMENT.
+(defun cmacs-org-ex--connect (id object signal function)
+  "Connect FUNCTION to SIGNAL of OBJECT on behalf of the widget ID.
+`cmacs-org-ex--forget-widget' disconnects it again."
+  (push (cons id (cons object (gobject-connect object signal function)))
+        cmacs-org-ex--handlers))
+
+(defun cmacs-org-ex--disconnect (id)
+  "Drop the signal handlers and bindings of the widget ID."
+  (dolist (entry (copy-sequence cmacs-org-ex--handlers))
+    (when (equal (car entry) id)
+      (ignore-errors (gobject-disconnect (cadr entry) (cddr entry)))
+      (setq cmacs-org-ex--handlers (delq entry cmacs-org-ex--handlers))))
+  (setq cmacs-org-ex--bindings
+        (cl-remove id cmacs-org-ex--bindings :key #'car :test #'equal)))
+
+(defun cmacs-org-ex--forget-widget (id)
+  "Drop everything that would call back for the widget ID.
+That is its signal handlers, its bindings, its reactive entry and its
+timer."
+  (cmacs-org-ex--disconnect id)
+  (when-let* ((timer (alist-get id cmacs-org-ex--timers nil nil #'equal)))
+    (cancel-timer timer))
+  (setq cmacs-org-ex--timers
+        (cl-remove id cmacs-org-ex--timers :key #'car :test #'equal)
+        cmacs-org-ex--reactive-widgets
+        (cl-remove id cmacs-org-ex--reactive-widgets
+                   :key #'car :test #'equal)))
+
+(defun cmacs-org-ex-setup-bindings (document widget props &optional id)
+  "Set up bindings for WIDGET registered with DOCUMENT under ID.
 PROPS is the alist of (KEY . VALUE) strings from the widget block.
 Recognizes :bind, :publish, and :subscribe directives."
   (let ((bind-prop (cdr (assoc "bind" props)))
@@ -59,25 +102,27 @@ Recognizes :bind, :publish, and :subscribe directives."
       (let ((binding (org-ex-binding-create
                       document bind-prop widget
                       (cmacs-org-ex--parse-direction direction))))
-        (push binding cmacs-org-ex--bindings)))
+        (push (cons id binding) cmacs-org-ex--bindings)))
     ;; Publish: connect widget's value-changed signal to channel.
     (when publish-name
       (let ((channel (cmacs-org-ex--get-or-create-channel
                       publish-name)))
-        (gobject-connect widget "value-changed"
-                         (lambda (&rest _args)
-                           (unless cmacs-org-ex--inhibit-notify
-                             (let ((val (gobject-get widget "value")))
-                               (org-ex-channel-publish
-                                channel val)))))))
+        (cmacs-org-ex--connect
+         id widget "value-changed"
+         (lambda (&rest _args)
+           (unless cmacs-org-ex--inhibit-notify
+             (let ((val (gobject-get widget "value")))
+               (org-ex-channel-publish
+                channel val)))))))
     ;; Subscribe: connect channel's message signal to widget.
     (when subscribe-name
       (let ((channel (cmacs-org-ex--get-or-create-channel
                       subscribe-name)))
-        (gobject-connect channel "message"
-                         (lambda (value)
-                           (let ((cmacs-org-ex--inhibit-notify t))
-                             (gobject-set widget "value" value))))))))
+        (cmacs-org-ex--connect
+         id channel "message"
+         (lambda (value)
+           (let ((cmacs-org-ex--inhibit-notify t))
+             (gobject-set widget "value" value))))))))
 
 (defun cmacs-org-ex--parse-direction (direction-str)
   "Parse DIRECTION-STR into a direction symbol for `org-ex-binding-create'.
@@ -114,86 +159,99 @@ Notifies the document of property changes so bindings update."
 
 ;;; Reactive re-evaluation
 
-(defvar-local cmacs-org-ex--reactive-widgets nil
-  "Alist of (ID . CONTEXT) for widgets with `:reactive t'.
-CONTEXT is a plist (:create-fn FN :props ALIST :width W :height H
-:subtype STR :marker M :widget W).")
-
-(defvar-local cmacs-org-ex--timers nil
-  "Alist of (ID . TIMER) for widgets with `:interval N'.")
-
-(defun cmacs-org-ex--reactive-register (id create-fn props width height
-                                           subtype marker widget)
-  "Register widget ID for reactive re-creation.
-CREATE-FN, PROPS, WIDTH, HEIGHT, SUBTYPE are the original creation
-parameters.  MARKER points to the widget's position in the buffer.
-WIDGET is the current live widget."
-  (let ((ctx (list :create-fn create-fn :props props
-                   :width width :height height
-                   :subtype subtype :marker marker
-                   :widget widget)))
-    (setf (alist-get id cmacs-org-ex--reactive-widgets) ctx)))
-
 (defun cmacs-org-ex--reactive-recreate (id)
-  "Tear down and re-create the widget identified by ID."
-  (when-let* ((ctx (alist-get id cmacs-org-ex--reactive-widgets)))
-    (let ((create-fn (plist-get ctx :create-fn))
-          (props     (plist-get ctx :props))
-          (width     (plist-get ctx :width))
-          (height    (plist-get ctx :height))
-          (old       (plist-get ctx :widget)))
-      ;; Teardown old widget if it has a destroy method
-      (when (and old (fboundp 'org-ex-widget-destroy))
-        (ignore-errors (org-ex-widget-destroy old)))
-      ;; Re-create
-      (let ((new-widget (funcall create-fn props width height)))
-        (plist-put ctx :widget new-widget)
-        new-widget))))
+  "Build the widget ID again and show the result in its place.
+When building fails the widget on screen stays as it is."
+  (when-let* ((ctx (alist-get id cmacs-org-ex--reactive-widgets
+                              nil nil #'equal)))
+    (let* ((subtype (plist-get ctx :subtype))
+           (width (plist-get ctx :width))
+           (height (plist-get ctx :height))
+           (old (plist-get ctx :widget))
+           ;; The create functions append what they computed ("_output")
+           ;; to the list they are given.  Give each build its own.
+           (props (cl-remove-if (lambda (p) (string-prefix-p "_" (car p)))
+                                (copy-sequence (plist-get ctx :props))))
+           (new (condition-case err
+                    (funcall (plist-get ctx :create-fn) props width height)
+                  (error
+                   (message "org-ex: failed to rebuild %s widget: %s"
+                            subtype (error-message-string err))
+                   nil))))
+      (when new
+        (plist-put ctx :widget new)
+        (cmacs-org-ex--disconnect id)
+        (cmacs-org-ex--replace-widget id subtype props width height new)
+        (when old
+          (ignore-errors (org-ex-widget-teardown old)))
+        (cmacs-org-ex-setup-bindings cmacs-org-ex--document new props id)
+        (cmacs-org-ex--connect-reactive id props)
+        new))))
+
+(defun cmacs-org-ex--connect-reactive (id props)
+  "Rebuild the widget ID when its `:subscribe' channel fires.
+Does nothing unless PROPS has `:reactive t' and a channel."
+  (when-let* ((name (and (cmacs-org-ex--reactive-p props)
+                         (cdr (assoc "subscribe" props)))))
+    (let ((buffer (current-buffer)))
+      (cmacs-org-ex--connect
+       id (cmacs-org-ex--get-or-create-channel name) "message"
+       (lambda (_value)
+         ;; Whoever publishes may be in any buffer.
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (cmacs-org-ex--reactive-recreate id))))))))
+
+(defun cmacs-org-ex--reactive-p (props)
+  "Non-nil when PROPS has `:reactive t'."
+  (string-equal-ignore-case (or (cdr (assoc "reactive" props)) "") "t"))
 
 (defun cmacs-org-ex-setup-reactive (id widget props create-fn
                                        width height subtype)
   "Set up reactive re-evaluation for widget ID if `:reactive t'.
 Also sets up `:interval N' timer polling.
 Returns non-nil if reactive was configured."
-  (let ((reactive (string-equal-ignore-case
-                   (or (cdr (assoc "reactive" props)) "") "t"))
-        (interval (when-let* ((v (cdr (assoc "interval" props))))
-                    (string-to-number v))))
-    (when (or reactive interval)
-      (let ((marker (copy-marker (point))))
-        (cmacs-org-ex--reactive-register
-         id create-fn props width height subtype marker widget)
-        ;; Subscribe to channel for reactive updates
-        (when reactive
-          (when-let* ((sub-name (cdr (assoc "subscribe" props))))
-            (let ((channel (cmacs-org-ex--get-or-create-channel
-                            sub-name)))
-              (gobject-connect channel "message"
-                               (lambda (_value)
-                                 (cmacs-org-ex--reactive-recreate id))))))
-        ;; Set up interval timer
-        (when (and interval (> interval 0))
-          (let ((timer (run-with-timer
-                        interval interval
-                        (lambda ()
-                          (when (buffer-live-p (marker-buffer marker))
-                            (with-current-buffer (marker-buffer marker)
-                              (cmacs-org-ex--reactive-recreate id)))))))
-            (setf (alist-get id cmacs-org-ex--timers) timer)))
-        t))))
+  (let ((interval (when-let* ((v (cdr (assoc "interval" props))))
+                    (string-to-number v)))
+        (buffer (current-buffer)))
+    (when (or (cmacs-org-ex--reactive-p props) interval)
+      (setf (alist-get id cmacs-org-ex--reactive-widgets nil nil #'equal)
+            (list :create-fn create-fn :props props
+                  :width width :height height
+                  :subtype subtype :widget widget))
+      (cmacs-org-ex--connect-reactive id props)
+      (when-let* ((timer (alist-get id cmacs-org-ex--timers nil nil #'equal)))
+        (cancel-timer timer))
+      (when (and interval (> interval 0))
+        (letrec ((timer
+                  (run-with-timer
+                   interval interval
+                   (lambda ()
+                     (if (buffer-live-p buffer)
+                         (with-current-buffer buffer
+                           (cmacs-org-ex--reactive-recreate id))
+                       ;; Killed without its hooks.
+                       (cancel-timer timer))))))
+          (setf (alist-get id cmacs-org-ex--timers nil nil #'equal) timer)))
+      t)))
 
 ;;; Teardown
 
+(defun cmacs-org-ex--forget-all-widgets ()
+  "Drop the handlers, bindings, reactive entries and timers of this buffer.
+The channels stay: code outside the buffer may hold one."
+  (dolist (id (cl-remove-duplicates
+               (mapcar #'car (append cmacs-org-ex--handlers
+                                     cmacs-org-ex--bindings
+                                     cmacs-org-ex--timers
+                                     cmacs-org-ex--reactive-widgets))
+               :test #'equal))
+    (cmacs-org-ex--forget-widget id)))
+
 (defun cmacs-org-ex-binding-teardown ()
   "Clean up all bindings, channels, reactive widgets, and timers."
-  (setq cmacs-org-ex--bindings nil)
-  (setq cmacs-org-ex--channels nil)
-  ;; Cancel all timers
-  (dolist (entry cmacs-org-ex--timers)
-    (when (timerp (cdr entry))
-      (cancel-timer (cdr entry))))
-  (setq cmacs-org-ex--timers nil)
-  (setq cmacs-org-ex--reactive-widgets nil))
+  (cmacs-org-ex--forget-all-widgets)
+  (setq cmacs-org-ex--channels nil))
 
 ;;; Integration with cmacs-org-ex-mode
 

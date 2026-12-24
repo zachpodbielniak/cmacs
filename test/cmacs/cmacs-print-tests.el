@@ -212,9 +212,6 @@ bare basename — the org file lives inside the per-print directory."
   (should (integerp cmacs-print-max-pages))
   (should (eq cmacs-print-auto-open t)))
 
-(provide 'cmacs-print-tests)
-;;; cmacs-print-tests.el ends here
-
 ;;; ---------------------------------------------------------------------
 ;;; Spool directory ownership
 ;;; ---------------------------------------------------------------------
@@ -252,3 +249,106 @@ is the thing this check exists to stop."
       (ignore-errors (delete-file link))
       (ignore-errors (delete-file (substring link 0 -2)))
       (delete-directory real t))))
+
+;;; ---------------------------------------------------------------------
+;;; An original goes only when its import has succeeded
+;;; ---------------------------------------------------------------------
+
+(defmacro cmacs-print-tests--with-target (jobs &rest body)
+  "Run BODY with scratch directories and the rasteriser under test control.
+JOBS collects (PDF JOB-DIR ON-SUCCESS ON-ERROR) for each rendering asked
+for; `target' and `spool' are the directories."
+  (declare (indent 1) (debug t))
+  `(let* ((target (make-temp-file "cmacs-print-target" t))
+          (spool (make-temp-file "cmacs-print-spool" t))
+          (cmacs-print-target-dir target)
+          (cmacs-print-spool-dir spool)
+          (cmacs-print-auto-open nil)
+          (cmacs-print-output-formats '(org pdf))
+          (cmacs-print--processed-files (make-hash-table :test 'equal)))
+     (unwind-protect
+         (cl-letf (((symbol-function 'cmacs-print--rasterize-async)
+                    (lambda (&rest args) (push args ,jobs)))
+                   ((symbol-function 'cmacs-print--open) #'ignore))
+           ,@body)
+       (delete-directory target t)
+       (delete-directory spool t))))
+
+(defun cmacs-print-tests--pdf (dir name)
+  "Make a file NAME in DIR, and DIR; return its path."
+  (make-directory dir t)
+  (let ((file (expand-file-name name dir)))
+    (with-temp-file file (insert "%PDF-1.4 " name))
+    file))
+
+(ert-deftest cmacs-print-reprocess-inbox-keeps-the-pdf-until-imported ()
+  "The PDF is still there for the rasteriser, and gone after success only."
+  (let (jobs)
+    (cmacs-print-tests--with-target jobs
+      (let ((good (cmacs-print-tests--pdf (expand-file-name "inbox" target) "good.pdf"))
+            (bad (cmacs-print-tests--pdf (expand-file-name "inbox" target) "bad.pdf")))
+        (cmacs-print-reprocess-inbox)
+        (should (= 2 (length jobs)))
+        (should (file-exists-p good))
+        (should (file-exists-p bad))
+        (funcall (nth 2 (assoc good jobs)) 1)
+        (funcall (nth 3 (assoc bad jobs)) "broken")
+        (should-not (file-exists-p good))
+        (should (file-exists-p bad))
+        ;; One import on disk, and nothing left of the failed one.
+        (should (= 1 (length (directory-files-recursively target "\\`index\\.org\\'"))))
+        (should-not (file-exists-p (nth 1 (assoc bad jobs))))))))
+
+(ert-deftest cmacs-print-failed-spooled-job-goes-to-the-inbox ()
+  "A print that cannot be imported is set aside, not deleted."
+  (let (jobs)
+    (cmacs-print-tests--with-target jobs
+      (let ((pdf (cmacs-print-tests--pdf spool "job.pdf")))
+        (cmacs-print-import-pdf pdf)
+        ;; No pages is a failure too.
+        (funcall (nth 2 (car jobs)) 0)
+        (should-not (file-exists-p pdf))
+        (should (file-exists-p (expand-file-name "inbox/job.pdf" target)))))))
+
+(ert-deftest cmacs-print-import-leaves-the-users-own-pdf ()
+  "The target directory is called cmacs-print too; it is not a spool."
+  (let (jobs)
+    (cmacs-print-tests--with-target jobs
+      (let* ((cmacs-print-target-dir (expand-file-name "cmacs-print" target))
+             (pdf (cmacs-print-tests--pdf
+                   (expand-file-name "some-job" cmacs-print-target-dir) "source.pdf")))
+        (cmacs-print-import-pdf pdf)
+        (funcall (nth 2 (car jobs)) 1)
+        (should (file-exists-p pdf))))))
+
+(ert-deftest cmacs-print-jobs-with-one-name-do-not-share-a-directory ()
+  (let (jobs)
+    (cmacs-print-tests--with-target jobs
+      (let ((a (cmacs-print--make-job-dir target "stem"))
+            (b (cmacs-print--make-job-dir target "stem")))
+        (should-not (equal a b))
+        (should (file-directory-p b))
+        (should (null jobs))))))
+
+(ert-deftest cmacs-print-drain-returns-when-idle-and-takes-late-prints ()
+  "The drain service ends soon after the last print instead of sitting there."
+  (let (jobs)
+    (cmacs-print-tests--with-target jobs
+      (set-file-modes spool #o700)
+      (cmacs-print-tests--pdf spool "one.pdf")
+      (let ((start (float-time)))
+        ;; A second print arrives while the first drain is still going.
+        (run-at-time 0.3 nil (lambda () (cmacs-print-tests--pdf spool "two.pdf")))
+        (should (cmacs-print-drain-and-wait 30 1))
+        (should (< (- (float-time) start) 10))
+        (should (= 2 (length jobs))))))
+  ;; And that is what the unit runs.
+  (let ((unit (expand-file-name "cmacs/print/cmacs-print-drain.service.in"
+                                source-directory)))
+    (skip-unless (file-exists-p unit))
+    (with-temp-buffer
+      (insert-file-contents unit)
+      (should (search-forward "cmacs-print-drain-and-wait" nil t)))))
+
+(provide 'cmacs-print-tests)
+;;; cmacs-print-tests.el ends here

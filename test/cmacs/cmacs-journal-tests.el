@@ -694,6 +694,45 @@
     (should (null (cmacs-journal-events)))
     (should-error (cmacs-journal-forget nil nil nil))))
 
+(ert-deftest cmacs-journal-test-forget-deletes-what-was-confirmed ()
+  "What is recorded while the question is open is neither lost nor forgotten."
+  (cmacs-journal-tests--with-journal
+    (cmacs-journal-tests--three-spans)
+    ;; Still open when the question is asked, so part of the answer.
+    (cmacs-journal-tests--focus "foot" "ssh bastion open")
+    (cmacs-journal-tests--advance 10)
+    (let ((question nil))
+      (cl-letf (((symbol-function 'yes-or-no-p)
+                 (lambda (prompt)
+                   (setq question prompt)
+                   ;; Meanwhile: the open span ends, two more come, and
+                   ;; the timer writes them all.
+                   (cmacs-journal-tests--focus "firefox" "Later")
+                   (cmacs-journal-tests--advance 10)
+                   (cmacs-journal-tests--focus "foot" "ssh bastion later")
+                   (cmacs-journal-tests--advance 10)
+                   (cmacs-journal--observe nil)
+                   (cmacs-journal-flush)
+                   t)))
+        ;; `called-interactively-p' is always nil in batch.
+        (let ((noninteractive nil))
+          (funcall-interactively #'cmacs-journal-forget nil nil "bastion")))
+      (should (string-match-p "delete 1 journal event and the one still going on"
+                              question)))
+    (should (equal (mapcar (lambda (e) (plist-get e :title))
+                           (cl-remove "evince" (cmacs-journal-events)
+                                      :test #'equal
+                                      :key (lambda (e) (plist-get e :app))))
+                   '("News" "Later" "ssh bastion later")))))
+
+(ert-deftest cmacs-journal-test-forget-declined-deletes-nothing ()
+  (cmacs-journal-tests--with-journal
+    (cmacs-journal-tests--three-spans)
+    (cl-letf (((symbol-function 'yes-or-no-p) #'ignore))
+      (let ((noninteractive nil))
+        (funcall-interactively #'cmacs-journal-forget 0 2000000.0)))
+    (should (= 3 (length (cmacs-journal-events))))))
+
 ;;;; LQL and agents
 
 (ert-deftest cmacs-journal-test-lql-row-shape ()

@@ -180,9 +180,9 @@ widget displaying the error."
               widget))
            (t
             ;; Treat as HTML string.
-            (let ((widget (org-ex-widget-web-new-from-html
-                           (format "%s" result) width height)))
-              widget))))
+            (let ((html (format "%s" result)))
+              (nconc props (list (cons "_output" html) (cons "_html" t)))
+              (org-ex-widget-web-new-from-html html width height)))))
       (error
        ;; Evaluation failed — create a code widget with the error.
        (nconc props (list (cons "_output"
@@ -322,38 +322,44 @@ Properties:
   :file   -- path to image file (required)
   :scale  -- scale factor (default 1.0)
 
-Displays the image using Emacs built-in image support.  Falls back
-to a GtkImage via GI on the gtk-embed path."
-  (let ((file (cdr (assoc "file" props)))
-        (scale (if-let* ((v (cdr (assoc "scale" props))))
-                   (string-to-number v) 1.0)))
-    (unless file
-      (error "Image widget requires :file property"))
-    ;; Resolve relative paths against the Org file's directory.
-    (setq file (expand-file-name file
-                                 (if buffer-file-name
-                                     (file-name-directory buffer-file-name)
-                                   default-directory)))
+The widget is what an export contains.  The buffer shows the picture
+with Emacs's own image support, see `cmacs-org-ex--image-spec'."
+  (let ((file (cmacs-org-ex--image-file props)))
     (unless (file-exists-p file)
       (error "Image file not found: %s" file))
-    ;; Try native image display first
-    (if (display-images-p)
-        (let* ((img (create-image file nil nil
-                                  :width width :height height
-                                  :scale scale))
-               ;; Wrap in a web widget with img tag as fallback
-               (html (format "<img src=\"file://%s\" width=\"%d\" height=\"%d\">"
-                             (expand-file-name file) width height))
-               (widget (org-ex-widget-web-new-from-html html width height)))
-          widget)
-      ;; Fallback: GtkImage via GI
-      (gi-require "Gtk" "3.0")
-      (let* ((gtk-img (gobject-new "GtkImage"))
-             (widget (org-ex-widget-gtk-new gtk-img)))
-        (gi-method gtk-img "set_from_file" file)
-        (org-ex-widget-set-size widget width height)
-        widget))))
+    (org-ex-widget-web-new-from-html
+     (format "<img src=\"file://%s\" width=\"%d\" height=\"%d\">"
+             file width height)
+     width height)))
 
+(defun cmacs-org-ex--image-file (props)
+  "Return the absolute file name of an image widget with PROPS.
+A relative name is relative to the Org file."
+  (let ((file (cdr (assoc "file" props))))
+    (unless file
+      (error "Image widget requires :file property"))
+    (expand-file-name file
+                      (if buffer-file-name
+                          (file-name-directory buffer-file-name)
+                        default-directory))))
+
+(defun cmacs-org-ex--image-spec (props width height)
+  "Return the display spec for an image widget with PROPS.
+WIDTH and HEIGHT, in pixels, count only where PROPS asks for a size:
+otherwise the picture keeps its own, made to fit the window."
+  (let* ((given (lambda (key)
+                  (let ((v (cdr (assoc key props))))
+                    (and v (not (string-equal-ignore-case v "auto"))))))
+         (scale (if-let* ((v (cdr (assoc "scale" props))))
+                    (string-to-number v) 1.0))
+         (spec (append
+                (list (cmacs-org-ex--image-file props) nil nil
+                      :scale (if (> scale 0) scale 1.0))
+                (if (funcall given "width")
+                    (list :width width)
+                  (list :max-width (window-body-width nil t)))
+                (when (funcall given "height") (list :height height)))))
+    (apply #'create-image spec)))
 
 ;;; Register built-in types
 

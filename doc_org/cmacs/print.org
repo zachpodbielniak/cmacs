@@ -129,7 +129,8 @@ This sets up a =systemd --user= path+service pair:
 - =cmacs-print-drain.path= — kernel-inotify watcher on
   =/tmp/cmacs-print-<uid>/=
 - =cmacs-print-drain.service= — fires on inotify; runs cmacs in batch
-  mode just long enough to call =(cmacs-print-drain-spool)=
+  mode just long enough to call =(cmacs-print-drain-and-wait 240)=,
+  which returns once nothing has been left to do for 3 seconds
 
 This is what makes prints land in your notes directory **without
 needing an interactive cmacs running**.  Latency from print to
@@ -284,7 +285,7 @@ non-nil) opens automatically and brings the frame to focus.
 ** Programmatic — interactive
 
 #+begin_src emacs-lisp
-M-x cmacs-print-import-pdf-interactive
+M-x cmacs-print-import-pdf
 #+end_src
 
 Prompts for a PDF and produces the same artefacts as a real print
@@ -312,14 +313,17 @@ gdbus call --session \
 
 ** Drain the inbox
 
-If prints arrived while cmacs was down, drain the inbox:
+If prints arrived while cmacs was down, or an import failed, drain the
+inbox:
 
 #+begin_src emacs-lisp
 M-x cmacs-print-reprocess-inbox
 #+end_src
 
 Each PDF in the inbox runs through =cmacs-print-import-pdf= using the
-current settings.
+current settings, and leaves the inbox when its own import has
+succeeded.  A print whose import fails is moved from the spool to the
+inbox, so this command retries it.
 
 * Annotation
 

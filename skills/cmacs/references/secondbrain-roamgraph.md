@@ -89,7 +89,7 @@ Anything (file, dir, URL, YouTube, audio/video via whisper, PDF/EPUB, office doc
 |---|---|
 | Interactive | `cmacs-secondbrain-ingest`, `-region`, `-buffer`, `-clipboard`, `-dired`, `-record`; queue `cmacs-secondbrain-ingest-queue` (`!` doctor) |
 | Elisp | `(cmacs-secondbrain-ingest-run INPUTS &rest OPTS)`, `cmacs-secondbrain-ingest-wait` |
-| CLI | `emacsctl sb ingest [-p PARA] [-c SUB] [-T TYPE] [-N] [--dry-run] [-w] URL\|FILE\|-`; `sb jobs`, `sb status ID`, `sb cancel ID`, `sb tree`, `sb find`, `sb doctor`, `sb migrate`, `sb watch true` (aliases `second-brain`, `secondbrain`) |
+| CLI | `emacsctl sb ingest [-p PARA] [--category SUB] [-T TYPE] [-N] [--dry-run] [-w] URL\|FILE\|-`; `sb jobs`, `sb status ID`, `sb cancel ID`, `sb tree`, `sb find`, `sb doctor`, `sb migrate`, `sb watch true` (aliases `second-brain`, `secondbrain`) |
 | D-Bus | `org.cmacs.Editor1.SecondBrain` |
 | Chat | `/ingest URL`, `/ingest -p resources -c technical/linux URL`, `/ingest -- text`, `/ingest` or `C-c C-b` files the chat into `cmacs-ai-ingest-chat-directory` |
 | Drop folder | `cmacs-secondbrain-ingest-drop-directory` (`~/Documents/inbox`) watched by `cmacs-secondbrain-ingest-watch-mode` or `cmacs-secondbrain-ingest-podomation-install`; both end in `cmacs-secondbrain-ingest-drop`; options `cmacs-secondbrain-ingest-drop-options` |
@@ -109,7 +109,7 @@ Hooks: `cmacs-secondbrain-ingest-after-note-functions` (plist `:file :id :title 
 ```
 
 ```sh
-emacsctl sb ingest -p resources -c technical/linux -w https://example.org/a
+emacsctl sb ingest -p resources --category technical/linux -w https://example.org/a
 emacsctl tool secondbrain find --query "wayland protocols"
 ```
 
@@ -138,7 +138,7 @@ Typical agent flow: tree → ingest with `dry_run` → ingest → poll status.
 
 ## Migrate Markdown → Org
 
-`cmacs-secondbrain-ingest-migrate` / `emacsctl sb migrate [DIR] [--apply]` / `secondbrain_migrate`. In place, same base name, front matter mapped, links rewritten to `[[id:]]` (ids minted up front). Plans by default; archives skipped; originals kept unless `remove` = `trash`.
+`cmacs-secondbrain-ingest-migrate` / `emacsctl sb migrate [DIR] [--apply]` / `secondbrain_migrate`. In place, exact same base name, links rewritten to `[[id:]]` (ids minted up front, only for notes that will be written; an existing Org note without one is linked by file). Front matter: title, description, tags, created, aliases go to the header; other simple keys become a list under `Front matter`, structured ones a YAML block there. Plans by default; archives skipped; originals kept unless `remove` = `trash`.
 
 ## Memory index stays current
 

@@ -583,3 +583,201 @@ and the widget signals; under `always' the code is run."
                                   (list (cons "command" "foot")) 100 100))))
           (should (string-match-p "Gowl compositor not running"
                                   (error-message-string err))))))))
+
+;;; Reactive widgets
+
+(defvar cmacs-org-ex-tests--count 0 "How often a test widget was built.")
+
+(defmacro cmacs-org-ex-tests--with-widgets (text &rest body)
+  "Run BODY in an Org buffer holding TEXT with the mode on.
+Widgets are drawn as text, which needs no display, and may run code."
+  (declare (indent 1))
+  `(progn
+     (skip-unless (and (cmacs-feature-p 'org-ex) (fboundp 'gobject-connect)))
+     (let ((cmacs-org-ex-eval-policy 'always)
+           (cmacs-org-ex-state-enabled nil)
+           (cmacs-org-ex-tests--count 0))
+       (cl-letf (((symbol-function 'cmacs-org-ex--webkit-available-p) #'ignore)
+                 ((symbol-function 'cmacs-org-ex--gtk-embed-available-p)
+                  #'ignore))
+         ;; Not `with-temp-buffer': its buffers run no kill hooks.
+         (let ((buffer (generate-new-buffer "cmacs-org-ex-test")))
+           (unwind-protect
+               (with-current-buffer buffer
+                 (insert ,text)
+                 (org-mode)
+                 (cmacs-org-ex-mode 1)
+                 ,@body)
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer (set-buffer-modified-p nil))
+               (kill-buffer buffer))))))))
+
+(defun cmacs-org-ex-tests--shown ()
+  "What the first widget of the buffer shows."
+  (substring-no-properties
+   (overlay-get (cdar (last cmacs-org-ex--widget-ids)) 'before-string)))
+
+(defun cmacs-org-ex-tests--counter (extra)
+  "An `elisp' widget block showing how often it was built; EXTRA properties."
+  (concat "#+BEGIN_WIDGET elisp\n"
+          ":code (format \"built %d.\" (cl-incf cmacs-org-ex-tests--count))\n"
+          extra "#+END_WIDGET\n"))
+
+(ert-deftest cmacs-org-ex-test-reactive-redraws ()
+  "A reactive widget shows its new state each time its channel fires.
+Only an unregistered widget was rebuilt: the screen never changed."
+  (cmacs-org-ex-tests--with-widgets
+      (cmacs-org-ex-tests--counter ":reactive t\n:subscribe feed\n")
+    (should (string-search "built 1." (cmacs-org-ex-tests--shown)))
+    (let ((buffer (current-buffer))
+          (channel (cmacs-org-ex--get-or-create-channel "feed"))
+          (id (caar cmacs-org-ex--widget-ids)))
+      ;; Whoever publishes is somewhere else.
+      (with-temp-buffer (org-ex-channel-publish channel "x"))
+      (should (eq buffer (current-buffer)))
+      (let ((shown (cmacs-org-ex-tests--shown)))
+        (should (string-search "built 2." shown))
+        ;; Nothing left over from the first build.
+        (should-not (string-search "built 1." shown)))
+      (org-ex-channel-publish channel "x")
+      (should (string-search "built 3." (cmacs-org-ex-tests--shown)))
+      (should (= (length cmacs-org-ex--overlays) 1))
+      ;; The document knows the widget that is on screen.
+      (should (equal
+               (org-ex-widget-export-html
+                (org-ex-document-get-widget cmacs-org-ex--document id))
+               (org-ex-widget-export-html
+                (plist-get (cdar cmacs-org-ex--reactive-widgets) :widget)))))))
+
+(ert-deftest cmacs-org-ex-test-reactive-rescan-and-removal ()
+  "A rescan does not double the rebuilds, and a removed block has none."
+  (cmacs-org-ex-tests--with-widgets
+      (cmacs-org-ex-tests--counter
+       ":reactive t\n:subscribe feed\n:interval 300\n")
+    (let* ((channel (cmacs-org-ex--get-or-create-channel "feed"))
+           (ours (lambda ()
+                   (cl-remove-if-not
+                    (lambda (tm) (memq tm timer-list))
+                    (mapcar #'cdr cmacs-org-ex--timers))))
+           (timer (car (funcall ours))))
+      (should timer)
+      (cmacs-org-ex--scan-buffer)
+      (should-not (memq timer timer-list))
+      (should (= (length (funcall ours)) 1))
+      (setq timer (car (funcall ours)))
+      (should (= cmacs-org-ex-tests--count 2))
+      (org-ex-channel-publish channel "x")
+      (should (= cmacs-org-ex-tests--count 3))
+      ;; Deleting the whole block deletes the overlay by itself.
+      (erase-buffer)
+      (should-not (memq timer timer-list))
+      (should-not cmacs-org-ex--widget-ids)
+      (org-ex-channel-publish channel "x")
+      (should (= cmacs-org-ex-tests--count 3)))))
+
+(ert-deftest cmacs-org-ex-test-interval-redraws-and-stops ()
+  "An `:interval' widget redraws itself, until its buffer is killed."
+  (let (buffer timer)
+    (cmacs-org-ex-tests--with-widgets
+        (cmacs-org-ex-tests--counter ":interval 0.1\n")
+      (setq buffer (current-buffer)
+            timer (cdar cmacs-org-ex--timers))
+      (with-temp-buffer
+        (with-timeout (5) (while (< cmacs-org-ex-tests--count 3)
+                            (sleep-for 0.05))))
+      (should (string-search (format "built %d." cmacs-org-ex-tests--count)
+                             (cmacs-org-ex-tests--shown)))
+      (should (> cmacs-org-ex-tests--count 2))
+      (kill-buffer buffer)
+      (should-not (memq timer timer-list)))))
+
+(ert-deftest cmacs-org-ex-test-reactive-failure-keeps-the-widget ()
+  "A rebuild that fails leaves what is on screen, and may work next time."
+  (cmacs-org-ex-tests--with-widgets
+      (cmacs-org-ex-tests--counter ":reactive t\n:subscribe feed\n")
+    (let ((channel (cmacs-org-ex--get-or-create-channel "feed"))
+          (inhibit-message t))
+      (let ((cmacs-org-ex-eval-policy 'never))
+        (org-ex-channel-publish channel "x"))
+      (should (= cmacs-org-ex-tests--count 1))
+      (should (string-search "built 1." (cmacs-org-ex-tests--shown)))
+      (org-ex-channel-publish channel "x")
+      (should (string-search "built 2." (cmacs-org-ex-tests--shown))))))
+
+;;; `:eval' values
+
+(ert-deftest cmacs-org-ex-test-eval-value-is-read ()
+  "Only `:eval t' and `:eval yes' run a src block."
+  (dolist (case '((":eval t" . t) (":eval yes" . t) (":x 1 :eval t :y 2" . t)
+                  (":eval nil") (":eval no") (":eval never") (":eval")
+                  (":eval tangle") (":noeval t") (":x 1")))
+    (with-temp-buffer
+      (insert "#+ATTR_ORGEX: " (car case)
+              "\n#+begin_src emacs-lisp\n1\n#+end_src\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (should (equal (list (car case) (cdr case))
+                     (list (car case)
+                           (and (org-element-map (org-element-parse-buffer)
+                                    'src-block
+                                  #'cmacs-org-ex--eval-src-block-p nil t)
+                                t)))))))
+
+;;; Saved state
+
+(ert-deftest cmacs-org-ex-test-state-restored-in-its-buffer ()
+  "Saved state is applied in the buffer it belongs to, or not at all."
+  (let* ((org (make-temp-file "cmacs-org-ex-" nil ".org" "text\n"))
+         (state (concat org cmacs-org-ex-state-suffix))
+         applied)
+    (unwind-protect
+        (cl-letf (((symbol-function 'cmacs-org-ex-state--apply)
+                   (lambda (s) (push (cons (current-buffer) s) applied))))
+          (write-region "((\"slider-1\" (\"value\" . 7)))" nil state nil 'silent)
+          (let ((buffer (let ((org-mode-hook nil)) (find-file-noselect org)))
+                (cmacs-org-ex-state-enabled t))
+            (with-current-buffer buffer (cmacs-org-ex-state-restore))
+            (with-temp-buffer (sleep-for 0.3))
+            (should (equal applied
+                           `((,buffer ("slider-1" ("value" . 7))))))
+            (setq applied nil)
+            (with-current-buffer buffer (cmacs-org-ex-state-restore))
+            (kill-buffer buffer)
+            (sleep-for 0.3)
+            (should-not applied)))
+      (delete-file org)
+      (delete-file state))))
+
+;;; Image widgets
+
+(ert-deftest cmacs-org-ex-test-image-widget-shows-the-picture ()
+  "An image widget displays the file with Emacs's own image support."
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-org-ex-" t)))
+         (org (concat dir "a.org")))
+    (unwind-protect
+        (cmacs-org-ex-tests--with-widgets ""
+          (write-region "P6 1 1 255\nabc" nil (concat dir "p.ppm") nil 'silent)
+          (setq buffer-file-name org)
+          (cl-letf (((symbol-function 'display-images-p) #'always)
+                    ((symbol-function 'image-flush) #'ignore)
+                    ((symbol-function 'image-type-available-p) #'always))
+            (let ((show (lambda (extra)
+                          (erase-buffer)
+                          (insert "#+BEGIN_WIDGET image\n:file p.ppm\n" extra
+                                  "#+END_WIDGET\n")
+                          (cmacs-org-ex--scan-buffer)
+                          (let ((s (overlay-get (cdar cmacs-org-ex--widget-ids)
+                                                'before-string)))
+                            (get-text-property 1 'display s)))))
+              (let ((image (funcall show "")))
+                (should (eq (car image) 'image))
+                (should (equal (plist-get (cdr image) :file)
+                               (concat dir "p.ppm")))
+                ;; Its own size unless the block names one.
+                (should-not (plist-get (cdr image) :width))
+                (should (plist-get (cdr image) :max-width)))
+              (let ((image (funcall show ":width 120\n:height auto\n")))
+                (should (= (plist-get (cdr image) :width) 120))
+                (should-not (plist-get (cdr image) :height)))))
+          (set-buffer-modified-p nil)
+          (setq buffer-file-name nil))
+      (delete-directory dir t))))

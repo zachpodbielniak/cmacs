@@ -79,7 +79,10 @@ This installs a systemd user `path` + `service` pair:
 - `cmacs-print-drain.path` — kernel-inotify watcher on
   `/tmp/cmacs-print-$UID/`
 - `cmacs-print-drain.service` — fires on inotify; runs cmacs in batch
-  mode just long enough to call `(cmacs-print-drain-spool)`
+  mode just long enough to call `(cmacs-print-drain-and-wait)`, which
+  returns a few seconds after the last PDF is imported.  A PDF whose
+  import fails is moved to the `inbox/` under the target directory
+  (`M-x cmacs-print-reprocess-inbox` tries it again)
 
 This is what makes prints land in your notes directory **without needing
 an interactive cmacs running**.  Without it, prints sit in

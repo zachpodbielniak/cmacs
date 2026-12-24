@@ -99,12 +99,17 @@ Returns an alist entry (ID . PROPS), or nil if nothing to save."
     (let ((state-file (cmacs-org-ex-state--file)))
       (when (and state-file (file-readable-p state-file))
         (condition-case err
-            (let ((state (cmacs-org-ex-state--read state-file)))
+            (let ((state (cmacs-org-ex-state--read state-file))
+                  (buffer (current-buffer)))
               (when state
                 ;; Defer restoration until after widgets are created.
+                ;; A timer runs in whatever buffer is current then.
                 (run-with-timer
                  0.1 nil
-                 #'cmacs-org-ex-state--apply state)))
+                 (lambda ()
+                   (when (buffer-live-p buffer)
+                     (with-current-buffer buffer
+                       (cmacs-org-ex-state--apply state)))))))
           (error
            (message "org-ex: failed to restore state: %s"
                     (error-message-string err))))))))

@@ -20,7 +20,7 @@ GTK widgets are real `GtkWidget`s placed in the frame by the cmacs `gtk-embed` x
 Opening a `#+ORGEX: t` file can run code in it. That file may have come from mail, a clone or the second-brain ingester.
 
 - `cmacs-org-ex-eval-policy` is `ask` (the default; asks once per buffer), `always` or `never`. `cmacs-org-ex-eval-trusted-directories` lists trees that skip the prompt.
-- The policy gates everything that runs: `#+ATTR_ORGEX: :eval t` src blocks and `elisp`, `crispy` (C), `bacon` (shell) and `wayland` (spawns `:command`) widgets. A refused widget shows the policy error in its place; reactive and `:interval` rebuilds are refused too.
+- The policy gates everything that runs: `#+ATTR_ORGEX: :eval t` src blocks (only `t` or `yes` runs) and `elisp`, `crispy` (C), `bacon` (shell) and `wayland` (spawns `:command`) widgets. A refused widget shows the policy error in its place; reactive and `:interval` rebuilds are refused too.
 - `slider`, `web`, `buffer` and `image` need no permission. A `web` widget still loads its `:url`.
 - When no prompt can be shown (batch, or an RPC with `inhibit-interaction`), the answer is no. `M-x cmacs-org-ex-allow-eval` allows the buffer and rescans.
 - An agent never sets the policy to `always`, never adds a trusted directory for the user, and never opens an untrusted `#+ORGEX: t` file with `find_file`. Read it with `get_buffer_content` on a buffer where the mode is off, or read the file directly.
@@ -51,14 +51,14 @@ A widget's ID is `<subtype>-<buffer offset of BEGIN_WIDGET>`. It keys registrati
 | `crispy` | `:code` | C; shows the code and its stdout |
 | `bacon` | `:code` | shell; shows the code and its output |
 | `wayland` | `:command` (required), `:args` | needs a running gowl (`--gowl`); embedded like `gowl-embed-into` |
-| `image` | `:file` (required), `:scale` 1.0 | GdkPixbuf formats; `:height auto` uses the intrinsic size |
+| `image` | `:file` (required), `:scale` 1.0 | GdkPixbuf formats; shown at its own size, capped to the window, unless `:width`/`:height` are given |
 
 Properties every widget takes:
 
 - `:width` takes pixels or `N%` of the window body (recomputed on resize). `:height` takes pixels or `auto` (only `image` and `web` support `auto`).
 - `:bind PROP` links the widget to a `#+PROPERTY: PROP` line. `:direction` is `both` (default), `to-widget` or `from-widget`.
 - `:publish CH` and `:subscribe CH` connect widgets to named channels, which are created lazily per buffer.
-- `:reactive t` rebuilds the widget when its `:subscribe` channel fires. `:interval N` rebuilds it every N seconds on a timer.
+- `:reactive t` rebuilds the widget when its `:subscribe` channel fires. `:interval N` rebuilds it every N seconds on a timer. If a rebuild fails the old widget stays.
 - Inline form: `[[widget:slider:min=0,max=100][Temp]]` is an Org link. It exports as a `<span class="org-ex-widget">` in HTML and as text elsewhere.
 
 ## Channels, bindings and the JS bridge from Lisp
