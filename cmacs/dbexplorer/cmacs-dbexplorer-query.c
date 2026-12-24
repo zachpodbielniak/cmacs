@@ -157,6 +157,163 @@ dbx_value_to_cell (const OrmValue *value, long long *blob_size)
 }
 
 /* ------------------------------------------------------------------ */
+/* Read-only enforcement                                               */
+/* ------------------------------------------------------------------ */
+
+/* A statement that must only read is run with the database refusing
+   writes, not merely after a scanner has called it a read.  "Must" means
+   every statement of a read-only connection, and a statement marked so by
+   its caller -- an agent's query -- on any connection.
+
+   Everything a guard needs is queued around the statement in one go,
+   without waiting for a reply in between.  The connection runs its queue
+   in order on one thread, so no statement of the user's can land inside
+   the guard and be refused, or be undone by the rollback that ends it.
+
+   SQLite     `PRAGMA query_only'.  A read-only connection has it on for
+              good (cmacs-dbexplorer-conn.c).  Otherwise it is switched on
+              around the fetch, because a SQLite statement runs when it is
+              stepped and not when it is prepared.
+   PostgreSQL a read-only transaction, rolled back afterwards; inside the
+              user's own transaction, a savepoint with the same property.
+   MySQL      a read-only transaction.  It cannot be nested, and starting
+              one would commit the user's, so inside a transaction the
+              read is refused.
+
+   PostgreSQL and MySQL buffer the whole result when the query is run, so
+   the guard may end before the first fetch.  */
+typedef enum
+{
+  DBX_GUARD_NONE,
+  DBX_GUARD_PRAGMA,
+  DBX_GUARD_TRANSACTION,
+  DBX_GUARD_MYSQL_TRANSACTION,
+  DBX_GUARD_SAVEPOINT
+} DbxGuard;
+
+/* The savepoint has a second line, for a transaction this layer believed
+   was open and is not: then SAVEPOINT fails, and the statement runs in an
+   implicit transaction, which the session default makes read-only.  */
+static const char *const dbx_guard_pragma_open[] =
+  { "PRAGMA query_only = ON", NULL };
+static const char *const dbx_guard_pragma_close[] =
+  { "PRAGMA query_only = OFF", NULL };
+static const char *const dbx_guard_transaction_open[] =
+  { "BEGIN READ ONLY", NULL };
+static const char *const dbx_guard_mysql_open[] =
+  { "START TRANSACTION READ ONLY", NULL };
+static const char *const dbx_guard_transaction_close[] =
+  { "ROLLBACK", NULL };
+static const char *const dbx_guard_savepoint_open[] =
+  { "SET SESSION default_transaction_read_only = on",
+    "SAVEPOINT cmacs_dbexplorer_read",
+    "SET LOCAL transaction_read_only = on", NULL };
+static const char *const dbx_guard_savepoint_close[] =
+  { "ROLLBACK TO SAVEPOINT cmacs_dbexplorer_read",
+    "RELEASE SAVEPOINT cmacs_dbexplorer_read",
+    "RESET default_transaction_read_only", NULL };
+
+/* Queue STATEMENTS on CONNECTION.  Not cancellable: a cancelled query
+   must still have its guard taken off.  */
+static void
+dbx_guard_queue (OrmConnection *connection, const char *const *statements)
+{
+  GMainContext *context = dbx_push_context ();
+
+  for (; *statements != NULL; statements++)
+    orm_connection_execute_async (connection, *statements, NULL, NULL,
+                                  NULL, NULL);
+  dbx_pop_context (context);
+}
+
+static void
+dbx_guard_open (OrmConnection *connection, DbxGuard guard)
+{
+  switch (guard)
+    {
+    case DBX_GUARD_NONE:
+      break;
+    case DBX_GUARD_PRAGMA:
+      dbx_guard_queue (connection, dbx_guard_pragma_open);
+      break;
+    case DBX_GUARD_TRANSACTION:
+      dbx_guard_queue (connection, dbx_guard_transaction_open);
+      break;
+    case DBX_GUARD_MYSQL_TRANSACTION:
+      dbx_guard_queue (connection, dbx_guard_mysql_open);
+      break;
+    case DBX_GUARD_SAVEPOINT:
+      dbx_guard_queue (connection, dbx_guard_savepoint_open);
+      break;
+    }
+}
+
+static void
+dbx_guard_close (OrmConnection *connection, DbxGuard guard)
+{
+  switch (guard)
+    {
+    case DBX_GUARD_NONE:
+      break;
+    case DBX_GUARD_PRAGMA:
+      dbx_guard_queue (connection, dbx_guard_pragma_close);
+      break;
+    case DBX_GUARD_TRANSACTION:
+    case DBX_GUARD_MYSQL_TRANSACTION:
+      dbx_guard_queue (connection, dbx_guard_transaction_close);
+      break;
+    case DBX_GUARD_SAVEPOINT:
+      dbx_guard_queue (connection, dbx_guard_savepoint_close);
+      break;
+    }
+}
+
+/* Classify SQL as a statement that must read on CONN and choose its
+   guard.  Returns NULL, or the message to refuse it with.  */
+static const char *
+dbx_guard_choose (CmacsDbxConn *conn, const char *sql, DbxGuard *guard)
+{
+  const char *dialect = cmacs_dbx_conn_dialect (conn);
+  gboolean read_only = cmacs_dbx_conn_read_only (conn);
+
+  *guard = DBX_GUARD_NONE;
+
+  if (!cmacs_dbx_sql_is_read_only (sql, dialect))
+    return read_only
+      ? "this connection is read-only, and that statement writes"
+      : "only a single read-only statement is allowed here,"
+        " and that is not one";
+
+  if (g_strcmp0 (dialect, "SQLite") == 0)
+    {
+      if (!read_only)
+        *guard = DBX_GUARD_PRAGMA;
+      return NULL;
+    }
+  /* A batch of edits is a transaction with replies awaited inside it, and
+     it reads each statement's affected-row count when the reply lands; a
+     guard queued in between would answer for it. */
+  if (cmacs_dbx_conn_batches (conn) > 0)
+    return "edits are being applied on this connection;"
+      " try again when they have finished";
+  if (g_strcmp0 (dialect, "PostgreSQL") == 0)
+    {
+      *guard = cmacs_dbx_conn_tx_depth (conn) > 0
+        ? DBX_GUARD_SAVEPOINT : DBX_GUARD_TRANSACTION;
+      return NULL;
+    }
+  if (g_strcmp0 (dialect, "MySQL") == 0)
+    {
+      if (cmacs_dbx_conn_tx_depth (conn) > 0)
+        return "a transaction is open on this connection, and MySQL cannot"
+          " run a read-only statement inside it; commit or roll back first";
+      *guard = DBX_GUARD_MYSQL_TRANSACTION;
+      return NULL;
+    }
+  return "this backend has no read-only mode to run that statement in";
+}
+
+/* ------------------------------------------------------------------ */
 /* Streams                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -171,6 +328,10 @@ typedef struct
   long long        row_count;
   gboolean         truncated;
   gboolean         cancelled;
+  DbxGuard         guard;        /* how this statement is held to reading */
+  guint            asked;        /* rows the outstanding fetch wants */
+  int              tx_effect;    /* as cmacs_dbx_sql_transaction_effect */
+  int              tx_before;    /* the depth to restore if it fails */
   int              n_columns;
   CmacsDbxColumn  *columns;
 
@@ -450,14 +611,7 @@ dbx_on_fetched (GObject *source, GAsyncResult *result, gpointer user_data)
     }
   g_clear_error (&err);
 
-  asked = (guint) DBX_BATCH_ROWS;
-  if (s->max_rows > 0)
-    {
-      long long remaining = s->max_rows - s->row_count;
-
-      if (remaining < (long long) asked)
-        asked = (guint) (remaining > 0 ? remaining : 0);
-    }
+  asked = s->asked;
 
   if (rows->len > 0)
     {
@@ -501,11 +655,51 @@ dbx_on_fetched (GObject *source, GAsyncResult *result, gpointer user_data)
   dbx_stream_fetch (s);
 }
 
+/* Whether a stream other than S on the same connection may still step a
+   statement that S's `PRAGMA query_only' would disturb.
+
+   Setting any flag pragma expires the connection's prepared statements,
+   and one that is half way through its rows then fails with "abort due
+   to ROLLBACK" as soon as it opens its next table.  Guarded streams are
+   exempt: each is a single fetch, never half way through.  */
+static gboolean
+dbx_stream_would_disturb (CmacsDbxStream *s)
+{
+  GHashTableIter iter;
+  gpointer value;
+
+  if (dbx_streams == NULL)
+    return FALSE;
+  g_hash_table_iter_init (&iter, dbx_streams);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      CmacsDbxStream *other = value;
+
+      if (other != s && other->conn == s->conn
+          && other->guard != DBX_GUARD_PRAGMA)
+        return TRUE;
+    }
+  return FALSE;
+}
+
 static void
 dbx_stream_fetch (CmacsDbxStream *s)
 {
   GMainContext *context;
   guint want = (guint) DBX_BATCH_ROWS;
+
+  if (s->guard == DBX_GUARD_PRAGMA)
+    {
+      if (dbx_stream_would_disturb (s))
+        {
+          dbx_stream_fail (s, "another query is still running on this"
+                           " connection; try again when it has finished");
+          return;
+        }
+      /* All of it at once, so that the guard can go on and off around a
+         single step of the queue. */
+      want = G_MAXINT;
+    }
 
   if (s->max_rows > 0)
     {
@@ -521,10 +715,15 @@ dbx_stream_fetch (CmacsDbxStream *s)
         want = (guint) remaining;
     }
 
+  s->asked = want;
+  if (s->guard == DBX_GUARD_PRAGMA)
+    dbx_guard_open (cmacs_dbx_conn_orm (s->conn), s->guard);
   context = dbx_push_context ();
   orm_row_stream_fetch_async (s->stream, want, s->cancellable,
                               dbx_on_fetched, s);
   dbx_pop_context (context);
+  if (s->guard == DBX_GUARD_PRAGMA)
+    dbx_guard_close (cmacs_dbx_conn_orm (s->conn), s->guard);
 }
 
 static void
@@ -538,8 +737,12 @@ dbx_on_stream_ready (GObject *source, GAsyncResult *result, gpointer user_data)
 
   stream = orm_connection_query_stream_finish (ORM_CONNECTION (source),
                                                result, &err);
+  if (stream != NULL && s->tx_effect == 0)
+    cmacs_dbx_conn_set_tx_depth (s->conn, 0);
   if (stream == NULL)
     {
+      if (s->tx_effect > 0)
+        cmacs_dbx_conn_set_tx_depth (s->conn, s->tx_before);
       if (!s->cancelled && sink != NULL && sink->error != NULL)
         sink->error (s->id, err && err->message ? err->message
                      : "the query failed");
@@ -638,7 +841,7 @@ dbx_stream_refuse (const char *message)
 static CmacsDbxStream *
 dbx_stream_start (CmacsDbxConn *conn, const char *sql,
                   const CmacsDbxParam *params, int n_params,
-                  long long max_rows)
+                  long long max_rows, DbxGuard guard)
 {
   CmacsDbxStream *s;
   OrmConnection *connection = cmacs_dbx_conn_orm (conn);
@@ -652,6 +855,15 @@ dbx_stream_start (CmacsDbxConn *conn, const char *sql,
   s->cancellable = g_cancellable_new ();
   s->started_us = g_get_monotonic_time ();
   s->max_rows = max_rows;
+  s->guard = guard;
+
+  /* A person may type BEGIN here.  Noted when it is issued rather than
+     when it lands, so a guard queued behind it already knows. */
+  s->tx_before = cmacs_dbx_conn_tx_depth (conn);
+  s->tx_effect =
+    cmacs_dbx_sql_transaction_effect (sql, cmacs_dbx_conn_dialect (conn));
+  if (s->tx_effect > 0 && s->tx_before == 0)
+    cmacs_dbx_conn_set_tx_depth (conn, 1);
 
   if (dbx_streams == NULL)
     dbx_streams = g_hash_table_new_full (g_int64_hash, g_int64_equal,
@@ -660,11 +872,15 @@ dbx_stream_start (CmacsDbxConn *conn, const char *sql,
   *key = (gint64) s->id;
   g_hash_table_insert (dbx_streams, key, s);
 
+  if (guard != DBX_GUARD_PRAGMA)
+    dbx_guard_open (connection, guard);
   values = dbx_params_to_list (params, n_params);
   context = dbx_push_context ();
   orm_connection_query_stream_async (connection, sql, values, s->cancellable,
                                      dbx_on_stream_ready, s);
   dbx_pop_context (context);
+  if (guard != DBX_GUARD_PRAGMA)
+    dbx_guard_close (connection, guard);
   dbx_params_list_free (values);
 
   return s;
@@ -673,24 +889,31 @@ dbx_stream_start (CmacsDbxConn *conn, const char *sql,
 long long
 cmacs_dbx_query_async (CmacsDbxConn *conn, const char *sql,
                        const CmacsDbxParam *params, int n_params,
-                       long long max_rows)
+                       long long max_rows, int read_only)
 {
+  DbxGuard guard = DBX_GUARD_NONE;
+
   if (cmacs_dbx_conn_orm (conn) == NULL)
     return dbx_stream_refuse ("the connection is closed");
 
-  if (cmacs_dbx_conn_read_only (conn) && !cmacs_dbx_sql_is_read_only (sql))
-    return dbx_stream_refuse ("this connection is read-only,"
-                              " and that statement writes");
+  if (read_only || cmacs_dbx_conn_read_only (conn))
+    {
+      const char *refusal = dbx_guard_choose (conn, sql, &guard);
 
-  return dbx_stream_start (conn, sql, params, n_params, max_rows)->id;
+      if (refusal != NULL)
+        return dbx_stream_refuse (refusal);
+    }
+
+  return dbx_stream_start (conn, sql, params, n_params, max_rows, guard)->id;
 }
 
 long long
 cmacs_dbx_export_async (CmacsDbxConn *conn, const char *sql,
                         const char *format, const char *path,
-                        long long max_rows, int header)
+                        long long max_rows, int header, int read_only)
 {
   CmacsDbxStream *s;
+  DbxGuard guard = DBX_GUARD_NONE;
   g_autofree gchar *format_error = NULL;
   g_autoptr(OrmExporter) probe = NULL;
 
@@ -707,11 +930,15 @@ cmacs_dbx_export_async (CmacsDbxConn *conn, const char *sql,
   if (cmacs_dbx_conn_orm (conn) == NULL)
     return dbx_stream_refuse ("the connection is closed");
 
-  if (cmacs_dbx_conn_read_only (conn) && !cmacs_dbx_sql_is_read_only (sql))
-    return dbx_stream_refuse ("this connection is read-only,"
-                              " and that statement writes");
+  if (read_only || cmacs_dbx_conn_read_only (conn))
+    {
+      const char *refusal = dbx_guard_choose (conn, sql, &guard);
 
-  s = dbx_stream_start (conn, sql, NULL, 0, max_rows);
+      if (refusal != NULL)
+        return dbx_stream_refuse (refusal);
+    }
+
+  s = dbx_stream_start (conn, sql, NULL, 0, max_rows, guard);
   s->exporting = TRUE;
   s->header = header != 0;
   s->path = g_strdup (path);
@@ -778,6 +1005,7 @@ typedef struct
   CmacsDbxDoneCb     done_cb;
   guint64            token;
   int                tx_depth_on_success;   /* -1 to leave it alone */
+  int                tx_before;             /* restored on failure */
 } CmacsDbxStatementJob;
 
 static void
@@ -791,6 +1019,9 @@ dbx_on_executed (GObject *source, GAsyncResult *result, gpointer user_data)
     {
       const char *message = err && err->message ? err->message
         : "the statement failed";
+
+      if (job->tx_depth_on_success > 0)
+        cmacs_dbx_conn_set_tx_depth (job->conn, job->tx_before);
 
       if (job->execute_cb != NULL)
         job->execute_cb (job->token, 0, 0, message);
@@ -823,7 +1054,7 @@ static void
 dbx_statement_async (CmacsDbxConn *conn, const char *sql,
                      const CmacsDbxParam *params, int n_params,
                      CmacsDbxExecuteCb execute_cb, CmacsDbxDoneCb done_cb,
-                     guint64 token, int tx_depth_on_success)
+                     guint64 token, int tx_depth_on_success, DbxGuard guard)
 {
   OrmConnection *connection = cmacs_dbx_conn_orm (conn);
   CmacsDbxStatementJob *job;
@@ -845,13 +1076,20 @@ dbx_statement_async (CmacsDbxConn *conn, const char *sql,
   job->done_cb = done_cb;
   job->token = token;
   job->tx_depth_on_success = tx_depth_on_success;
+  job->tx_before = cmacs_dbx_conn_tx_depth (conn);
+  /* An opened transaction counts from the moment it is issued, so that a
+     guard queued behind it already knows; see dbx_stream_start. */
+  if (tx_depth_on_success > 0)
+    cmacs_dbx_conn_set_tx_depth (conn, tx_depth_on_success);
 
+  dbx_guard_open (connection, guard);
   values = dbx_params_to_list (params, n_params);
   context = dbx_push_context ();
   orm_connection_execute_async (connection, sql, values,
                                 cmacs_dbx_conn_cancellable (conn),
                                 dbx_on_executed, job);
   dbx_pop_context (context);
+  dbx_guard_close (connection, guard);
   dbx_params_list_free (values);
 }
 
@@ -860,6 +1098,8 @@ cmacs_dbx_execute_async (CmacsDbxConn *conn, const char *sql,
                          const CmacsDbxParam *params, int n_params,
                          CmacsDbxExecuteCb cb, guint64 token)
 {
+  DbxGuard guard = DBX_GUARD_NONE;
+
   if (cb == NULL)
     return;
 
@@ -867,14 +1107,20 @@ cmacs_dbx_execute_async (CmacsDbxConn *conn, const char *sql,
      read-only connection that refused SELECTs but ran DELETEs because
      the caller reached for the other primitive would be worse than no
      guard, since it would look like one. */
-  if (cmacs_dbx_conn_read_only (conn) && !cmacs_dbx_sql_is_read_only (sql))
+  if (cmacs_dbx_conn_read_only (conn))
     {
-      cb (token, 0, 0,
-          "this connection is read-only, and that statement writes");
-      return;
+      const char *refusal = dbx_guard_choose (conn, sql, &guard);
+
+      if (refusal != NULL)
+        {
+          cb (token, 0, 0, refusal);
+          return;
+        }
     }
 
-  dbx_statement_async (conn, sql, params, n_params, cb, NULL, token, -1);
+  dbx_statement_async (conn, sql, params, n_params, cb, NULL, token,
+                       cmacs_dbx_sql_transaction_effect
+                       (sql, cmacs_dbx_conn_dialect (conn)), guard);
 }
 
 /* ------------------------------------------------------------------ */
@@ -891,7 +1137,8 @@ cmacs_dbx_begin_async (CmacsDbxConn *conn, CmacsDbxDoneCb cb, guint64 token)
       cb (token, "this connection is read-only");
       return;
     }
-  dbx_statement_async (conn, "BEGIN", NULL, 0, NULL, cb, token, 1);
+  dbx_statement_async (conn, "BEGIN", NULL, 0, NULL, cb, token, 1,
+                       DBX_GUARD_NONE);
 }
 
 void
@@ -899,7 +1146,8 @@ cmacs_dbx_commit_async (CmacsDbxConn *conn, CmacsDbxDoneCb cb, guint64 token)
 {
   if (cb == NULL)
     return;
-  dbx_statement_async (conn, "COMMIT", NULL, 0, NULL, cb, token, 0);
+  dbx_statement_async (conn, "COMMIT", NULL, 0, NULL, cb, token, 0,
+                       DBX_GUARD_NONE);
 }
 
 void
@@ -917,11 +1165,13 @@ cmacs_dbx_rollback_async (CmacsDbxConn *conn, const char *savepoint,
 
       /* Rolling back to a savepoint leaves the transaction open, so the
          depth is unchanged; only a whole-transaction rollback ends it. */
-      dbx_statement_async (conn, sql, NULL, 0, NULL, cb, token, -1);
+      dbx_statement_async (conn, sql, NULL, 0, NULL, cb, token, -1,
+                       DBX_GUARD_NONE);
       return;
     }
 
-  dbx_statement_async (conn, "ROLLBACK", NULL, 0, NULL, cb, token, 0);
+  dbx_statement_async (conn, "ROLLBACK", NULL, 0, NULL, cb, token, 0,
+                       DBX_GUARD_NONE);
 }
 
 void
@@ -949,7 +1199,8 @@ cmacs_dbx_savepoint_async (CmacsDbxConn *conn, const char *name,
 
   /* A SAVEPOINT outside a transaction starts one, so the depth becomes
      non-zero either way. */
-  dbx_statement_async (conn, sql, NULL, 0, NULL, cb, token, 1);
+  dbx_statement_async (conn, sql, NULL, 0, NULL, cb, token, 1,
+                       DBX_GUARD_NONE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1006,6 +1257,7 @@ dbx_apply_job_free (CmacsDbxApplyJob *job)
 static void
 dbx_apply_report (CmacsDbxApplyJob *job)
 {
+  cmacs_dbx_conn_adjust_batches (job->conn, -1);
   cmacs_dbx_conn_set_tx_depth (job->conn, job->outer_depth);
 
   if (job->failure != NULL)
@@ -1428,6 +1680,8 @@ cmacs_dbx_apply_edits_async (CmacsDbxConn *conn, CmacsDbxEditOp *ops,
      what the user did before it. */
   job->outer_depth = cmacs_dbx_conn_tx_depth (conn);
   job->savepoint = job->outer_depth > 0;
+
+  cmacs_dbx_conn_adjust_batches (conn, 1);
 
   dbx_apply_step (job);
 }

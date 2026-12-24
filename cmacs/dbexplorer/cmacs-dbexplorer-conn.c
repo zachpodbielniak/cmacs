@@ -50,6 +50,7 @@ struct _CmacsDbxConn
   gint           tag;            /* the integer handle Lisp holds */
   gboolean       read_only;
   gint           tx_depth;       /* explicit transactions this layer opened */
+  gint           batches;        /* edit batches being applied right now */
   gulong         state_handler;
 };
 
@@ -197,15 +198,71 @@ cmacs_dbx_edit_ops_free (CmacsDbxEditOp *ops, int n_ops)
 /* The read-only classifier                                            */
 /* ------------------------------------------------------------------ */
 
-/* Skip whitespace and comments from *P onwards.
+/* The second line of defence.  The first is the database itself, put in
+   a read-only state around every statement that has to be a read (see
+   "Read-only enforcement" in cmacs-dbexplorer-query.c).  This half
+   refuses early, with a message that says why, and covers what a
+   read-only transaction does not: MySQL's INTO OUTFILE, and a statement
+   hidden behind another one.
 
-   Repeatedly, because a comment can be followed by whitespace followed
-   by another comment, and someone who wants a DELETE past a read-only
-   guard will happily prefix it with a block comment, a line comment and
-   a newline.  A single pass that stopped after the first comment would
-   classify that statement on a first keyword it never reached.  */
-static void
-dbx_skip_blanks (const char **p)
+   It tokenizes the WHOLE text by the rules of the dialect that will run
+   it, because the dialects disagree about where a string ends, and a
+   scanner that thinks it is still inside a literal does not see the
+   DELETE after it.  Anything it cannot tokenize with certainty makes the
+   statement a write: a refused SELECT is a nuisance and a table is
+   not.  */
+
+typedef enum
+{
+  DBX_SQL_SQLITE   = 1 << 0,
+  DBX_SQL_POSTGRES = 1 << 1,
+  DBX_SQL_MYSQL    = 1 << 2,
+  DBX_SQL_ANY      = DBX_SQL_SQLITE | DBX_SQL_POSTGRES | DBX_SQL_MYSQL
+} DbxSqlDialect;
+
+typedef enum
+{
+  DBX_TOK_END,          /* nothing left */
+  DBX_TOK_WORD,         /* a bare word or number */
+  DBX_TOK_QUOTED,       /* a string literal or a quoted identifier */
+  DBX_TOK_PUNCT,        /* one byte of anything else */
+  DBX_TOK_BAD           /* cannot be tokenized with certainty */
+} DbxTokenType;
+
+typedef struct
+{
+  DbxTokenType  type;
+  const char   *start;
+  gsize         len;
+} DbxToken;
+
+static DbxSqlDialect
+dbx_sql_dialect (const char *name)
+{
+  if (name == NULL)
+    return DBX_SQL_ANY;
+  if (g_ascii_strncasecmp (name, "sqlite", 6) == 0)
+    return DBX_SQL_SQLITE;
+  if (g_ascii_strncasecmp (name, "postgres", 8) == 0)
+    return DBX_SQL_POSTGRES;
+  if (g_ascii_strncasecmp (name, "mysql", 5) == 0
+      || g_ascii_strncasecmp (name, "mariadb", 7) == 0)
+    return DBX_SQL_MYSQL;
+  return DBX_SQL_ANY;
+}
+
+/* Non-ASCII bytes are identifier characters in all three dialects.  */
+static gboolean
+dbx_word_byte (char c)
+{
+  return g_ascii_isalnum (c) || c == '_' || ((guchar) c) >= 0x80;
+}
+
+/* Skip whitespace and comments from *P onwards.  FALSE when a comment is
+   one this cannot be sure of: unterminated, or MySQL's executable kind,
+   whose contents the server runs.  */
+static gboolean
+dbx_skip_blanks (const char **p, DbxSqlDialect dialect)
 {
   const char *s = *p;
 
@@ -214,26 +271,50 @@ dbx_skip_blanks (const char **p)
       while (*s != '\0' && g_ascii_isspace (*s))
         s++;
 
-      if (s[0] == '-' && s[1] == '-')
+      /* MySQL wants a blank after the two dashes: `1--1' is arithmetic
+         there, and calling it a comment would hide the rest of the
+         line. */
+      if ((s[0] == '-' && s[1] == '-'
+           && (dialect != DBX_SQL_MYSQL
+               || s[2] == '\0' || g_ascii_isspace (s[2])
+               || g_ascii_iscntrl (s[2])))
+          || (s[0] == '#' && dialect == DBX_SQL_MYSQL))
         {
-          while (*s != '\0' && *s != '\n')
+          /* PostgreSQL also ends the line at a bare carriage return. */
+          while (*s != '\0' && *s != '\n'
+                 && !(*s == '\r' && dialect == DBX_SQL_POSTGRES))
             s++;
           continue;
         }
 
       if (s[0] == '/' && s[1] == '*')
         {
-          const char *close = strstr (s + 2, "*/");
+          int depth = 1;
 
-          /* An unterminated block comment swallows the rest of the
-             statement, so there is no first keyword to judge.  Leaving
-             the cursor on the terminator makes the caller fail closed. */
-          if (close == NULL)
+          s += 2;
+          if (dialect == DBX_SQL_MYSQL
+              && (*s == '!' || ((*s == 'M' || *s == 'm') && s[1] == '!')))
+            return FALSE;
+
+          while (depth > 0)
             {
-              *p = s + strlen (s);
-              return;
+              if (*s == '\0')
+                return FALSE;
+              if (s[0] == '*' && s[1] == '/')
+                {
+                  depth--;
+                  s += 2;
+                }
+              /* Only PostgreSQL nests them. */
+              else if (dialect == DBX_SQL_POSTGRES
+                       && s[0] == '/' && s[1] == '*')
+                {
+                  depth++;
+                  s += 2;
+                }
+              else
+                s++;
             }
-          s = close + 2;
           continue;
         }
 
@@ -241,199 +322,271 @@ dbx_skip_blanks (const char **p)
     }
 
   *p = s;
+  return TRUE;
 }
 
-/* Read the identifier at *P, advancing past it.  Returns NULL at
-   anything that is not a bare word -- a quoted identifier, a paren, a
-   string literal -- because the caller only ever wants a keyword and
-   "not a keyword" has to be distinguishable from "some keyword".  */
-static gchar *
-dbx_take_word (const char **p)
-{
-  const char *s = *p;
-  const char *start = s;
+/* Step over the quoted run that starts at *P and ends at CLOSE, where a
+   doubled CLOSE stands for itself.
 
-  while (*s != '\0' && (g_ascii_isalnum (*s) || *s == '_'))
+   ESCAPES says a backslash certainly escapes.  Without it a backslash
+   right before the closing quote depends on a server setting
+   (standard_conforming_strings, NO_BACKSLASH_ESCAPES), so BACKSLASH_BAD
+   makes that a refusal rather than a guess.  */
+static gboolean
+dbx_skip_quoted (const char **p, char close, gboolean escapes,
+                 gboolean backslash_bad)
+{
+  const char *s = *p + 1;
+
+  for (; *s != '\0'; s++)
+    {
+      if (*s == '\\' && escapes)
+        {
+          if (s[1] == '\0')
+            return FALSE;
+          s++;
+          continue;
+        }
+      if (*s == '\\' && backslash_bad && s[1] == close)
+        return FALSE;
+      if (*s == close)
+        {
+          if (s[1] != close)
+            {
+              *p = s + 1;
+              return TRUE;
+            }
+          s++;
+        }
+    }
+
+  return FALSE;
+}
+
+/* Step over a PostgreSQL dollar-quoted string at *P.  FALSE, with *P
+   alone, when there is none; TRUE with *P NULL when it never ends.  */
+static gboolean
+dbx_skip_dollar_quoted (const char **p)
+{
+  const char *s = *p + 1;
+  const char *close;
+  g_autofree gchar *delimiter = NULL;
+
+  if (g_ascii_isdigit (*s))
+    return FALSE;
+  while (dbx_word_byte (*s))
     s++;
-  if (s == start)
-    return NULL;
-  *p = s;
-  return g_strndup (start, (gsize) (s - start));
+  if (*s != '$')
+    return FALSE;
+  s++;
+
+  delimiter = g_strndup (*p, (gsize) (s - *p));
+  close = strstr (s, delimiter);
+  *p = close != NULL ? close + strlen (delimiter) : NULL;
+  return TRUE;
 }
 
-static gboolean
-dbx_word_is (const gchar *word, const gchar *keyword)
+/* Read the next token of SQL at *P under exactly one DIALECT.  */
+static DbxToken
+dbx_next_token (const char **p, DbxSqlDialect dialect)
 {
-  return word != NULL && g_ascii_strcasecmp (word, keyword) == 0;
+  DbxToken token = { DBX_TOK_BAD, NULL, 0 };
+  const char *s;
+
+  if (!dbx_skip_blanks (p, dialect))
+    return token;
+
+  s = token.start = *p;
+
+  if (*s == '\0')
+    {
+      token.type = DBX_TOK_END;
+      return token;
+    }
+
+  if (*s == '\'' || *s == '"' || (*s == '`' && dialect != DBX_SQL_POSTGRES))
+    {
+      if (!dbx_skip_quoted (&s, *s, FALSE,
+                            dialect != DBX_SQL_SQLITE && *s != '`'))
+        return token;
+      token.type = DBX_TOK_QUOTED;
+    }
+  /* SQLite takes SQL Server's [name], and a quote inside one is an
+     ordinary character.  Missing that is how "SELECT 1 AS [']; DELETE
+     ... --']" reads as one statement. */
+  else if (*s == '[' && dialect == DBX_SQL_SQLITE)
+    {
+      s = strchr (s, ']');
+      if (s == NULL)
+        return token;
+      s++;
+      token.type = DBX_TOK_QUOTED;
+    }
+  else if (*s == '$' && dialect == DBX_SQL_POSTGRES
+           && dbx_skip_dollar_quoted (&s))
+    {
+      if (s == NULL)
+        return token;
+      token.type = DBX_TOK_QUOTED;
+    }
+  /* SQLite's $name(...) variable takes any bytes at all between the
+     parens. */
+  else if (dialect == DBX_SQL_SQLITE && strchr ("$@#:", *s) != NULL
+           && dbx_word_byte (s[1]))
+    {
+      s++;
+      while (dbx_word_byte (*s) || *s == '$' || *s == ':')
+        s++;
+      if (*s == '(')
+        return token;
+      token.type = DBX_TOK_PUNCT;
+    }
+  else if (dbx_word_byte (*s))
+    {
+      while (dbx_word_byte (*s) || *s == '$')
+        s++;
+      /* `1$a$' was a number and then a dollar quote until PostgreSQL 15,
+         and is an error since. */
+      if (dialect == DBX_SQL_POSTGRES && g_ascii_isdigit (*token.start)
+          && memchr (token.start, '$', (gsize) (s - token.start)) != NULL)
+        return token;
+      if (dialect == DBX_SQL_POSTGRES && s - token.start == 1
+          && (*token.start == 'e' || *token.start == 'E') && *s == '\'')
+        {
+          if (!dbx_skip_quoted (&s, '\'', TRUE, FALSE))
+            return token;
+          token.type = DBX_TOK_QUOTED;
+        }
+      else
+        token.type = DBX_TOK_WORD;
+    }
+  else
+    {
+      s++;
+      token.type = DBX_TOK_PUNCT;
+    }
+
+  token.len = (gsize) (s - token.start);
+  *p = s;
+  return token;
 }
 
-/* Whether a WITH statement's body is a read.
-
-   A common table expression is a prefix, not a statement: `WITH x AS
-   (...) SELECT' reads and `WITH x AS (...) DELETE FROM y' writes, and
-   the two are the same for everything up to the last close paren.  So
-   the CTE list is skipped by counting parentheses -- tracking string
-   literals, because a paren inside 'it''s (fine)' is not a paren -- and
-   the word after it is what decides.
-
-   Anything this cannot follow confidently is a write.  Failing closed
-   costs a refused SELECT; failing open costs a table.  */
 static gboolean
-dbx_with_is_read_only (const char *p)
+dbx_token_is (const DbxToken *token, const char *word)
+{
+  return token->type == DBX_TOK_WORD && strlen (word) == token->len
+    && g_ascii_strncasecmp (token->start, word, token->len) == 0;
+}
+
+static gboolean
+dbx_token_punct (const DbxToken *token, char c)
+{
+  return token->type == DBX_TOK_PUNCT && token->len == 1
+    && *token->start == c;
+}
+
+/* Tokenize all of SQL, dropping one trailing semicolon.  NULL when any
+   part of it cannot be tokenized, or when there is a second statement:
+   the drivers' unparameterised path hands the text to sqlite3_exec and
+   PQexec, which run every statement in it.  The array always ends with a
+   DBX_TOK_END.  */
+static GArray *
+dbx_tokenize (const char *sql, DbxSqlDialect dialect)
+{
+  g_autoptr(GArray) tokens = g_array_new (FALSE, FALSE, sizeof (DbxToken));
+  gboolean ended = FALSE;
+  DbxToken token;
+
+  do
+    {
+      token = dbx_next_token (&sql, dialect);
+      if (token.type == DBX_TOK_BAD)
+        return NULL;
+      if (dbx_token_punct (&token, ';'))
+        {
+          ended = TRUE;
+          continue;
+        }
+      if (ended && token.type != DBX_TOK_END)
+        return NULL;
+      g_array_append_val (tokens, token);
+    }
+  while (token.type != DBX_TOK_END);
+
+  return g_steal_pointer (&tokens);
+}
+
+/* Step from the open paren at I to just past its match.  0 when there is
+   none.  */
+static guint
+dbx_skip_parens (GArray *tokens, guint i)
 {
   int depth = 0;
-  gboolean seen_body = FALSE;
 
-  for (;;)
+  for (; i < tokens->len; i++)
     {
-      g_autofree gchar *word = NULL;
+      const DbxToken *token = &g_array_index (tokens, DbxToken, i);
 
-      dbx_skip_blanks (&p);
-      if (*p == '\0')
-        return FALSE;
-
-      if (depth == 0 && seen_body)
-        {
-          /* Between CTEs the only thing that may follow a definition is
-             a comma and another one; anything else is the statement. */
-          if (*p == ',')
-            {
-              p++;
-              seen_body = FALSE;
-              continue;
-            }
-          word = dbx_take_word (&p);
-          if (dbx_word_is (word, "SELECT") || dbx_word_is (word, "VALUES"))
-            return TRUE;
-          return FALSE;
-        }
-
-      if (*p == '\'' || *p == '"' || *p == '`')
-        {
-          char quote = *p++;
-
-          while (*p != '\0')
-            {
-              if (*p == quote)
-                {
-                  /* A doubled quote is an escaped one, not the end. */
-                  if (p[1] == quote)
-                    p += 2;
-                  else
-                    break;
-                }
-              else
-                p++;
-            }
-          if (*p == '\0')
-            return FALSE;
-          p++;
-          continue;
-        }
-
-      if (*p == '(')
-        {
-          depth++;
-          p++;
-          continue;
-        }
-
-      if (*p == ')')
-        {
-          depth--;
-          p++;
-          if (depth < 0)
-            return FALSE;
-          if (depth == 0)
-            seen_body = TRUE;
-          continue;
-        }
-
-      word = dbx_take_word (&p);
-      if (word == NULL)
-        p++;                    /* punctuation inside the CTE list */
-      else if (dbx_word_is (word, "INSERT")
-               || dbx_word_is (word, "UPDATE")
-               || dbx_word_is (word, "DELETE")
-               || dbx_word_is (word, "MERGE")
-               || dbx_word_is (word, "REPLACE"))
-        /* A data-modifying CTE body: PostgreSQL executes `WITH t AS
-           (DELETE FROM x RETURNING *) SELECT ...' -- the write happens
-           even though the statement ends in SELECT.  Any DML keyword
-           anywhere in the CTE prefix (string literals and quoted
-           identifiers were already skipped above, so this is a bare
-           keyword position) classifies the whole statement as a write.
-           An unquoted column actually named `delete' costs a refused
-           SELECT; the other direction costs a table.  */
-        return FALSE;
+      if (dbx_token_punct (token, '('))
+        depth++;
+      else if (dbx_token_punct (token, ')') && --depth == 0)
+        return i + 1;
     }
+  return 0;
 }
 
-/* Whether SQL contains more than one top-level statement.
+/* Whether the WITH statement whose tokens after WITH start at I reads.
 
-   The drivers run an unparameterised string through the multi-statement
-   execution APIs -- sqlite3_exec, PQexec -- so "SELECT 1; DELETE FROM t"
-   would sail past a classifier that only reads the first keyword: the
-   SELECT is judged, both run.  A second statement therefore makes the
-   whole string unclassifiable as a read.  Semicolons inside string
-   literals, quoted identifiers and comments are not separators, and a
-   trailing semicolon with nothing after it is not a second statement.
-   Anything unterminated fails closed, same as dbx_skip_blanks.  */
+   A common table expression is a prefix: `WITH x AS (...) SELECT' reads
+   and `WITH x AS (...) DELETE FROM y' writes, and the word after the
+   last definition is what tells them apart.  A definition's own body can
+   write too -- PostgreSQL executes `WITH t AS (DELETE FROM x RETURNING
+   *) SELECT ...' -- so any of the DML words before the final SELECT is a
+   write.  An unquoted column actually named `delete' costs a refused
+   query.  */
 static gboolean
-dbx_sql_is_multi_statement (const char *sql)
+dbx_with_is_read_only (GArray *tokens, guint i)
 {
-  const char *p = sql;
+  static const char *const dml[] =
+    { "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", NULL };
+  int depth = 0;
+  gboolean after_paren = FALSE;
 
-  while (*p != '\0')
+  for (; i < tokens->len; i++)
     {
-      if (*p == '\'' || *p == '"' || *p == '`')
-        {
-          char quote = *p++;
+      const DbxToken *token = &g_array_index (tokens, DbxToken, i);
+      int k;
 
-          while (*p != '\0')
-            {
-              if (*p == quote)
-                {
-                  /* A doubled quote is an escaped one, not the end. */
-                  if (p[1] == quote)
-                    p += 2;
-                  else
-                    break;
-                }
-              else
-                p++;
-            }
-          if (*p == '\0')
-            return TRUE;
-          p++;
+      if (token->type == DBX_TOK_END)
+        return FALSE;
+
+      for (k = 0; dml[k] != NULL; k++)
+        if (dbx_token_is (token, dml[k]))
+          return FALSE;
+
+      if (dbx_token_punct (token, '('))
+        depth++;
+      else if (dbx_token_punct (token, ')'))
+        {
+          if (--depth < 0)
+            return FALSE;
+          after_paren = depth == 0;
           continue;
         }
-
-      if (p[0] == '-' && p[1] == '-')
+      else if (depth == 0)
         {
-          while (*p != '\0' && *p != '\n')
-            p++;
-          continue;
+          /* Only right after a definition's close paren is this the
+             statement: `WITH values AS (...) DELETE' names a table
+             expression `values'. */
+          if (dbx_token_is (token, "SELECT") || dbx_token_is (token, "VALUES"))
+            return after_paren;
+          /* After a close paren: the AS that follows a column list, the
+             comma before the next definition, or the statement. */
+          if (after_paren && !dbx_token_is (token, "AS")
+              && !dbx_token_punct (token, ','))
+            return FALSE;
         }
-
-      if (p[0] == '/' && p[1] == '*')
-        {
-          const char *close = strstr (p + 2, "*/");
-
-          if (close == NULL)
-            return TRUE;
-          p = close + 2;
-          continue;
-        }
-
-      if (*p == ';')
-        {
-          p++;
-          dbx_skip_blanks (&p);
-          return *p != '\0';
-        }
-
-      p++;
+      after_paren = FALSE;
     }
 
   return FALSE;
@@ -453,153 +606,209 @@ static const char *const dbx_read_only_pragmas[] =
   NULL
 };
 
-/* Whether a PRAGMA statement only reads.
+/* The pragmas that do something without being given an argument.  */
+static const char *const dbx_acting_pragmas[] =
+{
+  "incremental_vacuum", "optimize", "shrink_memory", "wal_checkpoint",
+  NULL
+};
+
+/* Whether the PRAGMA whose tokens after PRAGMA start at I only reads.
 
    A bare `PRAGMA journal_mode' reports and `PRAGMA journal_mode = WAL'
-   sets, so an `=' is decisive.  An argument list is not: it is a setter
-   as often as a getter, so a parenthesised pragma is a read only when it
-   is one of the introspection pragmas above.  Everything else -- a
-   trailing token this does not understand, a name it has not heard
-   of -- is a write, because a refused query is a smaller mistake than a
-   `PRAGMA writable_schema = ON' that got through.  */
+   sets, so an `=' is decisive.  A parenthesised pragma is a read only
+   when it is one of the introspection pragmas above.  Everything else --
+   a trailing token this does not understand, a name it has not heard
+   of -- is a write.  */
 static gboolean
-dbx_pragma_is_read_only (const char *p)
+dbx_pragma_is_read_only (GArray *tokens, guint i)
 {
-  g_autofree gchar *name = NULL;
-  int i;
-
-  dbx_skip_blanks (&p);
+  const DbxToken *name = &g_array_index (tokens, DbxToken, i);
+  const DbxToken *next;
+  gboolean argument;
+  int k;
 
   /* A schema-qualified pragma (`PRAGMA main.journal_mode') is still the
      same pragma; step over the qualifier and judge the rest. */
-  for (;;)
+  while (name->type == DBX_TOK_WORD
+         && dbx_token_punct (&g_array_index (tokens, DbxToken, i + 1), '.'))
     {
-      g_free (name);
-      name = dbx_take_word (&p);
-      if (name == NULL)
-        return FALSE;
-      dbx_skip_blanks (&p);
-      if (*p != '.')
-        break;
-      p++;
-      dbx_skip_blanks (&p);
+      i += 2;
+      name = &g_array_index (tokens, DbxToken, i);
     }
-
-  if (*p == '\0' || *p == ';')
-    return TRUE;
-
-  if (*p != '(')
+  if (name->type != DBX_TOK_WORD)
     return FALSE;
 
-  for (i = 0; dbx_read_only_pragmas[i] != NULL; i++)
-    if (g_ascii_strcasecmp (name, dbx_read_only_pragmas[i]) == 0)
-      return TRUE;
+  next = &g_array_index (tokens, DbxToken, i + 1);
+  argument = dbx_token_punct (next, '(');
+  if (!argument && next->type != DBX_TOK_END)
+    return FALSE;
 
+  if (!argument)
+    {
+      for (k = 0; dbx_acting_pragmas[k] != NULL; k++)
+        if (dbx_token_is (name, dbx_acting_pragmas[k]))
+          return FALSE;
+      return TRUE;
+    }
+
+  for (k = 0; dbx_read_only_pragmas[k] != NULL; k++)
+    if (dbx_token_is (name, dbx_read_only_pragmas[k]))
+      return TRUE;
   return FALSE;
 }
 
-int
-cmacs_dbx_sql_is_read_only (const char *sql)
+/* EXPLAIN is only as read-only as the statement under it: on PostgreSQL,
+   EXPLAIN ANALYZE DELETE *runs* the DELETE.  Step over the options --
+   bare keywords, the parenthesised (ANALYZE, BUFFERS) form, MySQL's
+   FORMAT=json -- to the statement.  */
+static guint
+dbx_skip_explain_options (GArray *tokens, guint i)
 {
-  const char *p = sql;
-  g_autofree gchar *word = NULL;
+  for (;;)
+    {
+      const DbxToken *token = &g_array_index (tokens, DbxToken, i);
 
-  if (sql == NULL)
-    return 0;
+      if (dbx_token_punct (token, '('))
+        {
+          i = dbx_skip_parens (tokens, i);
+          if (i == 0)
+            return tokens->len - 1;
+        }
+      else if (dbx_token_is (token, "ANALYZE")
+               || dbx_token_is (token, "VERBOSE")
+               || dbx_token_is (token, "QUERY")
+               || dbx_token_is (token, "PLAN"))
+        i++;
+      else if (dbx_token_is (token, "FORMAT")
+               && dbx_token_punct (&g_array_index (tokens, DbxToken, i + 1),
+                                   '=')
+               && i + 3 < tokens->len)
+        i += 3;
+      else
+        return i;
+    }
+}
 
-  /* More than one statement means the first keyword judges only the
-     first statement while the driver would run all of them, so the
-     string as a whole cannot be certified as a read.  */
-  if (dbx_sql_is_multi_statement (sql))
-    return 0;
+static gboolean
+dbx_sql_reads (const char *sql, DbxSqlDialect dialect)
+{
+  g_autoptr(GArray) tokens = dbx_tokenize (sql, dialect);
+  const DbxToken *first;
+  guint i = 0;
+  guint k;
 
-  dbx_skip_blanks (&p);
-  word = dbx_take_word (&p);
-  if (word == NULL)
-    return 0;
+  if (tokens == NULL)
+    return FALSE;
+
+  first = &g_array_index (tokens, DbxToken, 0);
+  while (dbx_token_is (first, "EXPLAIN"))
+    {
+      i = dbx_skip_explain_options (tokens, i + 1);
+      first = &g_array_index (tokens, DbxToken, i);
+    }
+
+  if (dbx_token_is (first, "PRAGMA"))
+    return dbx_pragma_is_read_only (tokens, i + 1);
 
   /* The allowlist.  Everything not on it is a write, which is the only
      ordering that is safe as the SQL dialects grow new statements: a new
      keyword nobody here has heard of is refused rather than waved
-     through.  A RETURNING trailer changes nothing, because only the
-     first keyword is ever consulted -- DELETE ... RETURNING is a DELETE. */
-  if (dbx_word_is (word, "SELECT")
-      || dbx_word_is (word, "VALUES")
-      || dbx_word_is (word, "SHOW"))
-    return 1;
+     through. */
+  if (!(dbx_token_is (first, "SELECT") || dbx_token_is (first, "VALUES")
+        || dbx_token_is (first, "SHOW") || dbx_token_is (first, "WITH")))
+    return FALSE;
 
-  if (dbx_word_is (word, "EXPLAIN"))
+  /* SELECT ... INTO creates a table on PostgreSQL and writes a file on
+     MySQL.  The word is reserved in all three, so nothing else is spelled
+     this way outside quotes. */
+  for (k = i; k < tokens->len; k++)
+    if (dbx_token_is (&g_array_index (tokens, DbxToken, k), "INTO"))
+      return FALSE;
+
+  if (dbx_token_is (first, "WITH"))
+    return dbx_with_is_read_only (tokens, i + 1);
+
+  return TRUE;
+}
+
+int
+cmacs_dbx_sql_is_read_only (const char *sql, const char *dialect)
+{
+  static const DbxSqlDialect each[] =
+    { DBX_SQL_SQLITE, DBX_SQL_POSTGRES, DBX_SQL_MYSQL };
+  DbxSqlDialect which = dbx_sql_dialect (dialect);
+  gsize i;
+
+  if (sql == NULL)
+    return 0;
+
+  /* A backend this has never heard of: it must read as a read by
+     everybody's rules. */
+  for (i = 0; i < G_N_ELEMENTS (each); i++)
+    if ((which & each[i]) != 0 && !dbx_sql_reads (sql, each[i]))
+      return 0;
+  return 1;
+}
+
+/* What running SQL does to the connection's transaction: 1 when it
+   leaves one open, 0 when it ends one, -1 when it does neither.
+
+   A person can type BEGIN into the workbench, and wrapping an agent's
+   read in a transaction of its own would then end theirs.  Text this
+   cannot tokenize is judged by the words it could read, and a BEGIN
+   anywhere counts: thinking a transaction is open when it is not costs
+   an unnecessary savepoint.  */
+int
+cmacs_dbx_sql_transaction_effect (const char *sql, const char *dialect)
+{
+  DbxSqlDialect which = dbx_sql_dialect (dialect);
+  gboolean leading = TRUE;
+  int effect = -1;
+  DbxToken token;
+
+  if (sql == NULL)
+    return -1;
+  if (which == DBX_SQL_ANY)
+    which = DBX_SQL_POSTGRES;
+
+  for (;;)
     {
-      /* EXPLAIN is only as read-only as the statement under it: on
-         PostgreSQL, EXPLAIN ANALYZE DELETE *runs* the DELETE.  Step
-         over the option syntax -- bare keywords, the parenthesised
-         (ANALYZE, BUFFERS) form, MySQL's FORMAT=json -- and judge what
-         is left with a recursive call.  */
-      for (;;)
+      token = dbx_next_token (&sql, which);
+      if (token.type == DBX_TOK_BAD || token.type == DBX_TOK_END)
+        return effect;
+      if (dbx_token_punct (&token, ';'))
         {
-          const char *peek;
-          g_autofree gchar *next = NULL;
-
-          dbx_skip_blanks (&p);
-
-          if (*p == '(')
-            {
-              int depth = 0;
-
-              while (*p != '\0')
-                {
-                  if (*p == '(')
-                    depth++;
-                  else if (*p == ')')
-                    {
-                      depth--;
-                      if (depth == 0)
-                        {
-                          p++;
-                          break;
-                        }
-                    }
-                  p++;
-                }
-              continue;
-            }
-
-          peek = p;
-          next = dbx_take_word (&peek);
-          if (dbx_word_is (next, "ANALYZE")
-              || dbx_word_is (next, "VERBOSE")
-              || dbx_word_is (next, "QUERY")
-              || dbx_word_is (next, "PLAN"))
-            {
-              p = peek;
-              continue;
-            }
-          if (dbx_word_is (next, "FORMAT"))
-            {
-              p = peek;
-              dbx_skip_blanks (&p);
-              if (*p == '=')
-                {
-                  g_autofree gchar *format = NULL;
-
-                  p++;
-                  dbx_skip_blanks (&p);
-                  format = dbx_take_word (&p);
-                }
-              continue;
-            }
-          break;
+          leading = TRUE;
+          continue;
         }
-      return cmacs_dbx_sql_is_read_only (p);
+      if (leading)
+        {
+          if (dbx_token_is (&token, "BEGIN") || dbx_token_is (&token, "START")
+              || dbx_token_is (&token, "SAVEPOINT"))
+            effect = 1;
+          else if (dbx_token_is (&token, "COMMIT")
+                   || dbx_token_is (&token, "END")
+                   || dbx_token_is (&token, "ABORT"))
+            effect = 0;
+          else if (dbx_token_is (&token, "ROLLBACK"))
+            {
+              const char *peek = sql;
+              DbxToken next = dbx_next_token (&peek, which);
+
+              if (dbx_token_is (&next, "WORK")
+                  || dbx_token_is (&next, "TRANSACTION"))
+                next = dbx_next_token (&peek, which);
+              /* ROLLBACK TO a savepoint leaves the transaction open. */
+              if (!dbx_token_is (&next, "TO"))
+                effect = 0;
+            }
+        }
+      /* MySQL without autocommit always has a transaction open. */
+      if (which == DBX_SQL_MYSQL && dbx_token_is (&token, "AUTOCOMMIT"))
+        effect = 1;
+      leading = FALSE;
     }
-
-  if (dbx_word_is (word, "WITH"))
-    return dbx_with_is_read_only (p) ? 1 : 0;
-
-  if (dbx_word_is (word, "PRAGMA"))
-    return dbx_pragma_is_read_only (p) ? 1 : 0;
-
-  return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -686,6 +895,34 @@ dbx_conn_free (CmacsDbxConn *conn)
   g_free (conn);
 }
 
+/* Have SQLite itself refuse writes on CONN, or allow them again.  This
+   holds whatever the classifier made of a statement.  The other backends
+   have no per-session switch a SELECT cannot turn off again, so there
+   every statement of a read-only connection runs in a read-only
+   transaction instead; see cmacs-dbexplorer-query.c.  */
+static void
+dbx_conn_apply_read_only (CmacsDbxConn *conn)
+{
+  GMainContext *context;
+
+  if (conn->connection == NULL
+      || dbx_sql_dialect (conn->dialect) != DBX_SQL_SQLITE)
+    return;
+
+  context = cmacs_glib_get_context ();
+  if (context != NULL)
+    g_main_context_push_thread_default (context);
+  /* Queued ahead of anything issued after this returns, because a
+     connection runs its statements in order.  No callback: a pragma that
+     sets a flag cannot fail on an open database. */
+  orm_connection_execute_async (conn->connection,
+                                conn->read_only ? "PRAGMA query_only = ON"
+                                : "PRAGMA query_only = OFF",
+                                NULL, NULL, NULL, NULL);
+  if (context != NULL)
+    g_main_context_pop_thread_default (context);
+}
+
 static void
 dbx_on_connected (GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -709,6 +946,9 @@ dbx_on_connected (GObject *source, GAsyncResult *result, gpointer user_data)
   conn->state_handler =
     g_signal_connect (connection, "state-changed",
                       G_CALLBACK (dbx_on_state_changed), conn);
+
+  if (conn->read_only)
+    dbx_conn_apply_read_only (conn);
 
   job->cb (job->token, conn, conn->dialect, NULL);
   g_free (job);
@@ -852,8 +1092,12 @@ cmacs_dbx_conn_read_only (CmacsDbxConn *conn)
 void
 cmacs_dbx_conn_set_read_only (CmacsDbxConn *conn, int flag)
 {
-  if (conn != NULL)
-    conn->read_only = flag ? TRUE : FALSE;
+  gboolean read_only = flag ? TRUE : FALSE;
+
+  if (conn == NULL || conn->read_only == read_only)
+    return;
+  conn->read_only = read_only;
+  dbx_conn_apply_read_only (conn);
 }
 
 int
@@ -867,6 +1111,19 @@ cmacs_dbx_conn_set_tx_depth (CmacsDbxConn *conn, int depth)
 {
   if (conn != NULL)
     conn->tx_depth = depth < 0 ? 0 : depth;
+}
+
+void
+cmacs_dbx_conn_adjust_batches (CmacsDbxConn *conn, int delta)
+{
+  if (conn != NULL)
+    conn->batches = MAX (0, conn->batches + delta);
+}
+
+int
+cmacs_dbx_conn_batches (CmacsDbxConn *conn)
+{
+  return conn != NULL ? conn->batches : 0;
 }
 
 int

@@ -13,11 +13,13 @@
 #ifdef HAVE_CMACS_CRISPY
 
 #include "lisp.h"
+#include "coding.h"
 #include "epaths.h"
 #include "cmacs-crispy.h"
 #include "cmacs-eval-dispatch.h"
 #include <crispy.h>
 #include <gmodule.h>
+#include <dlfcn.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -387,16 +389,17 @@ Returns stdout output. */)
   return result;
 }
 
-DEFUN ("crispy-compile", Fcrispy_compile, Scrispy_compile, 1, 1, 0,
-       doc: /* Compile FILE as a crispy script.  Return the cached binary path. */)
-  (Lisp_Object file)
+/* A new script for FILE, a Lisp file name relative to the buffer's
+   directory like any other, with the cmacs API's flags -- the flags are
+   part of what a compiled script is cached under.  Signals on error. */
+static CrispyScript *
+cmacs_crispy_script_for_file (Lisp_Object file)
 {
   CrispyScript *script;
   GError *err = NULL;
-  const gchar *cached_path;
-  Lisp_Object result;
 
   CHECK_STRING (file);
+  file = ENCODE_FILE (Fexpand_file_name (file, Qnil));
   cmacs_crispy_ensure_init ();
 
   script = crispy_script_new_from_file (
@@ -412,9 +415,38 @@ DEFUN ("crispy-compile", Fcrispy_compile, Scrispy_compile, 1, 1, 0,
       xsignal1 (Qcrispy_error, msg);
     }
 
-  cached_path = crispy_script_get_temp_source_path (script);
-  result = cached_path ? build_string (cached_path) : Qnil;
+  cmacs_crispy_inject_api_flags (script);
+  return script;
+}
+
+DEFUN ("crispy-compile", Fcrispy_compile, Scrispy_compile, 1, 1, 0,
+       doc: /* Compile FILE as a crispy script.  Return the cached binary path.
+The script is loaded, to see that it can be, but its `main' is not called.
+`crispy-run' of an unchanged FILE then starts without compiling.  */)
+  (Lisp_Object file)
+{
+  CrispyScript *script;
+  GError *err = NULL;
+  gpointer main_func = NULL;
+  Dl_info info;
+  Lisp_Object result = Qnil;
+
+  script = cmacs_crispy_script_for_file (file);
+  cmacs_crispy_register_dispatch ();
+
+  if (crispy_script_load (script, &err)
+      && crispy_script_lookup_symbol (script, "main", &main_func)
+      && dladdr (main_func, &info) != 0)
+    result = DECODE_FILE (build_unibyte_string (info.dli_fname));
   g_object_unref (script);
+
+  if (NILP (result))
+    {
+      Lisp_Object msg = build_string (err != NULL ? err->message
+                                      : "No main() function found in script");
+      g_clear_error (&err);
+      xsignal1 (Qcrispy_error, msg);
+    }
 
   return result;
 }
@@ -428,41 +460,27 @@ usage: (crispy-run FILE &rest ARGS) */)
   CrispyScript *script;
   GError *err = NULL;
   gint rc;
-  gchar **argv;
+  gchar **argv, **owned;
   gint argc;
   ptrdiff_t i;
 
-  CHECK_STRING (args[0]);
-  cmacs_crispy_ensure_init ();
+  for (i = 0; i < nargs; i++)
+    CHECK_STRING (args[i]);
+  script = cmacs_crispy_script_for_file (args[0]);
   cmacs_crispy_register_dispatch ();
 
-  /* Build argv from elisp args. */
+  /* Copies: the script may run Lisp, and Lisp's GC moves string data.
+     And a second array, since `main' may move the pointers about.  */
   argc = (gint)(nargs - 1);
+  owned = g_new0 (gchar *, argc + 1);
   argv = g_new0 (gchar *, argc + 1);
   for (i = 0; i < argc; i++)
-    {
-      CHECK_STRING (args[i + 1]);
-      argv[i] = (gchar *)SSDATA (args[i + 1]);
-    }
+    argv[i] = owned[i] = g_strdup (SSDATA (args[i + 1]));
 
-  script = crispy_script_new_from_file (
-    SSDATA (args[0]),
-    CRISPY_COMPILER (cmacs_crispy_compiler),
-    CRISPY_CACHE_PROVIDER (cmacs_crispy_cache),
-    CRISPY_FLAG_NONE, &err);
-
-  if (script == NULL)
-    {
-      g_free (argv);
-      Lisp_Object msg = build_string (err->message);
-      g_error_free (err);
-      xsignal1 (Qcrispy_error, msg);
-    }
-
-  cmacs_crispy_inject_api_flags (script);
   rc = crispy_script_execute (script, argc, argv, &err);
   g_object_unref (script);
   g_free (argv);
+  g_strfreev (owned);
 
   if (err != NULL)
     {
@@ -481,12 +499,16 @@ Returns the exit code.  Output goes to Emacs's own stdout; use
   (Lisp_Object code)
 {
   GError *err = NULL;
+  gchar *source;
   gint rc;
 
   CHECK_STRING (code);
   cmacs_crispy_ensure_repl ();
 
-  rc = crispy_repl_eval (cmacs_crispy_repl, SSDATA (code), &err);
+  /* A copy: the code may run Lisp, and Lisp's GC moves string data. */
+  source = g_strdup (SSDATA (code));
+  rc = crispy_repl_eval (cmacs_crispy_repl, source, &err);
+  g_free (source);
 
   if (err != NULL)
     {
@@ -512,6 +534,7 @@ diagnostic. */)
   GError *err = NULL;
   struct cmacs_crispy_capture cap = { 0 };
   specpdl_ref count;
+  gchar *source;
   Lisp_Object result;
 
   CHECK_STRING (code);
@@ -523,7 +546,9 @@ diagnostic. */)
   if (!cmacs_crispy_capture_begin (&cap))
     error ("crispy-repl-eval-string: tmpfile() failed");
 
-  crispy_repl_eval (cmacs_crispy_repl, SSDATA (code), &err);
+  source = g_strdup (SSDATA (code));	/* see `crispy-repl-eval' */
+  crispy_repl_eval (cmacs_crispy_repl, source, &err);
+  g_free (source);
 
   result = cmacs_crispy_capture_end (&cap);
   unbind_to (count, Qnil);

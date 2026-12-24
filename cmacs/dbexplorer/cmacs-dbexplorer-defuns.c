@@ -568,14 +568,39 @@ DEFUN ("cmacs-dbexplorer--set-read-only", Fcmacs_dbexplorer__set_read_only,
        Scmacs_dbexplorer__set_read_only, 2, 2, 0,
        doc: /* Make HANDLE refuse writes when FLAG is non-nil.
 
-The guard is the SQL classifier, applied to every statement on both the
-query and the execute path.  It allows SELECT, VALUES, EXPLAIN, SHOW, a
-WITH whose body is a SELECT, and the pragmas that only report; anything
-else, including anything it cannot classify confidently, is a write.  */)
+Two guards apply to every statement on both the query and the execute
+path.  The database itself refuses writes: SQLite through `PRAGMA
+query_only', PostgreSQL and MySQL through a read-only transaction around
+each statement.  Before that, a classifier allows only SELECT, VALUES,
+EXPLAIN, SHOW, a WITH whose body is a SELECT, and the pragmas that only
+report; anything else, including anything it cannot classify
+confidently, is a write.  */)
   (Lisp_Object handle, Lisp_Object flag)
 {
   cmacs_dbx_conn_set_read_only (dbx_lookup (handle), NILP (flag) ? 0 : 1);
   return Qnil;
+}
+
+DEFUN ("cmacs-dbexplorer--sql-read-only-p",
+       Fcmacs_dbexplorer__sql_read_only_p,
+       Scmacs_dbexplorer__sql_read_only_p, 1, 2, 0,
+       doc: /* Return t when SQL is a single statement that only reads.
+
+DIALECT is a dialect name, "SQLite", "PostgreSQL" or "MySQL", and decides
+how quoting and comments are read; nil asks for a statement that is a
+read by the rules of all three.  This is the classifier behind
+`cmacs-dbexplorer--set-read-only'.  */)
+  (Lisp_Object sql, Lisp_Object dialect)
+{
+  g_autofree gchar *c_sql = NULL;
+  g_autofree gchar *c_dialect = NULL;
+
+  CHECK_STRING (sql);
+  if (!NILP (dialect))
+    CHECK_STRING (dialect);
+  c_sql = dbx_dup_string (sql);
+  c_dialect = dbx_dup_string_or_null (dialect);
+  return cmacs_dbx_sql_is_read_only (c_sql, c_dialect) ? Qt : Qnil;
 }
 
 DEFUN ("cmacs-dbexplorer--quote-identifier",
@@ -689,7 +714,9 @@ DEFUN ("cmacs-dbexplorer--query-async", Fcmacs_dbexplorer__query_async,
 PARAMS is a list of values bound to the statement's placeholders: a
 string, an integer, a float, or nil or `:null' for SQL NULL.  OPTIONS is
 a plist; `:max-rows' caps how many rows are read, and the terminating
-event says whether the cap was reached.
+event says whether the cap was reached.  A non-nil `:read-only' holds
+this statement to reading whatever the connection allows: a write is
+refused before it runs, and by the database if it gets that far.
 
 Rows do not come back from here.  They arrive on the session's stream
 callback -- see `cmacs-dbexplorer--set-stream-callback' -- as (:meta
@@ -715,7 +742,8 @@ would be published before anyone was listening.  */)
   c_params = dbx_params_from_lisp (params, &n_params);
 
   id = cmacs_dbx_query_async (conn, c_sql, c_params, n_params,
-                              dbx_option_integer (options, ":max-rows", 0));
+                              dbx_option_integer (options, ":max-rows", 0),
+                              dbx_option_bool (options, ":read-only", 0));
   cmacs_dbx_params_free (c_params, n_params);
 
   cmacs_dbx_events_track_stream (id);
@@ -726,8 +754,8 @@ DEFUN ("cmacs-dbexplorer--export-async", Fcmacs_dbexplorer__export_async,
        Scmacs_dbexplorer__export_async, 5, 5, 0,
        doc: /* Write SQL's rows from HANDLE to PATH in FORMAT.
 
-FORMAT is "csv" or "json".  OPTIONS is a plist and takes `:max-rows'
-and `:header' (whether the CSV column-name line is written; default t;
+FORMAT is "csv" or "json".  OPTIONS is a plist and takes `:max-rows',
+`:read-only' (as in `cmacs-dbexplorer--query-async') and `:header' (whether the CSV column-name line is written; default t;
 ignored for JSON, whose rows carry their keys).
 Returns the integer stream id at once; the export reports (:progress N)
 with the rows read so far as it goes, and finishes with (:end ...) or
@@ -757,7 +785,8 @@ result nobody asked to see.  */)
 
   id = cmacs_dbx_export_async (conn, c_sql, c_format, c_path,
                                dbx_option_integer (options, ":max-rows", 0),
-                               dbx_option_bool (options, ":header", 1));
+                               dbx_option_bool (options, ":header", 1),
+                               dbx_option_bool (options, ":read-only", 0));
   cmacs_dbx_events_track_stream (id);
   return make_int (id);
 }
@@ -941,6 +970,7 @@ syms_of_cmacs_dbexplorer_defuns (void)
   defsubr (&Scmacs_dbexplorer__connection_list);
   defsubr (&Scmacs_dbexplorer__connection_info);
   defsubr (&Scmacs_dbexplorer__set_read_only);
+  defsubr (&Scmacs_dbexplorer__sql_read_only_p);
   defsubr (&Scmacs_dbexplorer__quote_identifier);
   defsubr (&Scmacs_dbexplorer__schemas_async);
   defsubr (&Scmacs_dbexplorer__tables_async);

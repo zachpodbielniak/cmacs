@@ -684,9 +684,12 @@ cmacs_gsurf_view_destroy (CmacsGsurfView *v)
   if (!v) return;
 
   block_input ();
+  /* Whatever the backend: V is the data of every handler on the view, and
+     gsurf may keep the view for a while after this. */
+  if (v->view != NULL)
+    g_signal_handlers_disconnect_by_data (v->view, v);
   if (v->widget != NULL)
     {
-      g_signal_handlers_disconnect_by_data (v->view, v);
       /* Also disconnect handlers placed on the native web widget itself
        * (key-press, permission-request, and the Phase-3 JS message handler)
        * before it is unreffed, so a late callback can't deref a freed V. */

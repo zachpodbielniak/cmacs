@@ -481,9 +481,15 @@ pptx_slide_parts (CmacsOfficePackage *pkg, GError **error)
   return parts;
 }
 
+typedef void (*ShapeFn) (xmlNode *shape, gint index, gchar *text,
+                         gpointer user);
+
+/* Visit every text-bearing shape under NODE in document order, into
+   groups.  TEXT is handed to the callback, which owns it.  Extraction and
+   editing share this walk: indices that disagreed would edit the wrong
+   shape. */
 static void
-pptx_shapes (xmlNode *node, const gchar *part, gint slide, gint *index,
-             GPtrArray *out)
+pptx_walk_shapes (xmlNode *node, gint *index, ShapeFn fn, gpointer user)
 {
   xmlNode *n;
 
@@ -498,28 +504,57 @@ pptx_shapes (xmlNode *node, const gchar *part, gint slide, gint *index,
           gchar *text = text_of (n, "t", NULL);
 
           if (*text != '\0')
-            {
-              CmacsOfficeBlock *b = g_new0 (CmacsOfficeBlock, 1);
-              xmlNode *nv = cmacs_office_xml_find (n, "cNvPr", NS_P);
-
-              b->part = g_strdup (part);
-              b->slide = slide;
-              b->index = *index;
-              b->text = g_steal_pointer (&text);
-              if (nv != NULL)
-                {
-                  b->shape = cmacs_office_xml_attr (nv, "name");
-                  b->id = cmacs_office_xml_attr (nv, "id");
-                }
-              g_ptr_array_add (out, b);
-              (*index)++;
-            }
-          g_free (text);
+            fn (n, (*index)++, text, user);
+          else
+            g_free (text);
         }
       else if (cmacs_office_xml_is (n, "grpSp", NS_P)
                || cmacs_office_xml_is (n, "spTree", NS_P))
-        pptx_shapes (n, part, slide, index, out);
+        pptx_walk_shapes (n, index, fn, user);
     }
+}
+
+/* What a collecting walk fills in, for both presentation formats. */
+typedef struct
+{
+  GPtrArray *out;
+  const gchar *part;
+  gint slide;
+} ShapeCollect;
+
+static void
+pptx_collect (xmlNode *shape, gint index, gchar *text, gpointer user)
+{
+  ShapeCollect *c = user;
+  CmacsOfficeBlock *b = g_new0 (CmacsOfficeBlock, 1);
+  xmlNode *nv = cmacs_office_xml_find (shape, "cNvPr", NS_P);
+
+  b->part = g_strdup (c->part);
+  b->slide = c->slide;
+  b->index = index;
+  b->text = text;               /* takes ownership */
+  if (nv != NULL)
+    {
+      b->shape = cmacs_office_xml_attr (nv, "name");
+      b->id = cmacs_office_xml_attr (nv, "id");
+    }
+  g_ptr_array_add (c->out, b);
+}
+
+typedef struct
+{
+  gint want;
+  xmlNode *found;
+} ShapeFind;
+
+static void
+shape_find (xmlNode *shape, gint index, gchar *text, gpointer user)
+{
+  ShapeFind *f = user;
+
+  g_free (text);
+  if (f->found == NULL && index == f->want)
+    f->found = shape;
 }
 
 static gboolean
@@ -538,13 +573,17 @@ extract_pptx (CmacsOfficePackage *pkg, GPtrArray *out, GError **error)
       xmlDoc *doc = read_xml (pkg, part, NULL);
       xmlNode *tree;
       gint index = 0;
+      ShapeCollect ctx;
 
       if (doc == NULL)
         continue;               /* a damaged slide should not lose the deck */
 
       tree = cmacs_office_xml_find (cmacs_office_xml_root (doc),
                                     "spTree", NS_P);
-      pptx_shapes (tree, part, (gint) i + 1, &index, out);
+      ctx.out = out;
+      ctx.part = part;
+      ctx.slide = (gint) i + 1;
+      pptx_walk_shapes (tree, &index, pptx_collect, &ctx);
       xmlFreeDoc (doc);
     }
 
@@ -583,9 +622,6 @@ odp_is_shape (xmlNode *n)
   return FALSE;
 }
 
-typedef void (*ShapeFn) (xmlNode *shape, gint index, gchar *text,
-                         gpointer user);
-
 /* Visit every text-bearing shape of PAGE in document order.  TEXT is
    handed to the callback, which owns it. */
 static void
@@ -623,17 +659,10 @@ odp_walk_shapes (xmlNode *page, gint *index, ShapeFn fn, gpointer user)
     }
 }
 
-typedef struct
-{
-  GPtrArray *out;
-  const gchar *part;
-  gint slide;
-} OdpCollect;
-
 static void
 odp_collect (xmlNode *shape, gint index, gchar *text, gpointer user)
 {
-  OdpCollect *c = user;
+  ShapeCollect *c = user;
   CmacsOfficeBlock *b = g_new0 (CmacsOfficeBlock, 1);
 
   b->part = g_strdup (c->part);
@@ -643,22 +672,6 @@ odp_collect (xmlNode *shape, gint index, gchar *text, gpointer user)
   b->id = cmacs_office_xml_attr (shape, "id");
   b->text = text;               /* takes ownership */
   g_ptr_array_add (c->out, b);
-}
-
-typedef struct
-{
-  gint want;
-  xmlNode *found;
-} OdpFind;
-
-static void
-odp_find (xmlNode *shape, gint index, gchar *text, gpointer user)
-{
-  OdpFind *f = user;
-
-  g_free (text);
-  if (f->found == NULL && index == f->want)
-    f->found = shape;
 }
 
 static gboolean
@@ -685,7 +698,7 @@ extract_odp (CmacsOfficePackage *pkg, GPtrArray *out, GError **error)
        page = cmacs_office_xml_next (page, "page", NS_ODF_DRAW))
     {
       gint index = 0;
-      OdpCollect ctx;
+      ShapeCollect ctx;
 
       slide++;
       ctx.out = out;
@@ -921,23 +934,26 @@ cmacs_office_extract_set_block (CmacsOfficePackage *pkg, const gchar *id,
   return ok;
 }
 
-/* Replace a shape's text body with one run carrying TEXT.
+/* Replace a shape's text body with one run carrying TEXT.  FALSE when
+ * the shape has no one text body to replace: a table's text is one body
+ * per cell, and putting TEXT into the first of them would be an edit
+ * nobody asked for.
  *
  * PresentationML nests text two levels deeper than WordprocessingML --
  * shape, txBody, paragraph, run -- so the first paragraph is reused and
  * the rest are dropped, which is what "the shape now says this" means. */
-static void
+static gboolean
 pptx_set_shape_text (xmlNode *sp, const gchar *text)
 {
   xmlNode *body = cmacs_office_xml_find (sp, "txBody", NULL);
   xmlNode *para, *kid, *rpr = NULL, *run;
 
-  if (body == NULL)
-    return;
+  if (body == NULL || cmacs_office_xml_is (sp, "graphicFrame", NS_P))
+    return FALSE;
 
   para = cmacs_office_xml_first (body, "p", NULL);
   if (para == NULL)
-    return;
+    return FALSE;
 
   /* Drop every paragraph after the first. */
   {
@@ -981,7 +997,7 @@ pptx_set_shape_text (xmlNode *sp, const gchar *text)
     {
       if (rpr != NULL)
         xmlFreeNode (rpr);
-      return;
+      return TRUE;
     }
 
   run = xmlNewChild (para, para->ns, (const xmlChar *) "r", NULL);
@@ -989,6 +1005,7 @@ pptx_set_shape_text (xmlNode *sp, const gchar *text)
     xmlAddChild (run, rpr);
   xmlNewTextChild (run, para->ns, (const xmlChar *) "t",
                    (const xmlChar *) text);
+  return TRUE;
 }
 
 gboolean
@@ -1044,10 +1061,10 @@ cmacs_office_extract_set_slide_text (CmacsOfficePackage *pkg, gint slide,
         {
           /* The SAME walker extraction uses, so shape N here is shape N
              there -- indices that disagreed would edit the wrong box. */
-          OdpFind find = { index, NULL };
+          ShapeFind find = { index, NULL };
           gint k = 0;
 
-          odp_walk_shapes (page, &k, odp_find, &find);
+          odp_walk_shapes (page, &k, shape_find, &find);
           target = find.found;
         }
 
@@ -1082,7 +1099,8 @@ cmacs_office_extract_set_slide_text (CmacsOfficePackage *pkg, gint slide,
   else
     {
       GPtrArray *parts = pptx_slide_parts (pkg, error);
-      xmlNode *tree, *n;
+      xmlNode *tree;
+      ShapeFind find = { index, NULL };
       gint k = 0;
 
       if (parts == NULL)
@@ -1107,29 +1125,20 @@ cmacs_office_extract_set_slide_text (CmacsOfficePackage *pkg, gint slide,
         }
 
       tree = cmacs_office_xml_find (cmacs_office_xml_root (doc), "spTree", NS_P);
-      for (n = cmacs_office_xml_first (tree, NULL, NULL);
-           n != NULL && target == NULL;
-           n = cmacs_office_xml_next (n, NULL, NULL))
+      pptx_walk_shapes (tree, &k, shape_find, &find);
+      target = find.found;
+
+      if (target != NULL && !pptx_set_shape_text (target, text))
         {
-          gchar *t;
-          gboolean has;
-
-          if (!cmacs_office_xml_is (n, "sp", NS_P)
-              && !cmacs_office_xml_is (n, "graphicFrame", NS_P)
-              && !cmacs_office_xml_is (n, "pic", NS_P))
-            continue;
-
-          t = text_of (n, "t", NULL);
-          has = (*t != '\0');
-          g_free (t);
-          if (!has)
-            continue;
-          if (k++ == index)
-            target = n;
+          xmlFreeDoc (doc);
+          g_free (part);
+          g_set_error (error, CMACS_OFFICE_ZIP_ERROR,
+                       CMACS_OFFICE_ZIP_ERROR_NO_PART,
+                       "shape %d on slide %d is a table, a chart or a "
+                       "picture; its text cannot be replaced as a whole",
+                       index, slide);
+          return FALSE;
         }
-
-      if (target != NULL)
-        pptx_set_shape_text (target, text);
     }
 
   if (target == NULL)

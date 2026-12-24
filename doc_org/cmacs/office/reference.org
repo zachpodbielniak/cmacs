@@ -213,6 +213,10 @@ clears the cell. FORMULA is the source formula *without* its leading ~=~.
 Text that parses as a number is stored as a number, so it sums; anything else is
 stored as text. The cell's style index survives.
 
+In an OpenDocument sheet a cell covered by a merge is refused: set the cell the
+merge starts at. Overwriting the first cell of a shared =.xlsx= formula gives the
+others their own copy of it, so they keep calculating.
+
 ** =(cmacs-office-set-block HANDLE ID INDEX TEXT)=
 
 Replace one paragraph in a word processing document. ID and INDEX come from
@@ -226,6 +230,9 @@ formatting that varied *inside* it is flattened. See [[file:fidelity.org][fideli
 
 Replace the text of one shape on a slide. SLIDE is 1-based; INDEX counts only
 shapes that hold text, exactly as extraction reports them.
+
+Tables, charts and pictures are read-only: their text is reported, and replacing
+it is an error.
 
 * Formulas
 

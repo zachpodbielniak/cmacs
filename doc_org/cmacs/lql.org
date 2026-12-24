@@ -107,7 +107,7 @@ A query can take seconds: a =git_log= over a large repo, the journal, a remote P
 2. The worker runs the job under a private thread-default =GMainContext=, so an async source never touches the editor's loop.  (cmacs-ai-libresearch.c does the same, because MCP and D-Bus callers wait with polling from inside a dispatch, and a request bound to the editor's own context would never complete there.)
 3. The payload comes back either to a callback, delivered once on the Lisp thread through =cmacs_glib_invoke_on_main=, or to a caller polling =cmacs-lql--poll=.  Pending callbacks live in a =staticpro='d hash table, never in the C job.
 
-*Editor state is never read from the worker thread.*  Before submitting, Lisp finds which Elisp sources the query names (whole-symbol matches) and calls their functions on the Lisp thread.  It serialises the rows to JSON and sends them with the job as =:snapshots=.  The worker installs them as =LqlMemorySource= tables while it holds the environment lock, then runs the query.
+*Editor state is never read from the worker thread.*  Before submitting, Lisp finds which Elisp sources the query names (whole-symbol matches) and calls their functions on the Lisp thread.  It serialises the rows to JSON and sends them with the job as =:snapshots=.  The worker installs them as =LqlMemorySource= tables while it holds the environment lock, runs the query, and drops the rows when it ends.  A query that may name a source counts as reading it: a name in a comment, a field or an escape is enough, so redaction errs toward applying.
 
 ** Locking: the editor never waits
 

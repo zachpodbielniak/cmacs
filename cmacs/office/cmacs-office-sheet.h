@@ -43,6 +43,11 @@ G_BEGIN_DECLS
    device, not a promise that anyone wants that many copies. */
 #define CMACS_OFFICE_SHEET_MAX_REPEAT 4096
 
+/* The largest row or column number an OpenDocument sheet is walked to.
+   Well past any real sheet; it keeps arithmetic on repeat counts, which
+   the file supplies, inside a gint. */
+#define CMACS_OFFICE_ODS_MAX_INDEX (1 << 24)
+
 typedef struct
 {
   gchar *sheet;    /* sheet name as the workbook names it */
@@ -74,6 +79,21 @@ gboolean cmacs_office_sheet_parse (const gchar *ref, gint *row, gint *col);
 gchar *cmacs_office_sheet_part (CmacsOfficePackage *pkg,
                                 const gchar *sheet,
                                 GError **error);
+
+/* Walking an OpenDocument table by the rows and columns it occupies.
+   Reading and editing both go through these: a walk that stepped over a
+   merged cell's covered neighbours, or did not look inside a row group,
+   would name a different cell than the one on screen.  Pass NULL for the
+   first; NULL comes back past the last.  (An xmlNode by its struct name,
+   so that a file which includes this need not include libxml2.) */
+struct _xmlNode *cmacs_office_ods_next_row (struct _xmlNode *table, struct _xmlNode *row);
+struct _xmlNode *cmacs_office_ods_next_cell (struct _xmlNode *row, struct _xmlNode *cell);
+
+/* Is CELL hidden underneath a merged one? */
+gboolean cmacs_office_ods_cell_covered (struct _xmlNode *cell);
+
+/* The repeat count in ATTR of NODE, from 1 to CMACS_OFFICE_ODS_MAX_INDEX. */
+gint cmacs_office_ods_repeat (struct _xmlNode *node, const gchar *attr);
 
 /* Set one cell, queueing the modified part for the next save.
  *

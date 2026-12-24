@@ -749,15 +749,54 @@ instead?  A duplicate row would match too. ")))
   (cmacs-dbexplorer--need 'cmacs-dbexplorer--apply-edits-async)
   (let* ((connection (cmacs-dbexplorer-buffer-connection-or-error))
          (grid (current-buffer))
+         ;; The grid stays usable while the batch is in flight, and
+         ;; typing into a staged row changes its struct in place.  What
+         ;; was sent is therefore remembered by value.
+         (sent (mapcar (lambda (edit)
+                         (cons edit (copy-tree
+                                     (cmacs-dbexplorer-edit-values edit))))
+                       edits))
          (ops (cmacs-dbexplorer-edits-to-ops edits)))
     (cmacs-dbexplorer--apply-edits-async
      (cmacs-dbexplorer--handle connection) ops
      (lambda (reply)
-       (cmacs-dbexplorer-edit--applied grid connection edits reply)))))
+       (cmacs-dbexplorer-edit--applied grid connection sent reply)))))
 
-(defun cmacs-dbexplorer-edit--applied (grid connection edits reply)
-  "Handle REPLY to sending EDITS from GRID on CONNECTION."
+(defun cmacs-dbexplorer-edit--settle-sent (sent)
+  "Unstage the changes in SENT, now that they are in the database.
+
+SENT is a list of (EDIT . VALUES), the values as they were when the batch
+left.  An edit staged since is not in it and stays.  One that was changed
+since keeps what is new: an update keeps the columns that differ from
+what was sent, and a staged row that grew keeps all of itself, because
+the row that was inserted has no key to update it by.  Returns the number
+of rows kept that way."
+  (let ((regrown 0))
+    (pcase-dolist (`(,edit . ,values) sent)
+      (let ((now (cmacs-dbexplorer-edit-values edit)))
+        (cond
+         ((not (memq edit cmacs-dbexplorer-edit--edits)))
+         ((null (seq-difference now values))
+          (setq cmacs-dbexplorer-edit--edits
+                (delq edit cmacs-dbexplorer-edit--edits)))
+         ((eq (cmacs-dbexplorer-edit-op edit) 'insert)
+          (setq regrown (1+ regrown)))
+         (t
+          ;; The row now answers to the key values that were written.
+          (setf (cmacs-dbexplorer-edit-key edit)
+                (mapcar (lambda (cell)
+                          (or (assoc (car cell) values) cell))
+                        (cmacs-dbexplorer-edit-key edit))
+                (cmacs-dbexplorer-edit-values edit)
+                (seq-remove (lambda (cell) (member cell values)) now))))))
+    regrown))
+
+(defun cmacs-dbexplorer-edit--applied (grid connection sent reply)
+  "Handle REPLY to sending SENT from GRID on CONNECTION.
+SENT is as in `cmacs-dbexplorer-edit--settle-sent'."
   (let ((error-message (cmacs-dbexplorer--reply-error reply))
+        (edits (mapcar #'car sent))
+        (regrown 0)
         (failed (alist-get :failed-index reply)))
     (cmacs-dbexplorer--run-hook
      'cmacs-dbexplorer-edits-applied-functions
@@ -774,12 +813,15 @@ instead?  A duplicate row would match too. ")))
                  error-message)
       (when (buffer-live-p grid)
         (with-current-buffer grid
-          (setq cmacs-dbexplorer-edit--edits nil)
+          (setq regrown (cmacs-dbexplorer-edit--settle-sent sent))
           (when cmacs-dbexplorer-grid--source
             (cmacs-dbexplorer-grid-run))
           (cmacs-dbexplorer-grid-refresh)))
-      (message "cmacs-dbexplorer: %s change(s) applied"
-               (or (alist-get :applied reply) (length edits))))))
+      (message "cmacs-dbexplorer: %s change(s) applied%s"
+               (or (alist-get :applied reply) (length edits))
+               (if (zerop regrown) ""
+                 (format "; %d new row(s) changed after they were sent are \
+still staged, and sending them inserts them again" regrown))))))
 
 
 ;;;; Keys ---------------------------------------------------------------

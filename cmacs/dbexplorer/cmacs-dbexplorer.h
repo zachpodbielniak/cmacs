@@ -272,6 +272,11 @@ int          cmacs_dbx_conn_read_only    (CmacsDbxConn *conn);
 void         cmacs_dbx_conn_set_read_only (CmacsDbxConn *conn, int flag);
 int          cmacs_dbx_conn_tx_depth     (CmacsDbxConn *conn);
 void         cmacs_dbx_conn_set_tx_depth (CmacsDbxConn *conn, int depth);
+/* An edit batch is a transaction of its own, driven one statement per
+   main-loop turn; it is counted apart from the user's so that neither
+   can restore the other's depth wrongly.  */
+void         cmacs_dbx_conn_adjust_batches (CmacsDbxConn *conn, int delta);
+int          cmacs_dbx_conn_batches      (CmacsDbxConn *conn);
 int          cmacs_dbx_conn_tag          (CmacsDbxConn *conn);
 void         cmacs_dbx_conn_set_tag      (CmacsDbxConn *conn, int tag);
 
@@ -285,10 +290,15 @@ char *cmacs_dbx_quote_identifier (CmacsDbxConn *conn, const char *name);
    shown without leaking one.  Caller g_frees.  */
 char *cmacs_dbx_redact_url (const char *url);
 
-/* Non-zero when SQL cannot modify the database.  The classifier the
-   read-only guard rests on; see the comment on its definition for what
-   it does and does not promise.  */
-int cmacs_dbx_sql_is_read_only (const char *sql);
+/* Non-zero when SQL, tokenized by DIALECT's rules ("SQLite",
+   "PostgreSQL", "MySQL"; NULL for all of them at once), is one statement
+   that only reads.  Anything it cannot tokenize with certainty is a
+   write.  See the comment on its definition.  */
+int cmacs_dbx_sql_is_read_only (const char *sql, const char *dialect);
+
+/* 1 when running SQL leaves a transaction open, 0 when it ends one, -1
+   when it does neither.  */
+int cmacs_dbx_sql_transaction_effect (const char *sql, const char *dialect);
 
 /* Model-internal.  The three model TUs share one connection object, so
    its innards are reachable through accessors rather than a fourth
@@ -313,17 +323,22 @@ void cmacs_dbx_emit_state (CmacsDbxConn *conn, const char *state);
    handler for that id only after this returns.  A refusal therefore
    arrives as that stream's error event on the next main-loop turn,
    which is somewhere the caller is listening; returning the failure
-   here would deliver it to nobody.  */
+   here would deliver it to nobody.
+
+   READ_ONLY non-zero holds this one statement to reading, on a
+   connection that may otherwise write: it is classified, and the
+   database is told to refuse a write while it runs.  */
 long long cmacs_dbx_query_async (CmacsDbxConn *conn, const char *sql,
                                  const CmacsDbxParam *params, int n_params,
-                                 long long max_rows);
+                                 long long max_rows, int read_only);
 
 /* Start an export of SQL's rows to PATH in FORMAT ("csv" or "json").
    HEADER non-zero writes the CSV column-name line (JSON ignores it).
-   Returns a stream id on the same terms as the query above.  */
+   READ_ONLY and the returned stream id are as for the query above.  */
 long long cmacs_dbx_export_async (CmacsDbxConn *conn, const char *sql,
                                   const char *format, const char *path,
-                                  long long max_rows, int header);
+                                  long long max_rows, int header,
+                                  int read_only);
 
 /* Stop a stream and forget it.  Silent on an id that is already gone:
    a cancel racing the last batch is normal, not an error. */

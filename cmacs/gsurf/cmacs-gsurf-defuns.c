@@ -417,8 +417,9 @@ DEFUN ("cmacs-gsurf-snapshot", Fcmacs_gsurf_snapshot,
        doc: /* Save a PNG snapshot of BUFFER's gsurf view to FILE.
 With FULL-PAGE non-nil, capture the whole document; otherwise just the
 visible region.  Asynchronous: optional CALLBACK is called with FILE (the
-path) on success, or nil on failure.  Signals `cmacs-gsurf-secret-hold'
-while a secret has been typed into the page.  */)
+path) on success, or nil on failure.  Under --lrg only the visible region
+can be captured, and FULL-PAGE is an error.  Signals
+`cmacs-gsurf-secret-hold' while a secret has been typed into the page.  */)
   (Lisp_Object buffer, Lisp_Object file, Lisp_Object callback,
    Lisp_Object full_page)
 {

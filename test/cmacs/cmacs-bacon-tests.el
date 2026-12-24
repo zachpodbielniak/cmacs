@@ -13,7 +13,11 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'cmacs)
+
+(defvar bacon-buffer-name)
+(declare-function bacon "cmacs-bacon" ())
 
 (declare-function cmacs-feature-p "cmacs-glib-tests")
 
@@ -372,6 +376,107 @@ that took it.  A number now needs a digit in it."
   (let ((rc (bacon-eval "cmacsgi call GLib utf8_strup e -1")))
     (should (= 0 (car rc)))
     (should (string-match-p "\"E\"" (cdr rc)))))
+
+(ert-deftest cmacs-bacon-test-ipc-stop-from-its-own-request ()
+  "A request that stops the connection it came on is answered, then it stops.
+The connection was freed under the request being handled.  In a child,
+which that could crash."
+  (skip-unless (cmacs-feature-p 'bacon))
+  (skip-unless (executable-find "python3"))
+  (dolist (form '("(bacon-ipc-stop)" "(progn (bacon-ipc-start) nil)"))
+    (with-temp-buffer
+      (let ((status
+             (call-process
+              (expand-file-name invocation-name invocation-directory)
+              nil t nil "--batch" "-Q" "--eval"
+              (prin1-to-string
+               `(let* ((fd (bacon-ipc-start))
+                       (proc (make-process
+                              :name "c" :noquery t
+                              :command
+                              (list "python3" "-c"
+                                    ,(concat
+                                      "import json,socket,struct,sys\n"
+                                      "s=socket.socket(fileno=int(sys.argv[1]))\n"
+                                      "s.settimeout(20)\n"
+                                      "def frame(i,e):\n"
+                                      " b=json.dumps({'id':i,'method':'Eval','params':{'expression':e}}).encode()\n"
+                                      " return struct.pack('>I',len(b))+b\n"
+                                      "s.sendall(frame(1,sys.argv[2])+frame(2,'(setq second t)'))\n"
+                                      "d=b''\n"
+                                      "while True:\n"
+                                      " c=s.recv(4096)\n"
+                                      " if not c: break\n"
+                                      " d+=c\n"
+                                      "n=struct.unpack('>I',d[:4])[0]\n"
+                                      "print(json.loads(d[4:4+n]),len(d)-4-n)\n")
+                                    (number-to-string fd) ,form)))
+                       (end (+ (float-time) 25)))
+                  (defvar second nil)
+                  (set-process-filter proc (lambda (_ s) (princ s)))
+                  (bacon-ipc-release-child-fd)
+                  (while (and (process-live-p proc) (< (float-time) end))
+                    (accept-process-output nil 0.05))
+                  (accept-process-output nil 0.1)
+                  (garbage-collect)
+                  (bacon-ipc-stop)
+                  (princ (format "second=%s\n" second)))))))
+        (ert-info ((buffer-string) :prefix "child: ")
+          (should (equal status 0))
+          (should (string-match-p "'id': 1, 'result': 'nil'} 0$"
+                                  (buffer-string)))
+          (should (string-match-p "^second=nil$" (buffer-string))))))))
+
+(ert-deftest cmacs-bacon-test-second-bacon-keeps-the-connection ()
+  "\\[bacon] with a shell open shows it, and leaves its connection alone.
+It made a new one first, which closed the one the shell was using."
+  (require 'cmacs-bacon)
+  (let* ((bacon-buffer-name " *bacon-test-shell*")
+         (buf (get-buffer-create bacon-buffer-name))
+         (proc (make-process :name "bacon-test" :buffer buf :noquery t
+                             :command '("sleep" "60")))
+         (calls nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'bacon-ipc-start)
+                   (lambda () (push 'start calls) 9))
+                  ((symbol-function 'bacon-ipc-release-child-fd)
+                   (lambda () (push 'release calls)))
+                  ((symbol-function 'cmacs-dbus-start) (lambda () "x"))
+                  ((symbol-function 'pop-to-buffer)
+                   (lambda (b &rest _) (push b calls)))
+                  ((symbol-function 'require) #'ignore)
+                  ((symbol-function 'vterm)
+                   (lambda (&rest _)
+                     (push (getenv "CMACS_IPC_FD") calls))))
+          (bacon)
+          (should (equal calls (list buf)))
+          (delete-process proc)
+          (setq calls nil)
+          (let ((process-environment (copy-sequence process-environment)))
+            (bacon)
+            ;; The shell has the number; nothing started later does.
+            (should-not (getenv "CMACS_IPC_FD")))
+          (should (equal calls '(release "9" start))))
+      (ignore-errors (delete-process proc))
+      (when (get-buffer " *bacon-test-shell*")
+        (kill-buffer " *bacon-test-shell*")))))
+
+(ert-deftest cmacs-bacon-test-eval-output-is-its-own ()
+  "What Emacs had still to write is not part of a command's output."
+  (skip-unless (cmacs-feature-p 'bacon))
+  (with-temp-buffer
+    (let ((status
+           (call-process
+            (expand-file-name invocation-name invocation-directory)
+            nil t nil "--batch" "-Q" "--eval"
+            (prin1-to-string
+             '(progn (bacon-start)
+                     (princ "PENDING ")
+                     (let ((out (cdr (bacon-eval "echo mine"))))
+                       (princ (format "got=%S\n" out)))
+                     (bacon-stop))))))
+      (should (equal status 0))
+      (should (string-match-p "PENDING got=\"mine\n\"" (buffer-string))))))
 
 (provide 'cmacs-bacon-tests)
 ;;; cmacs-bacon-tests.el ends here

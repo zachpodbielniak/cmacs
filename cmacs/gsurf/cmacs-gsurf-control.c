@@ -225,6 +225,26 @@ same parsing `cmacs-gsurf-send-key' and `cmacs-gsurf-click' use.  */)
   return make_fixnum (modifier_mask (modifiers));
 }
 
+/* Can this key take text out of the page?  Anything but plain typing and
+   moving can: a chord copies or cuts (Ctrl+C, Ctrl+Insert, the page's
+   own), or selects everything (Ctrl+A), which on its own hands the text
+   to the primary selection; and so does shift with a key that moves, or
+   deletes.  AltGr is no modifier here.  */
+static bool
+key_takes_text (unsigned int keyval, unsigned int mask)
+{
+  if (mask & ~CMACS_GSURF_MOD_SHIFT)
+    return true;
+  /* The named keys: X's function keysyms, less the ones shift changes
+     nothing about.  XF86Copy and its like are vendor keysyms.  */
+  if (keyval >= 0x10000000 && keyval <= 0x1fffffff)
+    return true;
+  return ((mask & CMACS_GSURF_MOD_SHIFT)
+	  && keyval >= 0xff00 && keyval <= 0xffff
+	  && keyval != 0xff09 && keyval != 0xff0d && keyval != 0xff8d
+	  && keyval != 0xff08);
+}
+
 DEFUN ("cmacs-gsurf-send-key", Fcmacs_gsurf_send_key, Scmacs_gsurf_send_key,
        2, 3, 0,
        doc: /* Press and release KEY in BUFFER's gsurf page.
@@ -233,13 +253,19 @@ MODIFIERS a list such as (control shift).  The page sees a trusted
 keyboard event (GTK3), delivered to whatever has DOM focus.  Keyboard
 focus is borrowed for the call and handed straight back to Emacs, so
 this works while Emacs holds the keyboard.  The page must have been
-shown at least once.  Returns t, or signals `cmacs-gsurf-error'.  */)
+shown at least once.  Returns t, or signals `cmacs-gsurf-error'.
+
+While the page holds a secret only typing and moving are sent: a key with
+control, meta or super, or shift with a moving key, could copy the page to
+a clipboard, and signals `cmacs-gsurf-secret-hold'.  */)
   (Lisp_Object buffer, Lisp_Object key, Lisp_Object modifiers)
 {
   CmacsGsurfView *v = require_view (buffer);
   unsigned int keyval = key_to_keyval (key);
   unsigned int mask = modifier_mask (modifiers);
   char *err = NULL;
+  if (key_takes_text (keyval, mask))
+    cmacs_gsurf_require_no_secret (v);
   if (!cmacs_gsurf_view_send_input (v, CMACS_GSURF_INPUT_KEY, 0, 0,
                                     keyval, mask, NULL, &err))
     signal_c_error (err);
@@ -1338,6 +1364,18 @@ fill_located (GObject *source, GAsyncResult *res, gpointer user)
   g_main_context_invoke (cmacs_glib_get_context (), fill_main, c);
 }
 
+DEFUN ("cmacs-gsurf--asked-from-aside-p", Fcmacs_gsurf__asked_from_aside_p,
+       Scmacs_gsurf__asked_from_aside_p, 0, 0, 0,
+       doc: /* Return t if this does not run for a command of the user's.
+That is under an RPC, a GLib callback, a Lisp thread or a timer, which is
+decided in C: no binding in the calling form changes the answer.  It is
+also t while `inhibit-interaction' or a variable of an agent's tool call
+is non-nil.  */)
+  (void)
+{
+  return cmacs_dispatch_asked_from_aside_p () ? Qt : Qnil;
+}
+
 DEFUN ("cmacs-gsurf--fill-secret", Fcmacs_gsurf__fill_secret,
        Scmacs_gsurf__fill_secret, 4, 6, 0,
        doc: /* Internal: type SECRET into a field of BUFFER's page on HOST.
@@ -1350,8 +1388,9 @@ the focus.  SUBMIT non-nil presses Enter afterwards.  The page is put
 under a secret hold before anything else happens.  SECRET is copied to
 memory that is wiped once typed; clear the caller's copy with
 `clear-string'.  Optional CALLBACK gets t, or (:error MESSAGE) -- never
-the secret.  Refused while `inhibit-interaction' is non-nil: an RPC or
-agent never fills a secret.  */)
+the secret.  Refused while `inhibit-interaction' is non-nil, and under an
+RPC, a GLib callback, a Lisp thread or a timer whatever is bound: an RPC
+or agent never fills a secret.  */)
   (Lisp_Object buffer, Lisp_Object host, Lisp_Object selector,
    Lisp_Object secret, Lisp_Object submit, Lisp_Object callback)
 {
@@ -1361,7 +1400,7 @@ agent never fills a secret.  */)
   char *script;
   char *page_host;
 
-  if (inhibit_interaction)
+  if (cmacs_dispatch_asked_from_aside_p ())
     xsignal1 (Qcmacs_gsurf_error,
               build_string ("filling a secret is for the user only"));
   gv = require_gsurf (buffer);
@@ -1966,6 +2005,7 @@ syms_of_cmacs_gsurf_control (void)
   /* gsurf 0.7: secret hold + fill, frames, export, site zoom */
   defsubr (&Scmacs_gsurf_secret_hold_p);
   defsubr (&Scmacs_gsurf_set_secret_hold);
+  defsubr (&Scmacs_gsurf__asked_from_aside_p);
   defsubr (&Scmacs_gsurf__fill_secret);
   defsubr (&Scmacs_gsurf_frames);
   defsubr (&Scmacs_gsurf_run_javascript_in_frame);

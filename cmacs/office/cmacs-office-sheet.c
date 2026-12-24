@@ -382,11 +382,79 @@ xlsx_cells (CmacsOfficePackage *pkg, const gchar *sheet, const gchar *part,
 static gint
 clamp_repeat (gint n)
 {
-  if (n < 1)
-    return 1;
-  if (n > CMACS_OFFICE_SHEET_MAX_REPEAT)
-    return CMACS_OFFICE_SHEET_MAX_REPEAT;
+  return CLAMP (n, 1, CMACS_OFFICE_SHEET_MAX_REPEAT);
+}
+
+/* Elements that only group rows.  A header row and an outline group are
+   both a table-row inside one of these, and still take up a row. */
+static gboolean
+ods_is_row_container (xmlNode *n)
+{
+  return (cmacs_office_xml_is (n, "table-header-rows", NS_ODF_TABLE)
+          || cmacs_office_xml_is (n, "table-row-group", NS_ODF_TABLE)
+          || cmacs_office_xml_is (n, "table-rows", NS_ODF_TABLE));
+}
+
+/* The row after ROW in TABLE, or the first when ROW is NULL, in document
+   order and through any grouping. */
+xmlNode *
+cmacs_office_ods_next_row (xmlNode *table, xmlNode *row)
+{
+  xmlNode *n = row != NULL ? row->next : (table ? table->children : NULL);
+  xmlNode *parent = row != NULL ? row->parent : table;
+
+  while (parent != NULL)
+    {
+      if (n == NULL)
+        {
+          if (parent == table)
+            return NULL;
+          n = parent->next;
+          parent = parent->parent;
+        }
+      else if (cmacs_office_xml_is (n, "table-row", NS_ODF_TABLE))
+        return n;
+      else if (ods_is_row_container (n))
+        {
+          parent = n;
+          n = n->children;
+        }
+      else
+        n = n->next;
+    }
+  return NULL;
+}
+
+/* The cell after CELL in ROW, or the first when CELL is NULL.  A cell
+   hidden under a merged one is a covered-table-cell, and takes up a
+   column like any other. */
+xmlNode *
+cmacs_office_ods_next_cell (xmlNode *row, xmlNode *cell)
+{
+  xmlNode *n = cell != NULL ? cell->next : (row ? row->children : NULL);
+
+  while (n != NULL && !cmacs_office_xml_is (n, "table-cell", NS_ODF_TABLE)
+         && !cmacs_office_ods_cell_covered (n))
+    n = n->next;
   return n;
+}
+
+gboolean
+cmacs_office_ods_cell_covered (xmlNode *cell)
+{
+  return cmacs_office_xml_is (cell, "covered-table-cell", NS_ODF_TABLE);
+}
+
+/* How many rows or columns NODE stands for.  Never negative, and capped
+   so that adding a few of them up cannot overflow. */
+gint
+cmacs_office_ods_repeat (xmlNode *node, const gchar *attr)
+{
+  gchar *v = cmacs_office_xml_attr (node, attr);
+  gint64 n = (v != NULL && *v != '\0') ? g_ascii_strtoll (v, NULL, 10) : 1;
+
+  g_free (v);
+  return (gint) CLAMP (n, 1, CMACS_OFFICE_ODS_MAX_INDEX);
 }
 
 static void
@@ -394,67 +462,65 @@ ods_table (xmlNode *table, GPtrArray *out)
 {
   gchar *sheet = cmacs_office_xml_attr (table, "name");
   xmlNode *row;
-  gint row_no = 0;
+  gint64 row_no = 0;
 
-  for (row = cmacs_office_xml_first (table, "table-row", NS_ODF_TABLE);
-       row != NULL;
-       row = cmacs_office_xml_next (row, "table-row", NS_ODF_TABLE))
+  for (row = cmacs_office_ods_next_row (table, NULL);
+       row != NULL && row_no < CMACS_OFFICE_ODS_MAX_INDEX;
+       row = cmacs_office_ods_next_row (table, row))
     {
-      gint row_rep = attr_int (row, "number-rows-repeated", 1);
-      xmlNode *cell;
-      gint col_no;
+      gint rows = cmacs_office_ods_repeat (row, "number-rows-repeated");
+      gint shown = clamp_repeat (rows);
       gint rr;
 
       /* A repeated EMPTY row is padding and expanding it would be
          millions of nothing; a repeated row with content is real and
-         is expanded, up to the cap. */
-      row_rep = clamp_repeat (row_rep);
-
-      for (rr = 0; rr < row_rep; rr++)
+         is expanded, up to the cap.  Either way the rows after it are
+         numbered by what it says, not by what was expanded. */
+      for (rr = 0; rr < shown; rr++)
         {
           gboolean any = FALSE;
+          gint64 col_no = 0;
+          xmlNode *cell;
 
-          row_no++;
-          col_no = 0;
-
-          for (cell = cmacs_office_xml_first (row, "table-cell", NS_ODF_TABLE);
-               cell != NULL;
-               cell = cmacs_office_xml_next (cell, "table-cell", NS_ODF_TABLE))
+          for (cell = cmacs_office_ods_next_cell (row, NULL);
+               cell != NULL && col_no < CMACS_OFFICE_ODS_MAX_INDEX;
+               cell = cmacs_office_ods_next_cell (row, cell))
             {
-              gint rep = clamp_repeat (attr_int (cell, "number-columns-repeated", 1));
-              gchar *text = cmacs_office_xml_text (cell);
-              gchar *formula = cmacs_office_xml_attr (cell, "formula");
+              gint cols =
+                cmacs_office_ods_repeat (cell, "number-columns-repeated");
+              gchar *text, *formula;
               gint k;
 
-              g_strchomp (text);
-
-              if (*text == '\0' && formula == NULL)
+              /* What a covered cell holds is not on the sheet anybody
+                 sees; the column it takes up is. */
+              if (cmacs_office_ods_cell_covered (cell))
                 {
-                  /* Padding: advance the column and emit nothing. */
-                  col_no += rep;
-                  g_free (text);
+                  col_no += cols;
                   continue;
                 }
 
-              any = TRUE;
-              for (k = 0; k < rep; k++)
+              text = cmacs_office_xml_text (cell);
+              formula = cmacs_office_xml_attr (cell, "formula");
+              g_strchomp (text);
+
+              if (*text != '\0' || formula != NULL)
                 {
-                  col_no++;
-                  add_cell (out, sheet, row_no, col_no,
-                            g_strdup (text),
-                            formula ? g_strdup (formula) : NULL);
+                  any = TRUE;
+                  for (k = 0; k < clamp_repeat (cols); k++)
+                    add_cell (out, sheet, (gint) (row_no + rr + 1),
+                              (gint) (col_no + k + 1), g_strdup (text),
+                              formula ? g_strdup (formula) : NULL);
                 }
+              col_no += cols;
               g_free (text);
               g_free (formula);
             }
 
           /* Repeating an entirely empty row any further is pointless. */
           if (!any)
-            {
-              row_no += row_rep - rr - 1;
-              break;
-            }
+            break;
         }
+      row_no += rows;
     }
 
   g_free (sheet);

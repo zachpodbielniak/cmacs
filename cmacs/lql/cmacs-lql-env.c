@@ -408,6 +408,37 @@ snapshot_table (const gchar *name, const gchar *rows_json, GError **error)
   return g_steal_pointer (&table);
 }
 
+/* Empty every source SNAPSHOTS installed, keeping its columns.  Caller
+   holds ENV_LOCK.
+
+   Rows are installed for one query, by whoever asked it: the user's own
+   are not redacted.  Left in place they would answer the next query that
+   reaches the source without installing its own -- one that spells the
+   name in a way the Lisp side did not recognise, or goes through an
+   alias -- and that may be an agent's.  Empty, such a query sees no rows
+   instead of somebody else's.  */
+static void
+snapshots_uninstall (GPtrArray *snapshots)
+{
+  guint i;
+
+  for (i = 0; snapshots != NULL && i < snapshots->len; i++)
+    {
+      CmacsLqlSnapshot *s = g_ptr_array_index (snapshots, i);
+      LqlMemorySource *src = g_hash_table_lookup (env_memory_sources, s->name);
+      const gchar *columns = g_hash_table_lookup (env_source_columns, s->name);
+      g_autoptr (LqlTable) empty = NULL;
+
+      if (src == NULL)
+        continue;
+      empty = cmacs_lql_table_from_columns (columns != NULL ? columns : "[]",
+                                            NULL);
+      if (empty == NULL)
+        empty = lql_table_new ();
+      lql_memory_source_set_table (src, empty);
+    }
+}
+
 /* ── Results ────────────────────────────────────────────────────── */
 
 void
@@ -525,6 +556,7 @@ cmacs_lql_env_run (const gchar *text, GPtrArray *snapshots, guint max_rows,
       snap = snapshot_table (s->name, s->rows_json, error);
       if (snap == NULL)
         {
+          snapshots_uninstall (snapshots);
           g_mutex_unlock (&env_lock);
           return FALSE;
         }
@@ -583,6 +615,7 @@ cmacs_lql_env_run (const gchar *text, GPtrArray *snapshots, guint max_rows,
             out->text = lql_table_to_text_wrapped (table, text_width);
         }
     }
+  snapshots_uninstall (snapshots);
   g_mutex_unlock (&env_lock);
   return table != NULL;
 }

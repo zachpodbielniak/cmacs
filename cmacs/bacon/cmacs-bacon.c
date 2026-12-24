@@ -348,8 +348,11 @@ DEFUN ("bacon-stop", Fbacon_stop, Sbacon_stop, 0, 0, 0,
    restore the original fds, and return a cons of (EXIT-CODE . OUTPUT).
    Uses tmpfile() to avoid pipe-buffer deadlocks with forked children. */
 static Lisp_Object
-bacon_eval_capturing (BaconShell *shell, const char *text)
+bacon_eval_capturing (BaconShell *shell, const char *string)
 {
+  /* STRING may point into a Lisp string, and a command can run Lisp,
+     whose GC moves string data.  */
+  g_autofree char *text = NULL;
   FILE *tmp;
   int tmpfd, saved_out, saved_err, saved_in, devnull;
   off_t size;
@@ -360,6 +363,11 @@ bacon_eval_capturing (BaconShell *shell, const char *text)
   tmp = tmpfile ();
   if (tmp == NULL)
     xsignal1 (Qbacon_error, build_string ("Failed to create capture file"));
+
+  /* What is waiting in stdio's buffers is not this command's output, and
+     would be written to wherever the descriptors point by then.  */
+  fflush (stdout);
+  fflush (stderr);
 
   tmpfd = fileno (tmp);
   saved_out = dup (STDOUT_FILENO);
@@ -376,6 +384,7 @@ bacon_eval_capturing (BaconShell *shell, const char *text)
   dup2 (tmpfd, STDOUT_FILENO);
   dup2 (tmpfd, STDERR_FILENO);
 
+  text = g_strdup (string);
   rc = bacon_shell_execute_line (shell, text);
 
   /* Flush any libc-buffered output before reading. */

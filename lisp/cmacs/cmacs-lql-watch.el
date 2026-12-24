@@ -97,6 +97,7 @@
 (declare-function cmacs-lql--sources "cmacs-lql-defuns.c" ())
 (declare-function cmacs-lql--cancel "cmacs-lql-defuns.c" (id))
 (declare-function cmacs-lql--referenced-sources "cmacs-lql" (query))
+(declare-function cmacs-lql--names-p "cmacs-lql" (name query))
 
 (defvar cmacs-lql--sources)
 ;; Bound (dynamically) around an owned watch's submit; see
@@ -319,11 +320,10 @@ runs from would otherwise look like the user."
        (cmacs-lql--referenced-sources query)))
 
 (defun cmacs-lql-watch--mentions-p (name query)
-  "Non-nil when QUERY mentions NAME as a whole symbol.
-In the standard syntax table, whatever buffer is current: what counts as
-a symbol must not depend on where the timer happened to fire."
-  (with-syntax-table (standard-syntax-table)
-    (string-match-p (concat "\\_<" (regexp-quote name) "\\_>") query)))
+  "Non-nil when QUERY may read the source NAME.
+The engine side's own test, so that a watch is never refused or
+throttled by a different idea of what its query reads."
+  (cmacs-lql--names-p name query))
 
 ;;;; Rows and diffs
 

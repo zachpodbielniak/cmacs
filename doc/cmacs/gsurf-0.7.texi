@@ -71,8 +71,11 @@ The paths it covers:
 password fields always read as bullets
 @end multitable
 
-Navigation, reload, zoom, clicks, key presses, typing, cookies and
-actions are not reads and are not refused.  A capture of the whole
+Navigation, reload, zoom, clicks, typing, cookies and actions are not
+reads and are not refused.  @code{cmacs-gsurf-send-key} sends typing and
+movement only: a key with control, meta or super, and shift with a
+movement or deletion key, can put page text on a clipboard, so on a held
+page they are refused.  A capture of the whole
 screen or a window through gowl sees the page's pixels like any other
 window; that is governed by the redaction rules, not by the view's
 hold.  gsurf-lite puts no real hold on its view, because its own fixed
@@ -100,8 +103,8 @@ It is for you only.  It refuses with one fixed message
 (@code{cmacs-gsurf-fill-secret-refusal}) when @code{inhibit-interaction}
 is bound (every D-Bus, MCP, bacon and podomation dispatch), inside a
 brigade tool call, or under @code{cmacs-redact-as-model}; the C
-primitive @code{cmacs-gsurf--fill-secret} refuses under
-@code{inhibit-interaction} too.  There is no agent tool, D-Bus method or
+primitive @code{cmacs-gsurf--fill-secret} refuses on its own under any
+RPC, GLib callback, Lisp thread or timer, whatever Lisp binds.  There is no agent tool, D-Bus method or
 @command{emacsctl} verb for it, by design, and a test fails if one
 appears.
 

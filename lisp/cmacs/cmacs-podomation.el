@@ -59,38 +59,59 @@
      `((command_name . ,(symbol-name (or this-command 'self-insert-command)))))
     (_ nil)))
 
+(defvar cmacs-podomation--installed-hooks nil
+  "What this file put on hooks: a list of (HOOK EVENT FUNCTION).
+`remove-hook' needs the function that was added, and each is a closure
+made for its hook.")
+
+(defun cmacs-podomation--hook-add (hook event data-function)
+  "Fire podomation EVENT from HOOK, while the engine runs.
+DATA-FUNCTION is called with no arguments for the event's data.  Doing
+this twice still fires it once."
+  (cmacs-podomation--hook-remove hook event)
+  (let ((wrapper (lambda (&rest _args)
+                   (when (and (fboundp 'cmacs-podomation-running-p)
+                              (cmacs-podomation-running-p))
+                     (cmacs-podomation-emit-event
+                      event (funcall data-function))))))
+    (push (list hook event wrapper) cmacs-podomation--installed-hooks)
+    (add-hook hook wrapper)))
+
+(defun cmacs-podomation--hook-remove (hook event)
+  "Stop HOOK from firing podomation EVENT.  Return non-nil if it did."
+  (when-let* ((cell (seq-find (lambda (c)
+                                (and (eq hook (car c)) (equal event (cadr c))))
+                              cmacs-podomation--installed-hooks)))
+    (remove-hook hook (nth 2 cell))
+    (setq cmacs-podomation--installed-hooks
+          (delq cell cmacs-podomation--installed-hooks))
+    t))
+
 (defun cmacs-podomation--install-hooks ()
   "Wire Emacs hooks to fire podomation events."
-  (dolist (pair cmacs-podomation--hook-alist)
-    (let ((hook (car pair))
-          (event (cdr pair)))
-      (add-hook hook
-                (lambda (&rest _args)
-                  (when (and (fboundp 'cmacs-podomation-running-p)
-                             (cmacs-podomation-running-p))
-                    (cmacs-podomation-emit-event
-                     event
-                     (cmacs-podomation--gather-event-data event))))))))
+  (pcase-dolist (`(,hook . ,event) cmacs-podomation--hook-alist)
+    (cmacs-podomation--hook-add
+     hook event (lambda () (cmacs-podomation--gather-event-data event)))))
 
 (defun cmacs-podomation--remove-hooks ()
-  "Remove podomation hook functions."
-  (dolist (pair cmacs-podomation--hook-alist)
-    (remove-hook (car pair) #'cmacs-podomation--hook-fn)))
+  "Remove every function this file has put on a hook."
+  (dolist (cell (copy-sequence cmacs-podomation--installed-hooks))
+    (cmacs-podomation--hook-remove (car cell) (cadr cell))))
 
 ;;;; Dynamic hook wrapper
 
 (defun cmacs-podomation-hook (hook-name)
   "Register Emacs HOOK-NAME as a podomation event source.
 HOOK-NAME is a string naming any Emacs hook.
-When the hook fires, emits an on_hook event with hook_name data."
-  (let ((hook-sym (intern hook-name)))
-    (add-hook hook-sym
-              (lambda (&rest _args)
-                (when (and (fboundp 'cmacs-podomation-running-p)
-                           (cmacs-podomation-running-p))
-                  (cmacs-podomation-emit-event
-                   "on_hook"
-                   `((hook_name . ,hook-name))))))))
+When the hook fires, emits an on_hook event with hook_name data.
+`cmacs-podomation-unhook' takes it back."
+  (cmacs-podomation--hook-add
+   (intern hook-name) "on_hook" (lambda () `((hook_name . ,hook-name)))))
+
+(defun cmacs-podomation-unhook (hook-name)
+  "Stop HOOK-NAME, a string, from being a podomation event source.
+Undoes `cmacs-podomation-hook'.  Return non-nil if it was one."
+  (cmacs-podomation--hook-remove (intern hook-name) "on_hook"))
 
 ;;;; GI fallback
 

@@ -118,7 +118,7 @@ Shared C library used by crispy scripts (DIRECT), the bacon `cmacsgi` builtin (F
 
 Low level: `cmacs_api_transport_new`, `cmacs_api_transport_call`, `cmacs_api_eval_print`, `cmacs_api_eval_quiet`, `cmacs_api_set_direct_dispatch` (the `CmacsApiDirectDispatch` table: `eval`, `find_file`, `message`, `gi_require`, `gi_call`, `gi_list_functions`, pointing at `cmacs-eval-dispatch.c`).
 
-Rebuild trap: top-level `make` only builds `libcmacs-api.so` and the bacon modules when ABSENT. After editing `cmacs/api/` or `cmacs/bacon/modules/`:
+Top-level `make` rebuilds `libcmacs-api.so` and the bacon modules when their sources changed. To build only them after editing `cmacs/api/` or `cmacs/bacon/modules/`:
 
 ```bash
 make -C cmacs/api all

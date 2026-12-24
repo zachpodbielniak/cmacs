@@ -15,12 +15,12 @@
 #include "lisp.h"
 #include "cmacs-podomation.h"
 #include "cmacs-eval-dispatch.h"
+#include "cmacs-glib-loop.h"
+#include "pod-cmacs-module.h"
 #include <gmodule.h>
 
-/* Forward declarations for built-in PodModules. */
-extern PodModule *pod_cmacs_module_new (void);
 #ifdef HAVE_CMACS_GOWL
-extern PodModule *pod_gowl_module_new (void);
+#include "pod-gowl-module.h"
 #endif
 
 /* ── State ─────────────────────────────────────────────────────────── */
@@ -30,8 +30,11 @@ extern PodModule *pod_gowl_module_new (void);
 static PodEngine *cmacs_pod_engine = NULL;
 static PodRepl   *cmacs_pod_repl   = NULL;
 
-/* The built-in cmacs PodModule singleton (for emit-event). */
+/* The built-in cmacs PodModule template (borrowed from the manager). */
 static PodModule *cmacs_pod_cmacs_module = NULL;
+
+/* What drives the engine's own context; see "The engine's context". */
+static GSource *cmacs_pod_pump = NULL;
 
 PodEngine *
 cmacs_podomation_get_engine (void)
@@ -98,12 +101,343 @@ alist_to_variant (Lisp_Object alist)
       if (k == NULL)
 	continue;
 
-      const char *v = STRINGP (val) ? SSDATA (val) : "";
+      /* A buffer name can hold bytes a GVariant refuses.  */
+      g_autofree gchar *v = cmacs_dispatch_string_to_utf8 (val);
+
       g_variant_builder_add (&builder, "{sv}", k,
 			     g_variant_new_string (v));
     }
 
   return g_variant_ref_sink (g_variant_builder_end (&builder));
+}
+
+/* ── The engine's context ──────────────────────────────────────────────
+ *
+ * The engine keeps a GMainContext of its own, and a source on the CMacs
+ * context drives it.  While a handler that has no asynchronous form runs
+ * on a worker thread, the engine waits for it in a nested loop on its
+ * context, on the stack it made for the event.  Were that the CMacs
+ * context, every callback cmacs has there -- MCP, D-Bus, a finished AI
+ * request -- would be dispatched on that stack, Lisp included.  Here the
+ * nested loop finds the engine's own sources only.  */
+
+typedef struct
+{
+  GSource       source;
+  GMainContext *context;
+  GPollFD      *fds;		/* what is registered with the source */
+  gint          n_fds;
+  GPollFD      *query;		/* what the context asks for */
+  gint          n_query;
+  gint          priority;
+} CmacsPodPump;
+
+static gboolean
+pod_pump_prepare (GSource *source, gint *timeout)
+{
+  CmacsPodPump *pump = (CmacsPodPump *) source;
+  gboolean same;
+  gint n, i;
+
+  *timeout = -1;
+  if (!g_main_context_acquire (pump->context))
+    return FALSE;
+
+  g_main_context_prepare (pump->context, &pump->priority);
+  while ((n = g_main_context_query (pump->context, pump->priority, timeout,
+				    pump->query, pump->n_query))
+	 > pump->n_query)
+    {
+      pump->n_query = n;
+      pump->query = g_renew (GPollFD, pump->query, n);
+    }
+
+  same = (n == pump->n_fds);
+  for (i = 0; same && i < n; i++)
+    same = (pump->fds[i].fd == pump->query[i].fd
+	    && pump->fds[i].events == pump->query[i].events);
+  if (!same)
+    {
+      for (i = 0; i < pump->n_fds; i++)
+	g_source_remove_poll (source, &pump->fds[i]);
+      pump->fds = g_renew (GPollFD, pump->fds, n);
+      for (i = 0; i < n; i++)
+	{
+	  pump->fds[i] = pump->query[i];
+	  pump->fds[i].revents = 0;
+	  g_source_add_poll (source, &pump->fds[i]);
+	}
+      pump->n_fds = n;
+    }
+
+  g_main_context_release (pump->context);
+  /* Ready or not, the inner context has to be asked in `check' before it
+     can be dispatched.  Its timeout is 0 when something is ready.  */
+  return FALSE;
+}
+
+static gboolean
+pod_pump_check (GSource *source)
+{
+  CmacsPodPump *pump = (CmacsPodPump *) source;
+  gboolean ready;
+
+  if (!g_main_context_acquire (pump->context))
+    return FALSE;
+  ready = g_main_context_check (pump->context, pump->priority,
+				pump->fds, pump->n_fds);
+  g_main_context_release (pump->context);
+  return ready;
+}
+
+static gboolean
+pod_pump_dispatch (GSource *source, GSourceFunc callback, gpointer data)
+{
+  CmacsPodPump *pump = (CmacsPodPump *) source;
+
+  (void) callback;
+  (void) data;
+  if (g_main_context_acquire (pump->context))
+    {
+      g_main_context_dispatch (pump->context);
+      g_main_context_release (pump->context);
+    }
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+pod_pump_finalize (GSource *source)
+{
+  CmacsPodPump *pump = (CmacsPodPump *) source;
+
+  g_free (pump->fds);
+  g_free (pump->query);
+  g_main_context_unref (pump->context);
+}
+
+static GSourceFuncs pod_pump_funcs = {
+  pod_pump_prepare, pod_pump_check, pod_pump_dispatch, pod_pump_finalize,
+  NULL, NULL
+};
+
+/* Give ENGINE its context and start driving it. */
+static void
+pod_pump_start (PodEngine *engine)
+{
+  CmacsPodPump *pump;
+
+  cmacs_pod_pump = g_source_new (&pod_pump_funcs, sizeof (CmacsPodPump));
+  pump = (CmacsPodPump *) cmacs_pod_pump;
+  /* Polled without being owned: a worker's completion must wake it. */
+  pump->context =
+    g_main_context_new_with_flags (G_MAIN_CONTEXT_FLAGS_OWNERLESS_POLLING);
+  g_source_set_static_name (cmacs_pod_pump, "cmacs-podomation");
+  g_source_attach (cmacs_pod_pump, cmacs_glib_get_context ());
+  pod_engine_set_main_context (engine, pump->context);
+}
+
+static void
+pod_pump_stop (void)
+{
+  if (cmacs_pod_pump != NULL)
+    {
+      g_source_destroy (cmacs_pod_pump);
+      g_clear_pointer (&cmacs_pod_pump, g_source_unref);
+    }
+}
+
+/* ── Handlers that need Lisp ───────────────────────────────────────── */
+
+/* Is this the main thread, on the stack the system gave it?  The engine's
+   stacks are mappings, and those start 128 MB or more below the main
+   stack; Emacs gives up on recursion long before it has used that much. */
+static gboolean
+pod_on_lisp_stack (void)
+{
+  const char *at = __builtin_frame_address (0);
+
+  return (cmacs_glib_on_main_thread ()
+	  && at < stack_bottom && stack_bottom - at < 100 * 1024 * 1024);
+}
+
+typedef struct
+{
+  CmacsPodFunc func;
+  gchar       *event_name;
+  GVariant    *params;		/* (nullable) */
+  PodPending  *pending;		/* the completer's reference */
+} CmacsPodCall;
+
+static gboolean
+pod_call_run (gpointer data)
+{
+  CmacsPodCall *call = data;
+  GVariant *result = NULL;
+  gboolean ok = FALSE;
+
+  /* Stopped since: the pipe is gone, and what it wanted with it. */
+  if (cmacs_pod_engine != NULL)
+    ok = call->func (call->event_name, call->params, &result);
+  pod_pending_complete (g_steal_pointer (&call->pending), result,
+			ok ? NULL
+			: g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
+				       "'%s' failed", call->event_name));
+  return G_SOURCE_REMOVE;
+}
+
+static void
+pod_call_free (gpointer data)
+{
+  CmacsPodCall *call = data;
+
+  if (call->pending != NULL)
+    pod_pending_complete (call->pending, NULL,
+			  g_error_new_literal (G_IO_ERROR,
+					       G_IO_ERROR_CANCELLED,
+					       "never run"));
+  g_clear_pointer (&call->params, g_variant_unref);
+  g_free (call->event_name);
+  g_free (call);
+}
+
+gboolean
+cmacs_podomation_handle (CmacsPodFunc func, const gchar *event_name,
+			 GVariant *params, GVariant **result)
+{
+  PodPending *pending = pod_pending_begin (0);
+  GMainContext *pushed;
+  CmacsPodCall *call;
+  gboolean ok;
+
+  if (pending == NULL)
+    {
+      GVariant *answer = NULL;
+
+      /* Nothing to park: the REPL's direct call, say. */
+      if (!pod_on_lisp_stack ())
+	{
+	  g_warning ("cmacs: '%s' needs the editor, which cannot be asked "
+		     "from here", event_name);
+	  return FALSE;
+	}
+      ok = func (event_name, params, &answer);
+      if (result != NULL)
+	*result = answer;
+      else if (answer != NULL)
+	g_variant_unref (g_variant_ref_sink (answer));
+      return ok;
+    }
+
+  call = g_new0 (CmacsPodCall, 1);
+  call->func = func;
+  call->event_name = g_strdup (event_name);
+  call->params = params != NULL ? g_variant_ref (params) : NULL;
+  call->pending = pending;
+  cmacs_glib_invoke_on_main (pod_call_run, call, pod_call_free);
+
+  /* The engine starts an asynchronous handler with its context pushed as
+     the thread's default.  The thread goes on without this stack now, and
+     must not go on with that.  */
+  pushed = g_main_context_get_thread_default ();
+  if (pushed != pod_engine_get_main_context (cmacs_pod_engine))
+    pushed = NULL;
+  if (pushed != NULL)
+    {
+      g_main_context_ref (pushed);
+      g_main_context_pop_thread_default (pushed);
+    }
+  ok = pod_pending_wait (pending, result, NULL);
+  if (pushed != NULL)
+    {
+      g_main_context_push_thread_default (pushed);
+      g_main_context_unref (pushed);
+    }
+  return ok;
+}
+
+typedef struct
+{
+  gchar    *event_name;
+  GVariant *event_data;		/* (nullable) */
+  GVariant *params;		/* (nullable) */
+} CmacsPodWork;
+
+static void
+pod_work_free (gpointer data)
+{
+  CmacsPodWork *work = data;
+
+  g_free (work->event_name);
+  g_clear_pointer (&work->event_data, g_variant_unref);
+  g_clear_pointer (&work->params, g_variant_unref);
+  g_free (work);
+}
+
+static void
+pod_task_answer (GTask *task, gboolean ok, GVariant *result,
+		 const gchar *event_name)
+{
+  if (result != NULL)
+    g_variant_take_ref (result);
+  if (ok)
+    g_task_return_pointer (task, result,
+			   result ? (GDestroyNotify) g_variant_unref : NULL);
+  else
+    {
+      g_clear_pointer (&result, g_variant_unref);
+      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
+			       "'%s' failed", event_name);
+    }
+}
+
+static void
+pod_work_thread (GTask *task, gpointer source, gpointer data,
+		 GCancellable *cancellable)
+{
+  CmacsPodWork *work = data;
+  GVariant *result = NULL;
+  gboolean ok;
+
+  if (g_cancellable_is_cancelled (cancellable))
+    ok = FALSE;
+  else
+    ok = pod_event_handler_handle_event (POD_EVENT_HANDLER (source),
+					 work->event_name, work->event_data,
+					 work->params, &result);
+  pod_task_answer (task, ok, result, work->event_name);
+}
+
+void
+cmacs_podomation_handle_async (PodEventHandler *self, CmacsPodFunc func,
+			       const gchar *event_name, GVariant *event_data,
+			       GVariant *params, GCancellable *cancellable,
+			       GAsyncReadyCallback callback,
+			       gpointer user_data)
+{
+  g_autoptr (GTask) task = g_task_new (self, cancellable, callback,
+				       user_data);
+
+  /* What was done is reported as done, whoever stopped waiting for it. */
+  g_task_set_check_cancellable (task, FALSE);
+
+  if (func == NULL)
+    {
+      CmacsPodWork *work = g_new0 (CmacsPodWork, 1);
+
+      work->event_name = g_strdup (event_name);
+      work->event_data = event_data ? g_variant_ref (event_data) : NULL;
+      work->params = params ? g_variant_ref (params) : NULL;
+      g_task_set_task_data (task, work, pod_work_free);
+      g_task_run_in_thread (task, pod_work_thread);
+    }
+  else
+    {
+      GVariant *result = NULL;
+      gboolean ok = cmacs_podomation_handle (func, event_name, params,
+					     &result);
+
+      pod_task_answer (task, ok, result, event_name);
+    }
 }
 
 /* ── Lifecycle DEFUNs ──────────────────────────────────────────────── */
@@ -129,6 +463,26 @@ GMainContext.  */)
   cmacs_pod_repl = pod_repl_new ();
   cmacs_pod_engine = pod_repl_get_engine (cmacs_pod_repl);
 
+  pod_pump_start (cmacs_pod_engine);
+
+  /* Register built-in modules compiled into temacs.  Before the ones on
+     disk, the first of a name being the one that stays: podomation ships
+     a `cmacs' module too, which talks to the editor over D-Bus. */
+  mgr = pod_engine_get_module_manager (cmacs_pod_engine);
+
+  cmacs_pod_cmacs_module = pod_cmacs_module_new ();
+  if (!pod_module_manager_register (mgr, cmacs_pod_cmacs_module))
+    g_clear_object (&cmacs_pod_cmacs_module);
+
+#ifdef HAVE_CMACS_GOWL
+  {
+    PodModule *gowl_mod = pod_gowl_module_new ();
+
+    if (!pod_module_manager_register (mgr, gowl_mod))
+      g_object_unref (gowl_mod);
+  }
+#endif
+
   /* Load .so modules.  Try the in-tree dev path first, then the
      installed system path.  When embedded, the dev path is the build
      tree; the installed path is $libdir/podomation/modules/. */
@@ -146,23 +500,12 @@ GMainContext.  */)
     {
       Lisp_Object msg = build_string (error->message);
       g_error_free (error);
+      cmacs_pod_cmacs_module = NULL;
       cmacs_pod_engine = NULL;
       g_clear_object (&cmacs_pod_repl);
+      pod_pump_stop ();
       xsignal1 (Qcmacs_podomation_error, msg);
     }
-
-  /* Register built-in modules compiled into temacs. */
-  mgr = pod_engine_get_module_manager (cmacs_pod_engine);
-
-  cmacs_pod_cmacs_module = pod_cmacs_module_new ();
-  pod_module_manager_register (mgr, cmacs_pod_cmacs_module);
-
-#ifdef HAVE_CMACS_GOWL
-  {
-    PodModule *gowl_mod = pod_gowl_module_new ();
-    pod_module_manager_register (mgr, gowl_mod);
-  }
-#endif
 
   /* Start the engine — attaches event sources to the GMainContext. */
   if (!pod_engine_start_embedded (cmacs_pod_engine, &error))
@@ -172,6 +515,7 @@ GMainContext.  */)
       cmacs_pod_cmacs_module = NULL;
       cmacs_pod_engine = NULL;
       g_clear_object (&cmacs_pod_repl);
+      pod_pump_stop ();
       xsignal1 (Qcmacs_podomation_error, msg);
     }
 
@@ -190,6 +534,7 @@ DEFUN ("cmacs-podomation-stop", Fcmacs_podomation_stop,
   cmacs_pod_cmacs_module = NULL;
   cmacs_pod_engine = NULL;
   g_clear_object (&cmacs_pod_repl);
+  pod_pump_stop ();
   return Qt;
 }
 
@@ -486,27 +831,27 @@ DEFUN ("cmacs-podomation-emit-event", Fcmacs_podomation_emit_event,
        Scmacs_podomation_emit_event, 2, 2, 0,
        doc: /* Emit a podomation event from the cmacs module.
 EVENT-NAME is a string (e.g. "on_buffer_save").
-DATA is an alist of (KEY . VALUE) pairs for the event data.  */)
+DATA is an alist of (KEY . VALUE) pairs for the event data.
+Every pod declared from the module gets it:
+  pod ed = cmacs->new();
+  ed->on_buffer_save => notify->send("saved", "{event->file_name}");
+Return t, or nil when the engine is not running.  */)
   (Lisp_Object event_name, Lisp_Object data)
 {
-  GVariant *gv;
+  GVariant *gv = NULL;
+  gchar *name;
 
   CHECK_STRING (event_name);
-  if (cmacs_pod_cmacs_module == NULL)
+  if (cmacs_pod_engine == NULL)
     return Qnil;
 
-  if (NILP (data))
-    {
-      g_signal_emit_by_name (cmacs_pod_cmacs_module, "event-fired",
-			     SSDATA (event_name), NULL);
-    }
-  else
-    {
-      gv = alist_to_variant (data);
-      g_signal_emit_by_name (cmacs_pod_cmacs_module, "event-fired",
-			     SSDATA (event_name), gv);
-      g_variant_unref (gv);
-    }
+  if (!NILP (data))
+    gv = alist_to_variant (data);
+  /* A copy: rules run Lisp, and Lisp may move strings.  */
+  name = xstrdup (SSDATA (event_name));
+  pod_cmacs_module_emit (name, gv);
+  xfree (name);
+  g_clear_pointer (&gv, g_variant_unref);
   return Qt;
 }
 

@@ -939,6 +939,273 @@ large share of real presentations."
                      (mapconcat (lambda (b) (plist-get b :text)) blocks " "))))
         (cmacs-office-close h)))))
 
+;;; Sheets and slides as other programs write them
+
+(defvar cmacs-office--handle)
+(declare-function cmacs-office--formula-input "cmacs-office" (formula))
+
+(defmacro cmacs-office-tests--with-part (var ext part bytes &rest body)
+  "Open a copy of the EXT fixture whose PART holds BYTES, as VAR; run BODY.
+The part is really in the file: BODY sees it as if it came from elsewhere."
+  (declare (indent 4) (debug (symbolp form form form body)))
+  (let ((file (make-symbol "file")))
+    `(cmacs-office-tests--with-copy ,file ,ext
+       (let ((h (cmacs-office-open ,file)))
+         (unwind-protect
+             (progn (cmacs-office-set-part-bytes
+                     h ,part (encode-coding-string ,bytes 'utf-8))
+                    (cmacs-office-save h))
+           (cmacs-office-close h)))
+       (let ((,var (cmacs-office-open ,file)))
+         (unwind-protect
+             (progn ,@body)
+           (cmacs-office-close ,var))))))
+
+(defun cmacs-office-tests--sheet (h prop)
+  "What the cells of H have as PROP, as an alist by address."
+  (mapcar (lambda (c) (cons (plist-get c :ref) (plist-get c prop)))
+          (cmacs-office-cells h)))
+
+(defun cmacs-office-tests--ods (rows)
+  "The content.xml of a one-sheet .ods with ROWS, a string of XML."
+  (concat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+          "<office:document-content"
+          " xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\""
+          " xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\""
+          " xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\""
+          " office:version=\"1.3\"><office:body><office:spreadsheet>"
+          "<table:table table:name=\"S\"><table:table-column/>"
+          rows "</table:table></office:spreadsheet></office:body>"
+          "</office:document-content>"))
+
+(defun cmacs-office-tests--ods-cell (text &optional attrs)
+  "An .ods string cell holding TEXT, with ATTRS besides."
+  (format "<table:table-cell %s office:value-type=\"string\"><text:p>%s</text:p></table:table-cell>"
+          (or attrs "") text))
+
+(defun cmacs-office-tests--xlsx (rows)
+  "The XML of an .xlsx sheet with ROWS, a string of XML."
+  (concat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+          "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+          "<sheetData>" rows "</sheetData></worksheet>"))
+
+(ert-deftest cmacs-office-ods-counts-merged-cells-and-row-groups ()
+  "The cells after a merge, and the rows of a group, are where they are.
+A cell under a merge is another element, and so is what holds the rows of
+a group or the header rows.  Leaving them out read every cell behind them
+one place too early -- and wrote it there."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-part
+      h "ods" "content.xml"
+      (cmacs-office-tests--ods
+       (concat
+        "<table:table-header-rows><table:table-row>"
+        (cmacs-office-tests--ods-cell "wide" "table:number-columns-spanned=\"2\"")
+        "<table:covered-table-cell/>"
+        (cmacs-office-tests--ods-cell "c1")
+        "</table:table-row></table:table-header-rows>"
+        "<table:table-row-group>"
+        "<table:table-row table:number-rows-repeated=\"3\">"
+        (cmacs-office-tests--ods-cell "rep") "</table:table-row>"
+        "<table:table-row-group><table:table-row>"
+        (cmacs-office-tests--ods-cell "a5")
+        "</table:table-row></table:table-row-group>"
+        "</table:table-row-group>"
+        "<table:table-row>" (cmacs-office-tests--ods-cell "a6")
+        "</table:table-row>"))
+    (should (equal (cmacs-office-tests--sheet h :text)
+                   '(("A1" . "wide") ("C1" . "c1")
+                     ("A2" . "rep") ("A3" . "rep") ("A4" . "rep")
+                     ("A5" . "a5") ("A6" . "a6"))))
+    (cmacs-office-set-cell h nil 1 3 "C1")
+    (cmacs-office-set-cell h nil 3 1 "A3")
+    (cmacs-office-set-cell h nil 5 1 "A5")
+    (cmacs-office-set-cell h nil 9 2 "B9")
+    (should (equal (cmacs-office-tests--sheet h :text)
+                   '(("A1" . "wide") ("C1" . "C1")
+                     ("A2" . "rep") ("A3" . "A3") ("A4" . "rep")
+                     ("A5" . "A5") ("A6" . "a6") ("B9" . "B9"))))
+    ;; There is no B1 to write to: it is part of A1.
+    (should-error (cmacs-office-set-cell h nil 1 2 "x")
+                  :type 'cmacs-office-error)))
+
+(ert-deftest cmacs-office-ods-formula-keeps-one-prefix ()
+  "Accepting a formula as it is offered leaves it as it was.
+It was read with `of:=' in front and written with another, so every
+round added one and the first already broke it."
+  (skip-unless (cmacs-office-tests--available-p))
+  (skip-unless (require 'cmacs-office nil t))
+  (dolist (formula '("of:=SUM([.A1:.B1])" "oooc:=[.A1]"))
+    (cmacs-office-tests--with-part
+        h "ods" "content.xml"
+        (cmacs-office-tests--ods
+         (format "<table:table-row><table:table-cell table:formula=\"%s\" office:value-type=\"float\" office:value=\"1\"><text:p>1</text:p></table:table-cell></table:table-row>"
+                 formula))
+      (dotimes (_ 2)
+        (let* ((have (cdr (assoc "A1" (cmacs-office-tests--sheet h :formula))))
+               (offered (cmacs-office--formula-input have)))
+          (should (equal have formula))
+          (should (string-prefix-p "=" offered))
+          ;; What `cmacs-office-edit-cell' does with it.
+          (cmacs-office-set-cell h nil 1 1 nil (substring offered 1)))))))
+
+(ert-deftest cmacs-office-only-decimal-numbers-are-numbers ()
+  "What C reads as a number and a spreadsheet does not stays text."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-copy tmp "xlsx"
+    (let ((h (cmacs-office-open tmp)))
+      (unwind-protect
+          (progn
+            (seq-do-indexed
+             (lambda (text i) (cmacs-office-set-cell h nil (+ 10 i) 1 text))
+             '("nan" "inf" "-infinity" "0x1F" "1e999" "." "-1.5e3" "+7"))
+            (let ((xml (cmacs-office-part-bytes h "xl/worksheets/sheet1.xml")))
+              (dolist (row '(10 11 12 13 14 15))
+                (should (string-match-p
+                         (format "<c [^>]*r=\"A%d\"[^>]*t=\"inlineStr\"" row)
+                         xml)))
+              (dolist (want '("<v>-1.5e3</v>" "<v>+7</v>"))
+                (should (string-search want xml)))
+              (dolist (bad '("<v>nan" "<v>inf" "<v>0x" "<v>1e999"))
+                (should-not (string-search bad xml)))))
+        (cmacs-office-close h)))))
+
+(ert-deftest cmacs-office-xlsx-cells-without-addresses ()
+  "A row or a cell need not say where it is: it follows the last one."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-part
+      h "xlsx" "xl/worksheets/sheet1.xml"
+      (cmacs-office-tests--xlsx
+       (concat "<row><c><v>1</v></c><c><v>2</v></c></row>"
+               "<row r=\"4\"><c r=\"C4\"><v>3</v></c><c><v>4</v></c></row>"
+               "<row><c><v>5</v></c></row>"))
+    (should (equal (cmacs-office-tests--sheet h :text)
+                   '(("A1" . "1") ("B1" . "2") ("C4" . "3") ("D4" . "4")
+                     ("A5" . "5"))))
+    (cmacs-office-set-cell h nil 1 2 "20")
+    (cmacs-office-set-cell h nil 4 4 "40")
+    (cmacs-office-set-cell h nil 5 1 "50")
+    (should (equal (cmacs-office-tests--sheet h :text)
+                   '(("A1" . "1") ("B1" . "20") ("C4" . "3") ("D4" . "40")
+                     ("A5" . "50"))))))
+
+(ert-deftest cmacs-office-xlsx-shared-formula-outlives-its-first-cell ()
+  "Overwriting the cell a shared formula is written in keeps the others'.
+Only that cell has the text; the rest name the group, and had no formula
+left once it was gone."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-part
+      h "xlsx" "xl/worksheets/sheet1.xml"
+      (cmacs-office-tests--xlsx
+       (concat
+        "<row r=\"1\"><c r=\"B1\"><f t=\"shared\" ref=\"B1:C2\" si=\"0\">"
+        "A1*$A$1+SUM(A:A)+LOG10(A$1)&amp;\"A1\"&amp;'A1'!A1+Tax1.A1</f>"
+        "<v>0</v></c>"
+        "<c r=\"C1\"><f t=\"shared\" si=\"0\"/><v>0</v></c></row>"
+        "<row r=\"2\"><c r=\"B2\"><f t=\"shared\" si=\"0\"/><v>0</v></c>"
+        "<c r=\"C2\"><f t=\"shared\" si=\"1\"/><v>0</v></c></row>"))
+    (cmacs-office-set-cell h nil 1 2 "9")
+    (let ((formulas (cmacs-office-tests--sheet h :formula)))
+      (should-not (cdr (assoc "B1" formulas)))
+      (should (equal (cdr (assoc "C1" formulas))
+                     "B1*$A$1+SUM(B:B)+LOG10(B$1)&\"A1\"&'A1'!B1+Tax1.A1"))
+      (should (equal (cdr (assoc "B2" formulas))
+                     "A2*$A$1+SUM(A:A)+LOG10(A$1)&\"A1\"&'A1'!A2+Tax1.A1")))
+    ;; Another group is another group's business.
+    (should (string-match-p "r=\"C2\"[^>]*><f t=\"shared\" si=\"1\"/>"
+                            (cmacs-office-part-bytes
+                             h "xl/worksheets/sheet1.xml")))))
+
+(ert-deftest cmacs-office-pptx-edits-the-shape-it-listed ()
+  "A shape's number means the same shape to the editor as to the reader.
+The reader went into groups and the editor did not, so behind a group the
+edit landed on another shape.  A table has text and no text body: an edit
+there is refused, not lost."
+  (skip-unless (cmacs-office-tests--available-p))
+  (let ((shape (lambda (text)
+                 (format "<p:sp><p:nvSpPr><p:cNvPr id=\"9\" name=\"s\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>%s</a:t></a:r></a:p></p:txBody></p:sp>"
+                         text))))
+    (cmacs-office-tests--with-part
+        h "pptx" "ppt/slides/slide1.xml"
+        (concat
+         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+         "<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+         " xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">"
+         "<p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/>"
+         (funcall shape "one")
+         "<p:grpSp><p:nvGrpSpPr/><p:grpSpPr/>"
+         (funcall shape "two") (funcall shape "three") "</p:grpSp>"
+         "<p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>cell</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+         (funcall shape "last")
+         "</p:spTree></p:cSld></p:sld>")
+      (let ((texts (lambda ()
+                     (mapcar (lambda (b) (plist-get b :text))
+                             (seq-filter (lambda (b) (eql 1 (plist-get b :slide)))
+                                         (cmacs-office-blocks h))))))
+        (should (equal (funcall texts) '("one" "two" "three" "cell" "last")))
+        (dolist (b (cmacs-office-blocks h))
+          (when (and (eql 1 (plist-get b :slide))
+                     (member (plist-get b :text) '("two" "last")))
+            (cmacs-office-set-slide-text
+             h 1 (plist-get b :index) (upcase (plist-get b :text)))))
+        (should (equal (funcall texts) '("one" "TWO" "three" "cell" "LAST")))
+        (let ((table (seq-find (lambda (b) (equal "cell" (plist-get b :text)))
+                               (cmacs-office-blocks h))))
+          (should-error (cmacs-office-set-slide-text
+                         h 1 (plist-get table :index) "x")
+                        :type 'cmacs-office-error))
+        (should (equal (funcall texts)
+                       '("one" "TWO" "three" "cell" "LAST")))))))
+
+(ert-deftest cmacs-office-a-failed-open-cannot-harm-the-file ()
+  "A document that does not open, or not all the way, is left alone.
+The buffer was emptied first and went on visiting the file, so the next
+\\[save-buffer] wrote an empty buffer over the document."
+  (skip-unless (cmacs-office-tests--available-p))
+  (skip-unless (require 'cmacs-office nil t))
+  (let ((make-backup-files nil))
+    ;; 1. Not a package at all.
+    (let ((file (make-temp-file "cmacs-office-test-" nil ".docx"))
+          (bytes "PK\3\4 this is no longer a zip file"))
+      (unwind-protect
+          (progn
+            (let ((coding-system-for-write 'no-conversion))
+              (write-region bytes nil file nil 'silent))
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (insert-file-contents-literally file t)
+              (ignore-errors (cmacs-office--open-file))
+              (should (equal (buffer-string) bytes))
+              (set-buffer-modified-p t)
+              (ignore-errors (save-buffer))
+              (set-buffer-modified-p nil))
+            (should (equal (cmacs-office-tests--file-bytes file) bytes)))
+        (delete-file file)))
+    ;; 2. It opens, and drawing it fails.
+    (cmacs-office-tests--with-copy file "docx"
+      (let ((before (cmacs-office-tests--file-bytes file)))
+        (with-temp-buffer
+          (insert-file-contents-literally file t)
+          (cl-letf (((symbol-function 'cmacs-office--render)
+                     (lambda (&rest _) (error "No"))))
+            (should-error (cmacs-office--open-file)))
+          (should-not buffer-file-name)
+          (set-buffer-modified-p nil))
+        (should (equal (cmacs-office-tests--file-bytes file) before))))
+    ;; 3. The document behind an open projection is gone.
+    (cmacs-office-tests--with-copy file "docx"
+      (let ((before (cmacs-office-tests--file-bytes file))
+            (buffer (find-file-noselect file)))
+        (unwind-protect
+            (with-current-buffer buffer
+              (cmacs-office-close cmacs-office--handle)
+              (setq cmacs-office--handle nil)
+              (set-buffer-modified-p t)
+              (should-error (save-buffer))
+              (set-buffer-modified-p nil))
+          (kill-buffer buffer))
+        (should (equal (cmacs-office-tests--file-bytes file) before))))))
+
 ;;; Preview
 
 (ert-deftest cmacs-office-preview-finds-libreoffice-or-says-so ()

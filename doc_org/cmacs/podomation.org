@@ -41,7 +41,8 @@ Both are DUAL modules implementing =PodEventSource= and
 The cmacs module's =eval= and =eval_async= handlers use =g_idle_add()=
 to post work to the GMainContext.  This avoids the =waiting_for_input=
 SIGABRT crash that would occur if Lisp were evaluated synchronously from
-a GLib dispatch callback.
+a GLib dispatch callback.  Every handler that uses Lisp runs on the main
+thread, whatever thread the event came from.
 
 The gowl module's handlers call =cmacs_dispatch_gowl_*()= functions
 directly --- no idle dispatch needed since they don't evaluate Lisp.
@@ -265,6 +266,8 @@ c->on_hook
     => gotify->send("Compilation finished");
 #+end_example
 
+=(cmacs-podomation-unhook "compilation-finish-functions")= takes it back.
+
 * Built-in Modules
 
 ** cmacs Module
@@ -428,19 +431,19 @@ when built with =--with-cmacs-gowl=.
 | =list_monitors=        | (none)                         | List all monitors              |
 | =monitor_info=         | =(name)=                       | Info for named monitor         |
 | =monitor_modes=        | =(name)=                       | Available modes for monitor    |
-| =set_monitor_mode=     | =(name, mode)=                 | Set monitor resolution         |
+| =set_monitor_mode=     | =(name, width, height [, refresh_mhz])= | Set monitor mode      |
 | =set_monitor_position= | =(name, x, y)=                 | Set monitor position           |
 | =set_monitor_enabled=  | =(name, bool)=                 | Enable/disable monitor         |
 | =set_monitor_scale=    | =(name, scale)=                | Set monitor scale factor       |
-| =set_monitor_transform= | =(name, transform)=           | Set monitor transform          |
+| =set_monitor_transform= | =(name, transform)=           | Set monitor transform, 0 to 7  |
 | =view_tags=            | =(tagmask)=                    | View tags by bitmask           |
 | =set_mfact=            | =(factor)=                     | Set master area factor         |
 | =set_nmaster=          | =(n)=                          | Set master window count        |
-| =set_layout=           | =(name)=                       | Set tiling layout              |
+| =set_layout=           | =(layout)=                     | Set tiling layout              |
 | =add_keybind=          | =(key, action [, arg])=        | Add a keybinding               |
 | =list_keybinds=        | (none)                         | List all keybindings           |
-| =add_rule=             | =(rule_spec)=                  | Add a client rule              |
-| =list_rules=           | (none)                         | List all client rules          |
+| =add_rule=             | =(app_id, title [, tags, floating, monitor])= | Add a client rule |
+| =list_rules=           | (none)                         | List all client rules as JSON  |
 | =lock=                 | (none)                         | Lock the session               |
 | =unlock=               | (none)                         | Refused, always an error: no passwordless unlock from an automation |
 | =reload_config=        | (none)                         | Reload compositor config       |
@@ -534,7 +537,7 @@ Stats plist keys: =:events-dispatched=, =:handlers-called=,
 
 | Function                        | Args                  | Description                      |
 |---------------------------------+-----------------------+----------------------------------|
-| =cmacs-podomation-emit-event=   | =EVENT-NAME DATA=     | Emit event through cmacs module. |
+| =cmacs-podomation-emit-event=   | =EVENT-NAME DATA=     | Emit event on every pod of the cmacs module. |
 
 =EVENT-NAME= is a string (e.g. ="on_buffer_save"=).  =DATA= is an
 alist of =(KEY . VALUE)= string pairs.
@@ -575,6 +578,7 @@ File: =lisp/cmacs/cmacs-podomation.el=
 | Function                            | Description                                       |
 |-------------------------------------+---------------------------------------------------|
 | =cmacs-podomation-hook=             | Register any Emacs hook as podomation event source |
+| =cmacs-podomation-unhook=           | Undo =cmacs-podomation-hook=                       |
 | =cmacs-podomation--install-hooks=   | Wire default hook-alist to podomation events       |
 | =cmacs-podomation--remove-hooks=    | Remove podomation hook functions                   |
 | =cmacs-podomation--gi-available-p=  | Check if Podomation-1.0 typelib is available       |

@@ -7,7 +7,7 @@ Query files, git, the journal, SQL, Kubernetes and the editor's own state from i
 - Gate: `--with-cmacs-lql` (default set, needs `--with-cmacs-glib`); Lisp check `IS-CMACS-LQL`.
 - Links `liblql-1.0.a` (language) + `liblql-tools.a` (every source the `lql` CLI has: files, `git_log`, `exec`, `journal`, coredumps, k8s, `sql`).
 - One `LqlEnvironment` per process, built lazily on first query.
-- Queries run one at a time on a worker thread, never the editor thread. Elisp sources are snapshotted to JSON on the Lisp thread *before* submit, only when the query names them.
+- Queries run one at a time on a worker thread, never the editor thread. Elisp sources are snapshotted to JSON on the Lisp thread *before* submit, only when the query names them, and dropped when it ends. A query that may name a source (even in a comment or an escape) counts as reading it, for redaction.
 - Editor helpers (completion, hover, explain, format) only try the lock and signal `cmacs-lql-busy` — the editor never waits.
 - LQL has no write statement, but it is **not a sandbox**: `exec` runs programs with the user's rights. Treat `lql_query` / `lql_chart` like shell access.
 - **NULL is three-valued**: `x != null` is never true. Use `is_not_null(x)` / `is_null(x)`.

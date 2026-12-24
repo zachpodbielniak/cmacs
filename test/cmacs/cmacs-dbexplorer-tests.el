@@ -10,6 +10,8 @@
 ;;; Code:
 
 (require 'ert)
+
+(defvar cmacs-dbexplorer-schema-auto-expand)
 (require 'cmacs)
 (require 'cmacs-dbexplorer-model nil t)
 
@@ -889,6 +891,169 @@ so every statement here is put through both."
     (cmacs-dbexplorer-tests--exec handle "DELETE FROM t")
     (should (equal "0" (cmacs-dbexplorer-tests--scalar
                         handle "SELECT count(*) FROM t")))))
+
+;;; Held to reading: `:read-only' on a statement, and the classifier.
+
+(ert-deftest cmacs-dbexplorer-c-read-statement-cannot-write ()
+  "A `:read-only' statement cannot write on a read-write connection.
+The agent query tools rest on this: they reach any saved connection, and
+only the classifier of a read-only one used to stand in their way."
+  (skip-unless (cmacs-dbexplorer-tests--c-p))
+  (cmacs-dbexplorer-tests--with-db handle
+    (cmacs-dbexplorer-tests--exec handle "INSERT INTO t (n) VALUES ('a')")
+    (dolist (sql '("DELETE FROM t"
+                   "DELETE FROM t RETURNING *"
+                   "WITH c AS (SELECT 1) DELETE FROM t RETURNING *"
+                   "INSERT INTO t (n) VALUES ('b') RETURNING id"
+                   "DROP TABLE t"))
+      (let ((last-event (car (last (cmacs-dbexplorer-tests--stream
+                                    handle sql nil '(:read-only t))))))
+        (ert-info (sql)
+          (should (eq :error (car last-event)))
+          (should (string-match-p "read-only" (nth 1 last-event))))))
+    (let ((path (make-temp-name
+                 (expand-file-name "dbx-ro" temporary-file-directory))))
+      (setq cmacs-dbexplorer-tests--events nil)
+      (let ((id (cmacs-dbexplorer--export-async
+                 handle "DELETE FROM t RETURNING *" "csv" path
+                 '(:read-only t))))
+        (cmacs-dbexplorer-tests--wait
+         (lambda () (cmacs-dbexplorer-tests--terminated-p id)) "the export")
+        (should (eq :error (car (cmacs-dbexplorer-tests--terminated-p id))))
+        (should-not (file-exists-p path))))
+    (should (equal "1" (cmacs-dbexplorer-tests--scalar
+                        handle "SELECT count(*) FROM t")))
+    ;; Reads do work, more than one batch of them too, and a row cap is
+    ;; still a row cap.
+    (cmacs-dbexplorer-tests--exec
+     handle "WITH RECURSIVE s(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM s \
+WHERE i < 600) INSERT INTO t (id, n) SELECT i, 'x' FROM s")
+    (let* ((events (cmacs-dbexplorer-tests--stream
+                    handle "SELECT id FROM t UNION ALL SELECT id FROM t"
+                    nil '(:read-only t)))
+           (end (car (last events))))
+      (should (eq :end (car end)))
+      (should (= 1200 (plist-get (cdr end) :row-count))))
+    (let ((end (car (last (cmacs-dbexplorer-tests--stream
+                           handle "SELECT id FROM t" nil
+                           '(:read-only t :max-rows 5))))))
+      (should (eq :end (car end)))
+      (should (= 5 (plist-get (cdr end) :row-count)))
+      (should (plist-get (cdr end) :truncated)))
+    ;; And the connection can write again straight afterwards, which is
+    ;; what says the database's own guard came off.
+    (should (equal "0" (cmacs-dbexplorer-tests--scalar
+                        handle "PRAGMA query_only")))
+    (cmacs-dbexplorer-tests--exec handle "DELETE FROM t")))
+
+(ert-deftest cmacs-dbexplorer-c-read-statement-keeps-the-user-transaction ()
+  "A `:read-only' statement inside the user's transaction leaves it open."
+  (skip-unless (cmacs-dbexplorer-tests--c-p))
+  (cmacs-dbexplorer-tests--with-db handle
+    (cmacs-dbexplorer-tests--exec handle "BEGIN")
+    (cmacs-dbexplorer-tests--exec handle "INSERT INTO t (n) VALUES ('a')")
+    (should (eq :end (car (car (last (cmacs-dbexplorer-tests--stream
+                                      handle "SELECT * FROM t" nil
+                                      '(:read-only t)))))))
+    (cmacs-dbexplorer-tests--exec handle "INSERT INTO t (n) VALUES ('b')")
+    (cmacs-dbexplorer-tests--exec handle "ROLLBACK")
+    (should (equal "0" (cmacs-dbexplorer-tests--scalar
+                        handle "SELECT count(*) FROM t")))))
+
+(ert-deftest cmacs-dbexplorer-c-read-only-is-the-databases-too ()
+  "SQLite itself refuses writes while a connection is read-only."
+  (skip-unless (cmacs-dbexplorer-tests--c-p))
+  (cmacs-dbexplorer-tests--with-db handle
+    (cmacs-dbexplorer--set-read-only handle t)
+    (should (equal "1" (cmacs-dbexplorer-tests--scalar
+                        handle "PRAGMA query_only")))
+    (cmacs-dbexplorer--set-read-only handle nil)
+    (should (equal "0" (cmacs-dbexplorer-tests--scalar
+                        handle "PRAGMA query_only")))))
+
+(ert-deftest cmacs-dbexplorer-c-classifier-by-dialect ()
+  "A second statement cannot hide behind a dialect's own quoting.
+Each entry is (DIALECT SQL READ-P)."
+  (skip-unless (fboundp 'cmacs-dbexplorer--sql-read-only-p))
+  (pcase-dolist
+      (`(,dialect ,sql ,read)
+       '(;; SQLite takes [name], where a quote is an ordinary character.
+         ("SQLite" "SELECT 1 AS [']; DELETE FROM t; --']" nil)
+         ("SQLite" "SELECT 1 AS [a;b]" t)
+         ("SQLite" "SELECT 1 AS [a" nil)
+         ("SQLite" "SELECT 1 AS `'`; DELETE FROM t; --'" nil)
+         ("SQLite" "SELECT 'a\\'; DELETE FROM t; --'" nil)
+         ("SQLite" "SELECT $a(';'); DELETE FROM t" nil)
+         ("SQLite" "PRAGMA incremental_vacuum" nil)
+         ("SQLite" "PRAGMA main.wal_checkpoint" nil)
+         ("SQLite" "PRAGMA main.table_info('t')" t)
+         ("SQLite" "WITH RECURSIVE s(i) AS (SELECT 1) SELECT i FROM s" t)
+         ("SQLite" "WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b" t)
+         ("SQLite" "WITH a(x) AS (SELECT 1) DELETE FROM t" nil)
+         ;; PostgreSQL: dollar quotes, E strings, nested comments.
+         ("PostgreSQL" "SELECT $$'$$; DELETE FROM t; --'" nil)
+         ("PostgreSQL" "SELECT $q$;'$q$" t)
+         ("PostgreSQL" "SELECT $q$ $$ " nil)
+         ("PostgreSQL" "SELECT E'\\''; DELETE FROM t; --'" nil)
+         ("PostgreSQL" "SELECT E'\\';'" t)
+         ("PostgreSQL" "SELECT '\\'; DELETE FROM t; --'" nil)
+         ("PostgreSQL" "SELECT 1 /* /* */ ' */ ; DELETE FROM t --'" nil)
+         ("PostgreSQL" "SELECT 1 -- x\r; DELETE FROM t" nil)
+         ("PostgreSQL" "SELECT a[1], b #> '{c}' FROM t" t)
+         ("PostgreSQL" "SELECT * INTO u FROM t" nil)
+         ("PostgreSQL" "WITH d AS (DELETE FROM t RETURNING *) SELECT 1" nil)
+         ("PostgreSQL" "WITH values AS (SELECT 1) DELETE FROM t" nil)
+         ("PostgreSQL" "EXPLAIN (ANALYZE) SELECT 1" t)
+         ("PostgreSQL" "EXPLAIN (ANALYZE) DELETE FROM t" nil)
+         ;; MySQL: # and picky -- comments, executable ones, OUTFILE.
+         ("MySQL" "SELECT 1 # '\n; DELETE FROM t -- '" nil)
+         ("MySQL" "SELECT 1--1; DELETE FROM t" nil)
+         ("MySQL" "SELECT 1 # done" t)
+         ("MySQL" "SELECT 1 /*! INTO OUTFILE '/tmp/x' */" nil)
+         ("MySQL" "SELECT 1 /*M! INTO OUTFILE '/tmp/x' */" nil)
+         ("MySQL" "SELECT * FROM t INTO OUTFILE '/tmp/x'" nil)
+         ("MySQL" "SELECT \"\\\"; DELETE FROM t; -- \"" nil)
+         ("MySQL" "EXPLAIN FORMAT=json SELECT 1" t)
+         ("MySQL" "SELECT `into` FROM t" t)
+         ;; No dialect: a read by everybody's rules or not at all.
+         (nil "SELECT 1" t)
+         (nil "SELECT 1 AS [']; DELETE FROM t; --']" nil)))
+    (ert-info ((format "%s: %s" dialect sql))
+      (should (eq read (cmacs-dbexplorer--sql-read-only-p sql dialect))))))
+
+(ert-deftest cmacs-dbexplorer-applying-keeps-later-edits ()
+  "Changes staged while a batch is in flight survive its success."
+  (skip-unless (cmacs-dbexplorer-tests--ui-p))
+  (let ((result (cmacs-dbexplorer-tests--typed-result
+                 '("id" "name") '("id") '(("1" "alpha") ("2" "beta"))))
+        (reply-to nil))
+    (cmacs-dbexplorer-tests--with-grid result
+      (cl-letf (((symbol-function 'cmacs-dbexplorer--need) #'ignore)
+                ((symbol-function 'cmacs-dbexplorer-edit--check-writable)
+                 #'ignore)
+                ((symbol-function 'cmacs-dbexplorer-buffer-connection-or-error)
+                 (lambda () (cmacs-dbexplorer-connection-create :name "c")))
+                ((symbol-function 'cmacs-dbexplorer--handle)
+                 (lambda (&rest _) 1))
+                ((symbol-function 'cmacs-dbexplorer-grid-run) #'ignore)
+                ((symbol-function 'cmacs-dbexplorer--apply-edits-async)
+                 (lambda (_handle _ops callback) (setq reply-to callback))))
+        (cmacs-dbexplorer-edit--set result 0 1 "ALPHA")
+        (cmacs-dbexplorer-edit--apply (cmacs-dbexplorer-edit-pending))
+        ;; In flight: another row, and the same row again.
+        (cmacs-dbexplorer-edit--set result 1 1 "BETA")
+        (cmacs-dbexplorer-edit--set result 0 1 "ALPHA2")
+        (funcall reply-to '((:applied . 1)))
+        (should (equal '((("id" . "1")) (("id" . "2")))
+                       (mapcar #'cmacs-dbexplorer-edit-key
+                               (cmacs-dbexplorer-edit-pending))))
+        (should (equal '((("name" . "ALPHA2")) (("name" . "BETA")))
+                       (mapcar #'cmacs-dbexplorer-edit-values
+                               (cmacs-dbexplorer-edit-pending))))
+        ;; Nothing changed since: everything sent is unstaged.
+        (cmacs-dbexplorer-edit--apply (cmacs-dbexplorer-edit-pending))
+        (funcall reply-to '((:applied . 2)))
+        (should-not (cmacs-dbexplorer-edit-pending))))))
 
 (ert-deftest cmacs-dbexplorer-c-transactions ()
   "BEGIN, ROLLBACK, SAVEPOINT and COMMIT do what they say."

@@ -44,24 +44,17 @@ Why this is safe in cmacs:
 This covers ~90% of practical use cases (every Lisp-callable C
 primitive, of which there are ~2,400 in cmacs).
 
-** Trampoline detour (Phase 3, deferred)
+** Trampoline detour
 
 For arbitrary C functions that are *not* DEFUNs (so there's no
-=Lisp_Subr.function= field to swap), cpatch will install a 13-byte
-=mov rax,imm64; jmp rax= thunk on x86_64 (or 12-byte
-=adrp/add/br x16= on AArch64) at the function's prologue.  This
-involves:
+=Lisp_Subr.function= field to swap), =cmacs-c-patch-function= installs a 12-byte
+jump on x86_64 (16-byte on AArch64) at the function's prologue and saves
+the original bytes.  This involves:
 
 - =mprotect()= dance to make =.text= temporarily writable
 - =__builtin___clear_cache()= to invalidate the ICache
-- libopcodes (or built-in fallback) prologue probe to compute the
-  legal patch byte count
-- Rendezvous with =cmacs_context_acquired= /
-  =cmacs_context_dispatching= flags so we don't patch while a GLib
-  callback is running on the same address
 
-This is Phase 3.  In Phase 1, =cmacs-c-patch-function= raises
-=cmacs-cpatch-not-implemented=.
+The target must not be executing when it is patched; from =M-x= it is not.
 
 * DEFUN-swap walkthrough
 
@@ -137,9 +130,14 @@ level as a remote MCP client.  Pattern matches the existing
 | =cmacs-c-unpatch-defun SYM= | restore the original pointer |
 | =cmacs-c-patch-list= | list of plists for currently-applied patches |
 | =cmacs-c-unpatch-all= | integer (count of patches removed); panic button |
-| =cmacs-c-patch-function NAME ADDR= | trampoline detour --- Phase 3 stub |
-| =cmacs-c-unpatch-function NAME= | remove detour --- Phase 3 stub |
-| =cmacs-c-patch-diff SYM SOURCE= | preview disasm before applying --- Phase 3 stub |
+| =cmacs-c-patch-function NAME ADDR= | trampoline detour |
+| =cmacs-c-unpatch-function NAME= | remove the detour |
+| =cmacs-c-patch-diff SYM SOURCE= | preview what would be installed |
+
+A detour that cannot be removed is an error, and the patch stays listed;
+=cmacs-c-unpatch-all= reports it, skips it and goes on.  Disposing of a JIT
+handle whose code a patch runs (=cmacs-c-handle-dispose=) is an error too:
+unpatch first.
 
 * Risks (read before patching anything important)
 

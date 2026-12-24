@@ -44,6 +44,49 @@
       (:error (error "%s" (cadr p)))
       (_ (error "cancelled")))))
 
+(defun cmacs-lql-chart-tools--text-above (id)
+  "Chart ID drawn as text to put above a table; \"\" when ID is nil."
+  (if (null id)
+      ""
+    (let ((chart (cmacs-lql-chart-adopt id)))
+      (unwind-protect
+          (condition-case err
+              (concat (cmacs-lql-chart-text chart 100 18 t) "\n")
+            (cmacs-lql-error (format "(no chart: %s)\n\n" (cadr err))))
+        (cmacs-lql-chart-release chart)))))
+
+(defun cmacs-lql-query-text-async (done query &optional chart max-rows)
+  "Run QUERY and call DONE once with its rows as a text table.
+The body of the agent tool `lql_query'.  CHART t draws the rows above the
+table whatever the query ends in; MAX-ROWS defaults to 100 and is at most
+2000.  An error is the answer, as text starting \"Error: \".
+
+Nothing waits: a tool runs on the main thread, which under `--gowl' is
+the compositor's, and a query may take `cmacs-lql-timeout'.  The sources
+are still snapshotted before this returns, inside the caller's dynamic
+extent, so whether a model is asking is decided there."
+  (cmacs-lql-run
+   query
+   (lambda (payload)
+     (funcall
+      done
+      (condition-case err
+          (pcase (car payload)
+            (:ok (let ((p (cdr payload)))
+                   (format "%s%s\n(%d rows, %.3fs)"
+                           (cmacs-lql-chart-tools--text-above
+                            (plist-get p :chart))
+                           (or (plist-get p :text) "")
+                           (plist-get p :rows) (plist-get p :elapsed))))
+            (:error (concat "Error: " (cadr payload)))
+            (_ "Error: cancelled"))
+        (error (concat "Error: " (error-message-string err))))))
+   :max-rows (if (and (integerp max-rows) (> max-rows 0))
+                 (min max-rows 2000)
+               100)
+   :text-width 160
+   :chart (if (eq chart t) 'always t)))
+
 (defun cmacs-lql-chart-tools--theme (theme)
   "THEME, a caller's string, as `cmacs-lql-chart-svg' takes it."
   (cond ((or (null theme) (string-empty-p theme)) nil)

@@ -30,6 +30,7 @@
 #include "cmacs-office-xml.h"
 
 #include <libxml/parser.h>
+#include <math.h>
 #include <string.h>
 
 #define NS_S \
@@ -44,17 +45,42 @@
 
 /* Does TEXT look like a number to a spreadsheet?  This decides whether
    the value is stored as a number or as text, which is the difference
-   between a cell that sums and one that does not. */
+   between a cell that sums and one that does not.
+
+   Only a plain decimal number counts.  strtod also takes "nan", "inf"
+   and hexadecimal, which neither file format allows as a number: a
+   spreadsheet program refuses the file, or reads something else. */
 static gboolean
 looks_numeric (const gchar *text)
 {
-  gchar *end = NULL;
+  const gchar *p = text;
+  gboolean digits = FALSE;
 
-  if (text == NULL || *text == '\0')
+  if (p == NULL)
     return FALSE;
 
-  g_ascii_strtod (text, &end);
-  return end != NULL && *end == '\0' && end != text;
+  if (*p == '+' || *p == '-')
+    p++;
+  for (; g_ascii_isdigit (*p); p++)
+    digits = TRUE;
+  if (*p == '.')
+    for (p++; g_ascii_isdigit (*p); p++)
+      digits = TRUE;
+  if (!digits)
+    return FALSE;
+
+  if (*p == 'e' || *p == 'E')
+    {
+      p++;
+      if (*p == '+' || *p == '-')
+        p++;
+      if (!g_ascii_isdigit (*p))
+        return FALSE;
+      while (g_ascii_isdigit (*p))
+        p++;
+    }
+
+  return *p == '\0' && isfinite (g_ascii_strtod (text, NULL));
 }
 
 /* Re-serialise DOC and queue it as PART's new content.  Nothing is
@@ -125,6 +151,7 @@ static xmlNode *
 xlsx_row (xmlNode *data, gint row)
 {
   xmlNode *n, *prev = NULL, *fresh;
+  gint have = 0;
   gchar num[32];
 
   for (n = cmacs_office_xml_first (data, "row", NS_S);
@@ -132,8 +159,10 @@ xlsx_row (xmlNode *data, gint row)
        n = cmacs_office_xml_next (n, "row", NS_S))
     {
       gchar *r = cmacs_office_xml_attr (n, "r");
-      gint have = r ? (gint) g_ascii_strtoll (r, NULL, 10) : 0;
 
+      /* The number is optional: a row without one follows the last. */
+      have = (r != NULL && *r != '\0')
+        ? (gint) g_ascii_strtoll (r, NULL, 10) : have + 1;
       g_free (r);
       if (have == row)
         return n;
@@ -161,6 +190,7 @@ static xmlNode *
 xlsx_cell (xmlNode *row, gint col, const gchar *ref)
 {
   xmlNode *n, *prev = NULL, *fresh;
+  gint have = 0;
 
   for (n = cmacs_office_xml_first (row, "c", NS_S);
        n != NULL;
@@ -169,17 +199,18 @@ xlsx_cell (xmlNode *row, gint col, const gchar *ref)
       gchar *r = cmacs_office_xml_attr (n, "r");
       gint have_col = 0;
 
+      /* So is a cell's address: one without it is the next column.  The
+         reader counts the same way. */
       if (r != NULL && cmacs_office_sheet_parse (r, NULL, &have_col))
-        {
-          g_free (r);
-          if (have_col == col)
-            return n;
-          if (have_col > col)
-            break;
-          prev = n;
-          continue;
-        }
+        have = have_col;
+      else
+        have++;
       g_free (r);
+
+      if (have == col)
+        return n;
+      if (have > col)
+        break;
       prev = n;
     }
 
@@ -218,6 +249,246 @@ xlsx_clear_value (xmlNode *cell)
   xmlUnsetProp (cell, (const xmlChar *) "t");
 }
 
+/* The size of an .xlsx sheet. */
+#define SHEET_COLS 16384
+#define SHEET_ROWS 1048576
+
+/* Can C be part of a name in a formula? */
+static gboolean
+formula_name_char (gchar c)
+{
+  return g_ascii_isalnum (c) || c == '_' || c == '.' || c == '\\'
+    || (guchar) c >= 0x80;
+}
+
+/* Read one half of a reference at P: `$'? letters, `$'? digits, where
+   either part may be missing (A:A and 1:1 are whole columns and rows).
+   Returns the first character after it, or NULL if P holds neither. */
+static const gchar *
+formula_ref (const gchar *p, gboolean *abs_col, gint *col,
+             gboolean *abs_row, gint *row)
+{
+  const gchar *start = p, *q;
+  gboolean dollar;
+
+  *abs_col = *abs_row = FALSE;
+  *col = *row = 0;
+
+  dollar = (*p == '$');
+  for (q = p + dollar; g_ascii_isalpha (*q) && q - p - dollar < 3; q++)
+    *col = *col * 26 + (g_ascii_toupper (*q) - 'A' + 1);
+  if (q > p + dollar)
+    {
+      *abs_col = dollar;
+      p = q;
+    }
+
+  dollar = (*p == '$');
+  for (q = p + dollar; g_ascii_isdigit (*q) && q - p - dollar < 7; q++)
+    *row = *row * 10 + (*q - '0');
+  if (q > p + dollar)
+    {
+      *abs_row = dollar;
+      p = q;
+    }
+
+  return p == start ? NULL : p;
+}
+
+static void
+formula_put_ref (GString *out, gboolean abs_col, gint col,
+                 gboolean abs_row, gint row)
+{
+  if (col > 0)
+    {
+      gchar *ref = cmacs_office_sheet_ref (1, col);
+
+      if (abs_col)
+        g_string_append_c (out, '$');
+      g_string_append_len (out, ref, (gssize) strlen (ref) - 1);
+      g_free (ref);
+    }
+  if (row > 0)
+    {
+      if (abs_row)
+        g_string_append_c (out, '$');
+      g_string_append_printf (out, "%d", row);
+    }
+}
+
+/* Move a reference by D cells.  Past the edge of the sheet it comes in
+   again at the other side, as it does for a shared formula. */
+static gint
+formula_shift (gint at, gint d, gint max)
+{
+  gint n = (at - 1 + d) % max;
+
+  return (n < 0 ? n + max : n) + 1;
+}
+
+/* FORMULA as it reads DROW rows down and DCOL columns right of the cell
+   it was written for: relative references move, absolute ones, names,
+   functions, strings and sheet names do not.  Transfer full. */
+static gchar *
+formula_translate (const gchar *formula, gint drow, gint dcol)
+{
+  GString *out = g_string_new (NULL);
+  const gchar *p = formula;
+
+  while (*p != '\0')
+    {
+      const gchar *end;
+
+      /* A string, or a quoted sheet name.  A doubled quote inside reads
+         as the end of one and the start of the next, which copies the
+         same. */
+      if (*p == '"' || *p == '\'')
+        {
+          end = strchr (p + 1, *p);
+          end = end != NULL ? end + 1 : p + strlen (p);
+        }
+      /* [Column] of a table, or [1] of another workbook. */
+      else if (*p == '[')
+        {
+          gint depth = 0;
+
+          for (end = p; *end != '\0'; end++)
+            if (*end == '[')
+              depth++;
+            else if (*end == ']' && --depth == 0)
+              {
+                end++;
+                break;
+              }
+        }
+      else if (*p == '$' || formula_name_char (*p))
+        {
+          gboolean ac, ar, ac2 = FALSE, ar2 = FALSE;
+          gint col, row, col2 = 0, row2 = 0;
+          const gchar *q = formula_ref (p, &ac, &col, &ar, &row);
+          const gchar *colon = NULL;
+          gboolean ref;
+
+          /* Whole columns and rows only exist as ranges. */
+          if (q != NULL && *q == ':' && (col == 0 || row == 0))
+            {
+              colon = q;
+              q = formula_ref (q + 1, &ac2, &col2, &ar2, &row2);
+              if (q != NULL
+                  && ((col == 0) != (col2 == 0) || (row == 0) != (row2 == 0)))
+                q = NULL;
+            }
+          /* What is past the last column or row is a name: XYZ123. */
+          ref = (q != NULL && MAX (col, col2) <= SHEET_COLS
+                 && MAX (row, row2) <= SHEET_ROWS
+                 && *q != '(' && *q != '!' && *q != '$'
+                 && !formula_name_char (*q)
+                 && (colon != NULL || (col > 0 && row > 0)));
+
+          if (ref)
+            {
+              if (col > 0 && !ac)
+                col = formula_shift (col, dcol, SHEET_COLS);
+              if (row > 0 && !ar)
+                row = formula_shift (row, drow, SHEET_ROWS);
+              formula_put_ref (out, ac, col, ar, row);
+              if (colon != NULL)
+                {
+                  if (col2 > 0 && !ac2)
+                    col2 = formula_shift (col2, dcol, SHEET_COLS);
+                  if (row2 > 0 && !ar2)
+                    row2 = formula_shift (row2, drow, SHEET_ROWS);
+                  g_string_append_c (out, ':');
+                  formula_put_ref (out, ac2, col2, ar2, row2);
+                }
+              p = q;
+              continue;
+            }
+
+          for (end = p + 1; *end == '$' || formula_name_char (*end); end++)
+            ;
+        }
+      else
+        end = p + 1;
+
+      g_string_append_len (out, p, end - p);
+      p = end;
+    }
+
+  return g_string_free (out, FALSE);
+}
+
+/* CELL, at ROW and COL, is about to lose its formula.  If that is the one
+   a group of cells shares -- only the first of them has it written out;
+   the others name the group -- write it into each of the others first,
+   as it reads there.  Without it they have no formula at all. */
+static void
+xlsx_unshare_formula (xmlNode *data, xmlNode *cell, gint row, gint col)
+{
+  xmlNode *f = cmacs_office_xml_child (cell, "f", NS_S);
+  gchar *type = cmacs_office_xml_attr (f, "t");
+  gchar *si = cmacs_office_xml_attr (f, "si");
+  gchar *master = cmacs_office_xml_text (f);
+  xmlNode *r, *c;
+  gint at_row = 0;
+
+  if (g_strcmp0 (type, "shared") == 0 && si != NULL && *master != '\0')
+    for (r = cmacs_office_xml_first (data, "row", NS_S);
+         r != NULL;
+         r = cmacs_office_xml_next (r, "row", NS_S))
+      {
+        gchar *num = cmacs_office_xml_attr (r, "r");
+        gint at_col = 0;
+
+        at_row = (num != NULL && *num != '\0')
+          ? (gint) g_ascii_strtoll (num, NULL, 10) : at_row + 1;
+        g_free (num);
+
+        for (c = cmacs_office_xml_first (r, "c", NS_S);
+             c != NULL;
+             c = cmacs_office_xml_next (c, "c", NS_S))
+          {
+            xmlNode *g = cmacs_office_xml_child (c, "f", NS_S);
+            gchar *ref = cmacs_office_xml_attr (c, "r");
+            gchar *g_type, *g_si;
+
+            if (ref == NULL
+                || !cmacs_office_sheet_parse (ref, NULL, &at_col))
+              at_col++;
+            g_free (ref);
+            if (g == NULL || g == f)
+              continue;
+
+            g_type = cmacs_office_xml_attr (g, "t");
+            g_si = cmacs_office_xml_attr (g, "si");
+            if (g_strcmp0 (g_type, "shared") == 0 && g_strcmp0 (g_si, si) == 0)
+              {
+                gchar *own = cmacs_office_xml_text (g);
+
+                /* One that is written out as well keeps its own. */
+                if (*own == '\0')
+                  {
+                    gchar *text = formula_translate (master, at_row - row,
+                                                     at_col - col);
+
+                    xmlNodeAddContent (g, (const xmlChar *) text);
+                    g_free (text);
+                  }
+                g_free (own);
+                xmlUnsetProp (g, (const xmlChar *) "t");
+                xmlUnsetProp (g, (const xmlChar *) "si");
+                xmlUnsetProp (g, (const xmlChar *) "ref");
+              }
+            g_free (g_type);
+            g_free (g_si);
+          }
+      }
+
+  g_free (type);
+  g_free (si);
+  g_free (master);
+}
+
 static gboolean
 xlsx_set (CmacsOfficePackage *pkg, const gchar *part, gint row, gint col,
           const gchar *text, const gchar *formula, GError **error)
@@ -244,6 +515,7 @@ xlsx_set (CmacsOfficePackage *pkg, const gchar *part, gint row, gint col,
 
   /* Attributes other than the value -- notably `s', the style index --
      survive, because only the value children are replaced. */
+  xlsx_unshare_formula (data, c, row, col);
   xlsx_clear_value (c);
 
   if (formula != NULL && *formula != '\0')
@@ -279,18 +551,6 @@ xlsx_set (CmacsOfficePackage *pkg, const gchar *part, gint row, gint col,
 /* OpenDocument                                                        */
 /* ------------------------------------------------------------------ */
 
-static gint
-repeat_of (xmlNode *n, const gchar *attr)
-{
-  gchar *v = cmacs_office_xml_attr (n, attr);
-  gint out = 1;
-
-  if (v != NULL && *v != '\0')
-    out = (gint) g_ascii_strtoll (v, NULL, 10);
-  g_free (v);
-  return out < 1 ? 1 : out;
-}
-
 static void
 set_repeat (xmlNode *n, const gchar *attr, gint value, xmlNs *ns)
 {
@@ -315,7 +575,7 @@ set_repeat (xmlNode *n, const gchar *attr, gint value, xmlNs *ns)
 static xmlNode *
 split_run (xmlNode *node, const gchar *attr, gint index, xmlNs *ns)
 {
-  gint total = repeat_of (node, attr);
+  gint total = cmacs_office_ods_repeat (node, attr);
   gint after;
 
   if (total <= 1)
@@ -342,57 +602,97 @@ split_run (xmlNode *node, const gchar *attr, gint index, xmlNs *ns)
   return node;
 }
 
+/* A new empty NAME element standing for COUNT of them. */
+static xmlNode *
+ods_blank (const gchar *name, const gchar *attr, gint64 count, xmlNs *ns)
+{
+  xmlNode *n = xmlNewNode (ns, (const xmlChar *) name);
+
+  set_repeat (n, attr, (gint) count, ns);
+  return n;
+}
+
 /* Walk to row ROW (1-based), expanding repeats as needed. */
 static xmlNode *
 ods_row (xmlNode *table, gint row, xmlNs *table_ns)
 {
-  xmlNode *n;
-  gint seen = 0;
+  xmlNode *n, *last = NULL, *fresh;
+  gint64 seen = 0;
 
-  for (n = cmacs_office_xml_first (table, "table-row", NS_ODF_TABLE);
+  for (n = cmacs_office_ods_next_row (table, NULL);
        n != NULL;
-       n = cmacs_office_xml_next (n, "table-row", NS_ODF_TABLE))
+       n = cmacs_office_ods_next_row (table, n))
     {
-      gint rep = repeat_of (n, "number-rows-repeated");
+      gint rep = cmacs_office_ods_repeat (n, "number-rows-repeated");
 
       if (row <= seen + rep)
-        return split_run (n, "number-rows-repeated", row - seen - 1, table_ns);
+        return split_run (n, "number-rows-repeated", (gint) (row - seen - 1),
+                          table_ns);
       seen += rep;
+      last = n;
     }
 
-  /* Past the last row: pad with empty rows, then append. */
-  while (seen < row - 1)
+  /* Past the last row: append, right after the rows -- a table may hold
+     other things behind them -- and outside the group the last is in. */
+  while (last != NULL && last->parent != table)
+    last = last->parent;
+
+  if (seen < row - 1)
     {
-      xmlNewChild (table, table_ns, (const xmlChar *) "table-row", NULL);
-      seen++;
+      /* One element for the whole gap, with the cell a row must have. */
+      fresh = ods_blank ("table-row", "number-rows-repeated",
+                         row - 1 - seen, table_ns);
+      xmlAddChild (fresh, xmlNewNode (table_ns,
+                                      (const xmlChar *) "table-cell"));
+      last = last ? xmlAddNextSibling (last, fresh)
+                  : xmlAddChild (table, fresh);
     }
-  return xmlNewChild (table, table_ns, (const xmlChar *) "table-row", NULL);
+  fresh = xmlNewNode (table_ns, (const xmlChar *) "table-row");
+  return last ? xmlAddNextSibling (last, fresh) : xmlAddChild (table, fresh);
 }
 
+/* Column COL (1-based) of ROW, NULL when it is under a merged cell. */
 static xmlNode *
 ods_cell (xmlNode *row, gint col, xmlNs *table_ns)
 {
   xmlNode *n;
-  gint seen = 0;
+  gint64 seen = 0;
 
-  for (n = cmacs_office_xml_first (row, "table-cell", NS_ODF_TABLE);
+  for (n = cmacs_office_ods_next_cell (row, NULL);
        n != NULL;
-       n = cmacs_office_xml_next (n, "table-cell", NS_ODF_TABLE))
+       n = cmacs_office_ods_next_cell (row, n))
     {
-      gint rep = repeat_of (n, "number-columns-repeated");
+      gint rep = cmacs_office_ods_repeat (n, "number-columns-repeated");
 
       if (col <= seen + rep)
-        return split_run (n, "number-columns-repeated", col - seen - 1,
-                          table_ns);
+        return cmacs_office_ods_cell_covered (n)
+          ? NULL
+          : split_run (n, "number-columns-repeated", (gint) (col - seen - 1),
+                       table_ns);
       seen += rep;
     }
 
-  while (seen < col - 1)
-    {
-      xmlNewChild (row, table_ns, (const xmlChar *) "table-cell", NULL);
-      seen++;
-    }
-  return xmlNewChild (row, table_ns, (const xmlChar *) "table-cell", NULL);
+  if (seen < col - 1)
+    xmlAddChild (row, ods_blank ("table-cell", "number-columns-repeated",
+                                 col - 1 - seen, table_ns));
+  return xmlAddChild (row, xmlNewNode (table_ns,
+                                       (const xmlChar *) "table-cell"));
+}
+
+/* FORMULA as an ODF attribute value.  ODF names the dialect in front of
+   the formula; `of:' is OpenFormula, which LibreOffice writes and reads.
+   A formula that came from the document brings its own.  Transfer full. */
+static gchar *
+ods_formula (const gchar *formula)
+{
+  const gchar *p = formula;
+
+  while (g_ascii_isalnum (*p) || *p == '-' || *p == '_')
+    p++;
+  if (p > formula && p[0] == ':' && p[1] == '=')
+    return g_strdup (formula);
+
+  return g_strconcat ("of:=", *formula == '=' ? formula + 1 : formula, NULL);
 }
 
 static xmlNs *
@@ -450,6 +750,17 @@ ods_set (CmacsOfficePackage *pkg, const gchar *part, const gchar *sheet,
 
   r = ods_row (table, row, table_ns);
   c = ods_cell (r, col, table_ns);
+  if (c == NULL)
+    {
+      gchar *ref = cmacs_office_sheet_ref (row, col);
+
+      g_set_error (error, CMACS_OFFICE_ZIP_ERROR, CMACS_OFFICE_ZIP_ERROR_NO_PART,
+                   "%s is covered by a merged cell; set the cell the merge "
+                   "starts at", ref);
+      g_free (ref);
+      xmlFreeDoc (doc);
+      return FALSE;
+    }
 
   /* Drop the old content and value typing, keeping style attributes. */
   kid = c->children;
@@ -468,9 +779,7 @@ ods_set (CmacsOfficePackage *pkg, const gchar *part, const gchar *sheet,
 
   if (formula != NULL && *formula != '\0')
     {
-      /* ODF namespaces its formulas; `of:' is the OpenFormula dialect
-         LibreOffice writes and reads. */
-      gchar *of = g_strconcat ("of:=", formula, NULL);
+      gchar *of = ods_formula (formula);
 
       xmlSetNsProp (c, table_ns, (const xmlChar *) "formula",
                     (const xmlChar *) of);

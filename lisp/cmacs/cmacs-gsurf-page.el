@@ -40,6 +40,7 @@
 (declare-function cmacs-gsurf-secret-hold-p "cmacs-gsurf-control.c" (buffer))
 (declare-function cmacs-gsurf-set-secret-hold "cmacs-gsurf-control.c"
                   (buffer))
+(declare-function cmacs-gsurf--asked-from-aside-p "cmacs-gsurf-control.c" ())
 (declare-function cmacs-gsurf--fill-secret "cmacs-gsurf-control.c"
                   (buffer host selector secret &optional submit callback))
 (declare-function cmacs-gsurf-frames "cmacs-gsurf-control.c"
@@ -83,8 +84,10 @@ One fixed sentence: it names no host, entry or page.")
   "Non-nil when this runs for an agent or over an RPC, not for the user.
 `inhibit-interaction' is bound by the D-Bus, MCP, bacon and podomation
 dispatch; the other three are bound around brigade tool calls and by
-`cmacs-redact-as-model'."
-  (or (bound-and-true-p inhibit-interaction)
+`cmacs-redact-as-model'.  A form that comes over an RPC can rebind them
+all, so C is asked first: what it answers no form can change."
+  (or (cmacs-gsurf--asked-from-aside-p)
+      (bound-and-true-p inhibit-interaction)
       (bound-and-true-p cmacs-brigade-current-call)
       (bound-and-true-p cmacs-redact--as-model)
       (bound-and-true-p cmacs-redact--in-tool-call)

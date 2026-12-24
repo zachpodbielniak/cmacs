@@ -332,6 +332,13 @@ own choosing. And =db_query= is classified as a read whatever it is handed, with
 a row cap and a character cap, because an agent asking for a million rows is
 asking to be truncated rather than obeyed.
 
+=db_query= and =db_export= are read-only on every connection, whatever its
+own flag says, and the database itself enforces it: SQLite with
+=query_only=, the others with a =READ ONLY= transaction.  A statement that
+cannot be classified is refused.  From Lisp, =cmacs-dbexplorer--query-async=
+and =cmacs-dbexplorer--export-async= do the same with =:read-only t= in
+their options.
+
 =db_execute= is marked destructive and goes through the brigade approval flow.
 On a read-only connection the C layer refuses it regardless.
 
@@ -437,7 +444,7 @@ name and the row primary key, not on any buffer.
 | =cmacs-dbexplorer-grid-height=                  | =0.45=     | Height of the workbench results pane      |
 | =cmacs-dbexplorer-column-max-width=             | =40=       | Display width cap per column              |
 | =cmacs-dbexplorer-allow-editing-without-pk=     | =nil=      | Permit all-column-match updates           |
-| =cmacs-dbexplorer-history-size=                 | =200=      | Query history per connection              |
+| =cmacs-dbexplorer-sql-history-size=             | =200=      | Query history per connection              |
 | =cmacs-dbexplorer-tools-max-chars=              | =40000=    | Output cap for agent tools                |
 | =cmacs-dbexplorer-ai-allow-execute=             | =nil=      | Let AI actions run writing statements     |
 

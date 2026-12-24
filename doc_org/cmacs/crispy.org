@@ -185,8 +185,8 @@ Returns the exit code.
 (crispy-compile FILE)
 #+end_example
 
-Compile a =.c= file and return the cached binary path (without
-executing it).
+Compile a =.c= file and return the path of the compiled =.so= in the
+cache, without running it.
 
 #+begin_src emacs-lisp
 (crispy-compile "/tmp/test.c")

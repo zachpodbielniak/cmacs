@@ -121,6 +121,68 @@
       (cmacs-c-unpatch-function target-name)
       (cmacs-c-handle-dispose h))))
 
+(ert-deftest cpatch-handle-in-use-is-not-disposed ()
+  "A handle something is patched to run stays until that is unpatched.
+Disposing it unmapped the code, and the next call of the DEFUN crashed."
+  (skip-unless (cmacs-cpatch-test--available-p))
+  (let* ((h (cmacs-c-compile
+             "Lisp_Object my_noon(Lisp_Object a, Lisp_Object b) { (void)a; (void)b; return build_string(\"NOON\"); }"
+             "my_noon" "Lisp_Object(Lisp_Object,Lisp_Object)"))
+         (addr (plist-get (cmacs-c-handle-info h) :fn-addr)))
+    (unwind-protect
+        (progn
+          (cmacs-c-patch-defun 'current-time-string addr)
+          (let ((err (should-error (cmacs-c-handle-dispose h))))
+            (should (memq 'current-time-string (cdr err))))
+          (should (equal (current-time-string) "NOON"))
+          ;; Under another patch it still counts: that one's removal
+          ;; brings it back.
+          (cmacs-c-patch-defun 'current-time-string
+                               (plist-get (cmacs-c-defun-info 'buffer-name)
+                                          :fn-addr))
+          (should-error (cmacs-c-handle-dispose h))
+          (should (= 2 (cmacs-c-unpatch-all)))
+          (cmacs-c-patch-function "cmacs_cintrospect_function_address" addr)
+          (should-error (cmacs-c-handle-dispose h)))
+      (cmacs-c-unpatch-all))
+    (should (eq t (cmacs-c-handle-dispose h)))))
+
+(ert-deftest cpatch-detour-that-stays-is-reported ()
+  "A detour that cannot be taken out is still listed as a patch.
+Both ways of removing one said it was gone.  In a child: it asks the
+kernel never to let it write to code again."
+  (skip-unless (cmacs-cpatch-test--available-p))
+  (skip-unless (eq system-type 'gnu/linux))
+  (with-temp-buffer
+    (let ((status
+           (call-process
+            (expand-file-name invocation-name invocation-directory)
+            nil t nil "--batch" "-Q" "--eval"
+            (prin1-to-string
+             '(let* ((name "cmacs_cintrospect_function_address")
+                     (h (cmacs-c-compile
+                         "void *my_r(const char *n) { (void)n; return (void *)0; }"
+                         "my_r" "Lisp_Object(Lisp_Object)"))
+                     ;; PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN.
+                     (seal (cmacs-c-compile
+                            "extern int prctl(int, ...); int my_s(int a) { return prctl(65, (unsigned long)a, 0UL, 0UL, 0UL); }"
+                            "my_s" "int(int)")))
+                (cmacs-c-patch-function
+                 name (plist-get (cmacs-c-handle-info h) :fn-addr))
+                (if (/= 0 (cmacs-c-call seal 1))
+                    (message "UNSUPPORTED")
+                  (message "one=%S"
+                           (condition-case nil
+                               (cmacs-c-unpatch-function name)
+                             (error 'refused)))
+                  (message "all=%S" (cmacs-c-unpatch-all))
+                  (message "left=%d" (length (cmacs-c-patch-list)))))))))
+      (skip-unless (not (string-search "UNSUPPORTED" (buffer-string))))
+      (should (equal status 0))
+      (should (string-match-p "^one=refused$" (buffer-string)))
+      (should (string-match-p "^all=0$" (buffer-string)))
+      (should (string-match-p "^left=1$" (buffer-string))))))
+
 (ert-deftest cpatch-diff-preview-format ()
   "`cmacs-c-patch-diff' produces a multi-line readable string."
   (skip-unless (cmacs-cpatch-test--available-p))

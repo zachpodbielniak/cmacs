@@ -9,12 +9,12 @@
  * command execution, etc.) driven by hook functions installed from
  * the Elisp layer (cmacs-podomation.el).
  *
- * As a handler, provides 32 operations: buffer management, file I/O,
- * shell commands, clipboard, notifications, and Lisp eval.  Action
- * handlers use g_idle_add (fire-and-forget); query handlers call
- * cmacs_dispatch_eval directly (safe because handlers run inside
- * cmacs_glib_dispatch where waiting_for_input is already FALSE).
- * Pure GLib handlers (file ops, shell, notify) need no Lisp at all.
+ * As a handler, provides buffer management, file I/O, shell commands,
+ * clipboard, notifications, and Lisp eval.  Those that need Lisp run it
+ * from Emacs's own loop while the rule waits (cmacs-podomation.h says
+ * why): the actions post an expression and answer at once, the queries
+ * answer with its value.  The rest (file ops, shell, notify) need no Lisp
+ * and run on a worker thread.
  */
 
 #include <config.h>
@@ -24,6 +24,8 @@
 #include "pod-cmacs-module.h"
 #include "lisp.h"
 #include "cmacs-eval-dispatch.h"
+#include "cmacs-glib-loop.h"
+#include "cmacs-podomation.h"
 
 #include <unistd.h>
 #include <sys/wait.h>	/* WIFEXITED, WEXITSTATUS: POSIX puts them here; glibc also has them in stdlib.h */
@@ -35,6 +37,11 @@ struct _PodCmacsModule
   PodModule parent_instance;
   gboolean  started;
 };
+
+/* The started instances.  `pod ed = cmacs->new()' makes one, and the
+   engine listens to that, not to the template the manager holds.  Main
+   thread only; borrowed, a stopped one takes itself off. */
+static GPtrArray *live_sources = NULL;
 
 /* ── Supported names ───────────────────────────────────────────────── */
 
@@ -135,6 +142,12 @@ cmacs_source_start (PodEventSource *self, GMainContext *context,
   PodCmacsModule *mod = POD_CMACS_MODULE (self);
   (void) context;
   (void) error;
+  if (!mod->started)
+    {
+      if (live_sources == NULL)
+	live_sources = g_ptr_array_new ();
+      g_ptr_array_add (live_sources, mod);
+    }
   mod->started = TRUE;
   return TRUE;
 }
@@ -143,7 +156,32 @@ static void
 cmacs_source_stop (PodEventSource *self)
 {
   PodCmacsModule *mod = POD_CMACS_MODULE (self);
+  if (mod->started)
+    g_ptr_array_remove (live_sources, mod);
   mod->started = FALSE;
+}
+
+void
+pod_cmacs_module_emit (const gchar *event_name, GVariant *event_data)
+{
+  g_autoptr (GPtrArray) sources = NULL;
+  guint i;
+
+  if (live_sources == NULL || live_sources->len == 0)
+    return;
+
+  /* A rule may declare a pod, or stop the engine. */
+  sources = g_ptr_array_new_with_free_func (g_object_unref);
+  for (i = 0; i < live_sources->len; i++)
+    g_ptr_array_add (sources, g_object_ref (g_ptr_array_index (live_sources,
+							       i)));
+  if (event_data != NULL)
+    g_variant_ref_sink (event_data);
+  for (i = 0; i < sources->len; i++)
+    if (POD_CMACS_MODULE (g_ptr_array_index (sources, i))->started)
+      g_signal_emit_by_name (g_ptr_array_index (sources, i), "event-fired",
+			     event_name, event_data);
+  g_clear_pointer (&event_data, g_variant_unref);
 }
 
 static PodEventKind
@@ -230,60 +268,16 @@ get_param_string (GVariant *params, gsize n)
   return NULL;
 }
 
-/* ── Lisp string escaping ─────────────────────────────────────────── */
+/* ── Lisp values ───────────────────────────────────────────────────── */
 
-/* Escape a C string for safe embedding in a Lisp string literal. */
-static gchar *
-lisp_escape (const gchar *s)
-{
-  GString *out;
-  const gchar *p;
-
-  if (s == NULL)
-    return g_strdup ("");
-
-  out = g_string_sized_new (strlen (s) + 8);
-  for (p = s; *p != '\0'; p++)
-    {
-      if (*p == '"' || *p == '\\')
-	g_string_append_c (out, '\\');
-      g_string_append_c (out, *p);
-    }
-  return g_string_free (out, FALSE);
-}
-
-/* Evaluate EXPRESSION via cmacs_dispatch_eval, strip prin1 quoting
-   from string results, and return the raw value.  Caller must
-   g_free the return value.  Returns NULL on error.
-
-   Safe to call from handlers because they run inside
-   cmacs_glib_dispatch where waiting_for_input is already FALSE. */
+/* The value of EXPRESSION as text: a string as it is, anything else as it
+   prints.  NULL on error.  Caller frees. */
 static gchar *
 eval_to_raw_string (const gchar *expression)
 {
-  GError *error = NULL;
-  gchar *val, *unquoted;
-  gsize len;
+  g_autoptr (GError) error = NULL;
 
-  val = cmacs_dispatch_eval (expression, &error);
-  if (error != NULL)
-    {
-      g_error_free (error);
-      return NULL;
-    }
-  if (val == NULL)
-    return NULL;
-
-  /* Strip outer quotes from prin1 string representation. */
-  len = strlen (val);
-  if (len >= 2 && val[0] == '"' && val[len - 1] == '"')
-    {
-      unquoted = g_strndup (val + 1, len - 2);
-      g_free (val);
-      return unquoted;
-    }
-
-  return val;
+  return cmacs_dispatch_eval_string (expression, &error);
 }
 
 /* Build an a{sv} result with a single "value" string key. */
@@ -297,7 +291,7 @@ set_result_value (GVariant **result, const gchar *value)
 
   g_variant_builder_init (&rb, G_VARIANT_TYPE ("a{sv}"));
   g_variant_builder_add (&rb, "{sv}", "value",
-			 g_variant_new_string (value ? value : ""));
+			 pod_variant_new_string_lossy (value ? value : ""));
   *result = g_variant_builder_end (&rb);
 }
 
@@ -307,7 +301,7 @@ idle_eval (const gchar *expression)
 {
   CmacsIdleEval *req = g_new0 (CmacsIdleEval, 1);
   req->expression = g_strdup (expression);
-  g_idle_add (cmacs_idle_eval_cb, req);
+  cmacs_glib_invoke_on_main (cmacs_idle_eval_cb, req, NULL);
 }
 
 /* Build and post a formatted Lisp expression for idle evaluation. */
@@ -323,7 +317,7 @@ idle_eval_fmt (const gchar *format, ...)
 
   CmacsIdleEval *req = g_new0 (CmacsIdleEval, 1);
   req->expression = expr;
-  g_idle_add (cmacs_idle_eval_cb, req);
+  cmacs_glib_invoke_on_main (cmacs_idle_eval_cb, req, NULL);
 }
 
 /* ── Pure GLib handlers (no Lisp needed) ──────────────────────────── */
@@ -359,14 +353,14 @@ handle_shell_command (GVariant *params, GVariant **result)
 					  : -1);
       g_variant_builder_init (&rb, G_VARIANT_TYPE ("a{sv}"));
       g_variant_builder_add (&rb, "{sv}", "stdout",
-			     g_variant_new_string (out_text ? out_text : ""));
+			     pod_variant_new_string_lossy (out_text ? out_text : ""));
       g_variant_builder_add (&rb, "{sv}", "stderr",
-			     g_variant_new_string (err_text ? err_text : ""));
+			     pod_variant_new_string_lossy (err_text ? err_text : ""));
       g_variant_builder_add (&rb, "{sv}", "exit_code",
 			     g_variant_new_string (exit_buf));
       /* Alias "value" to stdout for simple pipe usage. */
       g_variant_builder_add (&rb, "{sv}", "value",
-			     g_variant_new_string (out_text ? out_text : ""));
+			     pod_variant_new_string_lossy (out_text ? out_text : ""));
       *result = g_variant_builder_end (&rb);
     }
 
@@ -471,19 +465,12 @@ handle_notify (GVariant *params)
 
 /* ── PodEventHandler interface ─────────────────────────────────────── */
 
+/* The handlers that reach Lisp.  Runs on the main thread, on its own
+   stack: `cmacs_podomation_handle' sees to that. */
 static gboolean
-cmacs_handle_event (PodEventHandler *handler,
-		    const gchar     *event_name,
-		    GVariant        *event_data,
-		    GVariant        *params,
-		    GVariant       **result)
+cmacs_handle_in_lisp (const gchar *event_name, GVariant *params,
+		      GVariant **result)
 {
-  (void) handler;
-  (void) event_data;
-
-  if (result != NULL)
-    *result = NULL;
-
   /* ── Lisp eval ─────────────────────────────────────────────── */
 
   if (g_strcmp0 (event_name, "eval") == 0)
@@ -525,7 +512,7 @@ cmacs_handle_event (PodEventHandler *handler,
       const gchar *name = get_param_string (params, 0);
       if (name != NULL)
 	{
-	  gchar *esc = lisp_escape (name);
+	  gchar *esc = cmacs_dispatch_lisp_escape (name);
 	  idle_eval_fmt ("(kill-buffer \"%s\")", esc);
 	  g_free (esc);
 	}
@@ -539,7 +526,7 @@ cmacs_handle_event (PodEventHandler *handler,
       const gchar *name = get_param_string (params, 0);
       if (name == NULL)
 	return FALSE;
-      gchar *esc = lisp_escape (name);
+      gchar *esc = cmacs_dispatch_lisp_escape (name);
       idle_eval_fmt ("(switch-to-buffer \"%s\")", esc);
       g_free (esc);
       return TRUE;
@@ -619,7 +606,8 @@ cmacs_handle_event (PodEventHandler *handler,
       const gchar *text = get_param_string (params, 0);
       if (text == NULL)
 	return FALSE;
-      g_idle_add (cmacs_idle_message_cb, g_strdup (text));
+      cmacs_glib_invoke_on_main (cmacs_idle_message_cb, g_strdup (text),
+				 NULL);
       return TRUE;
     }
 
@@ -628,7 +616,8 @@ cmacs_handle_event (PodEventHandler *handler,
       const gchar *path = get_param_string (params, 0);
       if (path == NULL)
 	return FALSE;
-      g_idle_add (cmacs_idle_find_file_cb, g_strdup (path));
+      cmacs_glib_invoke_on_main (cmacs_idle_find_file_cb, g_strdup (path),
+				 NULL);
       return TRUE;
     }
 
@@ -638,7 +627,7 @@ cmacs_handle_event (PodEventHandler *handler,
       const gchar *val = get_param_string (params, 1);
       if (var == NULL || val == NULL)
 	return FALSE;
-      gchar *esc = lisp_escape (val);
+      gchar *esc = cmacs_dispatch_lisp_escape (val);
       idle_eval_fmt ("(setq %s \"%s\")", var, esc);
       g_free (esc);
       return TRUE;
@@ -658,7 +647,7 @@ cmacs_handle_event (PodEventHandler *handler,
       const gchar *text = get_param_string (params, 0);
       if (text == NULL)
 	return FALSE;
-      gchar *esc = lisp_escape (text);
+      gchar *esc = cmacs_dispatch_lisp_escape (text);
       idle_eval_fmt ("(insert \"%s\")", esc);
       g_free (esc);
       return TRUE;
@@ -678,7 +667,7 @@ cmacs_handle_event (PodEventHandler *handler,
       const gchar *cmd = get_param_string (params, 0);
       if (cmd == NULL)
 	return FALSE;
-      gchar *esc = lisp_escape (cmd);
+      gchar *esc = cmacs_dispatch_lisp_escape (cmd);
       idle_eval_fmt ("(compile \"%s\")", esc);
       g_free (esc);
       return TRUE;
@@ -689,7 +678,7 @@ cmacs_handle_event (PodEventHandler *handler,
       const gchar *path = get_param_string (params, 0);
       if (path == NULL)
 	return FALSE;
-      gchar *esc = lisp_escape (path);
+      gchar *esc = cmacs_dispatch_lisp_escape (path);
       idle_eval_fmt ("(dired \"%s\")", esc);
       g_free (esc);
       return TRUE;
@@ -702,7 +691,7 @@ cmacs_handle_event (PodEventHandler *handler,
       const gchar *text = get_param_string (params, 0);
       if (text == NULL)
 	return FALSE;
-      gchar *esc = lisp_escape (text);
+      gchar *esc = cmacs_dispatch_lisp_escape (text);
       idle_eval_fmt ("(kill-new \"%s\")", esc);
       g_free (esc);
       return TRUE;
@@ -717,6 +706,32 @@ cmacs_handle_event (PodEventHandler *handler,
       return TRUE;
     }
 
+  /* ── speak: whichever TTS engine M-x cmacs-speech chose ─────── */
+
+  if (g_strcmp0 (event_name, "speak") == 0)
+    {
+      const gchar *text = get_param_string (params, 0);
+      if (!text) return FALSE;
+      /* Escaped for a Lisp string literal: a `"' or `\' in the text
+         used to end the string and splice the rest into the form.  */
+      g_autofree gchar *escaped = cmacs_dispatch_lisp_escape (text);
+      g_autofree gchar *expr =
+        g_strdup_printf ("(progn (require 'cmacs-speech) "
+                         "(cmacs-speech-speak \"%s\" :feature 'reader))",
+                         escaped);
+      g_autoptr (GError) err = NULL;
+      g_autofree gchar *r = cmacs_dispatch_eval (expr, &err);
+      return r != NULL;
+    }
+
+  return FALSE;
+}
+
+/* The ones that do not, and need no particular thread. */
+static gboolean
+cmacs_handle_plain (const gchar *event_name, GVariant *params,
+		    GVariant **result)
+{
   /* ── File operations (pure GLib, no Lisp) ──────────────────── */
 
   if (g_strcmp0 (event_name, "shell_command") == 0)
@@ -786,25 +801,54 @@ cmacs_handle_event (PodEventHandler *handler,
   if (g_strcmp0 (event_name, "notify") == 0)
     return handle_notify (params);
 
-  /* ── speak: whichever TTS engine M-x cmacs-speech chose ─────── */
-
-  if (g_strcmp0 (event_name, "speak") == 0)
-    {
-      const gchar *text = get_param_string (params, 0);
-      if (!text) return FALSE;
-      /* Escaped for a Lisp string literal: a `"' or `\' in the text
-         used to end the string and splice the rest into the form.  */
-      g_autofree gchar *escaped = cmacs_dispatch_lisp_escape (text);
-      g_autofree gchar *expr =
-        g_strdup_printf ("(progn (require 'cmacs-speech) "
-                         "(cmacs-speech-speak \"%s\" :feature 'reader))",
-                         escaped);
-      g_autoptr (GError) err = NULL;
-      g_autofree gchar *r = cmacs_dispatch_eval (expr, &err);
-      return r != NULL;
-    }
-
   return FALSE;
+}
+
+static gboolean
+cmacs_handler_is_plain (const gchar *event_name)
+{
+  static const gchar *const plain[] = {
+    "shell_command", "write_file", "read_file", "append_file",
+    "delete_file", "rename_file", "copy_file", "file_exists", "mkdir",
+    "notify", NULL
+  };
+
+  return g_strv_contains (plain, event_name);
+}
+
+static gboolean
+cmacs_handle_event (PodEventHandler *handler,
+		    const gchar     *event_name,
+		    GVariant        *event_data,
+		    GVariant        *params,
+		    GVariant       **result)
+{
+  (void) handler;
+  (void) event_data;
+
+  if (result != NULL)
+    *result = NULL;
+
+  if (cmacs_handler_is_plain (event_name))
+    return cmacs_handle_plain (event_name, params, result);
+  return cmacs_podomation_handle (cmacs_handle_in_lisp, event_name, params,
+				  result);
+}
+
+static void
+cmacs_handle_event_async (PodEventHandler     *handler,
+			  const gchar         *event_name,
+			  GVariant            *event_data,
+			  GVariant            *params,
+			  GCancellable        *cancellable,
+			  GAsyncReadyCallback  callback,
+			  gpointer             user_data)
+{
+  cmacs_podomation_handle_async (handler,
+				 cmacs_handler_is_plain (event_name)
+				 ? NULL : cmacs_handle_in_lisp,
+				 event_name, event_data, params, cancellable,
+				 callback, user_data);
 }
 
 static const gchar *const *
@@ -818,6 +862,7 @@ static void
 cmacs_handler_init (PodEventHandlerInterface *iface)
 {
   iface->handle_event           = cmacs_handle_event;
+  iface->handle_event_async     = cmacs_handle_event_async;
   iface->get_supported_handlers = cmacs_handler_get_supported;
 }
 

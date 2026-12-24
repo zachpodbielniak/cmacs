@@ -138,8 +138,8 @@ CMACS_MODULE_DIR=$PWD/cmacs/bacon/modules src/emacs --bacon
 
 | Variable                                | Description                               | Default |
 |-----------------------------------------+-------------------------------------------+---------|
-| =cmacs-bacon-shell-program=             | Path to the bacon binary                  | (auto)  |
-| =cmacs-bacon-init-file=                 | Path to init.bacon                        | (auto)  |
+| =bacon-shell-program=                   | The shell binary: this Emacs, run =--bacon= | (auto)  |
+| =bacon-buffer-name=                     | Name of the shell buffer                  | =*bacon*= |
 | =cmacs-config-load-bacon=               | Whether to load init.bacon at startup     | =t=     |
 
 * init.bacon
@@ -185,8 +185,6 @@ Low-level IPC functions (normally you don't call these directly):
 
 | Function                                         | Description                          |
 |--------------------------------------------------+--------------------------------------|
-| =(cmacs-bacon-ipc-send METHOD PARAMS)=           | Send an IPC request to bacon         |
-| =(cmacs-bacon-ipc-connected-p)=                  | Return =t= if IPC is active         |
 | =(bacon-ipc-start)=                              | Create the socketpair; returns the child-side fd |
 | =(bacon-ipc-release-child-fd)=                   | Close the parent's copy of that fd once the child has forked |
 | =(bacon-ipc-stop)=                               | Tear the IPC handler down            |

@@ -37,6 +37,7 @@
 ;; correctly under lexical-binding even before vterm is loaded.
 (defvar vterm-shell)
 (defvar vterm-buffer-name)
+(declare-function vterm "ext:vterm" (&optional arg))
 
 (defgroup bacon nil
   "Bacon shell integration."
@@ -72,12 +73,17 @@ Sets up a socketpair for IPC between CMacs and the bacon child,
 then launches `cmacs --bacon' in vterm.  The cmacsgi builtin in
 the child uses this socketpair to call back into CMacs."
   (interactive)
+  (let ((buf (get-buffer bacon-buffer-name)))
+    (if (and buf (get-buffer-process buf))
+        ;; The one connection there is belongs to the shell in it.
+        (pop-to-buffer buf)
+      (when buf
+        (kill-buffer buf))
+      (bacon--spawn))))
+
+(defun bacon--spawn ()
+  "Start a Bacon shell in a new vterm buffer, connected to this Emacs."
   (require 'vterm)
-  ;; Create socketpair for IPC.  bacon-ipc-start returns the
-  ;; child-side fd number; the parent side is already watching
-  ;; it on the CMacs GMainContext.
-  (let ((child-fd (bacon-ipc-start)))
-    (setenv "CMACS_IPC_FD" (number-to-string child-fd)))
   ;; Also start D-Bus for external tools that want to reach us.
   (let ((dbus-name (cmacs-dbus-start)))
     (setenv "CMACS_DBUS_NAME" dbus-name))
@@ -86,19 +92,18 @@ the child uses this socketpair to call back into CMacs."
                      (expand-file-name "cmacs_gi.so" bacon--module-dir))))
     (when (file-directory-p module-dir)
       (setenv "CMACS_MODULE_DIR" module-dir)))
-  (let ((buf (get-buffer bacon-buffer-name)))
-    (if (and buf (buffer-live-p buf)
-             (get-buffer-process buf))
-        (pop-to-buffer buf)
-      (when (and buf (buffer-live-p buf))
-        (kill-buffer buf))
-      (let ((vterm-buffer-name bacon-buffer-name)
-            (vterm-shell (format "%s --bacon" bacon-shell-program)))
-        (vterm))))
+  ;; Create socketpair for IPC.  bacon-ipc-start returns the
+  ;; child-side fd number; the parent side is already watching
+  ;; it on the CMacs GMainContext.  The number means something to this
+  ;; child only, so no later one gets to see it.
+  (let* ((child-fd (bacon-ipc-start))
+         (process-environment (cons (format "CMACS_IPC_FD=%d" child-fd)
+                                    process-environment))
+         (vterm-buffer-name bacon-buffer-name)
+         (vterm-shell (format "%s --bacon" bacon-shell-program)))
+    (vterm))
   ;; The child has forked and holds its own copy of the socketpair end
-  ;; now; ours only kept the connection from ever closing.  A
-  ;; still-running child from an earlier `bacon' shares nothing with
-  ;; this one, so this is safe on the pop-to-buffer path too.
+  ;; now; ours only kept the connection from ever closing.
   (when (fboundp 'bacon-ipc-release-child-fd)
     (bacon-ipc-release-child-fd)))
 

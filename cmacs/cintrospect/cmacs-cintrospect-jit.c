@@ -14,6 +14,9 @@
 
 #include "lisp.h"
 #include "cmacs-cintrospect-jit.h"
+#ifdef HAVE_CMACS_CPATCH
+#include "../cpatch/cmacs-cpatch.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -735,7 +738,8 @@ DEFUN ("cmacs-c-handle-dispose", Fcmacs_c_handle_dispose,
        Scmacs_c_handle_dispose, 1, 1, 0,
        doc: /* Dispose of a JIT compilation HANDLE: dlclose the .so,
 remove temp files, and unregister.  Returns t on success, nil if the
-handle was unknown.  */)
+handle was unknown.  Signals an error while something is patched to run
+its code (see `cmacs-c-patch-list'): unpatch that first.  */)
   (Lisp_Object handle)
 {
   CHECK_INTEGER (handle);
@@ -752,6 +756,17 @@ handle was unknown.  */)
       jit_unlock ();
       return Qnil;
     }
+#ifdef HAVE_CMACS_CPATCH
+  Lisp_Object user = cmacs_cpatch_user_of (h->fn_addr);
+  if (!NILP (user))
+    {
+      jit_unlock ();
+      xsignal3 (Qerror,
+                build_string ("cmacs-c-handle-dispose: handle in use by a"
+                              " patch; unpatch it first"),
+                handle, user);
+    }
+#endif
   *link = h->next;
   jit_unlock ();
 

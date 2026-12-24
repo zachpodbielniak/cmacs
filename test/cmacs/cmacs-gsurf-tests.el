@@ -770,13 +770,13 @@ Needs a display and a WebKit process; skipped in batch."
           (cmacs-gsurf-set-secret-hold buf)
           (should (cmacs-gsurf-secret-hold-p buf))
           (dolist (form `((cmacs-gsurf-run-javascript ,buf "1")
-                          (cmacs-gsurf-run-javascript-async ,buf "1" ignore)
+                          (cmacs-gsurf-run-javascript-async ,buf "1" #'ignore)
                           (cmacs-gsurf-snapshot ,buf "/tmp/x.png")
                           (cmacs-gsurf-print-to-pdf ,buf "/tmp/x.pdf")
-                          (cmacs-gsurf-frames ,buf ignore)
+                          (cmacs-gsurf-frames ,buf #'ignore)
                           (cmacs-gsurf-run-javascript-in-frame
-                           ,buf nil "1" ignore)
-                          (cmacs-gsurf-export-page ,buf mhtml "/tmp/x.mht")))
+                           ,buf nil "1" #'ignore)
+                          (cmacs-gsurf-export-page ,buf 'mhtml "/tmp/x.mht")))
             (ert-info ((symbol-name (car form)) :prefix "refused: ")
               (let ((err (should-error (eval form t)
                                        :type 'cmacs-gsurf-secret-hold)))
@@ -784,6 +784,97 @@ Needs a display and a WebKit process; skipped in batch."
                                (list cmacs-gsurf-tests--hold-message)))))))
       (ignore-errors (cmacs-gsurf-detach buf))
       (kill-buffer buf))))
+
+(ert-deftest cmacs-gsurf-secret-hold-keys-cannot-copy ()
+  "On a live view, a held page takes typing and no key that can copy it.
+Select all and copy, and the clipboard has what no read would give.
+Needs a display and a WebKit process; skipped in batch."
+  (skip-unless (and (fboundp 'cmacs-gsurf-set-secret-hold)
+                    (not noninteractive) (display-graphic-p)))
+  (let ((buf (generate-new-buffer " *gsurf-hold-test*")))
+    (unwind-protect
+        (progn
+          (skip-unless (ignore-errors (cmacs-gsurf-attach buf t)))
+          (cmacs-gsurf-set-secret-hold buf)
+          (pcase-dolist (`(,key . ,mods)
+                         '(("a" control) ("c" control) ("x" control)
+                           (#xff63 control) ("c" super) ; Insert
+                           ("c" meta)
+                           ("Right" shift) ("End" shift) ("Delete" shift)
+                           (#x1008ff57))) ; XF86Copy
+            (ert-info ((format "%S %S" key mods) :prefix "key: ")
+              (should-error (cmacs-gsurf-send-key buf key mods)
+                            :type 'cmacs-gsurf-secret-hold)))
+          (dolist (args '(("a") ("A" shift) ("Tab") ("Tab" shift) ("Enter")))
+            (ert-info ((format "%S" args) :prefix "key: ")
+              (condition-case nil
+                  (cmacs-gsurf-send-key buf (car args) (cdr args))
+                (cmacs-gsurf-secret-hold (ert-fail "refused"))
+                (cmacs-gsurf-error nil)))))
+      (ignore-errors (cmacs-gsurf-detach buf))
+      (kill-buffer buf))))
+
+(ert-deftest cmacs-gsurf-secret-hold-guards-chords ()
+  "`cmacs-gsurf-send-key' asks the gate before a key that can copy.
+A source guard, for the reason `cmacs-gsurf-secret-hold-gate-on-every-read'
+gives."
+  (let ((control (cmacs-gsurf-tests--source
+                  "cmacs/gsurf/cmacs-gsurf-control.c")))
+    (skip-unless control)
+    (let* ((body (cmacs-gsurf-tests--defun-body control "cmacs-gsurf-send-key"))
+           (gate (string-search "if (key_takes_text (keyval, mask))\n    cmacs_gsurf_require_no_secret" body)))
+      (should gate)
+      (should (< gate (string-search "cmacs_gsurf_view_send_input" body))))))
+
+(ert-deftest cmacs-gsurf-destroy-disconnects-whatever-the-backend ()
+  "A view's handlers go before the view does, with or without a widget.
+Under --lrg there is no widget, and the disconnect was in the branch for
+one: a signal after the buffer was killed reached freed memory.  A source
+guard, a view needing a display."
+  (let ((view (cmacs-gsurf-tests--source "cmacs/gsurf/cmacs-gsurf-view.c")))
+    (skip-unless view)
+    (let* ((start (string-search "\ncmacs_gsurf_view_destroy (CmacsGsurfView *v)\n{"
+                                 view))
+           (body (substring view start (string-search "\n}\n" view start))))
+      (should (string-match
+               "if (v->view != NULL)\n +g_signal_handlers_disconnect_by_data (v->view, v);"
+               body))
+      (should (< (match-beginning 0)
+                 (string-search "if (v->widget != NULL)" body))))))
+
+(ert-deftest cmacs-gsurf-module-org-capture-passes-the-text ()
+  "The text of an `org-capture:' link reaches `org-capture'.
+The variable was bound lexically, since org-capture was not loaded when
+the file was compiled, and the capture came up empty.  Only compiled code
+does that, so a child compiles the file without org-capture and runs it."
+  (let ((source (locate-library "cmacs-gsurf.el"))
+        (dir (make-temp-file "cmacs-gsurf-compile-" t)))
+    (skip-unless source)
+    (unwind-protect
+        (with-temp-buffer
+          (copy-file source (file-name-as-directory dir))
+          (let ((status
+                 (call-process
+                  (expand-file-name invocation-name invocation-directory)
+                  nil t nil "--batch" "-Q" "-L" (file-name-directory source)
+                  "--eval"
+                  (prin1-to-string
+                   `(let ((file ,(expand-file-name "cmacs-gsurf.el" dir)))
+                      (require 'bytecomp)
+                      (byte-compile-file file)
+                      (when (featurep 'org-capture)
+                        (error "org-capture was loaded"))
+                      (load (concat file "c") nil t t)
+                      (require 'org-capture)
+                      (fset 'org-capture
+                            (lambda (&rest _)
+                              (princ (format "got %S" org-capture-initial))))
+                      (cmacs-gsurf--module-org-capture "from the page"))))))
+            (ert-info ((buffer-string) :prefix "child output: ")
+              (should (eql status 0))
+              (should (string-search "got \"from the page\""
+                                     (buffer-string))))))
+      (delete-directory dir t))))
 
 (ert-deftest cmacs-gsurf-fill-secret-primitive-refuses-rpc ()
   "The C fill refuses under `inhibit-interaction' before anything else.
@@ -798,6 +889,109 @@ No view, no auth-source and no page is reached: the RPC dispatch binds
                  :type 'cmacs-gsurf-error)))
       (should (equal (cdr err)
                      '("filling a secret is for the user only"))))))
+
+(ert-deftest cmacs-gsurf-fill-secret-rpc-cannot-rebind-its-way-in ()
+  "Filling a secret over D-Bus is refused whatever the form binds.
+The form is the client's own, so `inhibit-interaction' was its to rebind.
+What it leaves behind, a timer or a thread, gets no further.  Both halves
+are asked, the Lisp one before auth-source is.  In a child, on a private
+bus that can activate nothing; with no page, being let through is another
+error than the refusal."
+  (skip-unless (fboundp 'cmacs-gsurf--asked-from-aside-p))
+  (skip-unless (fboundp 'cmacs-dbus-start))
+  (skip-unless (and (executable-find "gdbus") (executable-find "timeout")
+                    (executable-find "dbus-run-session")))
+  (let* ((dir (make-temp-file "cmacs-gsurf-rpc-" t))
+         (conf (expand-file-name "bus.conf" dir))
+         (process-environment
+          (append (list "DISPLAY" "WAYLAND_DISPLAY" (concat "HOME=" dir)
+                        (concat "XDG_RUNTIME_DIR=" dir)
+                        (concat "XDG_CONFIG_HOME=" dir)
+                        (concat "XDG_CACHE_HOME=" dir)
+                        (concat "XDG_DATA_HOME=" dir)
+                        (concat "XDG_STATE_HOME=" dir))
+                  process-environment))
+         (forms
+          '(progn
+             (require 'cmacs-gsurf)
+             (require 'auth-source)
+             (defvar late nil)
+             (defvar asked nil)
+             (advice-add 'auth-source-search :override
+                         (lambda (&rest _) (setq asked t) nil))
+             (defun try ()
+               (let ((inhibit-interaction nil))
+                 (mapcar (lambda (f)
+                           (condition-case err (funcall f)
+                             (error (error-message-string err))))
+                         (list #'cmacs-gsurf-fill-secret
+                               (lambda ()
+                                 (cmacs-gsurf--fill-secret
+                                  (current-buffer) "example.com" nil "x"))))))
+             (defun refused (result)
+               (and (= 2 (length result))
+                    (seq-every-p (lambda (r)
+                                   (string-match-p "secret is for the user" r))
+                                 result)))
+             (defun let-through (result)
+               (not (seq-some (lambda (r)
+                                (string-match-p "secret is for the user" r))
+                              result)))
+             (defun rpc (form)
+               (let ((p (make-process
+                         :name "gdbus" :noquery t :sentinel #'ignore
+                         :command
+                         (list "gdbus" "call" "--session" "--timeout" "20"
+                               "--dest" (cmacs-dbus-name)
+                               "--object-path" "/org/cmacs/Editor"
+                               "--method" "org.cmacs.Editor1.Eval"
+                               (prin1-to-string form))))
+                     (end (+ (float-time) 30)))
+                 (while (and (process-live-p p) (< (float-time) end))
+                   (accept-process-output nil 0.05))
+                 (unless (eql 0 (process-exit-status p)) (error "No RPC"))))
+             (defun check (what ok)
+               (unless ok (error "%s: %S" what late)))
+             (cmacs-dbus-start)
+             (check "The user's own" (let-through (setq late (try))))
+             (setq late nil)
+             (rpc '(progn (setq late (try)) 1))
+             (check "Direct" (refused late))
+             (setq late nil)
+             (rpc '(progn (run-at-time 0 nil (lambda () (setq late (try)))) 1))
+             (sleep-for 0.3)
+             (check "Timer" (refused late))
+             (setq late nil)
+             (rpc '(with-current-buffer "*scratch*"
+                     (make-thread (lambda () (sleep-for 0.1)
+                                    (setq late (try))))
+                     1))
+             (dotimes (_ 10) (sleep-for 0.05))
+             (check "Thread" (refused late))
+             (check "auth-source was asked" (not asked))
+             (check "The user's own afterwards"
+                    (let-through (setq late (try))))
+             (princ "child: ok"))))
+    (unwind-protect
+        (progn
+          (with-temp-file conf
+            (insert "<busconfig><type>session</type><listen>unix:dir=" dir
+                    "</listen><policy context=\"default\">"
+                    "<allow send_destination=\"*\"/><allow own=\"*\"/>"
+                    "<allow receive_sender=\"*\"/></policy></busconfig>"))
+          (with-temp-buffer
+            (let ((status
+                   (call-process
+                    "timeout" nil t nil "100" "dbus-run-session"
+                    (concat "--config-file=" conf) "--"
+                    (expand-file-name invocation-name invocation-directory)
+                    "--batch" "-Q" "-L"
+                    (file-name-directory (locate-library "cmacs-gsurf"))
+                    "--eval" (prin1-to-string forms))))
+              (ert-info ((buffer-string) :prefix "child output: ")
+                (should (eql status 0))
+                (should (string-search "child: ok" (buffer-string)))))))
+      (delete-directory dir t))))
 
 (ert-deftest cmacs-gsurf-fill-secret-refuses-agent-contexts ()
   "`cmacs-gsurf-fill-secret' refuses every agent and RPC context.

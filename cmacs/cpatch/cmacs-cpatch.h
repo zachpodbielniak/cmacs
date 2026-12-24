@@ -15,5 +15,9 @@
 
 #ifdef HAVE_CMACS_CPATCH
 
+/* The name of something patched to run code from the shared object that
+   ADDR is in, or nil.  That object must stay loaded until then. */
+extern Lisp_Object cmacs_cpatch_user_of (void *addr);
+
 #endif /* HAVE_CMACS_CPATCH */
 #endif /* CMACS_CPATCH_H */

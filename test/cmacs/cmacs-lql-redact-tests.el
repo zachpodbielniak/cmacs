@@ -71,6 +71,73 @@ Inside BODY the caller is the user; see `cmacs-lql-redact-tests--model'."
   (mapcar (lambda (row) (alist-get column row))
           (cmacs-lql-redact-tests--rows name)))
 
+;;;; Which sources a query reads
+
+(ert-deftest cmacs-lql-redact-test-a-source-is-recognised-however-written ()
+  "A name is found whatever stands beside it and whatever buffer is current.
+Missed, the source is read without a snapshot of its own."
+  (cmacs-lql-redact-tests--with nil
+    (cmacs-lql-define-source "t_src" '(("n" int)) #'ignore)
+    (dolist (mode '(fundamental-mode emacs-lisp-mode text-mode))
+      (with-temp-buffer
+        (funcall mode)
+        (dolist (query '("fetch t_src" "fetch t_src|limit 3"
+                         "fetch `t_src`|limit 3" "fetch 't_src'"
+                         "fetch \"t_src\"|limit 3"
+                         "fetch \"\\u0074_src\""
+                         "fetch x | append (fetch t_src)"
+                         "fetch x|append(fetch t_src|limit 1)"
+                         "#c\nfetch t_src#c"))
+          (ert-info ((format "%s in %s" query mode))
+            (should (equal (cmacs-lql--referenced-sources query)
+                           '("t_src")))))
+        (dolist (query '("fetch t_src2" "fetch at_src" "fetch _t_src"))
+          (should-not (cmacs-lql--referenced-sources query)))))))
+
+(ert-deftest cmacs-lql-redact-test-rows-do-not-outlive-their-query ()
+  "The user's rows are gone from the engine when the user's query is done.
+The second query reaches the engine with no snapshot at all, which is
+what a name the Lisp side failed to recognise amounts to."
+  (skip-unless (cmacs-lql-available-p))
+  (cmacs-lql-define-source "t_outlive" '(("secret" string))
+                           (lambda () '((:secret "hunter2"))))
+  (let* ((run (lambda (options)
+                (cmacs-lql-wait
+                 (cmacs-lql--run "fetch t_outlive" options nil) 30)))
+         (first (cmacs-lql-run-sync "fetch t_outlive|limit 5"))
+         (second (funcall run nil)))
+    (should (string-match-p "hunter2" (plist-get (cdr first) :json)))
+    (should (eq (car second) :ok))
+    (should (= 0 (plist-get (cdr second) :rows)))
+    (should (string-match-p "secret" (plist-get (cdr second) :json)))
+    (should-not (string-match-p "hunter2" (plist-get (cdr second) :json)))))
+
+(declare-function cmacs-lql-query-text-async "cmacs-lql-chart-tools"
+                  (done query &optional chart max-rows))
+
+(ert-deftest cmacs-lql-redact-test-query-text-async-does-not-wait ()
+  "The body of the `lql_query' tool returns before its answer exists."
+  (skip-unless (cmacs-lql-available-p))
+  (require 'cmacs-lql-chart-tools)
+  (cmacs-lql-define-source "t_async" '(("n" int)) (lambda () '((:n 41))))
+  (let (reply (calls 0))
+    (cl-letf (((symbol-function 'cmacs-lql-wait)
+               (lambda (&rest _) (error "waited"))))
+      (cmacs-lql-query-text-async
+       (lambda (text) (setq reply text) (cl-incf calls)) "fetch t_async")
+      (should-not reply)
+      (with-timeout (30 (ert-fail "no answer"))
+        (while (not reply) (accept-process-output nil 0.02))))
+    (should (string-match-p "41" reply))
+    (should (string-match-p "(1 rows" reply))
+    (setq reply nil)
+    (cmacs-lql-query-text-async (lambda (text) (setq reply text) (cl-incf calls))
+                                "fetch no_such_source_here")
+    (with-timeout (30 (ert-fail "no answer"))
+      (while (not reply) (accept-process-output nil 0.02)))
+    (should (string-prefix-p "Error: " reply))
+    (should (= calls 2))))
+
 ;;;; Roles
 
 (ert-deftest cmacs-lql-redact-test-the-users-own-query-is-untouched ()

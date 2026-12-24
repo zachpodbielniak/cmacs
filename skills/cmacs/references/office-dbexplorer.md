@@ -31,7 +31,7 @@ Consequences for agents: edit through the primitives/tools, never by unzipping a
 | Formulas | `cmacs-office-formula-eval` (FORMULA CELLS &optional SHEET; nil = unsupported, keep cached value), `cmacs-office-formula-normalise` |
 | Authoring | `cmacs-office-author` (OUTPUT &optional BUFFER): org → `.docx` (native, styles from `cmacs-office-author-template`) or `.odt` (ox-odt). No xlsx/pptx authoring by design. |
 
-Fidelity: a replaced paragraph keeps its style and first run's formatting; formatting that varied inside it is flattened.
+Fidelity: a replaced paragraph keeps its style and first run's formatting; formatting that varied inside it is flattened. An OpenDocument cell covered by a merge is refused (set the cell the merge starts at). Overwriting the first cell of a shared `.xlsx` formula keeps the other cells' formulas. Tables, charts and pictures on a slide are read-only.
 
 ```elisp
 ;;; -*- lexical-binding: t; -*-
@@ -117,7 +117,7 @@ Grid `E` transient: `x` writes the page on screen (Lisp), `S` re-runs through C 
 | `db_execute` (connection, sql) | `Execute` | `db execute` |
 | `db_export` (connection, sql, format csv/json, path) | `Export` | `db export` |
 
-Rules: connections are addressed by **saved name only**, never URL (no caller can invent credentials). `db_query` is always classified as a read and capped (rows + chars). `db_execute` and `db_export` are destructive and go through brigade approval; a read-only connection refuses `db_execute` in C regardless. Timeouts: `cmacs-dbexplorer-tools-timeout` (30 s), `cmacs-dbexplorer-tools-export-timeout` (600 s; cancelled on timeout).
+Rules: connections are addressed by **saved name only**, never URL (no caller can invent credentials). `db_query` is always classified as a read and capped (rows + chars). `db_query` and `db_export` are read-only on every connection, enforced by the database itself (SQLite `query_only`, a `READ ONLY` transaction elsewhere), and a statement that cannot be classified is refused; from Lisp pass `:read-only t` to `cmacs-dbexplorer--query-async` / `--export-async`. `db_execute` and `db_export` are destructive and go through brigade approval; a read-only connection refuses `db_execute` in C regardless. Timeouts: `cmacs-dbexplorer-tools-timeout` (30 s), `cmacs-dbexplorer-tools-export-timeout` (600 s; cancelled on timeout).
 
 ```json
 {"tool": "db_tables", "arguments": {"connection": "notes"}}

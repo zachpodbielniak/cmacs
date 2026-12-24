@@ -62,6 +62,8 @@ struct _CmacsBaconIpc
   GQueue      *pending;       /* queue of IpcRequest* */
   GSource     *idle_source;   /* dispatch idle, NULL when not scheduled */
   GMainContext *ctx;           /* the GMainContext we attach to */
+  gboolean     dispatching;   /* a request is being handled */
+  gboolean     dead;          /* destroyed meanwhile; free it after */
 };
 
 /* ── Wire protocol helpers ─────────────────────────────────────────── */
@@ -762,8 +764,17 @@ ipc_idle_dispatch (gpointer user_data)
       return G_SOURCE_REMOVE;
     }
 
+  ipc->dispatching = TRUE;
   ipc_handle_request (ipc, req);
+  ipc->dispatching = FALSE;
   ipc_request_free (req);
+
+  /* The request was, or led to, `bacon-ipc-stop' or a new start.  */
+  if (ipc->dead)
+    {
+      cmacs_bacon_ipc_destroy (ipc);
+      return G_SOURCE_REMOVE;
+    }
 
   /* Keep running if more requests are pending. */
   if (!g_queue_is_empty (ipc->pending))
@@ -964,7 +975,14 @@ cmacs_bacon_ipc_destroy (CmacsBaconIpc *ipc)
   if (ipc->source != NULL)
     {
       g_source_destroy (ipc->source);
-      g_source_unref (ipc->source);
+      g_clear_pointer (&ipc->source, g_source_unref);
+    }
+  /* Called from a request of its own: nothing more is read, and the rest
+     goes once that request has its reply, from `ipc_idle_dispatch'.  */
+  if (ipc->dispatching)
+    {
+      ipc->dead = TRUE;
+      return;
     }
   if (ipc->channel != NULL)
     g_io_channel_unref (ipc->channel);

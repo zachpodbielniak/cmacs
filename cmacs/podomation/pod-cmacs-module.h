@@ -25,6 +25,10 @@ G_DECLARE_FINAL_TYPE (PodCmacsModule, pod_cmacs_module,
 
 PodModule *pod_cmacs_module_new (void);
 
+/* Fire EVENT_NAME with EVENT_DATA (nullable) from every pod of this
+   module that is listening. */
+void pod_cmacs_module_emit (const gchar *event_name, GVariant *event_data);
+
 G_END_DECLS
 
 #endif /* HAVE_CMACS_PODOMATION */

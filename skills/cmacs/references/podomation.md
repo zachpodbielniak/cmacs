@@ -44,24 +44,24 @@ Running the podomation event-automation engine embedded in cmacs: starting it, l
 | DSL / pods | `cmacs-podomation-eval-dsl STRING`, `-load-file FILE`, `-list-pods` (alist NAME . STATUS), `-list-modules` |
 | REPL | `cmacs-podomation-repl-eval INPUT` -> `(KIND . TEXT)`, `-repl-complete PREFIX`, `-repl-prompt`, `-repl-reset` |
 | Context / stats | `cmacs-podomation-set-context ALIST` (exposed as `{context->key}`), `-stats` |
-| Events | `cmacs-podomation-emit-event NAME DATA` (DATA = alist of string pairs, emitted via the cmacs module) |
+| Events | `cmacs-podomation-emit-event NAME DATA` (DATA = alist of string pairs; reaches every pod of the cmacs module) |
 | Run a rule now | `cmacs-podomation-run-pod NAME &optional EVENT DATA`, `cmacs-podomation-pod-events NAME` |
 
 Errors signal `cmacs-podomation-error`. Elisp layer (`lisp/cmacs/cmacs-podomation.el`): `M-x podomation-repl` (comint `*podomation*`, tab completion, `:modules :pods :vars :undef :load :reset :describe :help :quit`), `M-x cmacs-podomation-load`, `cmacs-podomation-start-with-config`, `cmacs-podomation-hook`.
 
 ## Hook bridge (Emacs hooks -> events)
 
-Installed by `cmacs-podomation-start-with-config`: `after-save-hook` -> `on_buffer_save` (`buffer_name`, `file_name`, `major_mode`), `kill-buffer-hook` -> `on_buffer_kill`, `after-init-hook` -> `on_after_init`, `post-command-hook` -> `on_post_command`. Any other hook: `(cmacs-podomation-hook "compilation-finish-functions")` emits `on_hook` with `hook_name`.
+Installed by `cmacs-podomation-start-with-config`: `after-save-hook` -> `on_buffer_save` (`buffer_name`, `file_name`, `major_mode`), `kill-buffer-hook` -> `on_buffer_kill`, `after-init-hook` -> `on_after_init`, `post-command-hook` -> `on_post_command`. Any other hook: `(cmacs-podomation-hook "compilation-finish-functions")` emits `on_hook` with `hook_name`; `cmacs-podomation-unhook` undoes it.
 
 ## The `cmacs` module
 
 Source events: `on_buffer_save`, `on_buffer_kill`, `on_idle`, `on_command`, `on_after_init`, `on_after_load`, `on_post_command`, `on_process_exit`, `on_buffer_create`, `on_window_focus`, `on_region_change`, `on_compile_finish`, `on_hook`. All data are string-valued `a{sv}`.
 
-Handlers include Lisp eval (`eval`, `eval_async`), buffer actions/queries (`buffer_name`, `save_all`, `find_file`, ...), `compile`, `shell_command`, `append_file`, clipboard, pure-C file ops, and `notify`. `cmacs->new("org.cmacs.Editor.PidN")` targets another editor by D-Bus name.
+Handlers include Lisp eval (`eval`, `eval_async`), buffer actions/queries (`buffer_name`, `save_all`, `find_file`, ...), `compile`, `shell_command`, `append_file`, clipboard, pure-C file ops, and `notify`. Handlers that use Lisp run on the main thread. `cmacs->new("org.cmacs.Editor.PidN")` targets another editor by D-Bus name.
 
 ## The `gowl` module (under `--with-cmacs-gowl`)
 
-Events: `on_client_map`, `on_client_unmap`, `on_focus_change` (`app_id`, `title`, `client_id`); `on_tag_change` reserved. Handlers: `list_clients`, `focused_client`, `find_client`, `spawn`, monitor queries/setters (`list_monitors`, `set_monitor_mode`, `set_monitor_scale`, ...), `view_tags` (bitmask), `set_mfact`, `set_nmaster`, `set_layout`, `add_keybind`, `list_keybinds`, `add_rule`, `list_rules`, `lock`, `unlock` (refused: always an error, no passwordless unlock over RPC), `reload_config`, `config_get`. These call `cmacs_dispatch_gowl_*` directly (locked, no Lisp).
+Events: `on_client_map`, `on_client_unmap`, `on_focus_change` (`app_id`, `title`, `client_id`); `on_tag_change` reserved. Handlers: `list_clients`, `focused_client`, `find_client`, `spawn`, monitor queries (`list_monitors`, `monitor_info`, `monitor_modes`) and setters (`set_monitor_mode(name, width, height [, refresh_mhz])`, `set_monitor_position(name, x, y)`, `set_monitor_enabled(name, true)`, `set_monitor_scale(name, scale)`, `set_monitor_transform(name, 0..7)`), `view_tags` (bitmask), `set_mfact`, `set_nmaster`, `set_layout`, `add_keybind`, `list_keybinds`, `add_rule(app_id, title [, tags, floating, monitor])`, `list_rules`, `lock`, `unlock` (refused: always an error, no passwordless unlock over RPC), `reload_config`, `config_get`. These call `cmacs_dispatch_gowl_*` directly (locked, no Lisp).
 
 ## Events other cmacs subsystems emit (via `cmacs-podomation-emit-event`)
 

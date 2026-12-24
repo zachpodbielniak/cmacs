@@ -25,9 +25,11 @@
 ;; The read-only guarantee is not implemented here.  It lives on the
 ;; C-side connection, so it holds for these functions the same way it
 ;; holds for the grid, and nothing in this file can weaken it.  What this
-;; file adds is a second, narrower limit: `cmacs-dbexplorer-tool-query'
-;; is only ever routed through the read path, so even a read-write
-;; connection cannot be made to write through it.
+;; file adds is a second, narrower limit: the query and export tools pass
+;; `:read-only', which holds that one statement to reading on ANY
+;; connection -- the C layer refuses what it cannot classify as a read and
+;; has the database refuse writes while the statement runs.  Only
+;; `cmacs-dbexplorer-tool-execute' may write.
 
 ;;; Code:
 
@@ -434,8 +436,8 @@ hides connections the other tools accept is being lied to."
 (defun cmacs-dbexplorer-tool-query (name sql &optional max-rows)
   "Run SQL on the connection called NAME and return rows as JSON.
 
-Always routed through the read path, so this cannot write even on a
-read-write connection."
+Always held to reading, so this cannot write even on a read-write
+connection."
   (let* ((connection (cmacs-dbexplorer-tools--connection name))
          (limit (min (or max-rows cmacs-dbexplorer-tools-max-rows)
                      cmacs-dbexplorer-tools-max-rows))
@@ -443,7 +445,7 @@ read-write connection."
                   (lambda (done)
                     (cmacs-dbexplorer-query
                      connection sql
-                     :options (list :max-rows limit)
+                     :options (list :max-rows limit :read-only t)
                      :on-result (lambda (r) (funcall done r nil))
                      :on-error (lambda (m) (funcall done nil m)))))))
     (cmacs-dbexplorer-tools--query-json result)))
@@ -476,7 +478,7 @@ same cap, the same reply."
      (lambda (connection)
        (cmacs-dbexplorer-query
         connection sql
-        :options (list :max-rows limit)
+        :options (list :max-rows limit :read-only t)
         :on-result (lambda (r)
                      (funcall ok (lambda ()
                                    (cmacs-dbexplorer-tools--query-json r))))
@@ -642,7 +644,7 @@ is a question of disk rather than memory."
                         ;; With a header: the file is going somewhere this
                         ;; process cannot explain it, so the column names
                         ;; travel with it.
-                        :options (list :header t)
+                        :options (list :header t :read-only t)
                         :on-done (lambda (s) (funcall done s nil))
                         :on-error (lambda (m) (funcall done nil m)))))
                ;; The export gets its own, far longer deadline -- see the
@@ -684,7 +686,7 @@ keeps growing behind its back."
              (cmacs-dbexplorer-run-export
               connection sql format path
               ;; With a header: see `cmacs-dbexplorer-tool-export'.
-              :options (list :header t)
+              :options (list :header t :read-only t)
               :on-done (lambda (summary)
                          (funcall ok
                                   (lambda ()

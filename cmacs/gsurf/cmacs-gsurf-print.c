@@ -3,13 +3,12 @@
  * Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
- * gsurf has no print support, so cmacs drives WebKitPrintOperation
- * directly on the native widget: a GtkPrintSettings configured for the
- * "print to file" PDF backend (OUTPUT_URI + OUTPUT_FILE_FORMAT) prints
- * without a dialog.  webkit_print_operation_print returns quickly; the
- * actual render completes asynchronously on the "finished"/"failed"
- * signals, which deliver the result to an optional one-shot Lisp callback
- * via the cookie registry. */
+ * gsurf prints (since 0.7), on every backend, so cmacs asks the view.
+ * An earlier version drove WebKitPrintOperation itself, from the native
+ * widget -- which a view under --lrg does not have -- and took "failed"
+ * for the last word on the operation, when WebKit says "finished" after
+ * it.  The result goes to an optional one-shot Lisp callback through the
+ * cookie registry.  */
 
 #include <config.h>
 
@@ -17,73 +16,58 @@
 
 #include "lisp.h"
 #include "cmacs-gsurf.h"
+#include "cmacs-gsurf-internal.h"
 #include "cmacs-eval-dispatch.h"
-
-#include <gtk/gtk.h>
-#include <webkit2/webkit2.h>
+#include "cmacs-glib-loop.h"
 
 typedef struct
 {
-  WebKitPrintOperation *op;       /* owned ref from _new */
-  uint64_t              cb_cookie;/* 0 = no callback */
-  char                 *path;     /* owned destination path */
+  GsurfView *gv;        /* reffed for the async gap */
+  uint64_t   cb_cookie; /* 0 = no callback */
+  char      *path;      /* owned destination path */
+  gboolean   ok;
 } CmacsGsurfPrint;
 
-/* Both terminal signals route here.  The emission holds a ref on OP, so
-   unreffing it inside the handler is safe. */
-static void
-print_done (CmacsGsurfPrint *c, Lisp_Object result)
+static gboolean
+print_main (gpointer data)
 {
+  CmacsGsurfPrint *c = data;
+
   if (c->cb_cookie)
-    cmacs_dispatch_callback_invoke1 (c->cb_cookie, result);
-  g_object_unref (c->op);
+    cmacs_dispatch_callback_invoke1 (c->cb_cookie,
+                                     c->ok ? build_string (c->path) : Qnil);
+  g_object_unref (c->gv);
   g_free (c->path);
   g_free (c);
+  return G_SOURCE_REMOVE;
 }
 
 static void
-on_print_finished (WebKitPrintOperation *op, gpointer user)
+print_done (GObject *source, GAsyncResult *res, gpointer user)
 {
   CmacsGsurfPrint *c = user;
-  (void) op;
-  print_done (c, build_string (c->path));
-}
+  g_autoptr (GError) err = NULL;
 
-static void
-on_print_failed (WebKitPrintOperation *op, GError *error, gpointer user)
-{
-  CmacsGsurfPrint *c = user;
-  (void) op; (void) error;
-  print_done (c, Qnil);
+  (void) source;
+  c->ok = gsurf_view_export_finish (c->gv, res, &err);
+  if (!c->ok)
+    g_warning ("gsurf: printing to %s: %s", c->path,
+               err ? err->message : "failed");
+  g_main_context_invoke (cmacs_glib_get_context (), print_main, c);
 }
 
 void
 cmacs_gsurf_print_pdf (CmacsGsurfView *v, const char *path,
                        Lisp_Object callback)
 {
-  void *w = cmacs_gsurf_view_native_widget (v);
-  if (w == NULL || path == NULL)
-    return;
-
-  WebKitPrintOperation *op = webkit_print_operation_new (WEBKIT_WEB_VIEW (w));
-  GtkPrintSettings *settings = gtk_print_settings_new ();
-  g_autofree char *uri = g_filename_to_uri (path, NULL, NULL);
-  if (uri != NULL)
-    gtk_print_settings_set (settings, GTK_PRINT_SETTINGS_OUTPUT_URI, uri);
-  gtk_print_settings_set (settings, GTK_PRINT_SETTINGS_OUTPUT_FILE_FORMAT,
-                          "pdf");
-  webkit_print_operation_set_print_settings (op, settings);
-  g_object_unref (settings);
-
   CmacsGsurfPrint *c = g_new0 (CmacsGsurfPrint, 1);
-  c->op        = op;
+
+  c->gv        = g_object_ref (cmacs_gsurf_view_gsurf (v));
   c->path      = g_strdup (path);
   c->cb_cookie = NILP (callback) ? 0
     : cmacs_dispatch_callback_register (callback);
-  g_signal_connect (op, "finished", G_CALLBACK (on_print_finished), c);
-  g_signal_connect (op, "failed",   G_CALLBACK (on_print_failed),   c);
-
-  webkit_print_operation_print (op);
+  gsurf_view_export_async (c->gv, GSURF_VIEW_EXPORT_PDF, c->path, NULL,
+                           print_done, c);
 }
 
 #endif /* HAVE_CMACS_GSURF */

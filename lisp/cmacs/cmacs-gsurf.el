@@ -1530,6 +1530,8 @@ Refused for a page the user's privacy rules exclude, exactly as
   (require 'eww)
   (eww url))
 
+(defvar org-capture-initial)              ; org-capture.el; bound below
+
 (defun cmacs-gsurf--module-org-capture (text)
   "Capture TEXT via org-capture (from the gsurf `org-capture:' scheme)."
   (require 'org-capture)

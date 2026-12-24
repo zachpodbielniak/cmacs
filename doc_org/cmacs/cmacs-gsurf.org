@@ -66,14 +66,14 @@ step with "Couldn't find include 'Json-1.0.gir'".
 | gsurf 0.5 control surface (input, cookies, containers, actions, modes, help) | =cmacs/gsurf/cmacs-gsurf-control.c= |
 | Elisp mode + commands + MCP helpers | =lisp/cmacs/cmacs-gsurf.el= |
 | Control-surface commands, buffer tree, mode indicator, help | =lisp/cmacs/cmacs-gsurf-control.el= |
-| MCP tools | =cmacs/mcp/cmacs-mcp-tools-gsurf.c= |
+| MCP tools | =lisp/cmacs/cmacs-gsurf-tools.el= |
 | D-Bus =org.cmacs.Editor1.Gsurf= | =cmacs/dbus/cmacs-dbus-iface-gsurf.c= |
 
 *Static link + dedup.* gsurf is built =STATIC=1 BUILD_GIR=1
 GTK_BACKEND=gtk3=; =libgsurf.a= is =--whole-archive='d into temacs.
 Because =libgsurf.a= merges crispy + yaml-glib objects, the
 =src/Makefile.in= dedup machinery strips them (=_gsurf_strip=) so the
-canonical copies win — never =-z muldefs=.  temacs is linked
+canonical copies win — never =-z muldefs= or =--allow-multiple-definition=.  temacs is linked
 =--export-dynamic=, so the runtime-loaded gsurf module =.so= files
 resolve =gsurf_*=/=yaml_*= against the executable (one library
 instance, no duplicate GType registration).
@@ -303,7 +303,7 @@ unsafe; the policy table is the non-blocking equivalent.)
 
 | Command | What it does |
 |---------+--------------|
-| =cmacs-gsurf-snapshot= (BUFFER FILE &optional CALLBACK FULL-PAGE) | save a PNG of the view (whole document with FULL-PAGE); async — CALLBACK gets the path |
+| =cmacs-gsurf-snapshot= (BUFFER FILE &optional CALLBACK FULL-PAGE) | save a PNG of the view (whole document with FULL-PAGE, an error under =--lrg=); async — CALLBACK gets the path |
 | =cmacs-gsurf-print-to-pdf= (BUFFER FILE &optional CALLBACK) | print the page to a PDF with no dialog; async |
 | =cmacs-gsurf-pipe= (=|=) | pipe the page text (HTML with a prefix arg) through a shell command into =*gsurf-pipe*= |
 | =cmacs-gsurf-play-external= (=&=) | open the current page URL in =cmacs-gsurf-external-player= (default =mpv=) |
@@ -572,7 +572,7 @@ Every cmacs path that reads page content or pixels, and what it does on a held p
 | =cmacs-gsurf-run-javascript-in-frame= | =cmacs-gsurf-eval-in-frame=, =gsurf_eval_js= with =frame= | refused; late answer dropped |
 | gsurf-lite text (=gsurf_extract_text=, D-Bus =ExtractText=, =emacsctl gsurf text=) | agents | refused while the lite page a password was typed into is still shown, or its view is held; password fields always read as bullets |
 
-Not reads, so not refused: navigation, reload, zoom, clicks (=cmacs-gsurf-click=, =cmacs-gsurf-click-element=, =cmacs-gsurf-click-in-frame=), key presses and typing (=cmacs-gsurf-type=, =cmacs-gsurf-type-in-frame=), cookies, actions.  =cmacs-gsurf-add-user-script= only affects later loads, which are new documents.
+Not reads, so not refused: navigation, reload, zoom, clicks (=cmacs-gsurf-click=, =cmacs-gsurf-click-element=, =cmacs-gsurf-click-in-frame=), typing (=cmacs-gsurf-type=, =cmacs-gsurf-type-in-frame=), cookies, actions.  =cmacs-gsurf-send-key= sends typing and movement only: a key with control, meta or super, and shift with a movement or deletion key, can put page text on a clipboard, so on a held page they are refused.  =cmacs-gsurf-add-user-script= only affects later loads, which are new documents.
 
 Not covered by this gate: a capture of the whole screen or a window through gowl (=gowl_screenshot=, =desktop_screenshot=, recording) sees the page's pixels like any other window -- those are governed by the redaction rules (=cmacs-redact-capture-refused-p=), not by the view's hold.  gsurf-lite does not put its own view under a real hold, because its fixed scripts push the password and submit the form; its agent read path is gated as above instead.
 
@@ -587,7 +587,7 @@ Not covered by this gate: a capture of the whole screen or a window through gowl
 
 The secret exists as a Lisp string only from the auth-source lookup to the call; the copy handed to C is cleared with =clear-string=, and the C copy is wiped (=explicit_bzero=) once typed.  No message, log or callback ever carries it.
 
-It is for you only.  It refuses, with one fixed message (=cmacs-gsurf-fill-secret-refusal=), when =inhibit-interaction= is bound (every D-Bus, MCP, bacon and podomation dispatch), inside a brigade tool call (=cmacs-brigade-current-call=), or under =cmacs-redact-as-model=; the C primitive =cmacs-gsurf--fill-secret= refuses under =inhibit-interaction= too.  There is *no* agent tool, D-Bus method or =emacsctl= verb for it, by design, and a test fails if one appears.
+It is for you only.  It refuses, with one fixed message (=cmacs-gsurf-fill-secret-refusal=), when =inhibit-interaction= is bound (every D-Bus, MCP, bacon and podomation dispatch), inside a brigade tool call (=cmacs-brigade-current-call=), or under =cmacs-redact-as-model=; the C primitive =cmacs-gsurf--fill-secret= refuses on its own under any RPC, GLib callback, Lisp thread or timer, whatever Lisp binds.  There is *no* agent tool, D-Bus method or =emacsctl= verb for it, by design, and a test fails if one appears.
 
 * Frames
 
@@ -808,17 +808,15 @@ buffer.
 * Configuration (from Emacs, by default)
 
 cmacs-gsurf does *not* read gsurf's own =~/.config/gsurf/config.yaml=
-(or =config.c=) by default --- it is configured from Emacs.  In fact it
-tells gsurf to ignore YAML entirely (=cmacs-gsurf-ignore-yaml=, default
-=t=, via gsurf's =ignore_yaml= flag).  gsurf modules are *disabled
-unless a config enables them*, so this is also how the vim =modal=
-module (=hjkl= scroll, =f= link hints) gets turned on.
+(or =config.c=) by default --- it is configured from Emacs;
+=cmacs-gsurf-load-user-config= opts in to those files.  gsurf modules are
+*disabled unless a config enables them*, so this is also how the vim
+=modal= module (=hjkl= scroll, =f= link hints) gets turned on.
 
 The primary knob is =cmacs-gsurf-modules=, an alist of
-=(MODULE-NAME . PLIST)=.  Each entry is pushed onto the gsurf config
-through gsurf's programmatic C-config setters
-(=gsurf_config_set_module_enabled= / =_set_module_option=) *before the
-modules load* --- no YAML file involved:
+=(MODULE-NAME . PLIST)=.  cmacs renders it as a =modules:= YAML document
+in memory and hands that to gsurf with =cmacs-gsurf-load-config-data=
+*before the modules load* --- no file on disk is involved:
 
 #+begin_src emacs-lisp
 (setq cmacs-gsurf-modules
@@ -830,16 +828,15 @@ modules load* --- no YAML file involved:
 #+end_src
 
 PLIST keys: =:enabled BOOL= turns the module on/off (consulted by the
-module manager at load time, taking precedence over any YAML); any other
-=:KEY VALUE= becomes a module option (string/number/boolean, coerced to
-a string for gsurf).  The *default* value enables the windowless
+module manager at load time); any other =:KEY VALUE= becomes a module
+option (string/number/boolean).  The *default* value enables the windowless
 essentials: =modal=, =search_engines=, =history=.  (Modules that draw
 their own chrome windows --- =chromebar=, =tabs=, =omnibar=, =find_bar=,
 =status_bar= --- are best left disabled in the embedded browser, which
 has no gsurf window.)
 
 After editing in a running session: =M-x cmacs-gsurf-reload-config=
-(programmatic setters apply live to already-loaded modules too).
+(modules that are already loaded are reconfigured too).
 
 ** Opting in to gsurf's own config files
 
@@ -859,15 +856,13 @@ opted in) → =cmacs-gsurf-config-file= → C config.
 
 The underlying primitives (usable directly):
 
-- Programmatic setters (gsurf's C-config API, the default path):
-  =cmacs-gsurf-config-set-module-enabled=,
-  =cmacs-gsurf-config-set-module-option=,
-  =cmacs-gsurf-config-set-homepage=, =cmacs-gsurf-set-ignore-yaml=.
-- File / string loaders: =cmacs-gsurf-load-config-data= (a YAML
-  string), =cmacs-gsurf-load-config-file= (a YAML file), and
+- =cmacs-gsurf-load-config-data= (a YAML string),
+  =cmacs-gsurf-load-config-file= (a YAML file), and
   =cmacs-gsurf-load-config-c-file= (a crispy-compiled C config whose
   =gsurf_config_init()= runs against the config --- it may call any of
   the gsurf =gsurf_config_*= setters, e.g. from =~/.config/cmacs/init.c=).
+- =cmacs-gsurf-reconfigure-modules= applies the result to modules that
+  are already loaded.
 
 * Modules
 

@@ -68,6 +68,10 @@ the org text is never re-parsed to reconstruct the original. Projecting a format
 we only partly understand is safe precisely because the projection is never the
 thing we save.
 
+When the package cannot be opened (damaged, or protected by a password) the
+buffer is left as it was read.  When rendering fails after that, the buffer
+is made to visit no file, so saving it cannot overwrite the document.
+
 For programmatic use the same content is available structured:
 
 #+begin_src elisp

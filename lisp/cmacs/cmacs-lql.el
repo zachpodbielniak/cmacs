@@ -344,10 +344,31 @@ through the free-text rules.
   "Names of the Elisp-defined sources, sorted."
   (sort (hash-table-keys cmacs-lql--sources) #'string<))
 
+(defun cmacs-lql--names-p (name query)
+  "Non-nil when the LQL QUERY may read the source NAME.
+
+NAME counts wherever it stands with no letter, digit or underscore
+against it: those are LQL's identifier characters, spelled out rather
+than left to `\\_<', which asks a syntax table -- and takes
+`buffers|limit' for one symbol in most of them, the standard one
+included.  `fetch' also takes its source as a string, where a \\uXXXX
+escape can stand for any letter, so those are read first.  A name in a
+comment or a field counts too: what hangs on this is whether private rows
+are redacted or withheld, so it errs towards yes."
+  (let ((case-fold-search nil))
+    (and (string-match-p
+          (concat "\\(?:\\`\\|[^A-Za-z_]\\)" (regexp-quote name)
+                  "\\(?:[^A-Za-z0-9_]\\|\\'\\)")
+          (replace-regexp-in-string
+           "\\\\u\\([[:xdigit:]]\\{4\\}\\)"
+           (lambda (escape) (string (string-to-number (substring escape 2) 16)))
+           query t t))
+         t)))
+
 (defun cmacs-lql--referenced-sources (query)
-  "The Elisp source names QUERY mentions as whole symbols."
+  "The Elisp source names QUERY may read, see `cmacs-lql--names-p'."
   (cl-loop for name being the hash-keys of cmacs-lql--sources
-           when (string-match-p (concat "\\_<" (regexp-quote name) "\\_>") query)
+           when (cmacs-lql--names-p name query)
            collect name))
 
 (defvar cmacs-lql--snapshot-cache (make-hash-table :test #'equal)

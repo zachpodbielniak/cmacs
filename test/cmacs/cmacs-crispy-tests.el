@@ -103,6 +103,38 @@
             (should (or (stringp result) (null result)))))
       (delete-file tmpfile))))
 
+(ert-deftest cmacs-crispy-test-compile-compiles ()
+  "`crispy-compile' answers with a compiled script and does not run it.
+It used to read the file, compile nothing and return nil."
+  (skip-unless (cmacs-feature-p 'crispy))
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-crispy-" t)))
+         (ran (expand-file-name "ran" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "good.c" dir)
+            (insert (format "#include <stdio.h>\nint main(void) { fclose(fopen(%S, \"w\")); return 3; }\n"
+                            ran)))
+          (with-temp-file (expand-file-name "bad.c" dir)
+            (insert "int main(void) { return no_such_thing; }\n"))
+          (with-temp-file (expand-file-name "none.c" dir)
+            (insert "int helper(void) { return 1; }\n"))
+          ;; A file name is relative to the buffer's directory.
+          (let* ((default-directory dir)
+                 (binary (crispy-compile "good.c")))
+            (should (file-regular-p binary))
+            (should (string-suffix-p ".so" binary))
+            (should-not (file-exists-p ran))
+            (should-error (crispy-compile "bad.c") :type 'crispy-error)
+            (should-error (crispy-compile "none.c") :type 'crispy-error)
+            ;; `crispy-run' uses that binary: it is not written again.
+            (let ((stamp (file-attribute-modification-time
+                          (file-attributes binary))))
+              (should (= 3 (crispy-run "good.c")))
+              (should (file-exists-p ran))
+              (should (equal stamp (file-attribute-modification-time
+                                    (file-attributes binary)))))))
+      (delete-directory dir t))))
+
 ;;; Run tests
 
 (ert-deftest cmacs-crispy-test-run-requires-string ()
@@ -139,6 +171,32 @@
       (delete-file tmpfile))))
 
 ;;; REPL tests
+
+(ert-deftest cmacs-crispy-test-run-args-survive-garbage-collection ()
+  "A script's arguments are still there after it has run Lisp.
+They pointed into Lisp strings, whose text a collection moves."
+  (skip-unless (cmacs-feature-p 'crispy))
+  (let ((file (make-temp-file "cmacs-crispy-test-" nil ".c")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "#include <glib.h>\n#include <string.h>\n#include <cmacs-api.h>\n"
+                    "int main(int argc, char **argv) {\n"
+                    "  int i;\n"
+                    "  CmacsApi *api = cmacs_api_new (NULL);\n"
+                    "  if (api == NULL || argc < 50) return 3;\n"
+                    "  cmacs_eval (api, \"(progn (dotimes (_ 200) (make-string 900 ?z)) (garbage-collect) (dotimes (_ 5000) (make-string 24 ?q)) nil)\");\n"
+                    "  cmacs_api_free (api);\n"
+                    "  for (i = argc - 50; i < argc; i++)\n"
+                    "    if (strlen (argv[i]) != 24 || strspn (argv[i], \"a\") != 24) return 1;\n"
+                    "  return 0;\n}\n"))
+          ;; Garbage between the strings, so that they have to move.
+          (let (args)
+            (dotimes (_ 50)
+              (ignore (make-string 500 ?g))
+              (push (make-string 24 ?a) args))
+            (should (= 0 (apply #'crispy-run file args)))))
+      (delete-file file))))
 
 (ert-deftest cmacs-crispy-test-repl-eval-returns-integer ()
   "Test that `crispy-repl-eval' returns an integer."

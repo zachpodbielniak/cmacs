@@ -296,9 +296,11 @@ searching, for yanking, and for handing to an agent."
     (user-error "Not an Office projection buffer"))
   ;; Reopen rather than re-extract: the file may have changed underneath
   ;; us, and the handle holds the state it had at open time.
-  (let ((path cmacs-office--source))
+  ;; The new handle first: if the file will not open, this buffer keeps
+  ;; the one it has, and what it shows stays true.
+  (let ((new (cmacs-office-open cmacs-office--source)))
     (cmacs-office-close cmacs-office--handle)
-    (setq cmacs-office--handle (cmacs-office-open path))
+    (setq cmacs-office--handle new)
     (cmacs-office--render cmacs-office--handle))
   (message "Reverted %s" (file-name-nondirectory cmacs-office--source)))
 
@@ -363,6 +365,13 @@ searching, for yanking, and for handing to an agent."
             col (/ (1- col) 26)))
     out))
 
+(defun cmacs-office--formula-input (formula)
+  "FORMULA, as a cell reports it, the way `cmacs-office-edit-cell' takes it.
+An OpenDocument formula names its dialect in front of its own equals
+sign.  The usual one, `of:', goes without saying; another is kept, so
+that it is still that dialect when it is written back."
+  (concat "=" (replace-regexp-in-string "\\`\\(?:of:\\)?=" "" formula)))
+
 (defun cmacs-office-edit-cell (value)
   "Set the spreadsheet cell at point to VALUE.
 
@@ -382,7 +391,8 @@ reaches the file.  A VALUE beginning with `=' is stored as a formula."
                            cmacs-office--cells)))
                 (cond ((null cell) "")
                       ((plist-get cell :formula)
-                       (concat "=" (plist-get cell :formula)))
+                       (cmacs-office--formula-input
+                        (plist-get cell :formula)))
                       (t (plist-get cell :text)))))))))
   (let ((at (or (cmacs-office--cell-at-point)
                 (user-error "Point is not on a spreadsheet cell")))
@@ -505,16 +515,29 @@ the cursor over a file name -- without anyone pressing RET.
 Emacs's own binary-ish modes all work this way (`doc-view-mode',
 `archive-mode', `image-mode'): the visited buffer is where the new
 presentation goes."
-  (let ((file buffer-file-name))
-    (when file
-      (let ((inhibit-read-only t))
-        (erase-buffer))
-      ;; `cmacs-office-mode' runs `kill-all-local-variables', so the
-      ;; handle has to be stashed after it, not before.
-      (cmacs-office-mode)
-      (setq cmacs-office--handle (cmacs-office-open file)
-            cmacs-office--source file)
-      (cmacs-office--render cmacs-office--handle))))
+  (when-let* ((file buffer-file-name))
+    ;; Opening it is what can fail -- a damaged file, one with a password
+    ;; -- so it comes before anything is done to the buffer.
+    (let ((handle (cmacs-office-open file))
+          (done nil))
+      (unwind-protect
+          (progn
+            (let ((inhibit-read-only t))
+              (erase-buffer))
+            ;; `cmacs-office-mode' runs `kill-all-local-variables', so the
+            ;; handle has to be stashed after it, not before.
+            (cmacs-office-mode)
+            (setq cmacs-office--handle handle
+                  cmacs-office--source file)
+            (cmacs-office--render handle)
+            (setq done t))
+        ;; What is left is neither the document nor a projection of it.
+        ;; It must not be a buffer that saving writes over the document.
+        (unless done
+          (ignore-errors (cmacs-office-close handle))
+          (setq cmacs-office--handle nil)
+          (set-visited-file-name nil t)
+          (set-buffer-modified-p nil))))))
 
 (defun cmacs-office--write-contents ()
   "Make \\[save-buffer] save the document rather than the projection.
@@ -522,10 +545,10 @@ presentation goes."
 Installed in `write-contents-functions', which runs before Emacs would
 write the buffer text out.  Without it, saving a buffer still visiting
 report.docx would put org text into report.docx.  Returns non-nil to
-say the save is handled."
-  (when cmacs-office--handle
-    (cmacs-office-save-document)
-    t))
+say the save is handled, and signals when there is no document behind
+the buffer to save."
+  (cmacs-office-save-document)
+  t)
 
 (defun cmacs-office--revert (&rest _)
   "`revert-buffer-function': re-read the document and redraw."

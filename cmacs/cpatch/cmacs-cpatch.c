@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <dlfcn.h>
 
 /* ── Patch registry ───────────────────────────────────────────────── */
 
@@ -52,6 +53,60 @@ static int patch_count;
 
 /* Qcpatch_not_implemented is declared in globals.h (auto-generated
  * from the DEFSYM call in syms_of_cmacs_cpatch). */
+
+/* What E patches: a DEFUN's symbol, or a C function's name as a string. */
+static Lisp_Object
+entry_name (CmacsCpatchEntry *e)
+{
+  if (e->kind == CPATCH_KIND_DEFUN_SWAP)
+    return SUBRP (e->subr) ? intern (XSUBR (e->subr)->symbol_name) : Qnil;
+  return e->target_name ? build_string (e->target_name) : Qnil;
+}
+
+/* Put the original code of *LINK back and drop the entry.  When that
+   fails (a detour whose page cannot be made writable) the patch is still
+   live: the entry stays, errno says why, and the answer is false. */
+static bool
+entry_restore (CmacsCpatchEntry **link)
+{
+  CmacsCpatchEntry *e = *link;
+
+  switch (e->kind)
+    {
+    case CPATCH_KIND_DEFUN_SWAP:
+      cmacs_cintrospect_defun_swap_fn (e->subr, e->original_fn);
+      break;
+    case CPATCH_KIND_DETOUR:
+      if (!cmacs_cpatch_detour_uninstall (&e->detour))
+        return false;
+      break;
+    }
+  *link = e->next;
+  xfree (e->target_name);
+  xfree (e);
+  patch_count--;
+  return true;
+}
+
+Lisp_Object
+cmacs_cpatch_user_of (void *addr)
+{
+  Dl_info mine, other;
+
+  if (addr == NULL || dladdr (addr, &mine) == 0)
+    return Qnil;
+  /* An entry under a later patch of the same DEFUN counts as well: it is
+     what removing that one brings back. */
+  for (CmacsCpatchEntry *e = patch_head; e != NULL; e = e->next)
+    {
+      void *code = (e->kind == CPATCH_KIND_DEFUN_SWAP
+                    ? e->patched_fn : e->detour.replacement);
+
+      if (dladdr (code, &other) != 0 && other.dli_fbase == mine.dli_fbase)
+        return entry_name (e);
+    }
+  return Qnil;
+}
 
 /* ── DEFUNs ───────────────────────────────────────────────────────── */
 
@@ -135,12 +190,7 @@ DEFUN ("cmacs-c-unpatch-defun", Fcmacs_c_unpatch_defun,
       if ((*link)->kind == CPATCH_KIND_DEFUN_SWAP
           && EQ ((*link)->subr, d.subr))
         {
-          cmacs_cintrospect_defun_swap_fn (d.subr, (*link)->original_fn);
-          CmacsCpatchEntry *gone = *link;
-          *link = gone->next;
-          xfree (gone->target_name);
-          xfree (gone);
-          patch_count--;
+          entry_restore (link);
           return Qt;
         }
       link = &(*link)->next;
@@ -151,28 +201,23 @@ DEFUN ("cmacs-c-unpatch-defun", Fcmacs_c_unpatch_defun,
 DEFUN ("cmacs-c-unpatch-all", Fcmacs_c_unpatch_all,
        Scmacs_c_unpatch_all, 0, 0, 0,
        doc: /* Restore every patched DEFUN/function.  Panic button.
-Returns the count of patches removed.  */)
+Returns the count of patches removed.  One that cannot be removed is
+reported, skipped, and stays in `cmacs-c-patch-list'.  */)
   (void)
 {
   int restored = 0;
-  while (patch_head != NULL)
+  CmacsCpatchEntry **link = &patch_head;
+  while (*link != NULL)
     {
-      switch (patch_head->kind)
+      if (entry_restore (link))
+        restored++;
+      else
         {
-        case CPATCH_KIND_DEFUN_SWAP:
-          cmacs_cintrospect_defun_swap_fn (patch_head->subr,
-                                           patch_head->original_fn);
-          break;
-        case CPATCH_KIND_DETOUR:
-          cmacs_cpatch_detour_uninstall (&patch_head->detour);
-          break;
+          AUTO_STRING (format, "cmacs-cpatch: `%s' is still patched: %s");
+          Lisp_Object why = build_string (strerror (errno));
+          CALLN (Fmessage, format, entry_name (*link), why);
+          link = &(*link)->next;
         }
-      CmacsCpatchEntry *gone = patch_head;
-      patch_head = gone->next;
-      xfree (gone->target_name);
-      xfree (gone);
-      restored++;
-      patch_count--;
     }
   return make_fixnum (restored);
 }
@@ -193,14 +238,7 @@ Each entry is a plist (:kind :symbol :original-addr :patched-addr).
                              intern (e->kind == CPATCH_KIND_DEFUN_SWAP
                                      ? "defun-swap" : "detour")));
       plist = nconc2 (plist,
-                      list2 (intern (":symbol"),
-                             e->kind == CPATCH_KIND_DEFUN_SWAP
-                             ? (SUBRP (e->subr)
-                                ? intern (XSUBR (e->subr)->symbol_name)
-                                : Qnil)
-                             : (e->target_name
-                                ? build_string (e->target_name)
-                                : Qnil)));
+                      list2 (intern (":symbol"), entry_name (e)));
       if (e->kind == CPATCH_KIND_DEFUN_SWAP)
         {
           plist = nconc2 (plist,
@@ -301,7 +339,8 @@ DEFUN ("cmacs-c-unpatch-function", Fcmacs_c_unpatch_function,
        Scmacs_c_unpatch_function, 1, 1, 0,
        doc: /* Remove a previously-installed trampoline detour for NAME.
 Restores the original prologue bytes.  Returns t on success, nil
-if no detour was registered.  */)
+if no detour was registered.  Signals an error, and the detour stays in
+place, if the bytes cannot be written back.  */)
   (Lisp_Object name)
 {
   CHECK_STRING (name);
@@ -312,12 +351,14 @@ if no detour was registered.  */)
           && (*link)->target_name != NULL
           && strcmp ((*link)->target_name, SSDATA (name)) == 0)
         {
-          cmacs_cpatch_detour_uninstall (&(*link)->detour);
-          CmacsCpatchEntry *gone = *link;
-          *link = gone->next;
-          xfree (gone->target_name);
-          xfree (gone);
-          patch_count--;
+          if (!entry_restore (link))
+            {
+              Lisp_Object why = build_string (strerror (errno));
+              xsignal3 (Qerror,
+                        build_string ("cmacs-c-unpatch-function: detour not"
+                                      " removed, still in place"),
+                        name, why);
+            }
           return Qt;
         }
       link = &(*link)->next;
