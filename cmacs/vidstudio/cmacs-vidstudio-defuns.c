@@ -304,7 +304,10 @@ DEFUN ("cmacs-vidstudio-add-shape-circle", Fcmacs_vidstudio_add_shape_circle,
 DEFUN ("cmacs-vidstudio-add-caption", Fcmacs_vidstudio_add_caption,
        Scmacs_vidstudio_add_caption, 3, 5, 0,
        doc: /* Append captions from an SRT PATH (DURATION frames); optional
-FONT-SIZE and COLOR = (R G B A).  */)
+FONT-SIZE and COLOR = (R G B A).  The colour is opaque white when left
+out.
+
+\(fn HANDLE TRACK SRT DURATION &optional (FONT-SIZE . COLOR))  */)
   (Lisp_Object handle, Lisp_Object track, Lisp_Object srt, Lisp_Object duration,
    Lisp_Object font_and_color)
 {
@@ -317,9 +320,9 @@ FONT-SIZE and COLOR = (R G B A).  */)
   id = cmacs_vidstudio_proj_add_caption
     (vs_lookup (handle), (guint) XFIXNUM (track), vs_int (duration, 0),
      SSDATA (srt), fs,
-     vs_clamp8 (Fnth (make_fixnum (0), col)),
-     vs_clamp8 (Fnth (make_fixnum (1), col)),
-     vs_clamp8 (Fnth (make_fixnum (2), col)),
+     CONSP (col) ? vs_clamp8 (Fnth (make_fixnum (0), col)) : 255,
+     CONSP (col) ? vs_clamp8 (Fnth (make_fixnum (1), col)) : 255,
+     CONSP (col) ? vs_clamp8 (Fnth (make_fixnum (2), col)) : 255,
      CONSP (col) ? vs_clamp8 (Fnth (make_fixnum (3), col)) : 255, &err);
   if (id < 0)
     { Lisp_Object m = build_string (err ? err : "caption load failed");

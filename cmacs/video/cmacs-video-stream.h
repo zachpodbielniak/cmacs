@@ -101,7 +101,7 @@ struct _CmacsVideoStream {
   GArray           *error_log;
   gboolean          loop_p;
   gboolean          autoplay;
-  gint64            start_ns;            /* initial seek */
+  gint64            start_ns;            /* initial seek, 0 once made */
   gint64            stall_threshold_us;  /* default 5_000_000 */
   gint64            stall_grace_us;      /* default 3_000_000 */
 };

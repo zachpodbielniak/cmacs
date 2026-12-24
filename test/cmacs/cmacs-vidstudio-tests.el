@@ -392,6 +392,68 @@ serialize/reload round-trip."
       (should (= (cmacs-vidstudio-keyframe-count p id) 0))
       (should (> (nth 3 (cmacs-vidstudio-frame-pixel p 0 8 8)) 240)))))
 
+;; ── What a clip is saved with ─────────────────────────────────────────
+
+(defun cmacs-vidstudio-tests--reopened (p)
+  "Serialize P, build it again, and return (TEXT . TEXT-OF-THE-COPY)."
+  (let* ((text (cmacs-vidstudio-serialize p))
+         (q (cmacs-vidstudio--build-from-sexp (car (read-from-string text)))))
+    (unwind-protect (cons text (cmacs-vidstudio-serialize q))
+      (cmacs-vidstudio-free q))))
+
+(ert-deftest cmacs-vidstudio-anchor-is-saved ()
+  "The point a clip turns about comes back with it."
+  (cmacs-vidstudio-tests--skip-unless)
+  (cmacs-vidstudio-tests--with-proj p 64 48 30.0
+    (let ((id (cmacs-vidstudio-add-solid-clip p 0 30 200 40 40 255)))
+      (should-not (string-search "(anchor" (cmacs-vidstudio-serialize p)))
+      (cmacs-vidstudio-set-anchor p id 0.0 0.25)
+      (pcase-let ((`(,was . ,is) (cmacs-vidstudio-tests--reopened p)))
+        (should (string-search "(anchor 0 0.25)" was))
+        (should (equal was is))))))
+
+(ert-deftest cmacs-vidstudio-video-settings-are-saved ()
+  "A video clip's fit, rate and looping come back with it.
+They were set, and gone when the project was opened again."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (executable-find "ffmpeg"))
+  (let ((clip (make-temp-file "cmacs-vidstudio-" nil ".mp4")))
+    (unwind-protect
+        (progn
+          (skip-unless
+           (eql 0 (call-process "ffmpeg" nil nil nil "-y" "-f" "lavfi" "-i"
+                                "testsrc=size=32x32:rate=30:duration=1"
+                                "-pix_fmt" "yuv420p" clip)))
+          (cmacs-vidstudio-tests--with-proj p 64 48 30.0
+            (let ((id (cmacs-vidstudio-add-video-clip p 0 clip nil 0.0 1.0)))
+              (should (>= id 0))
+              (should-not (string-match-p "(fit\\|(rate\\|(loop"
+                                          (cmacs-vidstudio-serialize p)))
+              (should (cmacs-vidstudio-set-video-fit p id 0))
+              (should (cmacs-vidstudio-set-video-rate p id 0.5))
+              (should (cmacs-vidstudio-set-video-loop p id t))
+              (pcase-let ((`(,was . ,is) (cmacs-vidstudio-tests--reopened p)))
+                (dolist (form '("(fit 0)" "(rate 0.5)" "(loop t)"))
+                  (should (string-search form was)))
+                (should (equal was is))))))
+      (delete-file clip))))
+
+(ert-deftest cmacs-vidstudio-caption-without-a-colour-is-white ()
+  "It was drawn in black, which on the usual background is nothing."
+  (cmacs-vidstudio-tests--skip-unless)
+  (let ((srt (make-temp-file "cmacs-vidstudio-" nil ".srt"
+                             "1\n00:00:00,000 --> 00:00:02,000\nHELLO\n")))
+    (unwind-protect
+        (cmacs-vidstudio-tests--with-proj p 160 90 30.0
+          (cmacs-vidstudio-add-caption p 0 srt 10)
+          (cmacs-vidstudio-add-caption p 0 srt 10 '(24))
+          (cmacs-vidstudio-add-caption p 0 srt 10 '(24 10 20 30 40))
+          (let ((text (cmacs-vidstudio-serialize p)))
+            (should (= 2 (1- (length (split-string
+                                      text "(color 255 255 255 255)")))))
+            (should (string-search "(color 10 20 30 40)" text))))
+      (delete-file srt))))
+
 ;; ── Save / load (.vstudio) round-trip ──────────────────────────────────
 
 (ert-deftest cmacs-vidstudio-tests-serialize-roundtrip ()

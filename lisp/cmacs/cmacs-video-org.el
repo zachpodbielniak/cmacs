@@ -44,7 +44,7 @@
 
 (cl-defstruct cmacs-video-org--block
   begin-bol end-bol body-begin body-end
-  src width height autoplay loop start audio volume insecure latency)
+  src width height autoplay loop start audio volume insecure ca-file latency)
 
 (defun cmacs-video-org--parse-args (s)
   "Parse keyword/value arg string S into a plist.
@@ -139,6 +139,7 @@ and bare integers / floats / bools / strings."
                  :audio    (plist-get plist :audio)
                  :volume   (plist-get plist :volume)
                  :insecure (plist-get plist :insecure)
+                 :ca-file  (plist-get plist :ca-file)
                  :latency  (or (plist-get plist :latency)
                                cmacs-video-default-latency-ms))))))))))
 
@@ -172,6 +173,7 @@ Opens the stream, registers it in buffer-local
                         :autoplay (cmacs-video-org--block-autoplay blk)
                         :start    (cmacs-video-org--block-start blk)
                         :insecure (cmacs-video-org--block-insecure blk)
+                        :ca-file  (cmacs-video-org--block-ca-file blk)
                         :latency  (cmacs-video-org--block-latency blk)))
            (handle (apply #'cmacs-video-open src plist))
            (marker (copy-marker (cmacs-video-org--block-body-begin blk) t))

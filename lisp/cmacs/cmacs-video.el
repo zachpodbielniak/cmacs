@@ -115,20 +115,23 @@ PLIST is a property list of options:
   :volume FLOAT                   0.0..1.0
   :loop BOOL                      restart on EOS (file URIs only)
   :autoplay BOOL                  set state to PLAYING (default t)
-  :start FLOAT                    initial seek seconds
+  :start FLOAT                    initial seek seconds (not live streams)
   :insecure BOOL                  RTSPS: skip TLS validation
+  :ca-file FILE                   RTSPS: trust the certificates in FILE
   :latency INT                    RTSP buffer in ms
   :on-state FN                    state-change handler
 
 This wrapper applies these user defaults before calling the C
 primitive `cmacs-video--open-1':
   - rtsps:// URIs get :insecure t when
-    `cmacs-video-rtsps-insecure-by-default' is non-nil.
+    `cmacs-video-rtsps-insecure-by-default' is non-nil and there is
+    no :ca-file.
   - :latency falls back to `cmacs-video-default-latency-ms'."
   (when (and (stringp uri)
              (string-prefix-p "rtsps://" uri)
              cmacs-video-rtsps-insecure-by-default
-             (not (plist-member plist :insecure)))
+             (not (plist-member plist :insecure))
+             (not (plist-get plist :ca-file)))
     (setq plist (plist-put plist :insecure t)))
   (unless (plist-member plist :latency)
     (setq plist (plist-put plist :latency cmacs-video-default-latency-ms)))
@@ -295,8 +298,8 @@ if any, else prompt from the live list."
 
 The buffer text is essentially blank; the C paint hook draws the
 video frame at the geometry registered via
-`cmacs-video-attach-frame', which is recomputed on every
-`window-configuration-change-hook'.
+`cmacs-video-attach-frame', which is recomputed when windows change.
+While no window shows the buffer nothing is drawn; the video plays on.
 
 \\{cmacs-video-mode-map}"
   (setq buffer-read-only t)
@@ -306,6 +309,9 @@ video frame at the geometry registered via
   (setq-local cmacs-video--mode-line-state "starting…")
   (add-hook 'window-configuration-change-hook
             #'cmacs-video--standalone-recompute-geometry nil t)
+  ;; That one is not run for a buffer that has just left its window.
+  (add-hook 'window-buffer-change-functions
+            #'cmacs-video--standalone-recompute-all)
   (add-hook 'kill-buffer-hook #'cmacs-video--cleanup-buffer nil t))
 
 (defun cmacs-video--standalone-state-cb (handle state &optional _detail)
@@ -323,18 +329,39 @@ video frame at the geometry registered via
                          handle))
            return b))
 
+(defvar-local cmacs-video--standalone-geometry nil
+  "Where the standalone video of this buffer is drawn: (FRAME X Y W H).
+nil while it is not drawn, because no window shows the buffer.")
+
 (defun cmacs-video--standalone-recompute-geometry ()
-  "Recompute the standalone overlay geometry for the current buffer."
-  (when-let* ((h cmacs-video--standalone-handle)
-              (win (get-buffer-window (current-buffer)))
-              (edges (window-body-pixel-edges win))
-              (w (- (nth 2 edges) (nth 0 edges)))
-              (h-px (- (nth 3 edges) (nth 1 edges))))
-    (when (and (> w 0) (> h-px 0))
-      (cmacs-video-set-size h w h-px)
-      (cmacs-video-attach-frame h (window-frame win)
-                                (nth 0 edges) (nth 1 edges)
-                                w h-px))))
+  "Draw the current buffer's standalone video where its window is, if any."
+  (when-let* ((h cmacs-video--standalone-handle))
+    (let* ((win (or (get-buffer-window) (get-buffer-window nil 'visible)))
+           (edges (and win (window-body-pixel-edges win)))
+           (w (and win (- (nth 2 edges) (nth 0 edges))))
+           (h-px (and win (- (nth 3 edges) (nth 1 edges))))
+           (geometry (and win (> w 0) (> h-px 0)
+                          (list (window-frame win)
+                                (nth 0 edges) (nth 1 edges) w h-px))))
+      (unless (equal geometry cmacs-video--standalone-geometry)
+        (setq cmacs-video--standalone-geometry geometry)
+        (if (null geometry)
+            (cmacs-video-detach h)
+          (cmacs-video-set-size h w h-px)
+          (apply #'cmacs-video-attach-frame h geometry))))))
+
+(defun cmacs-video--standalone-recompute-all (&rest _)
+  "Recompute every standalone video, and stop when there is none left."
+  (let ((any nil))
+    (dolist (buf (buffer-list))
+      (when (buffer-local-value 'cmacs-video--standalone-handle buf)
+        (setq any t)
+        (with-current-buffer buf
+          (with-demoted-errors "cmacs-video: %S"
+            (cmacs-video--standalone-recompute-geometry)))))
+    (unless any
+      (remove-hook 'window-buffer-change-functions
+                   #'cmacs-video--standalone-recompute-all))))
 
 (defun cmacs-video--cleanup-buffer ()
   "kill-buffer-hook helper: close any streams owned by this buffer."

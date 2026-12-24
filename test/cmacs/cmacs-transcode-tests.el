@@ -67,7 +67,7 @@ the video encoder over the cover image and the job fails."
                 :resolution "1280x720"))
         (io '(:in "/in/a.mkv" :out "/out/a.webm" :same nil)))
     (should (equal (cmacs-transcode--video-args opts io '(:hw (none)))
-                   '("-i" "/in/a.mkv" "-c:v" "libvpx-vp9" "-vf" "scale=1280x720"
+                   '("-n" "-i" "/in/a.mkv" "-c:v" "libvpx-vp9" "-vf" "scale=1280x720"
                      "-crf" "30" "-c:a" "libopus" "-b:a" "128k"
                      "-map" "0:V" "-map" "0:a?" "/out/a.webm")))))
 
@@ -204,7 +204,45 @@ the video encoder over the cover image and the job fails."
          (args (cmacs-transcode--audio-args opts io)))
     (should (member "256k" args))
     (should-not (member "320k" args))
-    (should-not (member "-y" args))))
+    ;; Neither flag and ffmpeg asks, with nobody there to answer.
+    (should-not (member "-y" args))
+    (should (equal (car args) "-n"))))
+
+(ert-deftest cmacs-transcode-test-overwrite-off-keeps-the-file ()
+  "With overwrite off a job whose output exists is skipped, and that is all.
+Without -y or -n ffmpeg asked whether to overwrite, and waited."
+  (cmacs-transcode-tests--skip-unless-loaded)
+  (let ((there (make-temp-file "cmacs-transcode-there"))
+        (buf (generate-new-buffer " *transcode-overwrite*"))
+        (spawned nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (cmacs-transcode-mode)
+          (cl-letf (((symbol-function 'cmacs-transcode--spawn)
+                     (lambda (_buffer job)
+                       (push (cmacs-transcode-job-output job) spawned)
+                       (setf (cmacs-transcode-job-status job) 'running)))
+                    ((symbol-function 'cmacs-transcode--render) #'ignore)
+                    ((symbol-function 'cmacs-transcode--start-timer) #'ignore))
+            (dolist (case `((nil 0 ("/nonexistent/b.mp3") skipped)
+                            ;; A second attempt writes over its first.
+                            (nil 1 ("/nonexistent/b.mp3" ,there) running)
+                            (t 0 ("/nonexistent/b.mp3" ,there) running)))
+              (pcase-let ((`(,overwrite ,tries ,want ,status) case))
+                (setq spawned nil
+                      cmacs-transcode--options
+                      (list :overwrite overwrite :parallel 2)
+                      cmacs-transcode--jobs
+                      (list (cmacs-transcode-job-create
+                             :input "/in/a.wav" :output there :tries tries)
+                            (cmacs-transcode-job-create
+                             :input "/in/b.wav" :output "/nonexistent/b.mp3")))
+                (cmacs-transcode--run buf)
+                (should (equal want spawned))
+                (should (eq status (cmacs-transcode-job-status
+                                    (car cmacs-transcode--jobs))))))))
+      (kill-buffer buf)
+      (delete-file there))))
 
 (ert-deftest cmacs-transcode-test-audio-flac-opus-aac ()
   "flac/opus/aac map to the right encoders."

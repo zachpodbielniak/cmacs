@@ -249,7 +249,7 @@ running for as long as the transcript does."
                   (file-name-nondirectory file)))
     (cmacs-vidstudio-add-caption cmacs-vidstudio--handle
                                  cmacs-vidstudio--active-track
-                                 (cmacs-vidstudio--secs-to-frames end) srt)
+                                 srt (cmacs-vidstudio--secs-to-frames end))
     (when (fboundp 'cmacs-vidstudio--render) (cmacs-vidstudio--render))
     (message "cmacs-vidstudio: %d caption(s)" (length segments))
     (length segments)))

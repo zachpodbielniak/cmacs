@@ -102,7 +102,9 @@ change)."
   :safe (lambda (v) (or (null v) (integerp v))))
 
 (defcustom cmacs-transcode-overwrite t
-  "If non-nil, pass ffmpeg -y to overwrite existing output files."
+  "Whether a job may replace an output file that is already there.
+Nil skips such a job, and ffmpeg is told not to overwrite (-n) in case the
+file appears meanwhile."
   :type 'boolean
   :safe #'booleanp)
 
@@ -644,8 +646,8 @@ META a plist with :hw (TYPE . VENDOR), :width, and :color (a
        (t (setq crf (or (plist-get opts :crf)
                         (cdr (assoc (plist-get opts :quality)
                                     cmacs-transcode-crf-presets))))))
-      ;; -y
-      (when (plist-get opts :overwrite) (add "-y"))
+      ;; -y, or -n: ffmpeg must not ask, there is nobody to answer.
+      (add (if (plist-get opts :overwrite) "-y" "-n"))
       ;; Hardware device init (before -i).
       (pcase hwtype
         ('vulkan (add "-init_hw_device" "vulkan=vk:0"
@@ -733,7 +735,7 @@ OPTS is the session options plist and IO a `cmacs-transcode--io' plist."
          (codec (or (cdr (assoc fmt cmacs-transcode-audio-codec-map)) "libmp3lame"))
          args)
     (cl-flet ((add (&rest xs) (setq args (nconc args xs))))
-      (when (plist-get opts :overwrite) (add "-y"))
+      (add (if (plist-get opts :overwrite) "-y" "-n"))
       (add "-i" in)
       (add "-c:a" codec)
       (cond
@@ -1150,7 +1152,13 @@ copied back on success.  Remote settings honour connection-local profiles."
              (default-directory (or exec-dir default-directory)))
         (with-connection-local-variables
          (let* ((kind cmacs-transcode--backend)
-                (opts cmacs-transcode--options)
+                ;; A staged output, and what an earlier attempt left, are
+                ;; this job's own to write over.
+                (opts (if (or (cmacs-transcode-job-staged-output job)
+                              (> (cmacs-transcode-job-tries job) 0))
+                          (plist-put (copy-sequence cmacs-transcode--options)
+                                     :overwrite t)
+                        cmacs-transcode--options))
                 (media cmacs-transcode--kind)
                 (remote (and exec-dir t))
                 (io (cmacs-transcode--io kind in out))
@@ -1204,6 +1212,18 @@ copied back on success.  Remote settings honour connection-local profiles."
 (defun cmacs-transcode--launch-next (buffer)
   "Pop and launch the next queued job in BUFFER, if any."
   (with-current-buffer buffer
+    ;; Looked at now and not when the job was added: the file may be new.
+    (while (and cmacs-transcode--queue
+                (not (plist-get cmacs-transcode--options :overwrite))
+                ;; Tried before: what is there is its own.
+                (zerop (cmacs-transcode-job-tries (car cmacs-transcode--queue)))
+                (file-exists-p (cmacs-transcode-job-output
+                                (car cmacs-transcode--queue))))
+      (let ((job (pop cmacs-transcode--queue)))
+        (setf (cmacs-transcode-job-status job) 'skipped
+              (cmacs-transcode-job-progress job) "exists")
+        (cmacs-transcode--log "skip %s: it exists and overwrite is off"
+                              (cmacs-transcode-job-output job))))
     (when cmacs-transcode--queue
       (cmacs-transcode--spawn buffer (pop cmacs-transcode--queue)))))
 
@@ -1242,6 +1262,9 @@ copied back on success.  Remote settings honour connection-local profiles."
       (cmacs-transcode--start-timer buffer)
       (dotimes (_ (min n (length queued)))
         (cmacs-transcode--launch-next buffer))
+      ;; Every job may have been skipped: then no sentinel says so.
+      (when queued
+        (cmacs-transcode--maybe-finish buffer))
       (cmacs-transcode--render buffer))))
 
 (defun cmacs-transcode--cleanup-staged (job)

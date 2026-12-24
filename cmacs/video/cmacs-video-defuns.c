@@ -110,8 +110,10 @@ Optional keyword arguments:
   :volume FLOAT   0.0..1.0 (default 1.0).
   :loop   BOOL    Restart on EOS (file URIs only).
   :autoplay BOOL  Set state to PLAYING immediately (default t).
-  :start  FLOAT   Initial seek in seconds.
+  :start  FLOAT   Initial seek in seconds.  Not for live streams.
   :insecure BOOL  RTSPS only: skip TLS validation.  Use cautiously.
+  :ca-file FILE   RTSPS only: trust the certificates in FILE (PEM) and no
+                  others.  For a self-signed camera, its own certificate.
   :latency INT    RTSP buffer in ms (default 200).
   :on-state FN    Function called as (FN HANDLE STATE-SYM &optional DETAIL)
                   on state changes (initializing, buffering, playing,
@@ -143,6 +145,7 @@ usage: (cmacs-video--open-1 URI &rest PLIST)  */)
   Lisp_Object vol_arg = cv_plist_get (nargs, args, QCvolume,    1);
   Lisp_Object loop_a  = cv_plist_get (nargs, args, Qcv_loop,     1);
   Lisp_Object ap_arg  = cv_plist_get (nargs, args, Qcv_autoplay, 1);
+  Lisp_Object ca_arg  = cv_plist_get (nargs, args, Qcv_ca_file,  1);
   Lisp_Object st_arg  = cv_plist_get (nargs, args, Qcv_start,    1);
   Lisp_Object ins_arg = cv_plist_get (nargs, args, QCinsecure,  1);
   Lisp_Object lat_arg = cv_plist_get (nargs, args, Qcv_latency,  1);
@@ -152,9 +155,24 @@ usage: (cmacs-video--open-1 URI &rest PLIST)  */)
   int h = INTEGERP (h_arg) ? (int) XFIXNUM (h_arg) : 360;
 
   GError *err = NULL;
+  GTlsDatabase *trusted = NULL;
+  if (!NILP (ca_arg))
+    {
+      CHECK_STRING (ca_arg);
+      Lisp_Object ca_file = ENCODE_FILE (Fexpand_file_name (ca_arg, Qnil));
+      trusted = g_tls_file_database_new (SSDATA (ca_file), &err);
+      if (!trusted)
+        {
+          Lisp_Object msg = build_string (err->message);
+          g_error_free (err);
+          xsignal2 (Qcmacs_video_error, msg, ca_arg);
+        }
+    }
+
   CmacsVideoStream *s = cmacs_video_stream_new (SSDATA (uri), w, h, &err);
   if (!s)
     {
+      g_clear_object (&trusted);
       Lisp_Object msg = err ? build_string (err->message)
                             : build_string ("cmacs-video: open failed");
       if (err) g_error_free (err);
@@ -171,6 +189,7 @@ usage: (cmacs-video--open-1 URI &rest PLIST)  */)
   s->autoplay     = (!cv_plist_member (nargs, args, Qcv_autoplay, 1)
                      || !NILP (ap_arg));
   s->insecure_tls = !NILP (ins_arg);
+  s->tls_database = trusted;
   if (INTEGERP (lat_arg))
     s->latency_ms = (int) XFIXNUM (lat_arg);
   if (FLOATP (st_arg))
@@ -187,15 +206,15 @@ usage: (cmacs-video--open-1 URI &rest PLIST)  */)
   if (s->audio_enabled && s->pipeline)
     g_object_set (s->pipeline, "volume", s->volume, NULL);
 
-  if (s->autoplay)
-    {
-      if (s->start_ns > 0)
-        {
-          gst_element_set_state (s->pipeline, GST_STATE_PAUSED);
-          cmacs_video_stream_seek_ns (s, s->start_ns);
-        }
-      cmacs_video_stream_play (s);
-    }
+  /* A pipeline that is not on its first frame yet refuses to seek: the
+     bus handler does it, and plays, when it is.  A live one has nowhere
+     to seek to and would never say so.  */
+  if (s->is_live || s->start_ns < 0)
+    s->start_ns = 0;
+  if (s->start_ns > 0)
+    cmacs_video_stream_pause (s);
+  else if (s->autoplay)
+    cmacs_video_stream_play (s);
 
   return make_int ((EMACS_INT) handle);
 }
@@ -376,6 +395,7 @@ certificate errors that refuse an rtsps:// connection.  */)
   return CALLN (Flist, intern (":audio-sink"), name,
                 QCvolume, make_float (s->volume),
                 intern (":muted"), s->muted ? Qt : Qnil,
+                intern (":ca-file"), s->tls_database ? Qt : Qnil,
                 intern (":tls-flags"),
                 make_fixnum (cmacs_video_stream_tls_flags (s)));
 }
@@ -588,6 +608,7 @@ syms_of_cmacs_video_defuns (void)
   DEFSYM (Qcv_autoplay, ":autoplay");
   DEFSYM (Qcv_start,    ":start");
   DEFSYM (Qcv_latency,  ":latency");
+  DEFSYM (Qcv_ca_file,  ":ca-file");
   DEFSYM (Qcv_on_state, ":on-state");
 
   /* Error symbol + parent error hierarchy. */

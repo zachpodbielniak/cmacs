@@ -2335,6 +2335,27 @@ cmacs_vidstudio_proj_serialize (CmacsVidProject *p)
             if (has_box)
               g_string_append_printf (o, " (box %d %d %d %d)", bx, by, bw, bh);
           }
+          /* What is not the default only, so an old file saves as it was. */
+          {
+            double ax = lrg_reel_clip_get_anchor_x (s->clip);
+            double ay = lrg_reel_clip_get_anchor_y (s->clip);
+
+            if (ax != 0.5 || ay != 0.5)
+              g_string_append_printf (o, " (anchor %g %g)", ax, ay);
+          }
+          if (LRG_IS_REEL_VIDEO_CLIP (s->clip))
+            {
+              LrgReelVideoClip *vc = LRG_REEL_VIDEO_CLIP (s->clip);
+              int fit = (int) lrg_reel_video_clip_get_fit (vc);
+              double rate = lrg_reel_video_clip_get_playback_rate (vc);
+
+              if (fit != (int) LRG_REEL_FIT_COVER)
+                g_string_append_printf (o, " (fit %d)", fit);
+              if (rate != 1.0)
+                g_string_append_printf (o, " (rate %g)", rate);
+              if (lrg_reel_video_clip_get_loop (vc))
+                g_string_append (o, " (loop t)");
+            }
             double tx = lrg_reel_clip_get_x (s->clip);
             double ty = lrg_reel_clip_get_y (s->clip);
             double tsx = lrg_reel_clip_get_scale_x (s->clip);

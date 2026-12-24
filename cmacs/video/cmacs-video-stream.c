@@ -1041,6 +1041,20 @@ cmacs_video__on_bus_message (GstBus *bus, GstMessage *msg, gpointer ud)
         break;
       }
 
+    case GST_MESSAGE_ASYNC_DONE:
+      /* On the first frame: now `:start' can be sought.  The seek ends
+         in another of these, by when there is none left to make.  */
+      if (s->start_ns > 0)
+        {
+          gint64 start = s->start_ns;
+
+          s->start_ns = 0;
+          cmacs_video_stream_seek_ns (s, start);
+          if (s->autoplay)
+            cmacs_video_stream_play (s);
+        }
+      break;
+
     case GST_MESSAGE_EOS:
       if (s->is_live)
         {

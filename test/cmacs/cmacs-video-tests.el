@@ -270,6 +270,116 @@ teardown, it does not prove the race is gone."
                 (cmacs-video-close h)))))
       (delete-file clip))))
 
+(ert-deftest cmacs-video-test-start-option ()
+  "`:start' begins there, playing or not.
+The seek was made before there was a picture, and was refused."
+  (skip-unless (and (cmacs-feature-p 'video) (executable-find "ffmpeg")))
+  (let ((clip (make-temp-file "cmacs-video-" nil ".mkv")))
+    (unwind-protect
+        (progn
+          (skip-unless
+           (eql 0 (call-process "ffmpeg" nil nil nil "-y" "-f" "lavfi" "-i"
+                                "testsrc=size=64x48:rate=25:duration=6"
+                                "-c:v" "ffv1" "-g" "1" clip)))
+          (dolist (autoplay '(nil t))
+            (let* ((h (cmacs-video--open-1 (concat "file://" clip)
+                                           :start 3 :autoplay autoplay))
+                   (at (lambda ()
+                         (let ((pos (cmacs-video-position h)))
+                           (if pos (/ (car pos) 1e9) 0.0)))))
+              (unwind-protect
+                  (progn
+                    (should (cmacs-video-tests--wait-until
+                             (lambda () (>= (funcall at) 2.9)) 5.0))
+                    (if autoplay
+                        (should (cmacs-video-tests--wait-until
+                                 (lambda () (> (funcall at) 3.3)) 5.0))
+                      (sleep-for 0.5)
+                      (should (< (funcall at) 3.1))
+                      (should-not (memq (cmacs-video-state h)
+                                        '(playing eos)))
+                      ;; Sought once: not again when it plays.
+                      (cmacs-video-play h)
+                      (should (cmacs-video-tests--wait-until
+                               (lambda () (> (funcall at) 3.3)) 5.0))))
+                (cmacs-video-close h)))))
+      (delete-file clip))))
+
+(ert-deftest cmacs-video-test-ca-file ()
+  "`:ca-file' is trusted instead of the system's list, and checked still."
+  (skip-unless (and (cmacs-feature-p 'video) (executable-find "openssl")))
+  (let* ((dir (make-temp-file "cmacs-video-ca" t))
+         (cert (expand-file-name "camera.pem" dir)))
+    (unwind-protect
+        (progn
+          (skip-unless
+           (eql 0 (call-process "openssl" nil nil nil "req" "-x509" "-newkey"
+                                "rsa:2048" "-nodes" "-days" "1" "-subj"
+                                "/CN=camera.invalid" "-keyout"
+                                (expand-file-name "key.pem" dir)
+                                "-out" cert)))
+          (cmacs-video-tests--with-file h (:autoplay nil :ca-file cert)
+            (let ((props (cmacs-video--properties h)))
+              (should (plist-get props :ca-file))
+              (should (= (plist-get props :tls-flags) #x7f))))
+          (cmacs-video-tests--with-file h (:autoplay nil)
+            (should-not (plist-get (cmacs-video--properties h) :ca-file)))
+          (should-error
+           (cmacs-video--open-1 "file:///nonexistent.mkv" :ca-file
+                                (expand-file-name "none.pem" dir))
+           :type 'cmacs-video-error)
+          ;; A certificate given is one to check, whatever the default.
+          (let ((cmacs-video-rtsps-insecure-by-default t) seen)
+            (cl-letf (((symbol-function 'cmacs-video--open-1)
+                       (lambda (_uri &rest plist) (push plist seen))))
+              (cmacs-video-open "rtsps://camera.invalid/" :ca-file cert)
+              (cmacs-video-open "rtsps://camera.invalid/"))
+            (should (plist-get (car seen) :insecure))
+            (should-not (plist-get (cadr seen) :insecure))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-video-test-standalone-leaves-with-its-buffer ()
+  "A standalone video is not drawn while no window shows its buffer.
+It was painted over whatever buffer had taken its window."
+  (skip-unless (cmacs-feature-p 'video))
+  (let ((buf (generate-new-buffer " *video-standalone*"))
+        (calls nil))
+    (cl-letf (((symbol-function 'cmacs-video-attach-frame)
+               (lambda (_h &rest where) (push (cons 'attach where) calls)))
+              ((symbol-function 'cmacs-video-detach)
+               (lambda (&rest _) (push '(detach) calls)))
+              ((symbol-function 'cmacs-video-set-size) #'ignore)
+              ((symbol-function 'cmacs-video-close) #'ignore))
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              (with-current-buffer buf
+                (cmacs-video-mode)
+                (setq cmacs-video--standalone-handle 1))
+              (should (memq 'cmacs-video--standalone-recompute-all
+                            window-buffer-change-functions))
+              (set-window-buffer nil buf)
+              (cmacs-video--standalone-recompute-all)
+              (should (eq 'attach (caar calls)))
+              (should (eq (selected-frame) (cadar calls)))
+              ;; Nothing moved, nothing to do.
+              (cmacs-video--standalone-recompute-all)
+              (should (= 1 (length calls)))
+              (set-window-buffer nil (get-scratch-buffer-create))
+              (cmacs-video--standalone-recompute-all)
+              (cmacs-video--standalone-recompute-all)
+              (should (equal '(detach) (car calls)))
+              (should (= 2 (length calls)))
+              (set-window-buffer nil buf)
+              (cmacs-video--standalone-recompute-all)
+              (should (eq 'attach (caar calls))))
+          (set-window-buffer nil (get-scratch-buffer-create))
+          (kill-buffer buf))))
+    ;; The last one gone, so is the hook.
+    (cmacs-video--standalone-recompute-all)
+    (should-not (memq 'cmacs-video--standalone-recompute-all
+                      window-buffer-change-functions))))
+
 (ert-deftest cmacs-video-test-mute-and-volume-keys ()
   "Mute toggles both ways, and the volume keys move from where it is."
   (skip-unless (cmacs-feature-p 'video))
