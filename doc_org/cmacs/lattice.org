@@ -1,0 +1,105 @@
+#+title: Matrix: the lattice client
+#+description: M-x cmacs-lattice, a native Matrix client over the lattice daemon: setup, keys, security, how it is built and what it does not do yet
+#+authors: Zach Podbielniak
+#+created: 2026-12-24
+
+* What it is
+
+=M-x cmacs-lattice= is a Matrix client in Emacs buffers. The accounts, the encryption keys and the sync are not in Emacs: they are in the *lattice daemon* (=~/source/projects/lattice=, =docs/architecture/daemon.org= there), one process that every lattice window, terminal and this client share. So cmacs, =lattice= and =lattice --backend tui= can be open at once on one account, as one Matrix device.
+
+It needs *lattice 0.53.0* or newer installed. Nothing of lattice is needed to build cmacs, and there is no submodule.
+
+* Using it
+
+- =M-x cmacs-lattice= shows the rooms. When no daemon runs it starts one (=lattice daemon start=); set =cmacs-lattice-start-daemon= to nil to be asked for one instead.
+- =M-x cmacs-lattice-sign-in= signs in, when no lattice client has yet: with a password, or in the browser (=sso=, =oidc=).
+- =M-x cmacs-lattice-find-room= opens a room by name.
+- =M-x cmacs-lattice-disconnect= leaves the daemon, which goes on.
+
+** The room list
+
+| Key | Does |
+|-----+------|
+| =RET= | opens the room, answers an invitation, folds a group |
+| =u= | next room with something unread |
+| =r= | marks it read |
+| =f= | finds a room by name |
+| =j=, =d= | joins a room, starts an encrypted direct chat |
+| =L= | leaves the room |
+| =a=, =S= | switches account, signs in |
+
+=!= before a name says that the room is not encrypted.
+
+** A room
+
+Messages are above, what you write is at the prompt below them.
+
+| Key | Does |
+|-----+------|
+| =RET= | sends; on a message: follows the link, opens the thread or saves the file |
+| =C-j=, =S-RET= | a new line |
+| =TAB= | completes a member after =@= |
+| =M-p=, =M-n= | the message above, below |
+| =C-c C-r= | answers the message at point |
+| =C-c C-e= | edits yours at point, or your last one |
+| =C-c C-k= | stops answering or editing |
+| =C-c C-l= | reacts, or takes the reaction back |
+| =C-c C-d= | deletes it for everybody |
+| =C-c C-t= | opens its thread, or starts one |
+| =C-c C-a= | sends a file |
+| =C-c C-s= | saves the file of the message |
+| =C-c C-o= | loads older messages; scrolling to the top does as well |
+| =C-c C-f=, =C-c C-b= | another room, the room list |
+
+Text goes to the daemon as typed: Markdown, and lattice's slash commands (=/me=, =/topic=, ...).
+
+** Options
+
+| Variable | Default | Meaning |
+|----------+---------+---------|
+| =cmacs-lattice-program= | ="lattice"= | what starts the daemon |
+| =cmacs-lattice-socket= | nil | another daemon's socket |
+| =cmacs-lattice-start-daemon= | t | start one when none runs |
+| =cmacs-lattice-show-rooms= | nil | cmacs shows the room when a notification is clicked |
+| =cmacs-lattice-show-images= | t | pictures in the chat |
+| =cmacs-lattice-image-width= | 420 | their greatest width |
+| =cmacs-lattice-send-typing= | t | others see that you type |
+
+Notifications are the daemon's. It is told which room is on the screen, and stays quiet about that one.
+
+* Security
+
+- *Keys stay in the daemon.* No access token and no room key reaches Emacs. The store's passphrase does, when the daemon asks for it: it is read with =read-passwd=, sent once, and wiped. A password is no argument of =cmacs-lattice-sign-in=, because arguments end up in =command-history=.
+- *The other end is checked*, before a byte is sent: the socket's owner on disk and the user id the kernel gives for the listening process.
+- *Sessions nobody verified.* When a message would go to one, the daemon refuses and says whose; cmacs asks, and "yes" covers exactly those sessions. With "no" the text is back at the prompt.
+- *Strangers write what is shown.* HTML goes through =shr= with images, colours and fonts off, so nothing is fetched; control and bidirectional override characters are removed; an edit counts only when its author wrote the message; only PNG, JPEG, GIF and WebP are drawn.
+- *Models.* The buffers are in =cmacs-ai-view-exclude-modes=, and there is no agent tool. An agent that may evaluate Lisp can read any buffer, these as well.
+
+* How it is built
+
+=--with-cmacs-lattice= (on by default; needs =--with-cmacs-glib=).
+
+| File | Part |
+|------+------|
+| =cmacs/lattice/cmacs-lattice-conn.c= | the socket: asynchronous GIO on the cmacs main context; sees no =lisp.h= |
+| =cmacs/lattice/cmacs-lattice-defuns.c= | five primitives and two Lisp functions it calls |
+| =lisp/cmacs/cmacs-lattice.el= | requests, events, accounts, rooms, starting the daemon, questions |
+| =lisp/cmacs/cmacs-lattice-rooms.el= | the room list |
+| =lisp/cmacs/cmacs-lattice-chat.el= | a room or a thread |
+
+Rules worth keeping:
+
+- *Never link liblattice or matrix-glib.* They bring SQLCipher, which has to be the only SQLite of a process; Emacs links the plain one.
+- *Nothing waits.* A request takes a callback. Under =--gowl= this thread is the desktop's.
+- *A handler never asks the user anything*: it runs inside a GLib callback. Questions go through =cmacs-lattice--soon=.
+- *A connection is shut down, not closed*, while its read is pending. Its descriptor is in the poll set until then, and Emacs aborts when =pselect= finds a closed one.
+- *Relations are kept by the message they are about*, not applied to it, because an edit or a deletion comes before its message when history is loaded backwards.
+- *A member that is absent* from the daemon's JSON is nil, 0, false, or an enum's first value: an event without =kind= is text.
+
+* Not here yet
+
+Verifying sessions, recovery, calls, games, voting in polls (they are shown), spaces, room settings and searching. Another lattice client has them all, at the same time and on the same account: =lattice= or =lattice --backend tui=.
+
+* Tests
+
+=test/cmacs/cmacs-lattice-tests.el= plays the daemon on a socket of its own, never the user's.

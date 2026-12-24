@@ -1,0 +1,1235 @@
+;;; cmacs-lattice-chat.el --- One Matrix room -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Zach Podbielniak
+
+;; This file is part of CMacs.
+
+;; CMacs is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU Affero General Public License as published
+;; by the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; CMacs is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;; FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public
+;; License for more details.
+
+;; You should have received a copy of the GNU Affero General Public
+;; License along with CMacs.  If not, see <https://www.gnu.org/licenses/>.
+
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;;; Commentary:
+
+;; A room, or a thread of one: the messages above, what you are writing
+;; below them, at the prompt.  RET sends.
+;;
+;; The daemon sends changes, not a transcript: an event at either end, a
+;; new version of one, the state of a message being sent.  An edit, a
+;; reaction or a redaction is an event that changes another row, and may
+;; well come before it when history is loaded backwards.  So those are
+;; kept in tables by the row they are about, and a row is drawn from its
+;; event and the tables; nothing depends on the order.
+;;
+;; Everything drawn was written by strangers.  HTML goes through shr
+;; with images, colours and fonts off, so nothing is fetched and nothing
+;; can be made to look like something else.  An edit counts only when it
+;; is by the author of what it edits.
+
+;;; Code:
+
+(require 'cmacs-lattice)
+(require 'cmacs-lattice-rooms)
+(require 'ewoc)
+(require 'shr)
+
+(defcustom cmacs-lattice-show-images t
+  "Whether pictures are shown in the chat.
+The daemon downloads and decrypts them."
+  :type 'boolean :group 'cmacs-lattice)
+
+(defcustom cmacs-lattice-image-width 420
+  "The greatest width of a picture in the chat, in pixels."
+  :type 'integer :group 'cmacs-lattice)
+
+(defcustom cmacs-lattice-send-typing t
+  "Whether others are told that you are typing."
+  :type 'boolean :group 'cmacs-lattice)
+
+(defface cmacs-lattice-sender '((t :inherit font-lock-function-name-face
+                                   :weight bold))
+  "The name above somebody's messages." :group 'cmacs-lattice)
+(defface cmacs-lattice-own '((t :inherit font-lock-keyword-face
+                                :weight bold))
+  "Your own name above your messages." :group 'cmacs-lattice)
+(defface cmacs-lattice-warning '((t :inherit warning))
+  "A message that failed or cannot be trusted." :group 'cmacs-lattice)
+(defface cmacs-lattice-prompt '((t :inherit minibuffer-prompt))
+  "The prompt." :group 'cmacs-lattice)
+
+;; A row.  HEAD and DAY say whether the name and the date go above it.
+(cl-defstruct (cmacs-lattice-row (:constructor cmacs-lattice-row--make))
+  event state reason head day)
+
+(defvar-local cmacs-lattice-chat--account nil)
+(defvar-local cmacs-lattice-chat--room nil)
+(defvar-local cmacs-lattice-chat--thread nil)
+(defvar-local cmacs-lattice-chat--ewoc nil)
+(defvar-local cmacs-lattice-chat--input nil "Where the input starts.")
+(defvar-local cmacs-lattice-chat--ids nil "Event id to node.")
+(defvar-local cmacs-lattice-chat--txns nil "Transaction id to node.")
+(defvar-local cmacs-lattice-chat--edits nil "Event id to its edits.")
+(defvar-local cmacs-lattice-chat--reactions nil "Event id to reactions.")
+(defvar-local cmacs-lattice-chat--redacted nil "Ids that were redacted.")
+(defvar-local cmacs-lattice-chat--threads nil "Root id to thread.")
+(defvar-local cmacs-lattice-chat--polls nil "Event id to poll.")
+(defvar-local cmacs-lattice-chat--images nil "mxc address to image.")
+(defvar-local cmacs-lattice-chat--members nil "The members, in order.")
+(defvar-local cmacs-lattice-chat--older nil "Non-nil when there is more.")
+(defvar-local cmacs-lattice-chat--loading nil)
+(defvar-local cmacs-lattice-chat--typing nil "Who is typing.")
+(defvar-local cmacs-lattice-chat--reply nil "The event answered next.")
+(defvar-local cmacs-lattice-chat--editing nil "The event being edited.")
+(defvar-local cmacs-lattice-chat--encrypted nil)
+(defvar-local cmacs-lattice-chat--unverified nil)
+(defvar-local cmacs-lattice-chat--unread nil
+  "Non-nil when something came that was not marked read.")
+(defvar-local cmacs-lattice-chat--told-typing nil
+  "When the server was last told that the user is typing, or nil.")
+(defvar-local cmacs-lattice-chat--typing-timer nil)
+
+(defvar cmacs-lattice-chat--told nil
+  "What the daemon was last told is on the screen.")
+
+(defun cmacs-lattice-chat--where (&rest more)
+  "Return the parameters that name this room, and MORE."
+  (append (list :account cmacs-lattice-chat--account
+                :room cmacs-lattice-chat--room
+                :thread cmacs-lattice-chat--thread)
+          more))
+
+(defun cmacs-lattice-chat--say (_result error)
+  "Say ERROR, if there is one."
+  (when error (message "lattice: %s" (plist-get error :message))))
+
+;;;; Drawing
+
+(defun cmacs-lattice-chat--clean (text)
+  "Return TEXT without what could reorder or hide other text."
+  (replace-regexp-in-string
+   "[\0-\10\13-\37\177\u200e\u200f\u202a-\u202e\u2066-\u2069]" ""
+   (or text "")))
+
+;; A member the daemon leaves out is its first value, and that is "text".
+(defun cmacs-lattice-chat--kind (event)
+  "Return what EVENT is, a string."
+  (or (cdr (assq 'kind event)) "text"))
+
+(defun cmacs-lattice-chat--name (event)
+  "Return the name of the sender of EVENT."
+  (let ((name (cmacs-lattice--one-line
+               (cmacs-lattice--get 'sender_name event))))
+    (if (string-empty-p name) (or (cmacs-lattice--get 'sender event) "You")
+      name)))
+
+(defun cmacs-lattice-chat--own-p (event)
+  "Return non-nil when EVENT is the user's own."
+  (or (null (cmacs-lattice--get 'sender event))
+      (equal (cmacs-lattice--get 'sender event)
+             cmacs-lattice-chat--account)))
+
+(defun cmacs-lattice-chat--html (html)
+  "Return HTML as text, or nil when this Emacs cannot parse it."
+  (when (and html (fboundp 'libxml-parse-html-region)
+             (< (length html) 200000))
+    (with-temp-buffer
+      (insert (replace-regexp-in-string
+               "<mx-reply>\\(?:.\\|\n\\)*?</mx-reply>" "" html))
+      (let ((dom (libxml-parse-html-region (point-min) (point-max)))
+            (shr-inhibit-images t)
+            (shr-use-colors nil)
+            (shr-use-fonts nil)
+            (shr-fill-text nil)
+            (shr-width 100000)
+            (shr-bullet "• ")
+            (inhibit-message t))
+        (erase-buffer)
+        (shr-insert-document dom)
+        (string-trim (cmacs-lattice-chat--clean (buffer-string)))))))
+
+(defun cmacs-lattice-chat--latest (event)
+  "Return the newest version of EVENT: itself or an edit by its author."
+  (let ((best event) (at -1))
+    (dolist (edit (gethash (cmacs-lattice--get 'event_id event)
+                           cmacs-lattice-chat--edits))
+      (when (and (equal (cmacs-lattice--get 'sender edit)
+                        (cmacs-lattice--get 'sender event))
+                 (> (or (cmacs-lattice--get 'timestamp_ms edit) 0) at))
+        (setq best edit
+              at (or (cmacs-lattice--get 'timestamp_ms edit) 0))))
+    best))
+
+(defun cmacs-lattice-chat--redacted-p (event)
+  "Return non-nil when EVENT was redacted."
+  (or (equal (cmacs-lattice-chat--kind event) "redacted")
+      (gethash (cmacs-lattice--get 'event_id event)
+               cmacs-lattice-chat--redacted)))
+
+(defun cmacs-lattice-chat--text (event)
+  "Return the text of EVENT."
+  (let* ((version (cmacs-lattice-chat--latest event))
+         (body (cmacs-lattice-chat--clean
+                (cmacs-lattice--get 'body version))))
+    (or (cmacs-lattice-chat--html
+         (cmacs-lattice--get 'formatted_body version))
+        ;; the fallback quote of a reply, which is shown on its own line
+        (if (cmacs-lattice--get 'reply_to event)
+            (replace-regexp-in-string "\\`\\(?:> .*\n\\)+\n?" "" body)
+          body))))
+
+(defun cmacs-lattice-chat--media (event)
+  "Return the line or the picture of EVENT, which has a file."
+  (let* ((mxc (cmacs-lattice--get 'media_mxc event))
+         (name (cmacs-lattice--one-line
+                (or (cmacs-lattice--get 'media_filename event)
+                    (cmacs-lattice--get 'body event))))
+         (size (cmacs-lattice--get 'media_size event))
+         (label (format "[%s %s%s]" (cmacs-lattice-chat--kind event) name
+                        (if size (concat ", " (file-size-human-readable size))
+                          "")))
+         (image (and mxc (cmacs-lattice-chat--image event mxc))))
+    (concat (if image (concat (propertize label 'display image) "\n") "")
+            (propertize label 'face 'link 'mouse-face 'highlight
+                        'help-echo "RET: save this file")
+            (let ((text (cmacs-lattice--get 'body event)))
+              (if (and text (cmacs-lattice--get 'media_filename event)
+                       (not (equal text (cmacs-lattice--get 'media_filename
+                                                            event))))
+                  (concat "\n" (cmacs-lattice-chat--text event))
+                "")))))
+
+(defun cmacs-lattice-chat--poll (event)
+  "Return the poll of EVENT as text."
+  (let ((poll (gethash (cmacs-lattice--get 'event_id event)
+                       cmacs-lattice-chat--polls)))
+    (if (null poll) (cmacs-lattice-chat--text event)
+      (concat
+       "Poll: " (cmacs-lattice--one-line (cmacs-lattice--get 'question poll))
+       (mapconcat (lambda (answer)
+                    (format "\n  %s %s%s"
+                            (if (member (cmacs-lattice--get 'id answer)
+                                        (cmacs-lattice--get 'own poll))
+                                "●" "○")
+                            (cmacs-lattice--one-line
+                             (cmacs-lattice--get 'text answer))
+                            (if (cmacs-lattice--get 'results_visible poll)
+                                (format " (%d)" (or (cmacs-lattice--get
+                                                     'count answer) 0))
+                              "")))
+                  (cmacs-lattice--get 'answers poll))
+       (if (cmacs-lattice--get 'ended poll) "\n  (ended)" "")))))
+
+(defun cmacs-lattice-chat--body (event)
+  "Return what EVENT says, with faces."
+  (let ((kind (cmacs-lattice-chat--kind event)))
+    (cond
+     ((cmacs-lattice-chat--redacted-p event)
+      (propertize "(deleted)" 'face 'cmacs-lattice-dim))
+     ((equal kind "encrypted-undecryptable")
+      (propertize (concat "Cannot decrypt this message"
+                          (let ((why (cmacs-lattice--one-line
+                                      (cmacs-lattice--get 'body event))))
+                            (if (string-empty-p why) "" (concat ": " why))))
+                  'face 'cmacs-lattice-warning))
+     ((cmacs-lattice--get 'media_mxc event)
+      (cmacs-lattice-chat--media event))
+     ((equal kind "poll") (cmacs-lattice-chat--poll event))
+     ((equal kind "emote")
+      (concat "* " (cmacs-lattice-chat--name event) " "
+              (cmacs-lattice-chat--text event)))
+     ((member kind '("state" "call" "notice" "security-warning"))
+      (let ((text (cmacs-lattice-chat--text event)))
+        (add-face-text-property 0 (length text)
+                                (if (equal kind "security-warning")
+                                    'cmacs-lattice-warning
+                                  'cmacs-lattice-dim)
+                                t text)
+        text))
+     (t (cmacs-lattice-chat--text event)))))
+
+(defun cmacs-lattice-chat--quote (event)
+  "Return the line that says what EVENT answers, or nil."
+  (when-let* ((id (cmacs-lattice--get 'reply_to event)))
+    (let ((node (gethash id cmacs-lattice-chat--ids)))
+      (propertize
+       (if (null node) "┌ an earlier message"
+         (let ((target (cmacs-lattice-row-event (ewoc-data node))))
+           (truncate-string-to-width
+            (format "┌ %s: %s" (cmacs-lattice-chat--name target)
+                    (if (cmacs-lattice-chat--redacted-p target) "(deleted)"
+                      (cmacs-lattice--one-line
+                       (cmacs-lattice-chat--text target))))
+            72 nil nil "…")))
+       'face 'cmacs-lattice-dim))))
+
+(defun cmacs-lattice-chat--marks (row)
+  "Return the small print after ROW's text."
+  (let* ((event (cmacs-lattice-row-event row))
+         (verdict (cmacs-lattice--get 'verification event))
+         (marks nil))
+    (when (and (not (cmacs-lattice-chat--redacted-p event))
+               (not (eq (cmacs-lattice-chat--latest event) event)))
+      (push "(edited)" marks))
+    (pcase (cmacs-lattice-row-state row)
+      ("failed" (push (propertize
+                       (format "not sent%s"
+                               (if-let* ((why (cmacs-lattice-row-reason row)))
+                                   (concat ": " (cmacs-lattice--one-line why))
+                                 ""))
+                       'face 'cmacs-lattice-warning)
+                      marks))
+      ((and state (pred stringp) (guard (not (equal state "sent"))))
+       (push (concat state "…") marks)))
+    ;; what the daemon found out about the sender's session
+    (when (and verdict (not (member verdict '("none" "verified"))))
+      (push (propertize (concat "[" verdict "]")
+                        'face 'cmacs-lattice-warning
+                        'help-echo (cmacs-lattice--get 'verification_detail
+                                                       event))
+            marks))
+    (when (and cmacs-lattice-chat--encrypted
+               (not (cmacs-lattice--get 'encrypted event))
+               (member (cmacs-lattice-chat--kind event)
+                       '("text" "emote" "image" "file" "audio" "video")))
+      (push (propertize "[not encrypted]" 'face 'cmacs-lattice-warning)
+            marks))
+    (if marks
+        (concat " " (mapconcat (lambda (mark)
+                                 (if (get-text-property 0 'face mark) mark
+                                   (propertize mark 'face
+                                               'cmacs-lattice-dim)))
+                               (nreverse marks) " "))
+      "")))
+
+(defun cmacs-lattice-chat--reaction-line (event)
+  "Return the reactions to EVENT on one line, or nil."
+  (let ((counts nil))
+    (dolist (reaction (gethash (cmacs-lattice--get 'event_id event)
+                               cmacs-lattice-chat--reactions))
+      (let ((key (truncate-string-to-width
+                  (cmacs-lattice--one-line
+                   (cmacs-lattice--get 'reaction_key reaction))
+                  20)))
+        (cl-incf (alist-get key counts 0 nil #'equal))))
+    (when counts
+      (propertize (mapconcat (lambda (cell)
+                               (format "%s %d" (car cell) (cdr cell)))
+                             (nreverse counts) "  ")
+                  'face 'cmacs-lattice-dim))))
+
+(defun cmacs-lattice-chat--draw (row)
+  "Insert ROW."
+  (let* ((event (cmacs-lattice-row-event row))
+         (time (seconds-to-time
+                (/ (or (cmacs-lattice--get 'timestamp_ms event) 0) 1000.0)))
+         (thread (gethash (cmacs-lattice--get 'event_id event)
+                          cmacs-lattice-chat--threads))
+         (start (point)))
+    (when (cmacs-lattice-row-day row)
+      (insert (propertize (format-time-string "\n── %A, %e %B %Y ──\n" time)
+                          'face 'cmacs-lattice-dim)))
+    (when (cmacs-lattice-row-head row)
+      (insert "\n"
+              (propertize (cmacs-lattice-chat--name event) 'face
+                          (if (cmacs-lattice-chat--own-p event)
+                              'cmacs-lattice-own 'cmacs-lattice-sender)
+                          'help-echo (cmacs-lattice--get 'sender event))
+              " " (propertize (format-time-string "%H:%M" time)
+                              'face 'cmacs-lattice-dim)
+              "\n"))
+    (let ((from (point)))
+      (when-let* ((quote (and (not (cmacs-lattice-chat--redacted-p event))
+                              (cmacs-lattice-chat--quote event))))
+        (insert quote "\n"))
+      (insert (cmacs-lattice-chat--body event)
+              (cmacs-lattice-chat--marks row) "\n")
+      (when-let* ((line (cmacs-lattice-chat--reaction-line event)))
+        (insert line "\n"))
+      (when (and thread (> (or (cmacs-lattice--get 'replies thread) 0) 0))
+        (insert (propertize (format "└ thread, %d replies%s\n"
+                                    (cmacs-lattice--get 'replies thread)
+                                    (if (> (or (cmacs-lattice--get
+                                                'unread thread) 0) 0)
+                                        ", unread" ""))
+                            'face 'link 'cmacs-lattice-thread t)))
+      (add-text-properties from (point)
+                           '(line-prefix "  " wrap-prefix "  ")))
+    (add-text-properties start (point)
+                         '(read-only "The messages cannot be edited here"
+                           front-sticky (read-only)
+                           rear-nonsticky (read-only)))))
+
+;;;; Rows
+
+(defmacro cmacs-lattice-chat--drawing (&rest body)
+  "Run BODY, which changes the messages, keeping undo of the input."
+  (declare (indent 0) (debug t))
+  `(let ((before (marker-position cmacs-lattice-chat--input))
+         (undo buffer-undo-list))
+     (setq buffer-undo-list t)
+     (unwind-protect
+         (let ((inhibit-read-only t) (inhibit-modification-hooks t))
+           (save-excursion ,@body))
+       (setq buffer-undo-list
+             (cmacs-lattice-chat--shift-undo
+              undo (- cmacs-lattice-chat--input before))))))
+
+(defun cmacs-lattice-chat--shift-undo (undo by)
+  "Return UNDO, a `buffer-undo-list', with its positions moved BY."
+  (if (or (eq undo t) (= by 0)) undo
+    (let ((move (lambda (pos) (if (< pos 0) (- pos by) (+ pos by)))))
+      (mapcar (lambda (entry)
+                (pcase entry
+                  ((pred integerp) (funcall move entry))
+                  (`(,(and beg (pred integerp)) . ,(and end (pred integerp)))
+                   (cons (funcall move beg) (funcall move end)))
+                  (`(,(and text (pred stringp)) . ,(and pos (pred integerp)))
+                   (cons text (funcall move pos)))
+                  (`(nil ,prop ,value ,beg . ,end)
+                   `(nil ,prop ,value ,(funcall move beg)
+                         . ,(funcall move end)))
+                  (_ entry)))
+              undo))))
+
+(defun cmacs-lattice-chat--day (event)
+  "Return the day of EVENT."
+  (/ (+ (or (cmacs-lattice--get 'timestamp_ms event) 0)
+        (* 1000 (car (current-time-zone))))
+     86400000))
+
+(defun cmacs-lattice-chat--place (node)
+  "Work out whether NODE needs a name and a date; return non-nil if new."
+  (let* ((row (ewoc-data node))
+         (event (cmacs-lattice-row-event row))
+         (before (ewoc-prev cmacs-lattice-chat--ewoc node))
+         (prev (and before (cmacs-lattice-row-event (ewoc-data before))))
+         (day (or (null prev) (/= (cmacs-lattice-chat--day prev)
+                                  (cmacs-lattice-chat--day event))))
+         (quiet '("state" "call" "security-warning"))
+         (head (and (not (member (cmacs-lattice-chat--kind event) quiet))
+                    (or day
+                        (member (cmacs-lattice-chat--kind prev) quiet)
+                        (not (equal (or (cmacs-lattice--get 'sender prev)
+                                        cmacs-lattice-chat--account)
+                                    (or (cmacs-lattice--get 'sender event)
+                                        cmacs-lattice-chat--account)))
+                        (> (- (or (cmacs-lattice--get 'timestamp_ms event) 0)
+                              (or (cmacs-lattice--get 'timestamp_ms prev) 0))
+                           600000)))))
+    (unless (and (eq (and day t) (cmacs-lattice-row-day row))
+                 (eq (and head t) (cmacs-lattice-row-head row)))
+      (setf (cmacs-lattice-row-day row) (and day t)
+            (cmacs-lattice-row-head row) (and head t))
+      t)))
+
+(defun cmacs-lattice-chat--redraw (node)
+  "Draw NODE again."
+  (when node (ewoc-invalidate cmacs-lattice-chat--ewoc node)))
+
+(defun cmacs-lattice-chat--settle (node)
+  "Draw NODE again if what is above it changed."
+  (when (and node (cmacs-lattice-chat--place node))
+    (cmacs-lattice-chat--redraw node)))
+
+(defun cmacs-lattice-chat--index (node event)
+  "Find NODE by the ids of EVENT."
+  (when-let* ((id (cmacs-lattice--get 'event_id event)))
+    (puthash id node cmacs-lattice-chat--ids))
+  (when-let* ((txn (cmacs-lattice--get 'txn_id event)))
+    (puthash txn node cmacs-lattice-chat--txns)))
+
+(defun cmacs-lattice-chat--node (event)
+  "Return the node of EVENT, which may be its local echo's, or nil."
+  (or (gethash (cmacs-lattice--get 'event_id event) cmacs-lattice-chat--ids)
+      (gethash (cmacs-lattice--get 'txn_id event)
+               cmacs-lattice-chat--txns)))
+
+(defun cmacs-lattice-chat--forget-reaction (id)
+  "Drop the reaction ID; return the id of the message it was to, or nil."
+  (let ((of nil))
+    (maphash (lambda (target reactions)
+               (when (cl-some (lambda (r)
+                                (equal id (cmacs-lattice--get 'event_id r)))
+                              reactions)
+                 (setq of target)))
+             cmacs-lattice-chat--reactions)
+    (when of
+      (puthash of (cl-remove-if
+                   (lambda (r) (equal id (cmacs-lattice--get 'event_id r)))
+                   (gethash of cmacs-lattice-chat--reactions))
+               cmacs-lattice-chat--reactions))
+    of))
+
+(defun cmacs-lattice-chat--relate (event)
+  "Keep EVENT, which changes another row; draw that one again."
+  (let* ((target (cmacs-lattice--get 'relates_to event))
+         (relation (cmacs-lattice--get 'relation event))
+         (table (pcase relation
+                  ("replace" cmacs-lattice-chat--edits)
+                  ("annotation" cmacs-lattice-chat--reactions))))
+    (cond
+     ((equal relation "redaction")
+      ;; of a reaction, that one goes and nothing is remembered: the
+      ;; daemon takes one back and lists it again when a sync repeats it
+      (let ((of (cmacs-lattice-chat--forget-reaction target)))
+        (if of (setq target of)
+          (puthash target t cmacs-lattice-chat--redacted))))
+     (table
+      (let ((same (lambda (other)
+                    (cl-some (lambda (key)
+                               (let ((mine (cmacs-lattice--get key event)))
+                                 (and mine
+                                      (equal mine (cmacs-lattice--get
+                                                   key other)))))
+                             '(event_id txn_id)))))
+        (puthash target
+                 (cons event (cl-remove-if same (gethash target table)))
+                 table))))
+    (cmacs-lattice-chat--redraw (gethash target cmacs-lattice-chat--ids))))
+
+(defun cmacs-lattice-chat--add (event first &optional state)
+  "Add EVENT at the end, or at the start if FIRST, in STATE."
+  (let ((node (cmacs-lattice-chat--node event)))
+    (cond
+     ((not (member (or (cmacs-lattice--get 'relation event) "none")
+                   '("none")))
+      (cmacs-lattice-chat--relate event))
+     ;; its thread shows it
+     ((and (cmacs-lattice--get 'thread_root event)
+           (null cmacs-lattice-chat--thread))
+      nil)
+     (node
+      (let ((row (ewoc-data node)))
+        ;; listed again as it is: a deletion that did not go through
+        (remhash (cmacs-lattice--get 'event_id event)
+                 cmacs-lattice-chat--redacted)
+        (setf (cmacs-lattice-row-event row) event
+              (cmacs-lattice-row-state row) state
+              (cmacs-lattice-row-reason row) nil)
+        (cmacs-lattice-chat--index node event)
+        (cmacs-lattice-chat--place node)
+        (cmacs-lattice-chat--redraw node)))
+     (t
+      (let ((row (cmacs-lattice-row--make :event event :state state)))
+        ;; entered undrawn would draw it twice; the place is known at the
+        ;; end already, and the start is always a day and a name
+        (setq node (if first (ewoc-enter-first cmacs-lattice-chat--ewoc row)
+                     (ewoc-enter-last cmacs-lattice-chat--ewoc row)))
+        (cmacs-lattice-chat--index node event)
+        (cmacs-lattice-chat--settle node)
+        (when first
+          (cmacs-lattice-chat--settle
+           (ewoc-next cmacs-lattice-chat--ewoc node))))))))
+
+(defun cmacs-lattice-chat--delete (node)
+  "Remove NODE."
+  (when node
+    (let ((next (ewoc-next cmacs-lattice-chat--ewoc node))
+          (event (cmacs-lattice-row-event (ewoc-data node))))
+      (remhash (cmacs-lattice--get 'event_id event) cmacs-lattice-chat--ids)
+      (remhash (cmacs-lattice--get 'txn_id event) cmacs-lattice-chat--txns)
+      (ewoc-delete cmacs-lattice-chat--ewoc node)
+      (cmacs-lattice-chat--settle next))))
+
+(defun cmacs-lattice-chat--clear ()
+  "Forget every message."
+  (dolist (table '(cmacs-lattice-chat--ids cmacs-lattice-chat--txns
+                   cmacs-lattice-chat--edits cmacs-lattice-chat--reactions
+                   cmacs-lattice-chat--redacted cmacs-lattice-chat--threads
+                   cmacs-lattice-chat--polls))
+    (set table (make-hash-table :test #'equal)))
+  (ewoc-filter cmacs-lattice-chat--ewoc #'ignore))
+
+(defun cmacs-lattice-chat--change (change)
+  "Apply CHANGE, one of a timeline."
+  (let* ((event (cmacs-lattice--get 'event change))
+         (id (cmacs-lattice--get 'event_id change))
+         (txn (cmacs-lattice--get 'txn_id change))
+         (node (gethash txn cmacs-lattice-chat--txns)))
+    (pcase (cmacs-lattice--get 'op change)
+      ("append" (cmacs-lattice-chat--add event nil)
+       (unless (cmacs-lattice-chat--own-p event)
+         (setq cmacs-lattice-chat--unread t)))
+      ("prepend" (cmacs-lattice-chat--add event t))
+      ("echo" (cmacs-lattice-chat--add event nil "sending"))
+      ("replace" (cmacs-lattice-chat--add event nil))
+      ((or "send_state" "send_failed")
+       (when node
+         (let ((row (ewoc-data node))
+               (reason (cmacs-lattice--get 'reason change)))
+           (setf (cmacs-lattice-row-state row)
+                 (or (cmacs-lattice--get 'state change) "failed"))
+           (setf (cmacs-lattice-row-reason row) reason)
+           (cmacs-lattice-chat--redraw node))))
+      ("remove_echo" (cmacs-lattice-chat--delete node))
+      ("remove" (cmacs-lattice-chat--delete
+                 (gethash id cmacs-lattice-chat--ids)))
+      ("clear" (cmacs-lattice-chat--clear))
+      ("thread"
+       (let* ((thread (cmacs-lattice--get 'thread change))
+              (root (cmacs-lattice--get 'root_id thread)))
+         (puthash root thread cmacs-lattice-chat--threads)
+         (cmacs-lattice-chat--redraw
+          (gethash root cmacs-lattice-chat--ids))))
+      ("poll"
+       (let* ((poll (cmacs-lattice--get 'poll change))
+              (of (cmacs-lattice--get 'event_id poll)))
+         (puthash of poll cmacs-lattice-chat--polls)
+         (cmacs-lattice-chat--redraw
+          (gethash of cmacs-lattice-chat--ids)))))))
+
+;;;; Pictures
+
+(defconst cmacs-lattice-chat--image-types
+  '(("image/png" . png) ("image/jpeg" . jpeg) ("image/gif" . gif)
+    ("image/webp" . webp))
+  "The pictures that are shown.
+No SVG and nothing guessed: the bytes are a stranger's.")
+
+(defun cmacs-lattice-chat--image (event mxc)
+  "Return the picture MXC of EVENT, asking for it when it is not here."
+  (when (and cmacs-lattice-show-images (display-graphic-p)
+             (member (cmacs-lattice-chat--kind event) '("image" "sticker")))
+    (let ((image (gethash mxc cmacs-lattice-chat--images)))
+      (cond
+       ((consp image) image)
+       (image nil)
+       (t
+        (puthash mxc 'asked cmacs-lattice-chat--images)
+        (let ((buffer (current-buffer))
+              (id (cmacs-lattice--get 'event_id event)))
+          (cmacs-lattice--fetch
+           cmacs-lattice-chat--account mxc (* 2 cmacs-lattice-image-width)
+           (lambda (data type)
+             (when-let* (((buffer-live-p buffer))
+                         (data)
+                         (kind (cdr (assoc type
+                                           cmacs-lattice-chat--image-types)))
+                         ((image-type-available-p kind)))
+               (with-current-buffer buffer
+                 (puthash mxc (create-image
+                               data kind t
+                               :max-width cmacs-lattice-image-width
+                               :max-height cmacs-lattice-image-width)
+                          cmacs-lattice-chat--images)
+                 (cmacs-lattice-chat--drawing
+                   (cmacs-lattice-chat--redraw
+                    (gethash id cmacs-lattice-chat--ids))))))))
+        nil)))))
+
+(defun cmacs-lattice--fetch (account mxc width callback)
+  "Fetch MXC for ACCOUNT, WIDTH pixels wide or, if nil, as it is.
+CALLBACK is called with the bytes and their type, or with nil and why."
+  (let ((parts nil))
+    (cmacs-lattice-request
+     "media.get" (list :account account :mxc mxc :width width :height width)
+     (lambda (result error)
+       (if error (funcall callback nil (plist-get error :message))
+         (let ((size (cmacs-lattice--get 'size result))
+               (type (cmacs-lattice--get 'mimetype result))
+               (handle (cmacs-lattice--get 'handle result))
+               (at 0))
+           (cl-labels
+               ((take (data)
+                  (let ((bytes (base64-decode-string data)))
+                    (push bytes parts)
+                    (cl-incf at (length bytes))
+                    (cond
+                     ((or (null handle) (>= at size))
+                      (funcall callback (apply #'concat (nreverse parts))
+                               type))
+                     ((= (length bytes) 0)
+                      (funcall callback nil "the download stopped"))
+                     (t
+                      (cmacs-lattice-request
+                       "media.read" (list :handle handle :offset at)
+                       (lambda (more problem)
+                         (if problem
+                             (funcall callback nil
+                                      (plist-get problem :message))
+                           (take (cmacs-lattice--get 'data more))))))))))
+             (take (cmacs-lattice--get 'data result)))))))))
+
+(defun cmacs-lattice-chat-save-file (file)
+  "Save the file of the message at point as FILE."
+  (interactive
+   (let ((event (cmacs-lattice-chat--at-point)))
+     (unless (cmacs-lattice--get 'media_mxc event)
+       (user-error "This message has no file"))
+     (list (read-file-name
+            "Save as: " nil nil nil
+            ;; a stranger's name for it: the last part, and not hidden
+            (string-remove-prefix
+             "." (file-name-nondirectory
+                  (cmacs-lattice--one-line
+                   (or (cmacs-lattice--get 'media_filename event)
+                       (cmacs-lattice--get 'body event) "file"))))))))
+  (let ((event (cmacs-lattice-chat--at-point)))
+    (when (and (file-exists-p file)
+               (not (yes-or-no-p (format "Replace %s? " file))))
+      (user-error "Not saved"))
+    (cmacs-lattice--fetch
+     cmacs-lattice-chat--account (cmacs-lattice--get 'media_mxc event) nil
+     (lambda (data why)
+       (if (null data) (message "lattice: %s" why)
+         (let ((coding-system-for-write 'binary))
+           (write-region data nil file nil 'quiet))
+         (message "Saved %s" file))))))
+
+;;;; What the daemon says
+
+(defun cmacs-lattice-chat--buffers (account room)
+  "Return the chat buffers of ROOM of ACCOUNT; of all rooms if nil."
+  (cl-remove-if-not
+   (lambda (buffer)
+     (with-current-buffer buffer
+       (and (derived-mode-p 'cmacs-lattice-chat-mode)
+            (or (null account) (equal account cmacs-lattice-chat--account))
+            (or (null room) (equal room cmacs-lattice-chat--room)))))
+   (buffer-list)))
+
+(defun cmacs-lattice-chat--on-event (method params)
+  "Take the event METHOD with PARAMS."
+  (when (member method '("timeline.changes" "members.splice" "room.typing"
+                         "room.unverified" "account.reset"))
+    (let ((thread (cmacs-lattice--get 'thread params)))
+      (dolist (buffer (cmacs-lattice-chat--buffers
+                       (cmacs-lattice--get 'account params)
+                       (cmacs-lattice--get 'room params)))
+        (with-current-buffer buffer
+          (pcase method
+            ("timeline.changes"
+             (when (equal thread cmacs-lattice-chat--thread)
+               (cmacs-lattice-chat--drawing
+                 (mapc #'cmacs-lattice-chat--change
+                       (cmacs-lattice--get 'changes params)))
+               (setq cmacs-lattice-chat--older
+                     (cmacs-lattice--get 'older params))
+               (cmacs-lattice-chat--look)))
+            ("members.splice"
+             (let* ((splice (cmacs-lattice--get 'splice params))
+                    (at (min (or (cmacs-lattice--get 'position splice) 0)
+                             (length cmacs-lattice-chat--members))))
+               (setq cmacs-lattice-chat--members
+                     (append
+                      (take at cmacs-lattice-chat--members)
+                      (cmacs-lattice--get 'added splice)
+                      (nthcdr (+ at (or (cmacs-lattice--get 'removed splice)
+                                        0))
+                              cmacs-lattice-chat--members)))))
+            ("room.typing"
+             (setq cmacs-lattice-chat--typing
+                   (cmacs-lattice--get 'label params)))
+            ("room.unverified"
+             (when (equal thread cmacs-lattice-chat--thread)
+               (setq cmacs-lattice-chat--unverified
+                     (cmacs-lattice--get 'description params))))
+            ("account.reset" (cmacs-lattice-chat--open)))
+          (force-mode-line-update))))))
+
+(defun cmacs-lattice-chat--open ()
+  "Ask for this buffer's timeline, now and from now on."
+  (when (cmacs-lattice-connected-p)
+    (cmacs-lattice-chat--drawing (cmacs-lattice-chat--clear))
+    (setq cmacs-lattice-chat--members nil
+          cmacs-lattice-chat--loading nil)
+    (let ((buffer (current-buffer)))
+      (cmacs-lattice-request
+       "timeline.open" (cmacs-lattice-chat--where)
+       (lambda (result error)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (if error (cmacs-lattice-chat--say nil error)
+               (setq cmacs-lattice-chat--encrypted
+                     (cmacs-lattice--get 'encrypted result)
+                     cmacs-lattice-chat--unverified
+                     (cmacs-lattice--get 'unverified result)
+                     cmacs-lattice-chat--typing
+                     (cmacs-lattice--get 'typing result))
+               ;; the marks depend on whether the room is encrypted
+               (cmacs-lattice-chat--drawing
+                 (ewoc-refresh cmacs-lattice-chat--ewoc))
+               (setq cmacs-lattice-chat--unread t)
+               (cmacs-lattice-chat--look)
+               (force-mode-line-update)))))))
+    (cmacs-lattice-request "members.open"
+                           (list :account cmacs-lattice-chat--account
+                                 :room cmacs-lattice-chat--room)
+                           #'ignore)))
+
+(defun cmacs-lattice-chat--changed (what)
+  "Open the rooms again when WHAT is a new connection."
+  (when (and (eq what 'connection) (cmacs-lattice-connected-p))
+    (dolist (buffer (cmacs-lattice-chat--buffers nil nil))
+      (with-current-buffer buffer (cmacs-lattice-chat--open)))
+    (setq cmacs-lattice-chat--told nil)
+    (cmacs-lattice-chat--tell)))
+
+;;;; What the user sees
+
+(defun cmacs-lattice-chat--focused-p ()
+  "Return non-nil unless the selected frame is known to lack the focus."
+  (frame-focus-state))
+
+(defun cmacs-lattice-chat--tell (&rest _)
+  "Tell the daemon what is on the screen, for its notifications."
+  (when (cmacs-lattice-connected-p)
+    (with-current-buffer (window-buffer (selected-window))
+      (let* ((active (and (cmacs-lattice-chat--focused-p) t))
+             (chat (and active (derived-mode-p 'cmacs-lattice-chat-mode)))
+             (now (list active (and chat cmacs-lattice-chat--account)
+                        (and chat cmacs-lattice-chat--room))))
+        (unless (equal now cmacs-lattice-chat--told)
+          (setq cmacs-lattice-chat--told now)
+          (cmacs-lattice--write
+           `((id . ,(cl-incf cmacs-lattice--next-id))
+             (method . "client.state")
+             (params . ((active . ,(if active t :false))
+                        (focus_account . ,(or (nth 1 now) ""))
+                        (focus_room . ,(or (nth 2 now) "")))))))
+        (when chat (cmacs-lattice-chat--look))))))
+
+(defun cmacs-lattice-chat--look ()
+  "Mark this room read when the user is looking at it."
+  (when (and cmacs-lattice-chat--unread
+             (cmacs-lattice-connected-p)
+             (eq (window-buffer (selected-window)) (current-buffer))
+             (cmacs-lattice-chat--focused-p))
+    (setq cmacs-lattice-chat--unread nil)
+    (cmacs-lattice-request "room.mark_read" (cmacs-lattice-chat--where)
+                           #'ignore)))
+
+(defun cmacs-lattice-chat--header ()
+  "Return the header line."
+  (let ((room (cmacs-lattice-room cmacs-lattice-chat--room
+                                  cmacs-lattice-chat--account)))
+    (replace-regexp-in-string
+     "%" "%%"
+     (concat
+      " " (if room (cmacs-lattice-room-name room) cmacs-lattice-chat--room)
+      (if cmacs-lattice-chat--thread " / thread" "")
+      (cond
+       ((not (cmacs-lattice-connected-p))
+        (concat "  " (cmacs-lattice-status)))
+       (cmacs-lattice-chat--editing "  Editing (C-c C-k: stop)")
+       (cmacs-lattice-chat--reply
+        (format "  Answering %s (C-c C-k: stop)"
+                (cmacs-lattice-chat--name cmacs-lattice-chat--reply)))
+       (cmacs-lattice-chat--typing
+        (concat "  " (cmacs-lattice--one-line cmacs-lattice-chat--typing)))
+       (cmacs-lattice-chat--unverified
+        "  Encrypted, with sessions nobody verified")
+       (cmacs-lattice-chat--encrypted "  Encrypted")
+       (t "  Not encrypted"))))))
+
+;;;; Writing
+
+(defun cmacs-lattice-chat--input-string ()
+  "Return what is written at the prompt."
+  (buffer-substring-no-properties cmacs-lattice-chat--input (point-max)))
+
+(defun cmacs-lattice-chat--set-input (text)
+  "Write TEXT at the prompt instead of what is there."
+  (delete-region cmacs-lattice-chat--input (point-max))
+  (goto-char (point-max))
+  (insert text))
+
+(defun cmacs-lattice-chat--send (buffer text reply edits)
+  "Send TEXT from BUFFER, an answer to REPLY or a new version of EDITS."
+  (with-current-buffer buffer
+    (cmacs-lattice-request
+     "chat.text"
+     (cmacs-lattice-chat--where :text text :reply_to reply :edits edits)
+     (lambda (result error)
+       (cond
+        ((null error)
+         (when-let* ((feedback (cmacs-lattice--get 'feedback result)))
+           (message "%s" (cmacs-lattice-chat--clean feedback))))
+        ((eql (plist-get error :code) cmacs-lattice--needs-confirmation)
+         (cmacs-lattice--soon #'cmacs-lattice-chat--confirm buffer text reply
+                              edits (plist-get error :message)))
+        (t (cmacs-lattice-chat--give-back buffer text)
+           (cmacs-lattice-chat--say nil error)))))))
+
+(defun cmacs-lattice-chat--give-back (buffer text)
+  "Put TEXT, which was not sent, back at the prompt of BUFFER."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (if (string-blank-p (cmacs-lattice-chat--input-string))
+          (cmacs-lattice-chat--set-input text)
+        (kill-new text)
+        (message "The message that was not sent is in the kill ring")))))
+
+(defun cmacs-lattice-chat--confirm (buffer text reply edits why)
+  "Ask whether TEXT of BUFFER goes to sessions nobody verified.
+WHY names them, and is what the daemon is told was accepted; when there
+are others by then it refuses.  REPLY and EDITS are as for sending."
+  (when (buffer-live-p buffer)
+    (if (not (condition-case nil
+                 (yes-or-no-p (concat (cmacs-lattice--one-line why)
+                                      "  Send anyway? "))
+               (quit nil)))
+        (cmacs-lattice-chat--give-back buffer text)
+      (with-current-buffer buffer
+        (cmacs-lattice-request
+         "chat.accept_unverified" (cmacs-lattice-chat--where :unverified why)
+         (lambda (_result error)
+           (if error
+               (progn (cmacs-lattice-chat--give-back buffer text)
+                      (cmacs-lattice-chat--say nil error))
+             (when (buffer-live-p buffer)
+               (cmacs-lattice-chat--send buffer text reply edits)))))))))
+
+(defun cmacs-lattice-chat-return ()
+  "Send what is written, or act on the message at point."
+  (interactive)
+  (if (< (point) cmacs-lattice-chat--input)
+      (let ((event (cmacs-lattice-chat--at-point)))
+        (cond
+         ((get-text-property (point) 'shr-url) (shr-browse-url))
+         ((get-text-property (point) 'cmacs-lattice-thread)
+          (cmacs-lattice-chat-thread))
+         ((cmacs-lattice--get 'media_mxc event)
+          (call-interactively #'cmacs-lattice-chat-save-file))
+         (t (goto-char (point-max)))))
+    (let ((text (string-trim-right (cmacs-lattice-chat--input-string))))
+      (when (string-blank-p text) (user-error "Nothing to send"))
+      (unless (cmacs-lattice-connected-p)
+        (user-error "%s" (cmacs-lattice-status)))
+      (let ((reply (cmacs-lattice--get 'event_id cmacs-lattice-chat--reply))
+            (edits (cmacs-lattice--get 'event_id
+                                       cmacs-lattice-chat--editing)))
+        (setq cmacs-lattice-chat--reply nil
+              cmacs-lattice-chat--editing nil)
+        (cmacs-lattice-chat--set-input "")
+        (setq buffer-undo-list nil)
+        (cmacs-lattice-chat--stop-typing)
+        (cmacs-lattice-chat--send (current-buffer) text reply edits)))))
+
+(defun cmacs-lattice-chat--tell-typing (typing)
+  "Tell the server whether the user is TYPING."
+  (setq cmacs-lattice-chat--told-typing (and typing (float-time)))
+  (cmacs-lattice-request "room.typing"
+                         (list :account cmacs-lattice-chat--account
+                               :room cmacs-lattice-chat--room
+                               :typing (if typing t :false))
+                         #'ignore))
+
+(defun cmacs-lattice-chat--stop-typing ()
+  "The user stopped typing."
+  (when (timerp cmacs-lattice-chat--typing-timer)
+    (cancel-timer cmacs-lattice-chat--typing-timer)
+    (setq cmacs-lattice-chat--typing-timer nil))
+  (when cmacs-lattice-chat--told-typing
+    (cmacs-lattice-chat--tell-typing nil)))
+
+(defun cmacs-lattice-chat--typed ()
+  "Something was typed: the server is told every few seconds."
+  (when (and cmacs-lattice-send-typing (null cmacs-lattice-chat--thread)
+             (cmacs-lattice-connected-p)
+             (>= (point) cmacs-lattice-chat--input)
+             ;; a command is nobody else's business
+             (not (eq (char-after cmacs-lattice-chat--input) ?/)))
+    (when (or (null cmacs-lattice-chat--told-typing)
+              (> (- (float-time) cmacs-lattice-chat--told-typing) 4))
+      (cmacs-lattice-chat--tell-typing t))
+    (when (timerp cmacs-lattice-chat--typing-timer)
+      (cancel-timer cmacs-lattice-chat--typing-timer))
+    (setq cmacs-lattice-chat--typing-timer
+          (run-at-time 6 nil
+                       (lambda (buffer)
+                         (when (buffer-live-p buffer)
+                           (with-current-buffer buffer
+                             (cmacs-lattice-chat--stop-typing))))
+                       (current-buffer)))))
+
+(defun cmacs-lattice-chat--complete ()
+  "Complete a member's id after @."
+  (when (>= (point) cmacs-lattice-chat--input)
+    (let ((end (point))
+          (start (save-excursion
+                   (skip-chars-backward "^ \t\n@" cmacs-lattice-chat--input)
+                   (and (eq (char-before) ?@)
+                        (> (point) cmacs-lattice-chat--input)
+                        (1- (point))))))
+      (when start
+        (let ((names (make-hash-table :test #'equal)))
+          (dolist (member cmacs-lattice-chat--members)
+            (when (equal (cmacs-lattice--get 'membership member) "join")
+              (puthash (cmacs-lattice--get 'user_id member)
+                       (cmacs-lattice--one-line
+                        (cmacs-lattice--get 'display_name member))
+                       names)))
+          (list start end (hash-table-keys names)
+                :annotation-function
+                (lambda (id) (concat "  " (gethash id names)))
+                :exclusive 'no))))))
+
+;;;; Commands on a message
+
+(defun cmacs-lattice-chat--at-point ()
+  "Return the event at point; at the prompt, the last one."
+  (let ((node (ewoc-locate cmacs-lattice-chat--ewoc (point))))
+    (unless node (user-error "No message here"))
+    (cmacs-lattice-row-event (ewoc-data node))))
+
+(defun cmacs-lattice-chat--sent-at-point ()
+  "Like `cmacs-lattice-chat--at-point', for a message the server has."
+  (let ((event (cmacs-lattice-chat--at-point)))
+    (unless (cmacs-lattice--get 'event_id event)
+      (user-error "This message has not been sent yet"))
+    event))
+
+(defun cmacs-lattice-chat-reply ()
+  "Answer the message at point with the next one."
+  (interactive)
+  (setq cmacs-lattice-chat--reply (cmacs-lattice-chat--sent-at-point)
+        cmacs-lattice-chat--editing nil)
+  (goto-char (point-max))
+  (force-mode-line-update))
+
+(defun cmacs-lattice-chat-edit ()
+  "Edit your message at point; at the prompt, your last one."
+  (interactive)
+  (let ((event (if (>= (point) cmacs-lattice-chat--input)
+                   (let ((node (ewoc-nth cmacs-lattice-chat--ewoc -1)))
+                     (while (and node
+                                 (let ((e (cmacs-lattice-row-event
+                                           (ewoc-data node))))
+                                   (not (and (cmacs-lattice-chat--own-p e)
+                                             (equal (cmacs-lattice-chat--kind e) "text")
+                                             (cmacs-lattice--get
+                                              'event_id e)))))
+                       (setq node (ewoc-prev cmacs-lattice-chat--ewoc node)))
+                     (and node (cmacs-lattice-row-event (ewoc-data node))))
+                 (cmacs-lattice-chat--sent-at-point))))
+    (unless (and event (cmacs-lattice-chat--own-p event)
+                 (equal (cmacs-lattice-chat--kind event) "text"))
+      (user-error "Only your own text can be edited"))
+    (setq cmacs-lattice-chat--editing event
+          cmacs-lattice-chat--reply nil)
+    (cmacs-lattice-chat--set-input
+     (or (cmacs-lattice--get 'body (cmacs-lattice-chat--latest event)) ""))
+    (force-mode-line-update)))
+
+(defun cmacs-lattice-chat-cancel ()
+  "Stop answering or editing."
+  (interactive)
+  (when cmacs-lattice-chat--editing (cmacs-lattice-chat--set-input ""))
+  (setq cmacs-lattice-chat--editing nil
+        cmacs-lattice-chat--reply nil)
+  (force-mode-line-update))
+
+(defun cmacs-lattice-chat-react (key)
+  "React to the message at point with KEY, or take that back."
+  (interactive
+   (progn (cmacs-lattice-chat--sent-at-point)
+          (list (completing-read "React with: "
+                                 '("👍" "❤️" "😂" "🎉" "👀" "👎")))))
+  (cmacs-lattice-request
+   "chat.react"
+   (cmacs-lattice-chat--where
+    :event_id (cmacs-lattice--get 'event_id
+                                  (cmacs-lattice-chat--sent-at-point))
+    :key key)))
+
+(defun cmacs-lattice-chat-delete ()
+  "Delete the message at point for everybody."
+  (interactive)
+  (let ((event (cmacs-lattice-chat--sent-at-point)))
+    (when (yes-or-no-p
+           (format "Delete \"%s\" for everybody? "
+                   (truncate-string-to-width
+                    (cmacs-lattice--one-line
+                     (cmacs-lattice--get 'body event))
+                    40 nil nil "…")))
+      (cmacs-lattice-request
+       "chat.redact"
+       (cmacs-lattice-chat--where
+        :event_id (cmacs-lattice--get 'event_id event))))))
+
+(defun cmacs-lattice-chat-attach (file caption)
+  "Send FILE to the room, with CAPTION unless it is empty."
+  (interactive (list (read-file-name "Send: " nil nil t)
+                     (read-string "Caption: ")))
+  (let ((path (expand-file-name file)))
+    (when (file-remote-p path)
+      (user-error "The daemon cannot read a remote file"))
+    (unless (file-regular-p path) (user-error "%s is no file" path))
+    (cmacs-lattice-chat--attach (current-buffer) path
+                                (unless (string-blank-p caption) caption))))
+
+(defun cmacs-lattice-chat--attach (buffer path caption)
+  "Send PATH with CAPTION from BUFFER, asking first when it is needed."
+  (with-current-buffer buffer
+    (cmacs-lattice-request
+     "chat.attach" (cmacs-lattice-chat--where :path path :caption caption)
+     (lambda (_result error)
+       (if (not (eql (plist-get error :code)
+                     cmacs-lattice--needs-confirmation))
+           (cmacs-lattice-chat--say nil error)
+         (cmacs-lattice--soon
+          (lambda ()
+            (let ((why (plist-get error :message)))
+              (when (and (buffer-live-p buffer)
+                         (yes-or-no-p (concat (cmacs-lattice--one-line why)
+                                              "  Send anyway? ")))
+                (with-current-buffer buffer
+                  (cmacs-lattice-request
+                   "chat.accept_unverified"
+                   (cmacs-lattice-chat--where :unverified why)
+                   (lambda (_result problem)
+                     (if problem (cmacs-lattice-chat--say nil problem)
+                       (cmacs-lattice-chat--attach buffer path
+                                                   caption))))))))))))))
+
+(defun cmacs-lattice-chat-thread ()
+  "Open the thread of the message at point, or start one."
+  (interactive)
+  (when cmacs-lattice-chat--thread (user-error "This is a thread"))
+  (cmacs-lattice-open-room
+   cmacs-lattice-chat--room cmacs-lattice-chat--account
+   (cmacs-lattice--get 'event_id (cmacs-lattice-chat--sent-at-point))))
+
+(defun cmacs-lattice-chat-older ()
+  "Load older messages."
+  (interactive)
+  (cond
+   (cmacs-lattice-chat--loading (message "Still loading"))
+   ((not cmacs-lattice-chat--older) (message "This is the beginning"))
+   (t
+    (setq cmacs-lattice-chat--loading t)
+    (let ((buffer (current-buffer)))
+      (cmacs-lattice-request
+       "timeline.load_older" (cmacs-lattice-chat--where :limit 50)
+       (lambda (_result error)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (setq cmacs-lattice-chat--loading nil)))
+         (cmacs-lattice-chat--say nil error)))))))
+
+(defun cmacs-lattice-chat--scrolled (window start)
+  "Load older messages when WINDOW, from START, shows the first one."
+  (with-current-buffer (window-buffer window)
+    (when (and (<= start (+ (point-min) 1))
+               cmacs-lattice-chat--older
+               (not cmacs-lattice-chat--loading)
+               (cmacs-lattice-connected-p)
+               (eq window (selected-window)))
+      (cmacs-lattice--soon
+       (lambda (buffer)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (when (and cmacs-lattice-chat--older
+                        (not cmacs-lattice-chat--loading))
+               (cmacs-lattice-chat-older)))))
+       (current-buffer)))))
+
+(defun cmacs-lattice-chat-previous ()
+  "Go to the message above."
+  (interactive)
+  (ewoc-goto-prev cmacs-lattice-chat--ewoc 1))
+
+(defun cmacs-lattice-chat-next ()
+  "Go to the message below, and from the last one to the prompt."
+  (interactive)
+  (unless (and (< (point) cmacs-lattice-chat--input)
+               (ewoc-next cmacs-lattice-chat--ewoc
+                          (ewoc-locate cmacs-lattice-chat--ewoc))
+               (ewoc-goto-next cmacs-lattice-chat--ewoc 1))
+    (goto-char (point-max))))
+
+;;;; The mode
+
+(defvar-keymap cmacs-lattice-chat-mode-map
+  :doc "Keys of a Matrix room."
+  "RET" #'cmacs-lattice-chat-return
+  "C-j" #'newline
+  "S-<return>" #'newline
+  "M-p" #'cmacs-lattice-chat-previous
+  "M-n" #'cmacs-lattice-chat-next
+  "TAB" #'completion-at-point
+  "C-c C-r" #'cmacs-lattice-chat-reply
+  "C-c C-e" #'cmacs-lattice-chat-edit
+  "C-c C-k" #'cmacs-lattice-chat-cancel
+  "C-c C-d" #'cmacs-lattice-chat-delete
+  "C-c C-l" #'cmacs-lattice-chat-react
+  "C-c C-a" #'cmacs-lattice-chat-attach
+  "C-c C-t" #'cmacs-lattice-chat-thread
+  "C-c C-o" #'cmacs-lattice-chat-older
+  "C-c C-s" #'cmacs-lattice-chat-save-file
+  "C-c C-f" #'cmacs-lattice-find-room
+  "C-c C-b" #'cmacs-lattice)
+
+(define-derived-mode cmacs-lattice-chat-mode nil "Lattice-Chat"
+  "A Matrix room: the messages, and a prompt below them."
+  (setq-local header-line-format '(:eval (cmacs-lattice-chat--header))
+              cmacs-lattice-chat--images (make-hash-table :test #'equal)
+              completion-at-point-functions '(cmacs-lattice-chat--complete)
+              revert-buffer-function
+              (lambda (&rest _) (cmacs-lattice-chat--open)))
+  (visual-line-mode 1)
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (setq cmacs-lattice-chat--ewoc
+          (ewoc-create #'cmacs-lattice-chat--draw nil nil t))
+    (goto-char (point-max))
+    (insert (propertize "\n> " 'face 'cmacs-lattice-prompt
+                        'read-only "The prompt" 'front-sticky '(read-only)
+                        'rear-nonsticky t 'field 'cmacs-lattice-prompt)))
+  (setq cmacs-lattice-chat--input (point-max-marker))
+  (cmacs-lattice-chat--clear)
+  (setq buffer-undo-list nil)
+  (add-hook 'post-self-insert-hook #'cmacs-lattice-chat--typed nil t)
+  (add-hook 'window-scroll-functions #'cmacs-lattice-chat--scrolled nil t))
+
+(with-eval-after-load 'evil
+  (when (fboundp 'evil-define-key*)
+    (evil-define-key* '(normal insert) cmacs-lattice-chat-mode-map
+                      (kbd "RET") #'cmacs-lattice-chat-return)))
+
+(add-hook 'cmacs-lattice-event-functions #'cmacs-lattice-chat--on-event)
+(add-hook 'cmacs-lattice-changed-functions #'cmacs-lattice-chat--changed)
+(add-hook 'window-selection-change-functions #'cmacs-lattice-chat--tell)
+(add-hook 'window-buffer-change-functions #'cmacs-lattice-chat--tell)
+(add-function :after after-focus-change-function #'cmacs-lattice-chat--tell)
+
+(defun cmacs-lattice-open-room (room &optional account thread)
+  "Show ROOM, an id, of ACCOUNT, or its THREAD, the id of a message."
+  (let* ((account (or account (cmacs-lattice-account)))
+         (buffer (cl-find-if
+                  (lambda (buffer)
+                    (equal thread (buffer-local-value
+                                   'cmacs-lattice-chat--thread buffer)))
+                  (cmacs-lattice-chat--buffers account room))))
+    (unless buffer
+      (setq buffer (generate-new-buffer
+                    (format "*lattice: %s%s*"
+                            (cmacs-lattice-room-name
+                             (or (cmacs-lattice-room room account)
+                                 `((room_id . ,room))))
+                            (if thread " / thread" ""))))
+      (with-current-buffer buffer
+        (cmacs-lattice-chat-mode)
+        (setq cmacs-lattice-chat--account account
+              cmacs-lattice-chat--room room
+              cmacs-lattice-chat--thread thread)
+        (cmacs-lattice-chat--open)))
+    (pop-to-buffer-same-window buffer)
+    (goto-char (point-max))
+    (cmacs-lattice-request "room.shown" (list :account account :room room)
+                           #'ignore)
+    buffer))
+
+(provide 'cmacs-lattice-chat)
+;;; cmacs-lattice-chat.el ends here

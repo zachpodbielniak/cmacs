@@ -1,0 +1,58 @@
+@node CMacs Lattice
+@chapter CMacs Lattice: Matrix in Emacs
+@cindex Matrix
+@cindex lattice
+@findex cmacs-lattice
+
+@kbd{M-x cmacs-lattice} is a Matrix client in Emacs buffers.  The
+accounts, the encryption keys and the sync are in the @dfn{lattice
+daemon}, one process that every lattice window, terminal and this client
+share, so all of them can be open at once on one account.  It needs
+lattice 0.53.0 or newer installed, and starts the daemon when none runs.
+The configure option is @code{--with-cmacs-lattice}.
+
+@table @kbd
+@item M-x cmacs-lattice
+The room list.  @kbd{RET} opens a room, @kbd{u} goes to the next unread
+one, @kbd{r} marks one read, @kbd{f} finds one, @kbd{j} joins, @kbd{d}
+starts a direct chat, @kbd{L} leaves, @kbd{a} switches account and
+@kbd{S} signs in.
+@item M-x cmacs-lattice-sign-in
+Sign in with a password or in the browser.
+@item M-x cmacs-lattice-find-room
+Open a room by name.
+@item M-x cmacs-lattice-disconnect
+Leave the daemon, which goes on.
+@end table
+
+In a room the messages are above, and what you write is at the prompt
+below them.  @kbd{RET} sends and @kbd{C-j} starts a new line;
+@kbd{C-c C-r} answers the message at point, @kbd{C-c C-e} edits yours,
+@kbd{C-c C-l} reacts, @kbd{C-c C-d} deletes, @kbd{C-c C-t} opens its
+thread, @kbd{C-c C-a} sends a file, @kbd{C-c C-s} saves one and
+@kbd{C-c C-o} loads older messages.  @kbd{C-c C-k} stops answering or
+editing.
+
+@table @code
+@item cmacs-lattice-program
+@itemx cmacs-lattice-start-daemon
+What starts the daemon, and whether it is started.
+@item cmacs-lattice-socket
+Another daemon's socket.
+@item cmacs-lattice-show-rooms
+Whether cmacs shows the room when a notification is clicked.
+@item cmacs-lattice-show-images
+@itemx cmacs-lattice-image-width
+Pictures in the chat, and their greatest width.
+@item cmacs-lattice-send-typing
+Whether others see that you type.
+@end table
+
+No access token or room key reaches Emacs.  A message that would go to
+sessions nobody verified is refused by the daemon, and sent only after
+you agreed to exactly those.  HTML is shown without images, colours or
+fonts, and fetches nothing.
+
+Verification, recovery, calls, games, voting, spaces, room settings and
+search are not in this client yet; another lattice client has them, at
+the same time.

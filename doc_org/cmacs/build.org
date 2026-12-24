@@ -135,6 +135,7 @@ All CMacs features are auto-detected.  You can force them on or off:
 | =--with-cmacs-camera=        | Camera capture through GStreamer (PipeWire, V4L2, the Camera portal); frames in memory only, an indicator while open (requires glib) |
 | =--with-cmacs-handtrack=     | Camera hand tracking: MediaPipe palm + landmark models on onnxruntime (optional), desktop hand gestures through the VR gesture classifier (requires camera + libregnum) |
 | =--with-cmacs-stickers=      | libresticker-compatible sticker library: =M-x cmacs-stickers=, insert into buffers, Super+space paste rules in Elisp; and emoji: =:name= in Super+space, =M-x cmacs-emoji-insert=, shared recents (requires gowl; =gowl-sticker= needs libarchive) |
+| =--with-cmacs-lattice=    | Matrix client over the lattice daemon (=M-x cmacs-lattice=); requires =--with-cmacs-glib=, links nothing of lattice |
 | =--with-cmacs-spacemouse=    | SpaceMouse / 6DOF input via spacenavd (libspnav when found): orbit/pan/zoom libregnum scenes, the 3D lrg frame and the VR viewer; buttons as =<spacemouse-N>= (requires glib) |
 | =--with-cmacs-lql=           | LQL linked in (liblql + liblql-tools): files/git/journal/SQL plus editor-state sources, results grid, async REPL, language server with cmacs's environment, =emacsctl lql= (requires glib) |
 | =--with-cmacs-cad=           | Parametric CAD: =.cad= (s-expression) and =.ccad= (crispy) parts through =deps/cad-glib= (Manifold + OpenCASCADE B-rep + SolveSpace sketches), feature trees, assemblies with joints/BOM/interference, slicing and printing, =cad_*= MCP tools; rendered through libregnum (requires libregnum + glib; =opencascade-devel=, =eigen3-devel=) |
@@ -214,6 +215,7 @@ Example with explicit flags:
   --with-cmacs-dbexplorer \
   --with-cmacs-clawtilla \
   --with-cmacs-stickers \
+  --with-cmacs-lattice \
   --with-cmacs-spacemouse \
   --with-cmacs-camera \
   --with-cmacs-handtrack \

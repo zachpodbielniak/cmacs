@@ -115,6 +115,9 @@ const char *const cmacs_feature_names[] = {
 #ifdef HAVE_CMACS_STICKERS
   "stickers",
 #endif
+#ifdef HAVE_CMACS_LATTICE
+  "lattice",
+#endif
 #ifdef HAVE_CMACS_SPACEMOUSE
   "spacemouse",
 #endif
@@ -378,6 +381,12 @@ syms_of_cmacs_features (void)
   is_cmacs_stickers = true;
 #endif
 
+  DEFVAR_BOOL ("IS-CMACS-LATTICE", is_cmacs_lattice,
+    doc: /* Non-nil if this build was configured --with-cmacs-lattice.  */);
+#ifdef HAVE_CMACS_LATTICE
+  is_cmacs_lattice = true;
+#endif
+
   DEFVAR_BOOL ("IS-CMACS-SPACEMOUSE", is_cmacs_spacemouse,
     doc: /* Non-nil if this build was configured --with-cmacs-spacemouse.  */);
 #ifdef HAVE_CMACS_SPACEMOUSE
@@ -528,6 +537,7 @@ The networks also need onnxruntime: see `cmacs-handtrack-available-p'.  */);
   cmacs_features__alias ("is-cmacs-libresearch", "IS-CMACS-LIBRESEARCH");
   cmacs_features__alias ("is-cmacs-clawtilla",  "IS-CMACS-CLAWTILLA");
   cmacs_features__alias ("is-cmacs-stickers",   "IS-CMACS-STICKERS");
+  cmacs_features__alias ("is-cmacs-lattice", "IS-CMACS-LATTICE");
   cmacs_features__alias ("is-cmacs-spacemouse", "IS-CMACS-SPACEMOUSE");
   cmacs_features__alias ("is-cmacs-camera",     "IS-CMACS-CAMERA");
   cmacs_features__alias ("is-cmacs-handtrack",  "IS-CMACS-HANDTRACK");

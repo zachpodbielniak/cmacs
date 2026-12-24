@@ -702,6 +702,8 @@ OPTION_DEFAULT_OFF([cmacs-lrgvr],
   [OpenXR VR presentation for emacs --lrg=3dvr (SteamVR/Monado headsets + motion controllers; requires --with-cmacs-lrgterm and openxr)])
 OPTION_DEFAULT_OFF([cmacs-stickers],
   [CMacs stickers: libresticker-compatible sticker library, manager and insert (libgowl store; import/export via gowl-sticker; requires --with-cmacs-gowl)])
+OPTION_DEFAULT_OFF([cmacs-lattice],
+  [CMacs native Matrix client over the lattice daemon (requires --with-cmacs-glib; links nothing of lattice)])
 OPTION_DEFAULT_OFF([cmacs-spacemouse],
   [CMacs SpaceMouse / 6DOF input via spacenavd (libspnav when found; drives libregnum, 3D lrg and VR cameras; requires --with-cmacs-glib)])
 OPTION_DEFAULT_OFF([cmacs-camera],
@@ -1620,6 +1622,18 @@ if test "$with_cmacs_stickers" != "no"; then
   AC_DEFINE([HAVE_CMACS_STICKERS], 1, [CMacs stickers])
   CMACS_STICKERS_OBJ="cmacs-stickers-defuns.o cmacs-emoji-defuns.o"
 fi
+if test "$with_cmacs_lattice" != "no"; then
+  if test "$with_cmacs_glib" = "no"; then
+    AC_MSG_ERROR([--with-cmacs-lattice requires --with-cmacs-glib (the daemon's socket is read on the cmacs GMainContext)])
+  fi
+  # Matrix.  A client of the lattice daemon, which has the accounts and the
+  # encryption in a process of its own: only GIO is needed here.  Never
+  # link liblattice or matrix-glib instead -- they bring SQLCipher, which
+  # has to be the only SQLite of its process, and Emacs links the plain one.
+  PKG_CHECK_MODULES([CMACS_LATTICE], [gio-2.0 gio-unix-2.0 >= 2.66])
+  AC_DEFINE([HAVE_CMACS_LATTICE], 1, [CMacs lattice (Matrix) client])
+  CMACS_LATTICE_OBJ="cmacs-lattice-init.o cmacs-lattice-defuns.o cmacs-lattice-conn.o"
+fi
 if test "$with_cmacs_spacemouse" != "no"; then
   if test "$with_cmacs_glib" = "no"; then
     AC_MSG_ERROR([--with-cmacs-spacemouse requires --with-cmacs-glib (the spacenavd socket is watched by a GSource on the cmacs GMainContext)])
@@ -2450,6 +2464,9 @@ AC_SUBST(CMACS_HANDTRACK_CFLAGS)
 AC_SUBST(CMACS_HANDTRACK_LIBS)
 AC_SUBST(CMACS_GESTURE_OBJ)
 AC_SUBST(CMACS_STICKERS_OBJ)
+AC_SUBST(CMACS_LATTICE_OBJ)
+AC_SUBST(CMACS_LATTICE_CFLAGS)
+AC_SUBST(CMACS_LATTICE_LIBS)
 AC_SUBST(CMACS_SPACEMOUSE_OBJ)
 AC_SUBST(CMACS_SPACEMOUSE_CFLAGS)
 AC_SUBST(CMACS_SPACEMOUSE_LIBS)
@@ -9816,7 +9833,7 @@ for cmacs_isystem_var in \
   CMACS_AI_BRIGADE_CFLAGS CMACS_AI_CFLAGS CMACS_AUDIO_CFLAGS \
   CMACS_BACON_CFLAGS CMACS_CAD_CFLAGS CMACS_CALCULATOR_CFLAGS \
   CMACS_CINTROSPECT_CFLAGS CMACS_CRISPY_CFLAGS CMACS_DBEXPLORER_CFLAGS \
-  CMACS_CLAWTILLA_CFLAGS CMACS_LQL_CFLAGS \
+  CMACS_CLAWTILLA_CFLAGS CMACS_LATTICE_CFLAGS CMACS_LQL_CFLAGS \
   CMACS_GI_CFLAGS CMACS_GLIB_CFLAGS CMACS_GNUSEYE_CFLAGS \
   CMACS_GOWL_CFLAGS CMACS_GSURF_CFLAGS CMACS_IMGEDIT_CFLAGS \
   CMACS_LIBRECLAW_CFLAGS CMACS_LIBREGNUM_CFLAGS CMACS_LRGSCRIPT_CFLAGS \

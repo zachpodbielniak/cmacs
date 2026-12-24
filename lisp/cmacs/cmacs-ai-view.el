@@ -105,6 +105,8 @@ them."
     cmacs-libreclaw-hatch-mode
     cmacs-brigade-dashboard-mode
     cmacs-brigade-compose-mode
+    cmacs-lattice-rooms-mode
+    cmacs-lattice-chat-mode
     minibuffer-mode
     minibuffer-inactive-mode)
   "Major modes never reported as something the user is looking at.
@@ -112,6 +114,9 @@ them."
 The AI surfaces themselves, in other words.  A chat that listed itself
 as context would answer questions about your question, which is the
 exact failure this whole module exists to prevent.
+
+The Matrix buffers are here for another reason: they show other people's
+messages, decrypted, which nobody agreed to send to a model.
 
 Modes are matched with `derived-mode-p', so naming a parent excludes
 its children."

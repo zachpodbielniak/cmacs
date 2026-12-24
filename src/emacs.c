@@ -2992,6 +2992,9 @@ Using an Emacs configured with --with-x-toolkit=lucid does not have this problem
 #ifdef HAVE_CMACS_STICKERS
       syms_of_cmacs_stickers ();	/* CMACS: sticker library */
 #endif
+#ifdef HAVE_CMACS_LATTICE
+      syms_of_cmacs_lattice ();	/* CMACS: Matrix, over the lattice daemon */
+#endif
 #ifdef HAVE_CMACS_SPACEMOUSE
       syms_of_cmacs_spacemouse ();	/* CMACS: SpaceMouse / 6DOF input */
 #endif
@@ -3169,6 +3172,9 @@ Using an Emacs configured with --with-x-toolkit=lucid does not have this problem
 #endif
 #ifdef HAVE_CMACS_CLAWTILLA
   init_cmacs_clawtilla ();	/* CMACS: clawtilla fleet client */
+#endif
+#ifdef HAVE_CMACS_LATTICE
+  init_cmacs_lattice ();	/* CMACS: Matrix, over the lattice daemon */
 #endif
 #ifdef HAVE_CMACS_SPACEMOUSE
   init_cmacs_spacemouse ();	/* CMACS: SpaceMouse / 6DOF input */

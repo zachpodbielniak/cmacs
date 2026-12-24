@@ -94,6 +94,7 @@ Read the reference for the area before acting; each ends with the `doc_org` file
 | `libregnum`, `lrgscript`, `gnuseye`, `screensaver` | 3D scene buffers, lrgeditor, Elisp game scripting, globe, animated wallpapers | [libregnum-family.md](references/libregnum-family.md) |
 | `lrgterm`, `lrgvr` | `emacs --lrg` display backend, 3D workspace, OpenXR headset | [lrgterm-vr.md](references/lrgterm-vr.md) |
 | `imgedit`, `vidstudio`, `transcode`, `transcribe`, `video` | Image/video editors, batch transcoding and transcription, video overlay | [media.md](references/media.md) |
+| `lattice` | Matrix client (`M-x cmacs-lattice`) over the lattice daemon | [matrix.md](references/matrix.md) |
 | `camera`, `handtrack`, `spacemouse` | Camera capture, hand tracking, 6DOF input | [devices.md](references/devices.md) |
 | tests, crashes, perf | `check-cmacs`, rig, `perf-compare`, gdb on core dumps | [testing-debugging.md](references/testing-debugging.md) |
 

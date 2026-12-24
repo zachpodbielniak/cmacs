@@ -102,6 +102,7 @@ interaction.
 * CMacs Clawtilla::             Drive a fleet of agents from the editor.
 * CMacs Stickers::              A libresticker-compatible sticker library.
 * CMacs Emoji::                 Emoji in any window, and in Emacs.
+* CMacs Lattice::               Matrix, over the lattice daemon.
 * CMacs Spacemouse::            A SpaceMouse / 6DOF device as the 3D camera.
 * CMacs Camera::                Camera capture, and hands seen by it as gestures.
 * CMacs LQL::                   The libre query language, linked in.
@@ -15415,6 +15416,8 @@ Nothing new to install: the table is compiled into libgowl from Unicode
 files vendored in @file{deps/gowl/data/emoji}.  A colour emoji font draws
 the menu's glyphs (Fedora: @samp{google-noto-color-emoji-fonts}).
 
+@include lattice.texi
+
 @node CMacs Spacemouse
 @chapter CMacs Spacemouse: A 6DOF Camera
 
@@ -16204,6 +16207,7 @@ fully-featured build matching Fedora defaults, use:
   --with-cmacs-cad \
   --with-cmacs-libresearch \
   --with-cmacs-sherpa \
+  --with-cmacs-lattice \
   --with-cmacs-ai-brigade \
   --enable-cmacs-cpatch \
   --enable-cmacs-deps-debug   # in-house deps -O0 -g3 (DWARF): gdb + runtime cintrospection

@@ -136,6 +136,7 @@ configure_flags := """
     --with-cmacs-dbexplorer
     --with-cmacs-clawtilla
     --with-cmacs-stickers
+    --with-cmacs-lattice
     --with-cmacs-spacemouse
     --with-cmacs-camera
     --with-cmacs-handtrack
