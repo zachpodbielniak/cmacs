@@ -98,6 +98,9 @@ DEFUN ("cmacs-cad-sketch-add-point", Fcmacs_cad_sketch_add_point,
        doc: /* Add a point at (X Y) to sketch HANDLE; return its entity id.  */)
   (Lisp_Object handle, Lisp_Object x, Lisp_Object y)
 {
+  CHECK_NUMBER (x);
+  CHECK_NUMBER (y);
+
   CadSketch *sk = cmacs_cad_sketch_require (handle);
   return make_fixnum (cad_sketch_add_point (sk, XFLOATINT (x),
                                             XFLOATINT (y)));
@@ -119,6 +122,8 @@ DEFUN ("cmacs-cad-sketch-add-circle", Fcmacs_cad_sketch_add_circle,
        doc: /* Add a circle (CENTER point id, RADIUS) to sketch HANDLE.  */)
   (Lisp_Object handle, Lisp_Object center, Lisp_Object radius)
 {
+  CHECK_NUMBER (radius);
+
   CadSketch *sk = cmacs_cad_sketch_require (handle);
   CHECK_FIXNUM (center);
   return make_fixnum (cad_sketch_add_circle (sk, (guint) XFIXNUM (center),
@@ -147,6 +152,13 @@ one.  */)
   (Lisp_Object handle, Lisp_Object kind, Lisp_Object a, Lisp_Object b,
    Lisp_Object value)
 {
+  if (!NILP (a))
+    CHECK_FIXNUM (a);
+  if (!NILP (b))
+    CHECK_FIXNUM (b);
+  if (!NILP (value))
+    CHECK_NUMBER (value);
+
   CadSketch *sk = cmacs_cad_sketch_require (handle);
   CadConstraintKind k = cmacs_cad_constraint_kind (kind);
   GError *error = NULL;
@@ -218,6 +230,9 @@ DEFUN ("cmacs-cad-sketch-drag", Fcmacs_cad_sketch_drag,
        doc: /* Drag POINT of sketch HANDLE to (X Y) and re-solve.  */)
   (Lisp_Object handle, Lisp_Object point, Lisp_Object x, Lisp_Object y)
 {
+  CHECK_NUMBER (x);
+  CHECK_NUMBER (y);
+
   CadSketch *sk = cmacs_cad_sketch_require (handle);
   GError *error = NULL;
   CHECK_FIXNUM (point);
@@ -248,6 +263,9 @@ DEFUN ("cmacs-cad-sketch-profile", Fcmacs_cad_sketch_profile,
 ARC-SEGMENTS (default 16) sets the arc/circle tessellation.  */)
   (Lisp_Object handle, Lisp_Object arc_segments)
 {
+  if (!NILP (arc_segments))
+    CHECK_FIXNUM (arc_segments);
+
   CadSketch *sk = cmacs_cad_sketch_require (handle);
   GError *error = NULL;
   guint n = 0;

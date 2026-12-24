@@ -17,7 +17,12 @@
 
 ;;; Code:
 
+;; A .ccad part is C.  None of these helpers can agree to run one: the
+;; C gate lets through only what the user agreed to (cmacs-cad.el), and
+;; loading that library is what tells the gate what that was.
+
 (require 'cl-lib)
+(require 'cmacs-cad)
 
 (declare-function cmacs-cad-doc-open "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-set-source "cmacs-cad-defuns.c")
@@ -40,7 +45,17 @@
       (progn
         (cmacs-cad-eval path)
         (format "ok; parts: %s" (or (cmacs-cad-part-names path) "(none)")))
-    (error (format "error: %s" (error-message-string err)))))
+    (error (format "error: %s%s" (error-message-string err)
+                   (if (cmacs-cad-mcp--refused-p path)
+                       " -- only the user can: open the file in Emacs and \
+press C-c C-c, or write the part as .cad, which is sandboxed"
+                     "")))))
+
+(defun cmacs-cad-mcp--refused-p (path)
+  "Non-nil when the file PATH holds C code the user has not let run."
+  (and (cmacs-cad-code-p path)
+       (file-readable-p path)
+       (not (cmacs-cad-code-ensure-file path))))
 
 (defun cmacs-cad-mcp-open (path)
   "Open PATH; return its language + capabilities (the agent learns which
@@ -58,7 +73,8 @@ language it is authoring)."
 
 (defun cmacs-cad-mcp-set-source (path source &optional no-write)
   "Replace PATH's source with SOURCE, write it to disk (unless NO-WRITE),
-re-evaluate, and report.  This is the agent's edit-eval inner loop."
+re-evaluate, and report.  This is the agent's edit-eval inner loop.
+A .ccad source is written but not run until the user agrees to it."
   (unless no-write
     (with-temp-file path (insert source)))
   (cmacs-cad-set-source path source)

@@ -58,6 +58,9 @@
     (unwind-protect
         (progn
           (with-temp-file path (insert body))
+          (unless (cmacs-cad-code-ensure
+                   path body t (or (buffer-file-name) (buffer-name)))
+            (user-error "Not run: this block is C code you have not allowed"))
           (cmacs-cad-doc-open path)
           (cmacs-cad-eval path overrides)
           (cond

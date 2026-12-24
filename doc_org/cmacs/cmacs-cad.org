@@ -63,9 +63,12 @@ cad-glib CadDocument ── solids + feature trees + params + sketches
 Key invariants: cad-glib is built once at =deps/cad-glib= and its
 archive linked once into temacs (the static-lib dedup rule); C++
 exceptions never cross out of cad-glib's OpenCASCADE wrapper; the s7
-evaluator is sandboxed (no file/system access from part code, step +
-wall-clock budgets) because part source is AI-edited and
-auto-evaluated.
+evaluator behind =.cad= is compiled with nothing in it that opens, reads
+or runs a file, and a hook in every block of its code enforces the step
+and wall-clock budgets even in a pure loop, because part source is
+AI-edited and auto-evaluated.  =(import "...")= still reads mesh files by
+path.  =.ccad= has no sandbox: it runs only when you agree (see
+[[*The part workbench][The part workbench]]).
 
 * Editing parts
 
@@ -90,7 +93,15 @@ and eldoc come from the live modeling vocabulary
 
 * The part workbench
 
-Visiting a =.cad= / =.ccad= file *automatically opens the workbench* —
+A =.ccad= part is C that runs inside Emacs with your rights and no sandbox,
+so opening one shows only its text.  =C-c C-c= or =C-c C-v= shows you the
+code and asks.  A yes covers that text at that path and is remembered in
+=cmacs-cad-trust-file=; your own edits stay covered, any other change asks
+again.  Agents, RPC and batch are never asked and are refused.  The yes does
+not cover files the part =#include=s.  =M-x cmacs-cad-forget-code= takes every
+yes back.
+
+Visiting a =.cad= file, or a =.ccad= one you let run, *automatically opens the workbench* —
 the libregnum-rendered 3-D view is the primary way to see a part, with
 the text buffer as its source (set =cmacs-cad-auto-workbench= to nil for
 bare text + on-demand =C-c C-v=).  =C-c C-v= (=cmacs-cad-workbench=)
@@ -513,7 +524,8 @@ tools are thin C wrappers and the behaviour is testable.
 * Org Babel
 
 =#+begin_src cad= (s-expression) and =#+begin_src ccad= (crispy) blocks
-whose *body is the part source* execute through one core:
+whose *body is the part source* execute through one core.  A =ccad= block
+asks before it runs, as a =.ccad= file does:
 
 #+begin_src org
 ,#+begin_src cad :var s=20

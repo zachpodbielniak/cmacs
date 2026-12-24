@@ -13,6 +13,10 @@
 ;; static params, no form spans, no sketch write-back -- UIs degrade
 ;; accordingly (diagnostics are line-granular, the parameter panel
 ;; populates after the first evaluation).
+;;
+;; A part is C that runs inside Emacs with your rights, so none runs
+;; until you say so: opening a file shows its text, C-c C-c asks.  See
+;; the section on consent in cmacs-cad.el.
 
 ;;; Code:
 
@@ -43,6 +47,11 @@
   (font-lock-add-keywords nil cmacs-cad-crispy-font-lock-keywords)
   (add-hook 'completion-at-point-functions #'cmacs-cad--capf nil t)
   (add-hook 'after-save-hook #'cmacs-cad--after-save nil t)
+  (cmacs-cad--code-setup)
+  ;; `c-mode' brings a checker that runs `make check-syntax' beside the
+  ;; file: with flymake on, opening a part would run whatever Makefile
+  ;; lies next to it.  It cannot judge a part anyway.
+  (remove-hook 'flymake-diagnostic-functions 'flymake-cc t)
   (when (cmacs-cad-available-p)
     (add-hook 'flymake-diagnostic-functions
               #'cmacs-cad--flymake-backend nil t)

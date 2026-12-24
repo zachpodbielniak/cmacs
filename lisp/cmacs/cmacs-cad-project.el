@@ -149,12 +149,15 @@
           (user-error "git show %s:%s failed" rev rel)))
       (buffer-string))))
 
-(defun cmacs-cad--eval-source (source extension)
-  "Eval SOURCE (a part in EXTENSION's language); return (PARAMS . TREE)."
+(defun cmacs-cad--eval-source (source extension &optional origin)
+  "Eval SOURCE (a part in EXTENSION's language); return (PARAMS . TREE).
+ORIGIN is the part file it is a revision of."
   (let ((path (make-temp-file "cmacs-cad-diff" nil extension)))
     (unwind-protect
         (progn
           (with-temp-file path (insert source))
+          (unless (cmacs-cad-code-ensure path source t origin)
+            (user-error "Not run: this revision is C code you have not allowed"))
           (cmacs-cad-doc-open path)
           (cmacs-cad-eval path)
           (cons (cmacs-cad-params path) (cmacs-cad-feature-tree path)))
@@ -201,8 +204,8 @@ side-by-side snapshots."
                     (cmacs-cad--git-show rev-b path)
                   (with-temp-buffer (insert-file-contents path)
                                     (buffer-string))))
-         (a (cmacs-cad--eval-source src-a ext))
-         (b (cmacs-cad--eval-source src-b ext))
+         (a (cmacs-cad--eval-source src-a ext path))
+         (b (cmacs-cad--eval-source src-b ext path))
          (pdiff (cmacs-cad--param-diff (car a) (car b)))
          (same-shape (equal (cmacs-cad--tree-shape (cdr a))
                             (cmacs-cad--tree-shape (cdr b))))

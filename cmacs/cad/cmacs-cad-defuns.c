@@ -121,6 +121,53 @@ Returns a plist (:language LANG :capabilities (CAPS...)).  */)
                 QCcapabilities, cap_list);
 }
 
+DEFUN ("cmacs-cad--code-hash", Fcmacs_cad__code_hash,
+       Scmacs_cad__code_hash, 2, 2, 0,
+       doc: /* Return what identifies the text SOURCE of the part at PATH.
+SOURCE is hashed exactly as `cmacs-cad-set-source' would store it.  */)
+  (Lisp_Object path, Lisp_Object source)
+{
+  char *hash;
+  Lisp_Object result;
+
+  CHECK_STRING (path);
+  CHECK_STRING (source);
+  hash = cmacs_cad_code_hash (SSDATA (path), SSDATA (source));
+  result = build_string (hash);
+  g_free (hash);
+  return result;
+}
+
+DEFUN ("cmacs-cad--code-allow", Fcmacs_cad__code_allow,
+       Scmacs_cad__code_allow, 1, 1, 0,
+       doc: /* Let the .ccad text that HASH names be compiled and run.
+HASH is from `cmacs-cad--code-hash'.  This is the record of the user's
+own yes; ask for it with `cmacs-cad-code-ensure'.  */)
+  (Lisp_Object hash)
+{
+  CHECK_STRING (hash);
+  cmacs_cad_code_allow (SSDATA (hash));
+  return Qt;
+}
+
+DEFUN ("cmacs-cad--code-allowed-p", Fcmacs_cad__code_allowed_p,
+       Scmacs_cad__code_allowed_p, 1, 1, 0,
+       doc: /* Return t when the .ccad text that HASH names may run.  */)
+  (Lisp_Object hash)
+{
+  CHECK_STRING (hash);
+  return cmacs_cad_code_allowed_p (SSDATA (hash)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-cad--code-forget", Fcmacs_cad__code_forget,
+       Scmacs_cad__code_forget, 0, 0, 0,
+       doc: /* Take back every `cmacs-cad--code-allow'.  */)
+  (void)
+{
+  cmacs_cad_code_forget ();
+  return Qnil;
+}
+
 DEFUN ("cmacs-cad-doc-close", Fcmacs_cad_doc_close, Scmacs_cad_doc_close,
        1, 1, 0,
        doc: /* Drop the cached CAD document for PATH.  */)
@@ -301,6 +348,9 @@ PART nil means the first part.  A nested plist with :id :kind
 :children.  Requires a prior successful evaluation.  */)
   (Lisp_Object path, Lisp_Object part)
 {
+  if (!NILP (part))
+    CHECK_STRING (part);
+
   CadDocument *document = cmacs_cad_doc_require (path);
   CadFeatureNode *tree;
 
@@ -321,6 +371,9 @@ PART nil means the first part.  A plist with :volume :area :bbox
 Requires a prior successful evaluation.  */)
   (Lisp_Object path, Lisp_Object part)
 {
+  if (!NILP (part))
+    CHECK_STRING (part);
+
   CadDocument *document = cmacs_cad_doc_require (path);
   CadSolid *solid;
   GError *error = NULL;
@@ -387,6 +440,9 @@ successful evaluation.  */)
   (Lisp_Object path, Lisp_Object out_path, Lisp_Object format,
    Lisp_Object part)
 {
+  if (!NILP (part))
+    CHECK_STRING (part);
+
   CadDocument *document = cmacs_cad_doc_require (path);
   CadSolid *solid;
   CadFileFormat file_format;
@@ -431,6 +487,15 @@ prior successful evaluation.  */)
   (Lisp_Object path, Lisp_Object px, Lisp_Object py, Lisp_Object pz,
    Lisp_Object nx, Lisp_Object ny, Lisp_Object nz, Lisp_Object part)
 {
+  if (!NILP (part))
+    CHECK_STRING (part);
+  CHECK_NUMBER (px);
+  CHECK_NUMBER (py);
+  CHECK_NUMBER (pz);
+  CHECK_NUMBER (nx);
+  CHECK_NUMBER (ny);
+  CHECK_NUMBER (nz);
+
   CadDocument *document = cmacs_cad_doc_require (path);
   CadSolid *solid;
   GError *error = NULL;
@@ -478,6 +543,9 @@ LANGUAGE is "sexp" (default) or "crispy".  A list of
 font-lock.  */)
   (Lisp_Object language)
 {
+  if (!NILP (language))
+    CHECK_STRING (language);
+
   CadFrontend *frontend;
   GPtrArray *vocab;
   Lisp_Object result = Qnil;
@@ -532,6 +600,10 @@ syms_of_cmacs_cad_defuns (void)
   defsubr (&Scmacs_cad_eval_async);
   defsubr (&Scmacs_cad_params);
   defsubr (&Scmacs_cad_part_names);
+  defsubr (&Scmacs_cad__code_hash);
+  defsubr (&Scmacs_cad__code_allow);
+  defsubr (&Scmacs_cad__code_allowed_p);
+  defsubr (&Scmacs_cad__code_forget);
   defsubr (&Scmacs_cad_feature_tree);
   defsubr (&Scmacs_cad_inspect);
   defsubr (&Scmacs_cad_export);

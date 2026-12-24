@@ -75,6 +75,10 @@ source (C-c C-c or save) refreshes the geometry live."
   (let* ((path (or (buffer-file-name)
                    (user-error "This part buffer is not visiting a file")))
          (part-buffer (current-buffer)))
+    ;; The viewport bakes what is on disk, then this buffer's text.
+    (unless (and (cmacs-cad-code-ensure-file path t)
+                 (cmacs-cad--code-ensure-buffer t))
+      (user-error "CAD: %s" cmacs-cad--code-refused))
     ;; Make sure the part parses before opening a viewport on it.
     (cmacs-cad-doc-open path)
     (if (buffer-live-p cmacs-cad-editor--workbench)
@@ -199,6 +203,8 @@ drilled or measured immediately."
 
 (defun cmacs-cad-editor--place (path)
   "Add PATH as a CAD_PART node to the current editor buffer."
+  (unless (cmacs-cad-code-ensure-file (expand-file-name path) t)
+    (user-error "CAD: %s" cmacs-cad--code-refused))
   (cmacs-libregnum-editor-add-visual
    (current-buffer) cmacs-cad-editor-visual-cad-part
    (expand-file-name path) (file-name-base path)))

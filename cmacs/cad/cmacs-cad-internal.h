@@ -27,6 +27,14 @@ extern void cmacs_cad_doc_eval_async (const char *path,
                                       uint64_t cookie);
 extern guint64 cmacs_cad_doc_generation (const char *path);
 
+/* Which .ccad texts may be compiled and run: see "Consent" in
+ * cmacs-cad-doc.c.  A hash names one text at one path. */
+extern char *cmacs_cad_code_hash (const char *path, const char *source);
+extern void cmacs_cad_code_allow (const char *hash);
+extern gboolean cmacs_cad_code_allowed_p (const char *hash);
+extern void cmacs_cad_code_forget (void);
+extern void cmacs_cad_code_gate_init (void);
+
 /* Error signalling shared with the sketch TU (defined in
  * cmacs-cad-defuns.c).  Both raise the `cmacs-cad-error' condition. */
 extern AVOID cmacs_cad_signal (GError *error);

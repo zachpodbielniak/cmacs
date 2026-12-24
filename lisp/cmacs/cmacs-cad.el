@@ -24,12 +24,19 @@
 (require 'cl-lib)
 (require 'flymake)
 
+(declare-function cmacs-redact-active-p "cmacs-redact" ())
+(defvar cmacs-journal--in-tool-call)
+
 (declare-function cmacs-cad-supported-p "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-version "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-doc-open "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-doc-close "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-set-source "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-eval "cmacs-cad-defuns.c")
+(declare-function cmacs-cad--code-hash "cmacs-cad-defuns.c" (path source))
+(declare-function cmacs-cad--code-allow "cmacs-cad-defuns.c" (hash))
+(declare-function cmacs-cad--code-allowed-p "cmacs-cad-defuns.c" (hash))
+(declare-function cmacs-cad--code-forget "cmacs-cad-defuns.c" ())
 (declare-function cmacs-cad-eval-async "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-params "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-part-names "cmacs-cad-defuns.c")
@@ -185,6 +192,204 @@ The workbench hooks viewport refreshes here.")
   (or (buffer-file-name)
       (user-error "This part buffer is not visiting a file")))
 
+;;; Consent: a .ccad part is C
+
+;; A `.ccad' part is compiled and run inside this process, with all of
+;; your rights and no sandbox.  The gate is in C and refuses every text
+;; it was not told about (cmacs/cad/cmacs-cad-doc.c); this section is the
+;; only thing that tells it, and it tells it what *you* agreed to:
+;;
+;;   - a yes covers one text at one path, and is remembered across
+;;     sessions as a hash, like a dashboard's (cmacs-lql-dashboard.el);
+;;   - while you edit a part you agreed to, your own changes are covered,
+;;     so evaluate-on-save keeps working.  A change made by anything else
+;;     (an agent, a process, a revert from disk) ends that;
+;;   - only a command you gave asks.  Opening a file, saving one, a timer,
+;;     an agent or batch mode never does: they are refused, or go ahead on
+;;     a yes you already gave.
+;;
+;; The yes is to the part's own text.  Files it `#include's are not
+;; followed.
+
+(defcustom cmacs-cad-trust-file
+  (expand-file-name "cmacs/cad-code"
+                    (or (getenv "XDG_STATE_HOME") "~/.local/state"))
+  "Where it is remembered which .ccad parts you let run.
+One line each: a hash of the part's path and its text."
+  :type 'file
+  :group 'cmacs-cad)
+
+(defconst cmacs-cad--code-remember-max 2000
+  "Most parts remembered in `cmacs-cad-trust-file'; the oldest go first.")
+
+(defvar-local cmacs-cad--code-trusted nil
+  "Non-nil while this buffer's text is one you let run, or your edit of it.")
+
+;; A file cannot say of itself that it was read.
+(put 'cmacs-cad--code-trusted 'risky-local-variable t)
+(put 'cmacs-cad-trust-file 'risky-local-variable t)
+(put 'cmacs-cad-auto-workbench 'risky-local-variable t)
+
+(defun cmacs-cad-code-p (path)
+  "Non-nil when the part at PATH is C rather than the sandboxed DSL."
+  (string-match-p "\\.ccad\\'" path))
+
+(defun cmacs-cad--code-agent-p ()
+  "Non-nil when this runs for a model or an RPC rather than for the user."
+  (or inhibit-interaction
+      (bound-and-true-p cmacs-journal--in-tool-call)
+      (and (require 'cmacs-redact nil t) (cmacs-redact-active-p))))
+
+(defun cmacs-cad--code-remembered ()
+  "The remembered hashes, oldest first."
+  (when (file-readable-p cmacs-cad-trust-file)
+    (with-temp-buffer
+      (insert-file-contents cmacs-cad-trust-file)
+      (split-string (buffer-string) "\n" t "[ \t]+"))))
+
+(defun cmacs-cad--code-remember (hash)
+  "Remember that HASH may run."
+  (let ((known (cmacs-cad--code-remembered)))
+    (unless (member hash known)
+      (make-directory (file-name-directory cmacs-cad-trust-file) t)
+      (with-file-modes #o600
+        (write-region
+         (concat (string-join
+                  (last (append known (list hash))
+                        cmacs-cad--code-remember-max)
+                  "\n")
+                 "\n")
+         nil cmacs-cad-trust-file nil 'quiet)))))
+
+(defun cmacs-cad--code-load ()
+  "Tell the C gate about every part you let run before."
+  (when (fboundp 'cmacs-cad--code-allow)
+    (mapc #'cmacs-cad--code-allow (cmacs-cad--code-remembered))))
+
+(defun cmacs-cad-forget-code ()
+  "Forget every .ccad part you let run.  Each asks again."
+  (interactive)
+  (when (file-exists-p cmacs-cad-trust-file)
+    (delete-file cmacs-cad-trust-file))
+  (cmacs-cad--code-forget)
+  (dolist (buffer (buffer-list))
+    (when (buffer-local-value 'cmacs-cad--code-trusted buffer)
+      (with-current-buffer buffer
+        (setq cmacs-cad--code-trusted nil))))
+  (message "Every .ccad part will ask again"))
+
+(defun cmacs-cad--code-ask (name source)
+  "Show SOURCE, the C of the part called NAME, and ask whether to run it."
+  (let ((shown (get-buffer-create "*cmacs-cad code*")))
+    (unwind-protect
+        (save-window-excursion
+          (with-current-buffer shown
+            (let ((inhibit-read-only t))
+              (erase-buffer)
+              (insert "This part is C.  It would be compiled and run inside "
+                      "Emacs, with your\nrights and no sandbox:\n\n"
+                      (if (multibyte-string-p source)
+                          source
+                        (decode-coding-string source 'undecided)))
+              (goto-char (point-min)))
+            (special-mode))
+          (pop-to-buffer shown)
+          ;; Keys typed (or queued) before the question are no answer.
+          (discard-input)
+          (setq unread-command-events nil)
+          (yes-or-no-p (format "Compile and run the C code in %s? " name)))
+      (kill-buffer shown))))
+
+(defun cmacs-cad-code-ensure (path source &optional ask origin)
+  "Return non-nil when SOURCE, the text of the part at PATH, may run.
+Always so for the sandboxed .cad language.  For a .ccad part you must
+have agreed to this very text; with ASK non-nil, and when a person is
+there to answer, you are asked now.
+
+ORIGIN is the file the code came from when PATH is only a temporary
+copy of it: what you agreed to is remembered under that name."
+  (if (not (and (cmacs-cad-code-p path) (fboundp 'cmacs-cad--code-allow)))
+      t
+    (let* ((hash (cmacs-cad--code-hash path source))
+           (key (if origin
+                    (cmacs-cad--code-hash (concat (expand-file-name origin)
+                                                  ".ccad")
+                                          source)
+                  hash)))
+      (cond
+       ((cmacs-cad--code-allowed-p hash) t)
+       ((or (cmacs-cad--code-allowed-p key)
+            (member key (cmacs-cad--code-remembered)))
+        (cmacs-cad--code-allow hash))
+       ((and ask
+             (not noninteractive)
+             (not executing-kbd-macro)
+             (not (cmacs-cad--code-agent-p))
+             (cmacs-cad--code-ask
+              (file-name-nondirectory (or origin path)) source))
+        (cmacs-cad--code-remember key)
+        (cmacs-cad--code-allow key)
+        (cmacs-cad--code-allow hash))))))
+
+(defun cmacs-cad-code-ensure-file (path &optional ask)
+  "Like `cmacs-cad-code-ensure', for what is in the file PATH now."
+  (or (not (cmacs-cad-code-p path))
+      (cmacs-cad-code-ensure path
+                             ;; The bytes cad-glib will read, whatever
+                             ;; the coding system or line ends.
+                             (with-temp-buffer
+                               (set-buffer-multibyte nil)
+                               (insert-file-contents-literally path)
+                               (buffer-string))
+                             ask)))
+
+(defun cmacs-cad--code-ensure-buffer (&optional ask)
+  "Return non-nil when this part buffer's text may run.
+ASK is as for `cmacs-cad-code-ensure'."
+  (let ((path (cmacs-cad--buffer-path)))
+    (or (not (cmacs-cad-code-p path))
+        (let ((source (buffer-substring-no-properties
+                       (point-min) (point-max))))
+          (cond
+           ;; Your own edit of a part you agreed to.  Remembered once it
+           ;; is what the file holds, not for every keystroke.
+           (cmacs-cad--code-trusted
+            (let ((hash (cmacs-cad--code-hash path source)))
+              (cmacs-cad--code-allow hash)
+              (unless (buffer-modified-p)
+                (cmacs-cad--code-remember hash)))
+            t)
+           ((cmacs-cad-code-ensure path source ask)
+            (setq cmacs-cad--code-trusted t)))))))
+
+(defun cmacs-cad--code-after-change (&rest _)
+  "End this buffer's trust unless you made the change yourself."
+  (when (and cmacs-cad--code-trusted
+             (or (null this-command)
+                 (bound-and-true-p revert-buffer-in-progress)
+                 (cmacs-cad--code-agent-p)
+                 ;; Something writing to another buffer than the one the
+                 ;; command was given in: a process, a timer.
+                 (not (eq (current-buffer)
+                          (window-buffer (selected-window))))))
+    (setq cmacs-cad--code-trusted nil)))
+
+(defun cmacs-cad--code-after-revert ()
+  "Trust the text just read from disk only if you agreed to it before."
+  (setq cmacs-cad--code-trusted nil)
+  (cmacs-cad--code-ensure-buffer))
+
+(defun cmacs-cad--code-setup ()
+  "Follow who changes this .ccad buffer.  Asks nothing, runs nothing."
+  (add-hook 'after-change-functions #'cmacs-cad--code-after-change nil t)
+  (add-hook 'after-revert-hook #'cmacs-cad--code-after-revert nil t)
+  (when (buffer-file-name)
+    (cmacs-cad--code-ensure-buffer)))
+
+(defconst cmacs-cad--code-refused
+  "not run: this part is C code you have not allowed (C-c C-c asks)"
+  "What a .ccad buffer says when it may not run.")
+
 (defun cmacs-cad--on-eval-done (buffer generation result)
   "Handle async eval RESULT for BUFFER at GENERATION."
   (when (buffer-live-p buffer)
@@ -199,11 +404,22 @@ The workbench hooks viewport refreshes here.")
                      (file-name-nondirectory (or (buffer-file-name) "part")))
             (run-hooks 'cmacs-cad-after-eval-hook)))))))
 
-(defun cmacs-cad-eval-buffer ()
-  "Evaluate this part buffer (its current, possibly unsaved, text)."
+(defun cmacs-cad-eval-buffer (&optional no-ask)
+  "Evaluate this part buffer (its current, possibly unsaved, text).
+A .ccad part is C code: the first time you are shown it and asked
+whether to run it.  With NO-ASK non-nil it is refused instead."
   (interactive)
   (unless (cmacs-cad-available-p)
     (user-error "The CAD subsystem is not built in (--with-cmacs-cad)"))
+  (if (cmacs-cad--code-ensure-buffer (not no-ask))
+      (cmacs-cad--eval-buffer-1)
+    (setq cmacs-cad--last-error cmacs-cad--code-refused)
+    (cmacs-cad--flymake-publish cmacs-cad--last-error)
+    (message "CAD: %s" cmacs-cad--last-error)
+    nil))
+
+(defun cmacs-cad--eval-buffer-1 ()
+  "Evaluate this part buffer, which may run."
   (let ((path (cmacs-cad--buffer-path))
         (buffer (current-buffer)))
     (cmacs-cad-set-source path (buffer-substring-no-properties
@@ -225,7 +441,7 @@ The workbench hooks viewport refreshes here.")
                                (when (buffer-live-p buffer)
                                  (with-current-buffer buffer
                                    (setq cmacs-cad--eval-timer nil)
-                                   (cmacs-cad-eval-buffer))))
+                                   (cmacs-cad-eval-buffer t))))
                              (current-buffer))))
 
 (defun cmacs-cad--after-save ()
@@ -373,7 +589,9 @@ languages; fall back to the first line otherwise."
 (defun cmacs-cad--maybe-auto-workbench ()
   "Open the libregnum workbench for this part when configured + possible.
 Deferred so visiting the file finishes first; the libregnum render is the
-primary way to view a part (the text buffer is just the source)."
+primary way to view a part (the text buffer is just the source).
+The workbench evaluates the part, so a .ccad part you have not let run
+is only shown as text."
   (when (and cmacs-cad-auto-workbench
              (buffer-file-name)
              (display-graphic-p)
@@ -386,6 +604,10 @@ primary way to view a part (the text buffer is just the source)."
        0.3 nil
        (lambda ()
          (when (and (buffer-live-p buf)
+                    (with-current-buffer buf
+                      (or (cmacs-cad--code-ensure-buffer)
+                          (ignore
+                           (message "CAD: %s" cmacs-cad--code-refused))))
                     ;; Don't re-open if a workbench is already paired.
                     (not (and (boundp 'cmacs-cad-editor--workbench)
                               (buffer-local-value
@@ -521,6 +743,8 @@ perimeter, and returns the segment list."
   (cmacs-cad-export (cmacs-cad--buffer-path)
                     (expand-file-name out-path) format)
   (message "Exported %s" out-path))
+
+(cmacs-cad--code-load)
 
 (provide 'cmacs-cad)
 ;;; cmacs-cad.el ends here

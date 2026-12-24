@@ -23,6 +23,8 @@
 #include "cmacs-cad.h"
 #include "../glib/cmacs-eval-dispatch.h"
 
+#include "cmacs-cad-internal.h"
+
 #include <cad-glib.h>
 #include <string.h>
 
@@ -43,6 +45,94 @@ cmacs_cad_entry_free (gpointer data)
 
   g_clear_object (&entry->document);
   g_free (entry);
+}
+
+/* ── Consent ─────────────────────────────────────────────────────
+ *
+ * A .ccad part is C, compiled and run in this process with all of the
+ * user's rights.  cad-glib asks the function below before it hands any
+ * part to the compiler, whoever asked for the evaluation: a buffer, a
+ * tool, the libregnum editor baking a CAD_PART node of a level, an Org
+ * block.  So this set is the one gate, and it starts empty: a part runs
+ * only when Lisp has recorded the user's yes to exactly that text at
+ * exactly that path (cmacs-cad-code-ensure in lisp/cmacs/cmacs-cad.el).
+ *
+ * Called on evaluation threads: no Lisp here. */
+
+static GMutex cmacs_cad_code_mutex;
+static GHashTable *cmacs_cad_code_set;   /* hash -> itself */
+
+char *
+cmacs_cad_code_hash (const char *path, const char *source)
+{
+  char *abs_path = g_canonicalize_filename (path, NULL);
+  GChecksum *sum = g_checksum_new (G_CHECKSUM_SHA256);
+  char *hash;
+
+  /* With the NUL, so a path and a text cannot trade characters. */
+  g_checksum_update (sum, (const guchar *) abs_path, strlen (abs_path) + 1);
+  g_checksum_update (sum, (const guchar *) source, strlen (source));
+  hash = g_strdup (g_checksum_get_string (sum));
+  g_checksum_free (sum);
+  g_free (abs_path);
+  return hash;
+}
+
+void
+cmacs_cad_code_allow (const char *hash)
+{
+  g_mutex_lock (&cmacs_cad_code_mutex);
+  if (cmacs_cad_code_set == NULL)
+    cmacs_cad_code_set = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                                g_free, NULL);
+  g_hash_table_add (cmacs_cad_code_set, g_strdup (hash));
+  g_mutex_unlock (&cmacs_cad_code_mutex);
+}
+
+gboolean
+cmacs_cad_code_allowed_p (const char *hash)
+{
+  gboolean allowed;
+
+  g_mutex_lock (&cmacs_cad_code_mutex);
+  allowed = cmacs_cad_code_set != NULL
+            && g_hash_table_contains (cmacs_cad_code_set, hash);
+  g_mutex_unlock (&cmacs_cad_code_mutex);
+  return allowed;
+}
+
+void
+cmacs_cad_code_forget (void)
+{
+  g_mutex_lock (&cmacs_cad_code_mutex);
+  g_clear_pointer (&cmacs_cad_code_set, g_hash_table_unref);
+  g_mutex_unlock (&cmacs_cad_code_mutex);
+}
+
+#ifdef CAD_HAVE_CRISPY
+static gboolean
+cmacs_cad_code_gate (const char *path, const char *source, gpointer data)
+{
+  char *hash;
+  gboolean allowed;
+
+  (void) data;
+  if (path == NULL || source == NULL)
+    return FALSE;
+  hash = cmacs_cad_code_hash (path, source);
+  allowed = cmacs_cad_code_allowed_p (hash);
+  g_free (hash);
+  return allowed;
+}
+#endif
+
+/* Install the gate.  Before the first evaluation, so at startup. */
+void
+cmacs_cad_code_gate_init (void)
+{
+#ifdef CAD_HAVE_CRISPY
+  cad_frontend_crispy_set_allow_func (cmacs_cad_code_gate, NULL);
+#endif
 }
 
 static void
@@ -99,15 +189,6 @@ cmacs_cad_entry_for (const char *path,
 }
 
 /* ---- plain-C surface for the defuns ---- */
-
-CadDocument *cmacs_cad_doc_open (const char *path, GError **error);
-gboolean cmacs_cad_doc_close (const char *path);
-CadDocument *cmacs_cad_doc_peek (const char *path);
-gboolean cmacs_cad_doc_set_source (const char *path, const char *source,
-                                   GError **error);
-void cmacs_cad_doc_eval_async (const char *path, GHashTable *overrides,
-                               uint64_t cookie);
-guint64 cmacs_cad_doc_generation (const char *path);
 
 CadDocument *
 cmacs_cad_doc_open (const char *path,
@@ -218,10 +299,13 @@ cmacs_cad_eval_done (GObject *source,
 
   ok = cad_document_eval_finish (document, result, &error);
 
-  /* Discard stale completions: the document changed under us. */
+  /* Discard stale completions: the document changed under us.  The
+   * callback is discarded with them, or its cookie roots the closure
+   * for the rest of the session. */
   if (cmacs_cad_doc_generation (job->abs_path) != job->generation)
     {
       g_clear_error (&error);
+      cmacs_dispatch_callback_drop (job->cookie);
       cmacs_cad_eval_job_free (job);
       return;
     }

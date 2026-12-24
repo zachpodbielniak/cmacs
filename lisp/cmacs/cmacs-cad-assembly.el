@@ -55,6 +55,8 @@
     (unless (cmacs-cad-assembly--available-p)
       (user-error "CAD assembly support is not built in"))
     ;; Ensure the document is evaluated so the assembly exists.
+    (unless (cmacs-cad--code-ensure-buffer t)
+      (user-error "CAD: %s" cmacs-cad--code-refused))
     (cmacs-cad-eval path)
     path))
 

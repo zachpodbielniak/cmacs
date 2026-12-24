@@ -10,6 +10,7 @@
 
 #include "lisp.h"
 #include "cmacs-cad.h"
+#include "cmacs-cad-internal.h"
 #include <stdbool.h>
 
 static bool init_done = false;
@@ -27,6 +28,7 @@ init_cmacs_cad (void)
 {
   if (init_done) return;
   init_done = true;
+  cmacs_cad_code_gate_init ();
 }
 
 #endif /* HAVE_CMACS_CAD */

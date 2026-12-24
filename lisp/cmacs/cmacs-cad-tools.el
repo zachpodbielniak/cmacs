@@ -45,6 +45,13 @@
 ;;     `project_write_file'.  `cad_print' keeps the C gate as well: a
 ;;     print only starts when START and CONFIRM are both true.
 
+;;
+;;   - A `.ccad' part is C that runs inside Emacs, and no tool can agree
+;;     to that.  The gate in cmacs/cad/cmacs-cad-doc.c compiles only text
+;;     the user agreed to (cmacs-cad.el, the section on consent); for the
+;;     rest `cad_set_source' writes the file and reports that it did not
+;;     run, and `cad_eval' and the tools that evaluate first refuse.
+
 ;;; Code:
 
 (require 'cmacs-brigade-registry)

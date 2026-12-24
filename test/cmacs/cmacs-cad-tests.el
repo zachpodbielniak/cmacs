@@ -664,6 +664,8 @@ imports the mesh and inspects to the source dimensions."
                       (cmacs-cad-error nil))))
           (skip-unless info)   ; crispy frontend compiled out
           (should (equal (plist-get info :language) "crispy"))
+          (cmacs-cad--code-allow
+           (cmacs-cad--code-hash path cmacs-cad-tests--bracket-ccad))
           (cmacs-cad-eval path)
           (should (equal (cmacs-cad-part-names path) '("bracket")))
           ;; Params appear AFTER eval (no static-params capability).
@@ -672,6 +674,323 @@ imports the mesh and inspects to the source dimensions."
                             (cmacs-cad-params path))))
       (cmacs-cad-doc-close path)
       (delete-file path))))
+
+;;; Tier 2: consent for .ccad parts, which are C
+
+(defvar cmacs-redact--as-model)
+(defvar cmacs-cad-editor--workbench)
+(defvar cmacs-cad-tests--asked nil "How often a test's user was asked.")
+
+(defmacro cmacs-cad-tests--with-ccad (spec &rest body)
+  "Run BODY with a .ccad file whose `main' leaves a mark when it runs.
+SPEC is (PATH MARK ANSWER): PATH and MARK are bound to the part and to
+the file it creates.  A person is there, who answers ANSWER, and nothing
+is remembered yet."
+  (declare (indent 1) (debug t))
+  (pcase-let ((`(,path ,mark ,answer) spec))
+    `(let* ((dir (make-temp-file "cmacs-ccad" t))
+            (,path (expand-file-name "part.ccad" dir))
+            (,mark (expand-file-name "ran" dir))
+            (cmacs-cad-trust-file (expand-file-name "state/trust" dir))
+            (cmacs-cad-tests--asked 0))
+       (skip-unless (cmacs-cad-available-p))
+       (with-temp-file ,path (insert (cmacs-cad-tests--marker ,mark)))
+       (skip-unless (condition-case nil (cmacs-cad-doc-open ,path)
+                      (cmacs-cad-error nil)))
+       (cmacs-cad--code-forget)
+       (unwind-protect
+           (cl-letf (((symbol-function 'cmacs-cad--code-ask)
+                      (lambda (&rest _)
+                        (cl-incf cmacs-cad-tests--asked)
+                        ,answer)))
+             (let ((noninteractive nil)
+                   ;; Rewriting a visited file asks about its lock.
+                   (create-lockfiles nil)
+                   (cmacs-cad-auto-workbench nil))
+               ,@body))
+         (when-let* ((buffer (find-buffer-visiting ,path)))
+           (with-current-buffer buffer (set-buffer-modified-p nil))
+           (kill-buffer buffer))
+         (cmacs-cad-doc-close ,path)
+         (cmacs-cad--code-forget)
+         (delete-directory dir t)))))
+
+(defun cmacs-cad-tests--marker (mark &optional size)
+  "The C of a part that creates the file MARK and a box of SIZE."
+  (format "#include <stdio.h>
+int main (void)
+{
+    FILE *f = fopen (\"%s\", \"a\");
+    if (f != NULL) fclose (f);
+    cad_emit_named (\"b\", cad_box (%d, 1, 1));
+    return 0;
+}\n" mark (or size 1)))
+
+(defun cmacs-cad-tests--wait-for (mark)
+  "Wait for the file MARK; return non-nil when it is there."
+  (let ((end (+ (float-time) 30)))
+    (while (and (not (file-exists-p mark)) (< (float-time) end))
+      (accept-process-output nil 0.05))
+    (file-exists-p mark)))
+
+(ert-deftest cmacs-cad-tests-ccad-visiting-runs-nothing ()
+  "Opening a .ccad file, workbench and all, compiles and runs nothing."
+  (cmacs-cad-tests--with-ccad (path mark t)
+    (let ((cmacs-cad-auto-workbench t) (opened nil))
+      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                ((symbol-function 'cmacs-cad-workbench)
+                 (lambda (&rest _) (setq opened t)))
+                ((symbol-function 'cmacs-libregnum-supported-p)
+                 (lambda (&rest _) t))
+                ;; The idle timer, now.
+                ((symbol-function 'run-with-idle-timer)
+                 (lambda (_s _r fn &rest args) (apply fn args))))
+        (with-current-buffer (find-file-noselect path)
+          (should (derived-mode-p 'cmacs-cad-crispy-mode))
+          (switch-to-buffer (current-buffer))
+          (cmacs-cad--maybe-auto-workbench)
+          ;; Saving does not run it either.
+          (cmacs-cad--after-save)
+          (cmacs-cad-eval-buffer t)))
+      (accept-process-output nil 0.3)
+      (should-not opened)
+      (should (= 0 cmacs-cad-tests--asked))
+      (should-not (file-exists-p mark)))))
+
+(ert-deftest cmacs-cad-tests-ccad-visiting-runs-no-makefile ()
+  "Nor does opening it run the Makefile beside it, by way of flymake.
+The checker `c-mode' installs runs `make check-syntax' there."
+  (skip-unless (executable-find "make"))
+  (cmacs-cad-tests--with-ccad (path mark t)
+    (write-region (format "check-syntax:\n\ttouch %s\n" mark) nil
+                  (expand-file-name "Makefile" (file-name-directory path)))
+    (with-current-buffer (find-file-noselect path)
+      (should-not (memq 'flymake-cc flymake-diagnostic-functions))
+      (flymake-start)
+      (accept-process-output nil 0.5)
+      (should-not (file-exists-p mark)))))
+
+(ert-deftest cmacs-cad-tests-ccad-asks-once-per-text ()
+  "C-c C-c asks, a yes is remembered for that text, and a no is a no."
+  (let ((answer nil))
+    (cmacs-cad-tests--with-ccad (path mark answer)
+      (with-current-buffer (find-file-noselect path)
+        (cmacs-cad-eval-buffer)
+        (should (= 1 cmacs-cad-tests--asked))
+        (should (equal cmacs-cad--last-error cmacs-cad--code-refused))
+        (accept-process-output nil 0.2)
+        (should-not (file-exists-p mark))
+        (setq answer t)
+        (cmacs-cad-eval-buffer)
+        (should (cmacs-cad-tests--wait-for mark))
+        (should (= 2 cmacs-cad-tests--asked))
+        (cmacs-cad-eval-buffer)
+        (should (= 2 cmacs-cad-tests--asked)))
+      (should (= #o600 (logand #o777 (file-modes cmacs-cad-trust-file))))
+      ;; Another session: only the file remembers.
+      (cmacs-cad--code-forget)
+      (should (cmacs-cad-code-ensure-file path))
+      (kill-buffer (find-buffer-visiting path))
+      ;; What was agreed to is the text, not the name.
+      (with-temp-file path (insert (cmacs-cad-tests--marker mark 2)))
+      (should-not (cmacs-cad-code-ensure-file path))
+      ;; And it can be taken back.
+      (with-temp-file path (insert (cmacs-cad-tests--marker mark)))
+      (should (cmacs-cad-code-ensure-file path))
+      (cmacs-cad-forget-code)
+      (should-not (cmacs-cad-code-ensure-file path)))))
+
+(ert-deftest cmacs-cad-tests-ccad-own-edits-stay-trusted ()
+  "Editing a part you let run does not ask again; other changes do."
+  (cmacs-cad-tests--with-ccad (path mark t)
+    (ignore mark)
+    (save-window-excursion
+      (switch-to-buffer (find-file-noselect path))
+      (cmacs-cad-eval-buffer)
+      (should (= 1 cmacs-cad-tests--asked))
+      ;; The user types and saves.
+      (let ((this-command 'self-insert-command))
+        (goto-char (point-max))
+        (insert "/* mine */\n"))
+      (let ((save-silently t)) (save-buffer))
+      (should (cmacs-cad--code-ensure-buffer))
+      (should (= 1 cmacs-cad-tests--asked))
+      ;; An agent edits, through a tool call.
+      (let ((this-command 'self-insert-command) (inhibit-interaction t))
+        (insert "/* not mine */\n"))
+      (should-not (cmacs-cad--code-ensure-buffer))
+      (cmacs-cad-eval-buffer)
+      (should (= 2 cmacs-cad-tests--asked))
+      ;; A process or timer does: no command is running.
+      (let ((this-command nil))
+        (insert "/* nor this */\n"))
+      (should-not (cmacs-cad--code-ensure-buffer))
+      ;; The file changes on disk and is read again.
+      (cmacs-cad-eval-buffer)
+      (should (= 3 cmacs-cad-tests--asked))
+      (set-buffer-modified-p nil)
+      ;; Not through `with-temp-file': it asks about the visiting buffer.
+      (call-process "sh" nil nil nil "-c" "echo 'int main (void);' > \"$0\""
+                    path)
+      (let ((this-command 'revert-buffer))
+        (revert-buffer t t t))
+      (should-not (cmacs-cad--code-ensure-buffer)))))
+
+(ert-deftest cmacs-cad-tests-ccad-only-a-person-can-agree ()
+  "No agent, RPC, macro or batch run is asked, whatever it calls."
+  (cmacs-cad-tests--with-ccad (path mark t)
+    (let ((source (cmacs-cad-tests--marker mark)))
+      (let ((inhibit-interaction t))
+        (should-not (cmacs-cad-code-ensure path source t)))
+      (let ((noninteractive t))
+        (should-not (cmacs-cad-code-ensure path source t)))
+      (let ((executing-kbd-macro [?y]))
+        (should-not (cmacs-cad-code-ensure path source t)))
+      (require 'cmacs-redact)
+      (let ((cmacs-redact--as-model t))
+        (should-not (cmacs-cad-code-ensure path source t)))
+      (should (= 0 cmacs-cad-tests--asked))
+      ;; The primitives themselves, under everything else.
+      (should-error (cmacs-cad-eval path) :type 'cmacs-cad-error)
+      (should-error (cmacs-cad-export path (concat mark ".stl") 'stl)
+                    :type 'cmacs-cad-error)
+      (let ((result nil))
+        (cmacs-cad-eval-async path (lambda (r) (setq result r)))
+        (let ((end (+ (float-time) 30)))
+          (while (and (null result) (< (float-time) end))
+            (accept-process-output nil 0.05)))
+        (should result)
+        (should-not (plist-get result :ok)))
+      (should-not (file-exists-p mark)))))
+
+(ert-deftest cmacs-cad-tests-ccad-tools-do-not-run-c ()
+  "The CAD tools write a .ccad source but never run one."
+  (cmacs-cad-tests--with-ccad (path mark t)
+    (let ((inhibit-interaction t))
+      (should (string-match-p "only the user can"
+                              (cmacs-cad-mcp-eval path)))
+      (should (string-match-p
+               "only the user can"
+               (cmacs-cad-mcp-set-source
+                path (cmacs-cad-tests--marker mark 3))))
+      (should (string-match-p
+               "only the user can"
+               (cmacs-cad-mcp-patch-source path "cad_box (3" "cad_box (4")))
+      (ignore-errors (cmacs-cad-mcp-params path))
+      (ignore-errors (cmacs-cad-mcp-section path "z" 0.0))
+      (ignore-errors (cmacs-cad-mcp-export path (concat mark ".stl") "stl"))
+      (ignore-errors (cmacs-cad-mcp-snapshot path))
+      (ignore-errors (cmacs-cad-mcp-inspect path))
+      (ignore-errors (cmacs-cad-mcp-open path)))
+    (should (= 0 cmacs-cad-tests--asked))
+    (should-not (file-exists-p mark))
+    ;; The text did arrive, for the user to look at.
+    (should (string-match-p
+             "cad_box (4"
+             (with-temp-buffer (insert-file-contents path)
+                               (buffer-string))))))
+
+(ert-deftest cmacs-cad-tests-ccad-block-asks ()
+  "An Org block of C asks too, and is remembered for its file."
+  (let ((answer nil))
+    (cmacs-cad-tests--with-ccad (path mark answer)
+      (ignore path)
+      (let ((body (cmacs-cad-tests--marker mark))
+            (buffer-file-name "/tmp/notes.org"))
+        (should-error (cmacs-cad-org-block--execute body nil ".ccad"))
+        (should-not (file-exists-p mark))
+        (setq answer t)
+        (ignore-errors (cmacs-cad-org-block--execute body nil ".ccad"))
+        (should (file-exists-p mark))
+        (should (= 2 cmacs-cad-tests--asked))
+        (ignore-errors (cmacs-cad-org-block--execute body nil ".ccad"))
+        (should (= 2 cmacs-cad-tests--asked))))))
+
+(ert-deftest cmacs-cad-tests-cad-cannot-touch-files ()
+  "No spelling of a file primitive reaches the disk from a .cad part."
+  (skip-unless (cmacs-cad-available-p))
+  (let* ((dir (make-temp-file "cmacs-cad-esc" t))
+         (mark (expand-file-name "ran" dir))
+         (path (expand-file-name "p.cad" dir)))
+    (unwind-protect
+        (dolist (form
+                 `("(#_open-output-file %S)"
+                   "(call-with-output-file %S (lambda (p) (write 1 p)))"
+                   "((rootlet 'open-output-file) %S)"
+                   "((unlet) 'open-output-file %S)"
+                   "(with-let (unlet) (open-output-file %S))"
+                   "(eval '(#_open-output-file %S) (rootlet))"
+                   "(eval-string (format #f \"(#_open-output-file ~S)\" %S))"
+                   "(#_with-output-to-file %S (lambda () (display 1)))"
+                   "(#_system (string-append \"touch \" %S))"))
+          (with-temp-file path
+            (insert (format form mark) "\n(defpart b (box 1 1 1))\n"))
+          (ignore-errors (cmacs-cad-eval path))
+          (cmacs-cad-doc-close path)
+          (should-not (file-exists-p mark)))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-cad-tests-superseded-eval-drops-its-callback ()
+  "An evaluation overtaken by an edit lets go of its callback.
+The callback stayed a GC root for the rest of the session."
+  (skip-unless (and (cmacs-cad-available-p)
+                    (fboundp 'cmacs-cad-set-source)))
+  (let ((path (cmacs-cad-tests--fixture cmacs-cad-tests--bracket))
+        (held (make-hash-table :test 'eq :weakness 'key))
+        (last nil) (called 0))
+    (unwind-protect
+        (progn
+          (dotimes (i 30)
+            ;; Made in a function of its own, so no stack slot keeps it.
+            (funcall
+             (lambda ()
+               (let* ((token (list i))
+                      (fn (lambda (_) (cl-incf called) token)))
+                 (puthash token t held)
+                 (cmacs-cad-eval-async path fn))))
+            (cmacs-cad-set-source
+             path (concat cmacs-cad-tests--bracket (format ";; %d\n" i))))
+          (cmacs-cad-eval-async path (lambda (r) (setq last r)))
+          (let ((end (+ (float-time) 60)))
+            (while (and (null last) (< (float-time) end))
+              (accept-process-output nil 0.05)))
+          (should last)
+          (accept-process-output nil 0.5)
+          (garbage-collect)
+          (garbage-collect)
+          ;; Some were overtaken, and next to none is still held.  A few
+          ;; may be, by the conservative stack scan.
+          (should (< called 25))
+          (should (< (hash-table-count held) 5)))
+      (cmacs-cad-doc-close path)
+      (delete-file path))))
+
+(ert-deftest cmacs-cad-tests-wrong-types-signal ()
+  "An argument of the wrong type signals; many crashed.  In a child."
+  (skip-unless (cmacs-cad-available-p))
+  (let ((form
+         '(progn
+            (dolist (fn '(cmacs-cad-doc-open cmacs-cad-doc-close
+                          cmacs-cad-set-source cmacs-cad-eval
+                          cmacs-cad-part-names cmacs-cad-params
+                          cmacs-cad-feature-tree cmacs-cad-export
+                          cmacs-cad--code-hash
+                          cmacs-cad--code-allow))
+              (when (fboundp fn)
+                (dolist (bad '(42 (a) [1] 1.5))
+                  (condition-case nil
+                      (progn
+                        (apply fn (make-list (car (func-arity fn)) bad))
+                        (princ (format "ACCEPTED %s %S\n" fn bad)))
+                    (wrong-type-argument nil)))))
+            (princ "SURVIVED\n"))))
+    (with-temp-buffer
+      (should (equal 0 (call-process
+                        (expand-file-name invocation-name invocation-directory)
+                        nil t nil "--batch" "-Q" "--eval"
+                        (prin1-to-string form))))
+      (should-not (string-match-p "ACCEPTED" (buffer-string)))
+      (should (string-match-p "^SURVIVED$" (buffer-string))))))
 
 (ert-deftest cmacs-cad-tests-vocabulary-introspection ()
   (skip-unless (cmacs-cad-available-p))
@@ -815,6 +1134,8 @@ changes the viewport (the buffer-text -> libregnum set-source bridge)."
          (snap1 (make-temp-file "cmacs-cad-snap" nil ".png"))
          (snap2 (make-temp-file "cmacs-cad-snap" nil ".png"))
          (cmacs-cad-eval-on-save nil)
+         ;; Its idle timer would open the workbench first.
+         (cmacs-cad-auto-workbench nil)
          (part-buffer (find-file-noselect path))
          editor)
     (unwind-protect
@@ -854,6 +1175,31 @@ changes the viewport (the buffer-text -> libregnum set-source bridge)."
       (ignore-errors (delete-file snap1))
       (ignore-errors (delete-file snap2)))))
 
+(ert-deftest cmacs-cad-tests-workbench-shows-an-allowed-ccad ()
+  "The workbench refuses C you did not allow, and renders it once you do.
+libregnum bakes through its own copy of the document, from the file."
+  (cmacs-cad-tests--skip-unless-workbench)
+  (require 'cmacs-cad-editor)
+  (let ((answer nil))
+    (cmacs-cad-tests--with-ccad (path mark answer)
+      (let ((part (find-file-noselect path)) editor)
+        (unwind-protect
+            (with-current-buffer part
+              (should-error (cmacs-cad-workbench) :type 'user-error)
+              (should-not (buffer-local-value
+                           'cmacs-cad-editor--workbench part))
+              (should-not (file-exists-p mark))
+              (setq answer t)
+              (cmacs-cad-workbench)
+              (setq editor (buffer-local-value
+                            'cmacs-cad-editor--workbench part))
+              (should (buffer-live-p editor))
+              (should (cmacs-cad-tests--wait-for mark)))
+          (when (buffer-live-p editor)
+            (with-current-buffer editor (set-buffer-modified-p nil))
+            (let ((kill-buffer-query-functions nil))
+              (kill-buffer editor))))))))
+
 (ert-deftest cmacs-cad-tests-workbench-param-slider ()
   "Editing a param in the inspector changes geometry and is undoable.
 Sets the thickness override via the undoable path, snapshots before and
@@ -867,6 +1213,8 @@ after, and asserts undo restores the original bytes (geometry restored)."
          (snap1 (make-temp-file "cmacs-cad-snap" nil ".png"))
          (snap2 (make-temp-file "cmacs-cad-snap" nil ".png"))
          (cmacs-cad-eval-on-save nil)
+         ;; Its idle timer would open the workbench first.
+         (cmacs-cad-auto-workbench nil)
          (part-buffer (find-file-noselect path))
          editor id)
     (cl-flet ((bytes (f) (with-temp-buffer
