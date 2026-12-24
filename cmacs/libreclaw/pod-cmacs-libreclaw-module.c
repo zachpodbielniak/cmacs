@@ -14,15 +14,8 @@
  *   - PodEventSource  : emit events via g_signal_emit on module
  *   - PodEventHandler : handle_event, get_supported_handlers
  *
- * Event emission is driven from cmacs-libreclaw-room.c, which is
- * already connected to libreclaw's GObject signals.  When a signal
- * fires there, cmacs-libreclaw-room calls lc_pod_module_emit_event
- * equivalent — but since we use a different module class, event
- * emission happens via pod_event_source_emit() on this module
- * instance.  For now this initial cut ships the module scaffolding
- * with the supported-handler list and a functional send_message
- * action; event emission is a follow-up pass once the room bridge
- * is wired up. */
+ * Events come from cmacs-libreclaw-room.c, which is connected to
+ * libreclaw's own signals and calls pod_cmacs_libreclaw_module_emit(). */
 
 #include <config.h>
 
@@ -47,7 +40,13 @@ G_DECLARE_FINAL_TYPE (PodCmacsLibreclawModule,
 
 struct _PodCmacsLibreclawModule {
   PodModule parent_instance;
+  gboolean  started;
 };
+
+/* The started instances.  `pod lc = cmacs_libreclaw->new()' makes one,
+   and the engine listens to that, not to the template the manager holds.
+   Main thread only; borrowed, a stopped one takes itself off. */
+static GPtrArray *live_sources = NULL;
 
 static void cmls_source_init  (PodEventSourceInterface  *iface);
 static void cmls_handler_init (PodEventHandlerInterface *iface);
@@ -63,8 +62,7 @@ G_DEFINE_FINAL_TYPE_WITH_CODE (PodCmacsLibreclawModule,
 static const gchar *const source_events[] = {
   "on_cm_lc_message",
   "on_cm_lc_response",
-  "on_cm_lc_room_joined",
-  "on_cm_lc_room_removed",
+  "on_cm_lc_response_failed",
   "on_cm_lc_channel_connected",
   "on_cm_lc_channel_disconnected",
   "on_cm_lc_channel_error",
@@ -101,16 +99,50 @@ cmls_source_start (PodEventSource *self,
                    GMainContext   *context,
                    GError        **error)
 {
-  (void) self;
+  PodCmacsLibreclawModule *mod = POD_CMACS_LIBRECLAW_MODULE (self);
+
   (void) context;
   (void) error;
+  if (!mod->started)
+    {
+      if (live_sources == NULL)
+        live_sources = g_ptr_array_new ();
+      g_ptr_array_add (live_sources, mod);
+    }
+  mod->started = TRUE;
   return TRUE;
 }
 
 static void
 cmls_source_stop (PodEventSource *self)
 {
-  (void) self;
+  PodCmacsLibreclawModule *mod = POD_CMACS_LIBRECLAW_MODULE (self);
+
+  if (mod->started)
+    g_ptr_array_remove (live_sources, mod);
+  mod->started = FALSE;
+}
+
+void
+pod_cmacs_libreclaw_module_emit (const gchar *event_name, GVariant *event_data)
+{
+  g_autoptr (GPtrArray) sources = NULL;
+  guint i;
+
+  g_variant_ref_sink (event_data);
+  if (live_sources != NULL && live_sources->len > 0)
+    {
+      /* A rule may declare a pod, or stop the engine. */
+      sources = g_ptr_array_new_with_free_func (g_object_unref);
+      for (i = 0; i < live_sources->len; i++)
+        g_ptr_array_add (sources,
+                         g_object_ref (g_ptr_array_index (live_sources, i)));
+      for (i = 0; i < sources->len; i++)
+        if (POD_CMACS_LIBRECLAW_MODULE (g_ptr_array_index (sources, i))->started)
+          g_signal_emit_by_name (g_ptr_array_index (sources, i),
+                                 "event-fired", event_name, event_data);
+    }
+  g_variant_unref (event_data);
 }
 
 static void
@@ -153,6 +185,39 @@ cmls_handler_get_params (PodEventHandler *self, const gchar *handler_name,
   return NULL;
 }
 
+/* What rules sent and has not been reported yet, one string a message.
+   A rule on `on_cm_lc_response' that sends would otherwise hear of its
+   own message, and send, for ever.  Main thread only. */
+static GPtrArray *rule_sends = NULL;
+
+static gchar *
+send_key (const gchar *channel, const gchar *room, const gchar *body)
+{
+  return g_strjoin ("\n", channel ? channel : "", room ? room : "",
+                    body ? body : "", NULL);
+}
+
+gboolean
+pod_cmacs_libreclaw_module_sent_by_rule (const gchar *channel,
+                                         const gchar *room,
+                                         const gchar *body)
+{
+  g_autofree gchar *key = send_key (channel, room, body);
+  guint i;
+
+  if (rule_sends == NULL
+      || !g_ptr_array_find_with_equal_func (rule_sends, key, g_str_equal, &i))
+    return FALSE;
+  g_ptr_array_remove_index (rule_sends, i);
+  return TRUE;
+}
+
+void
+pod_cmacs_libreclaw_module_forget_sends (void)
+{
+  g_clear_pointer (&rule_sends, g_ptr_array_unref);
+}
+
 /* The work of a handler, from Emacs's own loop: the LcApp, its channels
    and their list belong to the main thread, and the app may be stopped
    there at any moment.  That is also why it is asked for here and not
@@ -192,6 +257,9 @@ cmls_handle_on_main (const gchar *event_name, GVariant *params,
   if (ch == NULL)
     return FALSE;
 
+  if (rule_sends == NULL)
+    rule_sends = g_ptr_array_new_with_free_func (g_free);
+  g_ptr_array_add (rule_sends, send_key (channel, room, body));
   msg = lc_outbound_message_new (channel, room, NULL, body, NULL, NULL);
   lc_channel_send_message_async (ch, msg, NULL, NULL, NULL);
   lc_outbound_message_free (msg);
@@ -281,7 +349,7 @@ pod_cmacs_libreclaw_module_class_init (PodCmacsLibreclawModuleClass *klass)
 static void
 pod_cmacs_libreclaw_module_init (PodCmacsLibreclawModule *self)
 {
-  (void) self;
+  self->started = FALSE;
 }
 
 /* ── Public API ────────────────────────────────────────────────────── */

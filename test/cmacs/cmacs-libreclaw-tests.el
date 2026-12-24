@@ -999,6 +999,77 @@ on the main thread, and a garbage collection in it is harmless."
       (delete-directory ws t)
       (delete-directory cmacs-libreclaw-cmacs-channel-history-dir t))))
 
+(ert-deftest cmacs-libreclaw-events-reach-rules ()
+  "What happens on a channel fires podomation rules.
+The names were there to bind a rule to, and nothing ever fired one."
+  (skip-unless (fboundp 'cmacs-libreclaw--start-internal))
+  (skip-unless (fboundp 'cmacs-podomation-eval-dsl))
+  (require 'cmacs-libreclaw-cmacs-channel)
+  (when (cmacs-libreclaw-running-p) (cmacs-libreclaw-stop))
+  (when (cmacs-podomation-running-p) (cmacs-podomation-stop))
+  (cmacs-libreclaw-tests--cmacs-channel-reset)
+  (let* ((ws (make-temp-file "cmacs-libreclaw-event-" t))
+         (cmacs-libreclaw-cmacs-channel-history-dir
+          (make-temp-file "cmacs-libreclaw-event-hist-" t))
+         (cmacs-libreclaw-config-file nil)
+         (room "/projects/event-test"))
+    (unwind-protect
+        (progn
+          (cmacs-libreclaw-generate-default-config ws 'claude t)
+          ;; `!help' is one libreclaw answers itself.  Should it reach the
+          ;; agent after all, that is a program that does nothing: the
+          ;; default runs the real one.
+          (with-temp-file cmacs-libreclaw-config-file
+            (insert-file-contents cmacs-libreclaw-config-file)
+            (re-search-forward "^ai:\n")
+            (insert "  provider: \"acp\"\n  command: \"/bin/false\"\n"))
+          (cmacs-libreclaw-start)
+          (cmacs-libreclaw-tests--await-channel)
+          (let ((buf (cmacs-libreclaw-cmacs-channel--ensure-buffer room))
+                (deadline (+ (float-time) 20)))
+            (cmacs-podomation-eval-dsl
+             (concat
+              "pod ed = cmacs->new();"
+              "pod lc = cmacs_libreclaw->new();"
+              ;; Two that would keep each other going if a rule heard of
+              ;; what rules send.
+              "lc->on_cm_lc_response => cmacs_libreclaw->send_message("
+              "\"cmacs\", \"" room "\", \"echo {event->body}\");"
+              "lc->on_cm_lc_message where event->room == \"" room "\" =>"
+              " cmacs_libreclaw->send_message(\"cmacs\", \"" room "\","
+              " \"heard {event->body} on {event->channel}\");"
+              "ed->on_buffer_save => cmacs_libreclaw->send_message("
+              "\"cmacs\", \"" room "\", \"from a rule\");"))
+            (cmacs-podomation-emit-event "on_buffer_save" nil)
+            (cmacs-libreclaw-cmacs-channel-inject room "me" "!help")
+            (with-current-buffer buf
+              (while (and (not (and (string-search "from a rule" (buffer-string))
+                                    (string-search "heard !help on cmacs"
+                                                   (buffer-string))
+                                    ;; libreclaw's own answer was one.
+                                    (string-search "echo " (buffer-string))))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.05))
+              (accept-process-output nil 0.5)
+              (should (string-search "from a rule" (buffer-string)))
+              (should (string-search "heard !help on cmacs"
+                                     (buffer-string)))
+              (should (= 1 (cl-count-if
+                            (lambda (l) (string-search "echo " l))
+                            (split-string (buffer-string) "\n"))))
+              (should-not (string-search "echo from a rule" (buffer-string)))
+              (should-not (string-search "echo heard" (buffer-string)))))
+          ;; Nothing is told once the engine or the app is gone.
+          (cmacs-podomation-stop)
+          (cmacs-libreclaw-cmacs-channel-inject room "me" "!help")
+          (accept-process-output nil 0.2)
+          (cmacs-libreclaw-stop))
+      (when (cmacs-libreclaw-running-p) (cmacs-libreclaw-stop))
+      (when (cmacs-podomation-running-p) (cmacs-podomation-stop))
+      (cmacs-libreclaw-tests--cmacs-channel-reset)
+      (delete-directory ws t)
+      (delete-directory cmacs-libreclaw-cmacs-channel-history-dir t))))
+
 (ert-deftest cmacs-libreclaw-rules-wait-for-the-main-thread ()
   "A handler does its work on the main thread, not where the engine is.
 The engine calls it on a worker thread, which went through the app's
