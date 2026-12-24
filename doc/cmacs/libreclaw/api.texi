@@ -159,11 +159,18 @@ Queue an outbound message.  Returns @code{t} immediately; delivery
 is async.
 
 @item cmacs-libreclaw-join-room CHANNEL-ID ROOM-ID
-Signals @code{cmacs-libreclaw-error} — libreclaw 0.18.0 does not
-expose a public join-room API.  Use @code{auto_join} in config.yaml.
+Have the Matrix channel join a room, by id or @code{#alias}.  Returns
+@code{t} once the homeserver has been asked.  The room is heard until
+libreclaw stops; add it to @code{channels.matrix.rooms} to keep it.
+Signals @code{cmacs-libreclaw-error} for a channel that is not Matrix,
+something that is not a room, or a missing access token.
 
 @item cmacs-libreclaw-leave-room CHANNEL-ID ROOM-ID
-Same — not supported in 0.18.0.
+The other way round, by room id only.
+
+@item cmacs-libreclaw-membership-functions
+Hook called with @code{(CHANNEL ROOM-ID JOIN ERROR)} when the homeserver
+has answered; ERROR is nil or a string saying why it failed.
 @end table
 
 @subsection Hatch

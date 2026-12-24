@@ -59,11 +59,16 @@ into a shell command or an @code{eval}.
 @tab async send; by position or by name
 @item @code{join_room}
 @tab @code{channel}, @code{room}
-@tab not implemented; a rule that calls it fails with a warning
+@tab asks the homeserver to join a Matrix room, by id or @code{#alias}
 @item @code{leave_room}
 @tab @code{channel}, @code{room}
-@tab not implemented; a rule that calls it fails with a warning
+@tab asks it to leave one, by id
 @end multitable
+
+A rule goes on once the homeserver has been asked.  How it went is said
+in the echo area and passed to
+@code{cmacs-libreclaw-membership-functions}; there is no podomation
+event for it.
 
 @subsection Example DSL
 

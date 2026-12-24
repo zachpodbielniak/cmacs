@@ -540,6 +540,22 @@ tracks the live conversation."
             (end-of-line)
             (insert "\n** (room closed)\n")))))))
 
+(defvar cmacs-libreclaw-membership-functions nil
+  "Functions called when a room has been joined or left, or could not be.
+Each is called with CHANNEL, ROOM-ID, JOIN (non-nil for a join) and
+ERROR, a string saying why it failed or nil.")
+
+(defun cmacs-libreclaw--on-membership (channel room-id join error)
+  "Say how joining or leaving ROOM-ID on CHANNEL went.
+JOIN and ERROR are as for `cmacs-libreclaw-membership-functions'."
+  (message "[libreclaw] %s"
+           (cond (error (format "could not %s %s: %s"
+                                (if join "join" "leave") room-id error))
+                 (join (format "joined %s" room-id))
+                 (t (format "left %s" room-id))))
+  (run-hook-with-args 'cmacs-libreclaw-membership-functions
+                      channel room-id join error))
+
 (defun cmacs-libreclaw--on-message (channel room-id msg-plist &rest _)
   "Handle inbound message.  MSG-PLIST is a plist of message fields.
 

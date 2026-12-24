@@ -21,12 +21,19 @@
 
 #include <libreclaw.h>
 #include <glib.h>
+#include <json-glib/json-glib.h>
+#include <libsoup/soup.h>
+#include <yaml-glib.h>
 
 #include "lisp.h"
 #include "cmacs-libreclaw.h"
 #ifdef HAVE_CMACS_PODOMATION
 #include "pod-cmacs-libreclaw-module.h"
 #endif
+
+/* Rooms joined from here; see `Joining and leaving' below.  Main thread
+ * only. */
+static GHashTable *joined_rooms = NULL;
 
 /* Tell podomation's rules.  The arguments after EVENT are pairs of a name
  * and a string, which may be NULL, and end with a NULL name.  TIMESTAMP
@@ -342,6 +349,9 @@ cmacs_libreclaw_room_unwire_signals (LcApp *app)
   pod_cmacs_libreclaw_module_forget_sends ();
 #endif
 
+  /* The next app starts from its configuration. */
+  g_clear_pointer (&joined_rooms, g_hash_table_unref);
+
   sessions = lc_app_get_session_manager (app);
   if (sessions != NULL)
     {
@@ -384,6 +394,314 @@ cmacs_libreclaw_room_unwire_signals (LcApp *app)
         }
       g_clear_pointer (&g_per_channel_signals, g_hash_table_unref);
     }
+}
+
+/* ── Joining and leaving a Matrix room ────────────────────────────── */
+
+/* libreclaw's Matrix channel follows the rooms its user is in and has no
+ * call for changing which those are, so the request is made here, as the
+ * same user on the same homeserver.  It is asynchronous: this is Emacs's
+ * main thread, and under --gowl the desktop's. */
+
+/* Seconds a homeserver may say nothing.  A join over federation is slow. */
+#define MEMBERSHIP_TIMEOUT 120
+
+/* `joined_rooms' is for rooms that `channels.matrix.rooms' does not name:
+ * with such a list the channel hears only what is on it. */
+
+typedef struct
+{
+  gchar    *channel_id;
+  gchar    *room;
+  gboolean  join;
+  GWeakRef  channel;
+} Membership;
+
+static void
+membership_free (Membership *m)
+{
+  g_weak_ref_clear (&m->channel);
+  g_free (m->channel_id);
+  g_free (m->room);
+  g_free (m);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (Membership, membership_free)
+
+/* The access token of `channels.matrix', from where libreclaw takes it:
+ * the file if one is named, read again because it may have been rotated. */
+static gchar *
+matrix_access_token (LcConfig *config, GError **error)
+{
+  const gchar *file, *token = NULL;
+  g_autofree gchar *path = NULL;
+  g_autofree gchar *text = NULL;
+
+  file = lc_config_get_channel_string (config, "matrix",
+                                       "access_token_file");
+  if (file == NULL)
+    {
+      token = lc_config_get_channel_string (config, "matrix",
+                                            "access_token");
+      if (token != NULL && *token != '\0')
+        return g_strdup (token);
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                   "channels.matrix has no access token");
+      return NULL;
+    }
+
+  path = lc_matrix_backend_expand_home (file);
+  if (g_str_has_suffix (path, ".yaml") || g_str_has_suffix (path, ".yml"))
+    {
+      g_autoptr (YamlParser) parser = yaml_parser_new ();
+      YamlNode *root;
+
+      if (!yaml_parser_load_from_file (parser, path, error))
+        return NULL;
+      root = yaml_parser_get_root (parser);
+      if (root != NULL && yaml_node_get_node_type (root) == YAML_NODE_MAPPING)
+        token = yaml_mapping_get_string_member (yaml_node_get_mapping (root),
+                                                "access_token");
+      text = g_strdup (token);
+    }
+  else
+    {
+      g_autoptr (JsonParser) parser = json_parser_new ();
+      JsonNode *root;
+
+      if (!json_parser_load_from_file (parser, path, error))
+        return NULL;
+      root = json_parser_get_root (parser);
+      if (root != NULL && JSON_NODE_HOLDS_OBJECT (root))
+        {
+          JsonObject *object = json_node_get_object (root);
+
+          token = json_object_get_string_member_with_default
+            (object, "access_token",
+             json_object_get_string_member_with_default
+             (object, "accessToken", NULL));
+        }
+      text = g_strdup (token);
+    }
+
+  if (text == NULL || *text == '\0')
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                   "No access token in %s", path);
+      return NULL;
+    }
+  return g_steal_pointer (&text);
+}
+
+/* Let CHANNEL hear the rooms its configuration names and those joined
+ * here.  An empty list there means every joined room, and stays one. */
+static void
+update_room_filter (LcMatrixChannel *channel)
+{
+  LcApp *app = cmacs_libreclaw_get_app ();
+  g_auto (GStrv) configured = NULL;
+  g_autoptr (GPtrArray) rooms = NULL;
+  GHashTableIter iter;
+  gpointer room;
+  guint i;
+
+  if (app == NULL)
+    return;
+  configured = lc_matrix_backend_config_room_ids (lc_app_get_config (app));
+  if (configured == NULL || configured[0] == NULL)
+    return;
+
+  rooms = g_ptr_array_new ();
+  for (i = 0; configured[i] != NULL; i++)
+    g_ptr_array_add (rooms, configured[i]);
+  if (joined_rooms != NULL)
+    {
+      g_hash_table_iter_init (&iter, joined_rooms);
+      while (g_hash_table_iter_next (&iter, &room, NULL))
+        if (!g_strv_contains ((const gchar *const *) configured, room))
+          g_ptr_array_add (rooms, room);
+    }
+  g_ptr_array_add (rooms, NULL);
+  lc_matrix_channel_set_rooms (channel,
+                               (const gchar *const *) rooms->pdata);
+}
+
+/* What a homeserver answered, as an error to show, or NULL if it did as
+ * asked.  A join names the room it ended in, which goes to ROOM_ID: what
+ * was asked for may have been an alias. */
+static gchar *
+membership_answer (SoupMessage *msg, GBytes *body, gchar **room_id)
+{
+  g_autoptr (JsonParser) parser = json_parser_new ();
+  JsonObject *object = NULL;
+  const gchar *data, *said = NULL;
+  gsize size = 0;
+  guint status = soup_message_get_status (msg);
+
+  data = body != NULL ? g_bytes_get_data (body, &size) : NULL;
+  if (size > 0 && json_parser_load_from_data (parser, data, (gssize) size,
+                                              NULL))
+    {
+      JsonNode *root = json_parser_get_root (parser);
+
+      if (root != NULL && JSON_NODE_HOLDS_OBJECT (root))
+        object = json_node_get_object (root);
+    }
+
+  if (SOUP_STATUS_IS_SUCCESSFUL (status))
+    {
+      if (object != NULL)
+        *room_id = g_strdup (json_object_get_string_member_with_default
+                             (object, "room_id", NULL));
+      return NULL;
+    }
+
+  if (object != NULL)
+    {
+      said = json_object_get_string_member_with_default (object, "error",
+                                                         NULL);
+      if (said == NULL)
+        said = json_object_get_string_member_with_default (object, "errcode",
+                                                           NULL);
+    }
+  return said != NULL
+    ? g_strdup_printf ("%s (HTTP %u)", said, status)
+    : g_strdup_printf ("the homeserver answered HTTP %u", status);
+}
+
+static void
+on_membership_done (GObject *source, GAsyncResult *res, gpointer data)
+{
+  g_autoptr (Membership) m = data;
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GBytes) body = NULL;
+  g_autoptr (LcMatrixChannel) channel = g_weak_ref_get (&m->channel);
+  g_autofree gchar *room_id = NULL;
+  g_autofree gchar *failure = NULL;
+  g_autofree gchar *expr = NULL;
+  g_autofree gchar *q_channel = NULL, *q_room = NULL, *q_failure = NULL;
+  SoupMessage *msg;
+
+  body = soup_session_send_and_read_finish (SOUP_SESSION (source), res,
+                                            &error);
+  msg = soup_session_get_async_result_message (SOUP_SESSION (source), res);
+  failure = error != NULL ? g_strdup (error->message)
+                          : membership_answer (msg, body, &room_id);
+
+  /* Stopped meanwhile: the room was joined or left all the same, but
+     there is no channel for it to matter to. */
+  if (channel == NULL || cmacs_libreclaw_get_app () == NULL)
+    return;
+
+  if (room_id == NULL || !lc_matrix_backend_room_id_is_valid (room_id))
+    {
+      g_free (room_id);
+      room_id = g_strdup (m->room);
+    }
+
+  if (failure == NULL)
+    {
+      if (joined_rooms == NULL)
+        joined_rooms = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                              g_free, NULL);
+      if (m->join)
+        g_hash_table_add (joined_rooms, g_strdup (room_id));
+      else
+        g_hash_table_remove (joined_rooms, room_id);
+      update_room_filter (channel);
+    }
+  else
+    g_warning ("cmacs_libreclaw: could not %s %s: %s",
+               m->join ? "join" : "leave", m->room, failure);
+
+  q_channel = qstr (m->channel_id);
+  q_room = qstr (room_id);
+  q_failure = qstr (failure);
+  expr = g_strdup_printf ("(cmacs-libreclaw--on-membership %s %s %s %s)",
+                          q_channel, q_room, m->join ? "t" : "nil",
+                          q_failure);
+  cmacs_libreclaw_dispatch_expr (expr);
+}
+
+gboolean
+cmacs_libreclaw_room_set_membership (LcChannel *channel, const gchar *room,
+                                     gboolean join, GError **error)
+{
+  LcApp *app = cmacs_libreclaw_get_app ();
+  g_autoptr (SoupSession) session = NULL;
+  g_autoptr (SoupMessage) msg = NULL;
+  g_autofree gchar *base = NULL, *escaped = NULL, *url = NULL;
+  g_autofree gchar *token = NULL, *bearer = NULL;
+  g_autoptr (GBytes) body = NULL;
+  const gchar *homeserver;
+  Membership *m;
+  gsize len;
+
+  if (app == NULL || !LC_IS_MATRIX_CHANNEL (channel))
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                   "Only a Matrix channel has rooms to join or leave");
+      return FALSE;
+    }
+  /* An alias (#name:server) can be joined but not left. */
+  if (!lc_matrix_backend_room_id_is_valid (room)
+      && !(join && room != NULL && room[0] == '#'
+           && strchr (room, ':') != NULL && strlen (room) <= 255
+           && g_utf8_validate (room, -1, NULL)))
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   join ? "Not a Matrix room id or alias: %s"
+                        : "Not a Matrix room id: %s",
+                   room != NULL ? room : "");
+      return FALSE;
+    }
+
+  homeserver = lc_matrix_channel_get_homeserver (LC_MATRIX_CHANNEL (channel));
+  if (homeserver == NULL)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   "The channel has no homeserver");
+      return FALSE;
+    }
+  token = matrix_access_token (lc_app_get_config (app), error);
+  if (token == NULL)
+    return FALSE;
+
+  base = g_strdup (homeserver);
+  for (len = strlen (base); len > 0 && base[len - 1] == '/'; len--)
+    base[len - 1] = '\0';
+  escaped = g_uri_escape_string (room, NULL, FALSE);
+  url = join
+    ? g_strdup_printf ("%s/_matrix/client/v3/join/%s", base, escaped)
+    : g_strdup_printf ("%s/_matrix/client/v3/rooms/%s/leave", base, escaped);
+  msg = soup_message_new (SOUP_METHOD_POST, url);
+  if (msg == NULL)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   "Not a homeserver address: %s", homeserver);
+      return FALSE;
+    }
+
+  /* The token is for this server and no other it may point to. */
+  soup_message_add_flags (msg, SOUP_MESSAGE_NO_REDIRECT);
+  bearer = g_strdup_printf ("Bearer %s", token);
+  soup_message_headers_replace (soup_message_get_request_headers (msg),
+                                "Authorization", bearer);
+  body = g_bytes_new_static ("{}", 2);
+  soup_message_set_request_body_from_bytes (msg, "application/json", body);
+
+  m = g_new0 (Membership, 1);
+  m->channel_id = g_strdup (lc_channel_get_id (channel));
+  m->room = g_strdup (room);
+  m->join = join;
+  g_weak_ref_init (&m->channel, channel);
+
+  /* The request keeps the session until it is over. */
+  session = soup_session_new_with_options ("timeout", MEMBERSHIP_TIMEOUT,
+                                           NULL);
+  soup_session_send_and_read_async (session, msg, G_PRIORITY_DEFAULT, NULL,
+                                    on_membership_done, m);
+  return TRUE;
 }
 
 void

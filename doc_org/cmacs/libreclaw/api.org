@@ -223,13 +223,17 @@ delivery is async.
 
 ** =cmacs-libreclaw-join-room CHANNEL-ID ROOM-ID= (C DEFUN)
 
-Currently signals =cmacs-libreclaw-error= — libreclaw 0.18.0 does
-not expose a public join-room API.  Add rooms to =auto_join= in
-config.yaml and reload.
+Have the Matrix channel CHANNEL-ID join ROOM-ID, a room id (=!opaque:server=) or an alias (=#name:server=).  Returns =t= once the homeserver has been asked, and does not wait for it.  A room joined this way is heard until libreclaw stops, even when the configuration lists the rooms to listen to; add it to =channels.matrix.rooms= to keep it.
+
+Signals =cmacs-libreclaw-error= when CHANNEL-ID is not a Matrix channel, ROOM-ID is not a room, or there is no access token.
 
 ** =cmacs-libreclaw-leave-room CHANNEL-ID ROOM-ID= (C DEFUN)
 
-Same as join-room — not supported in 0.18.0.
+The other way round.  A room is left by its id; an alias is refused.
+
+** =cmacs-libreclaw-membership-functions= (hook)
+
+Called with =(CHANNEL ROOM-ID JOIN ERROR)= when the homeserver has answered: JOIN is non-nil for a join, ERROR is nil or a string saying why it failed.
 
 * Hatch (workspace wizard)
 

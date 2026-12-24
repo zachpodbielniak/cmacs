@@ -171,6 +171,12 @@ static const PodHandlerParamInfo send_message_params[] = {
   { "body",    "string", "Text of the message",          TRUE },
 };
 
+/* `join_room' and `leave_room'.  */
+static const PodHandlerParamInfo membership_params[] = {
+  { "channel", "string", "Id of the Matrix channel", TRUE },
+  { "room",    "string", "Id of the room; its alias will do to join", TRUE },
+};
+
 static const PodHandlerParamInfo *
 cmls_handler_get_params (PodEventHandler *self, const gchar *handler_name,
                          guint *n_params)
@@ -180,6 +186,12 @@ cmls_handler_get_params (PodEventHandler *self, const gchar *handler_name,
     {
       *n_params = G_N_ELEMENTS (send_message_params);
       return send_message_params;
+    }
+  if (g_strcmp0 (handler_name, "join_room") == 0
+      || g_strcmp0 (handler_name, "leave_room") == 0)
+    {
+      *n_params = G_N_ELEMENTS (membership_params);
+      return membership_params;
     }
   *n_params = 0;
   return NULL;
@@ -218,6 +230,54 @@ pod_cmacs_libreclaw_module_forget_sends (void)
   g_clear_pointer (&rule_sends, g_ptr_array_unref);
 }
 
+/* The channel of APP called ID, or NULL.  Borrowed.  */
+static LcChannel *
+find_channel (LcApp *app, const gchar *id)
+{
+  LcChannelManager *mgr = lc_app_get_channel_manager (app);
+  GList *channels, *l;
+  LcChannel *ch = NULL;
+
+  if (mgr == NULL)
+    return NULL;
+  channels = lc_channel_manager_list_channels (mgr);
+  for (l = channels; l != NULL && ch == NULL; l = l->next)
+    if (g_strcmp0 (lc_channel_get_id (l->data), id) == 0)
+      ch = l->data;
+  g_list_free (channels);
+  return ch;
+}
+
+/* `join_room' and `leave_room'.  True once the homeserver was asked; a
+   refusal later is a warning, and `cmacs-libreclaw-membership-functions'. */
+static gboolean
+cmls_membership (LcApp *app, GVariant *params, gboolean join)
+{
+  const gchar *channel, *room;
+  g_autoptr (GError) error = NULL;
+  LcChannel *ch;
+
+  if (!g_variant_is_of_type (params, G_VARIANT_TYPE ("(ss)")))
+    {
+      g_warning ("cmacs_libreclaw: '%s' takes a channel and a room",
+                 join ? "join_room" : "leave_room");
+      return FALSE;
+    }
+  g_variant_get (params, "(&s&s)", &channel, &room);
+  ch = find_channel (app, channel);
+  if (ch == NULL)
+    {
+      g_warning ("cmacs_libreclaw: no channel '%s'", channel);
+      return FALSE;
+    }
+  if (!cmacs_libreclaw_room_set_membership (ch, room, join, &error))
+    {
+      g_warning ("cmacs_libreclaw: %s", error->message);
+      return FALSE;
+    }
+  return TRUE;
+}
+
 /* The work of a handler, from Emacs's own loop: the LcApp, its channels
    and their list belong to the main thread, and the app may be stopped
    there at any moment.  That is also why it is asked for here and not
@@ -228,32 +288,27 @@ cmls_handle_on_main (const gchar *event_name, GVariant *params,
 {
   LcApp *app = cmacs_libreclaw_get_app ();
   const gchar *channel, *room, *body;
-  LcChannelManager *mgr;
-  GList *channels, *l;
-  LcChannel *ch = NULL;
+  LcChannel *ch;
   LcOutboundMessage *msg;
 
   (void) result;
 
-  /* `join_room' and `leave_room' are names without a body so far.  */
-  if (g_strcmp0 (event_name, "send_message") != 0)
+  if (app == NULL || params == NULL)
     {
-      g_warning ("cmacs_libreclaw: '%s' is not implemented", event_name);
+      g_warning ("cmacs_libreclaw: '%s' needs %s", event_name,
+                 app == NULL ? "libreclaw running" : "arguments");
       return FALSE;
     }
-  if (app == NULL || params == NULL
+  if (g_strcmp0 (event_name, "join_room") == 0)
+    return cmls_membership (app, params, TRUE);
+  if (g_strcmp0 (event_name, "leave_room") == 0)
+    return cmls_membership (app, params, FALSE);
+  if (g_strcmp0 (event_name, "send_message") != 0
       || !g_variant_is_of_type (params, G_VARIANT_TYPE ("(sss)")))
     return FALSE;
   g_variant_get (params, "(&s&s&s)", &channel, &room, &body);
 
-  mgr = lc_app_get_channel_manager (app);
-  if (mgr == NULL)
-    return FALSE;
-  channels = lc_channel_manager_list_channels (mgr);
-  for (l = channels; l != NULL && ch == NULL; l = l->next)
-    if (g_strcmp0 (lc_channel_get_id (l->data), channel) == 0)
-      ch = l->data;
-  g_list_free (channels);
+  ch = find_channel (app, channel);
   if (ch == NULL)
     return FALSE;
 

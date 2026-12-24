@@ -16,25 +16,23 @@ which it does since 0.18.0 via the Elisp wrapper.  If that's
 failing, check =(cmacs-podomation-running-p)= and look at the
 =*Messages*= buffer for any podomation error.
 
-* "libreclaw 0.18.0 does not expose a public join-room API"
+* The agent does not answer in a Matrix room
 
-=cmacs-libreclaw-join-room= and =cmacs-libreclaw-leave-room= are
-placeholders in the initial integration.  Add rooms to
-=auto_join= in your YAML config instead:
+Either it has not joined, or the room is not one it listens to.  =cmacs-libreclaw-join-room= joins it now, and the echo area says how that went.  =rooms= in the YAML config limits which rooms are heard; with none listed it hears every room it is in:
 
 #+begin_src yaml
 channels:
-  - id: matrix
-    kind: matrix
-    homeserver: "..."
-    user_id:    "..."
-    access_token: "..."
-    auto_join:
-      - "!roomid1:server"
-      - "!roomid2:server"
+  matrix:
+    enabled: true
+    homeserver: "https://matrix.example.com"
+    user_id: "@bot:example.com"
+    access_token_file: "~/.config/libreclaw/matrix-token"
+    rooms:
+      - room_id: "!general:example.com"
+      - room_id: "!ops:example.com"
 #+end_src
 
-and call =M-x cmacs-libreclaw-reload-config=.
+Then =M-x cmacs-libreclaw-reload-config=.
 
 * "text-read-only: LibreClaw history is read-only"
 

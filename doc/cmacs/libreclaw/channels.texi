@@ -51,18 +51,22 @@ Talks Matrix Client-Server API via libsoup3.  Supports long-poll
 
 @example
 channels:
-  - id: matrix
-    kind: matrix
-    homeserver:   "https://matrix.example.com"
-    user_id:      "@@bot:example.com"
-    access_token: "$@{auth-source:matrix:@@bot:example.com@}"
-    auto_join:
-      - "!general:example.com"
-      - "!ops:example.com"
+  matrix:
+    enabled: true
+    homeserver: "https://matrix.example.com"
+    user_id: "@@bot:example.com"
+    access_token_file: "~/.config/libreclaw/matrix-token"
+    rooms:
+      - room_id: "!general:example.com"
+      - room_id: "!ops:example.com"
 @end example
 
-Runtime room-joining is not currently supported through cmacs — use
-@code{auto_join} and reload.
+@code{rooms} limits which rooms are heard; with none listed, every
+joined room is.  @code{cmacs-libreclaw-join-room} and
+@code{cmacs-libreclaw-leave-room}, or the podomation actions
+@code{join_room} and @code{leave_room}, join and leave one at runtime; a
+room joined that way is heard until libreclaw stops, so add it to
+@code{rooms} to keep it.
 
 @subsection Local (LcLocalChannel)
 

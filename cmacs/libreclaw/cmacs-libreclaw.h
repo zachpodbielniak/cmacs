@@ -22,6 +22,7 @@
  * full libreclaw umbrella.  The implementation files include
  * <libreclaw.h> directly. */
 struct _LcApp;
+struct _LcChannel;
 struct _PodModule;
 
 /* init_cmacs_libreclaw: called from emacs.c during startup.
@@ -62,6 +63,13 @@ extern void cmacs_libreclaw_dispatch_expr (const char *expression);
  * has been set up. */
 extern void cmacs_libreclaw_room_wire_signals   (struct _LcApp *app);
 extern void cmacs_libreclaw_room_unwire_signals (struct _LcApp *app);
+
+/* Ask CHANNEL's homeserver to let its user join or leave ROOM.  Returns
+ * at once; `cmacs-libreclaw--on-membership' hears how it went.  FALSE with
+ * ERROR set when nothing was asked.  Main thread only. */
+extern gboolean cmacs_libreclaw_room_set_membership
+  (struct _LcChannel *channel, const gchar *room, gboolean join,
+   GError **error);
 
 /* Cmacs channel bridge — binds the in-process LcCmacsChannel
  * after the LcApp is up, and detaches before tear-down.  Defined

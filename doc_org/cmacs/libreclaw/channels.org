@@ -51,19 +51,17 @@ long-poll =/sync=, reply threading, room membership events.
 
 #+begin_src yaml
 channels:
-  - id: matrix
-    kind: matrix
+  matrix:
+    enabled: true
     homeserver: "https://matrix.example.com"
-    user_id:    "@bot:example.com"
-    access_token: "${auth-source:matrix:@bot:example.com}"
-    auto_join:
-      - "!general:example.com"
-      - "!ops:example.com"
+    user_id: "@bot:example.com"
+    access_token_file: "~/.config/libreclaw/matrix-token"
+    rooms:
+      - room_id: "!general:example.com"
+      - room_id: "!ops:example.com"
 #+end_src
 
-Room joining at runtime is not currently supported through cmacs
-— use =auto_join= in the config and reload.  See
-=cmacs-libreclaw-join-room= for details.
+=rooms= limits which rooms are heard; with none listed, every joined room is.  =cmacs-libreclaw-join-room= and =cmacs-libreclaw-leave-room=, or the podomation actions =join_room= and =leave_room=, join and leave one at runtime; a room joined that way is heard until libreclaw stops, so add it to =rooms= to keep it.
 
 * Local (LcLocalChannel)
 

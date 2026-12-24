@@ -645,38 +645,59 @@ directly.  */)
   return Qnil;
 }
 
-DEFUN ("cmacs-libreclaw-join-room", Fcmacs_libreclaw_join_room,
-       Scmacs_libreclaw_join_room, 2, 2, 0,
-       doc: /* Matrix-only: join ROOM-ID on CHANNEL-ID.
-
-NOTE: libreclaw 0.18.0 does not expose a public join-room API on
-LcMatrixChannel — rooms are determined at startup from the YAML
-config's auto_join list.  This DEFUN signals a clear error pointing
-at the config; future libreclaw versions can plug in the real API
-here without any Elisp-side changes.  */)
-  (Lisp_Object channel_id, Lisp_Object room_id)
+/* Have CHANNEL_ID join or leave ROOM_ID, or signal why not. */
+static Lisp_Object
+set_membership (Lisp_Object channel_id, Lisp_Object room_id, bool join)
 {
+  GError *error = NULL;
+  Lisp_Object why;
+  LcChannel *ch;
+
   CHECK_STRING (channel_id);
   CHECK_STRING (room_id);
-  xsignal1 (Qcmacs_libreclaw_error,
-            build_string ("join-room not supported by libreclaw 0.18.0; "
-                          "add the room to auto_join in config.yaml and "
-                          "reload, or wait for a newer libreclaw release"));
-  return Qt;  /* unreachable */
+
+  ch = find_channel_by_id (SSDATA (channel_id));
+  if (ch == NULL)
+    xsignal1 (Qcmacs_libreclaw_error,
+              build_string ("Unknown channel id"));
+
+  if (!cmacs_libreclaw_room_set_membership (ch, SSDATA (room_id), join,
+                                            &error))
+    {
+      why = build_string (error != NULL ? error->message : "Failed");
+      g_clear_error (&error);
+      xsignal1 (Qcmacs_libreclaw_error, why);
+    }
+  return Qt;
+}
+
+DEFUN ("cmacs-libreclaw-join-room", Fcmacs_libreclaw_join_room,
+       Scmacs_libreclaw_join_room, 2, 2, 0,
+       doc: /* Have the Matrix channel CHANNEL-ID join ROOM-ID.
+ROOM-ID is a room id (!opaque:server) or an alias (#name:server).
+
+Returns t once the homeserver has been asked; how it went goes to
+`cmacs-libreclaw-membership-functions'.  A room joined this way is heard
+even when the configuration lists the rooms to listen to, until libreclaw
+is stopped; add it to `channels.matrix.rooms' to keep it.
+
+Signals `cmacs-libreclaw-error' when CHANNEL-ID is not a Matrix channel,
+ROOM-ID is not a room, or there is no access token.  */)
+  (Lisp_Object channel_id, Lisp_Object room_id)
+{
+  return set_membership (channel_id, room_id, true);
 }
 
 DEFUN ("cmacs-libreclaw-leave-room", Fcmacs_libreclaw_leave_room,
        Scmacs_libreclaw_leave_room, 2, 2, 0,
-       doc: /* Matrix-only: leave ROOM-ID on CHANNEL-ID.
+       doc: /* Have the Matrix channel CHANNEL-ID leave ROOM-ID.
+ROOM-ID is a room id (!opaque:server); an alias cannot be left.
 
-See `cmacs-libreclaw-join-room' — not supported in libreclaw 0.18.0.  */)
+Returns t once the homeserver has been asked, and signals, as
+`cmacs-libreclaw-join-room' does.  */)
   (Lisp_Object channel_id, Lisp_Object room_id)
 {
-  CHECK_STRING (channel_id);
-  CHECK_STRING (room_id);
-  xsignal1 (Qcmacs_libreclaw_error,
-            build_string ("leave-room not supported by libreclaw 0.18.0"));
-  return Qt;  /* unreachable */
+  return set_membership (channel_id, room_id, false);
 }
 
 /* ── Init ──────────────────────────────────────────────────────────── */

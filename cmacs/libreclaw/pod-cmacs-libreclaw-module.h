@@ -26,8 +26,8 @@
  *
  * Handler actions supported:
  *   send_message(channel, room, body)
- *   join_room(channel, room)      (not implemented)
- *   leave_room(channel, room)     (not implemented)
+ *   join_room(channel, room)      (Matrix; an alias will do)
+ *   leave_room(channel, room)     (Matrix)
  *   set_buffer_property(channel, room, key, value)  (Elisp-side only)
  */
 

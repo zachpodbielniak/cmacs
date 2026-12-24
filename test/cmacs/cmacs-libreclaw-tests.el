@@ -971,7 +971,7 @@ on the main thread, and a garbage collection in it is harmless."
               "ed->on_buffer_save => cmacs_libreclaw->send_message("
               "body: \"by name\", channel: \"cmacs\","
               " room: \"/projects/rule-test\");"
-              ;; Not implemented, so it must not send anything either.
+              ;; Two arguments, not three, and no message whatever.
               "ed->on_buffer_save => cmacs_libreclaw->join_room("
               "\"cmacs\", \"/projects/rule-test\", \"not a message\");"))
             (cmacs-podomation-emit-event "on_buffer_save" nil)
@@ -1070,6 +1070,200 @@ The names were there to bind a rule to, and nothing ever fired one."
       (delete-directory ws t)
       (delete-directory cmacs-libreclaw-cmacs-channel-history-dir t))))
 
+(defvar cmacs-libreclaw-tests--hs-seen nil
+  "What the stand-in homeserver was asked: (METHOD PATH HEAD), newest first.")
+
+(defun cmacs-libreclaw-tests--hs-filter (proc text)
+  "Answer PROC, which sent TEXT, as a homeserver would."
+  (let ((all (concat (process-get proc :text) text)))
+    (process-put proc :text all)
+    (when (string-match "\r\n\r\n" all)
+      (let* ((head (substring all 0 (match-beginning 0)))
+             (body (substring all (match-end 0)))
+             (need (if (string-match "^content-length: \\([0-9]+\\)"
+                                     (downcase head))
+                       (string-to-number (match-string 1 head))
+                     0)))
+        (when (>= (length body) need)
+          (process-put proc :text "")
+          (string-match "\\`\\([A-Z]+\\) \\([^ ?]+\\)" head)
+          (let* ((method (match-string 1 head))
+                 (path (match-string 2 head))
+                 (answer
+                  (cond
+                   ;; A sync with nothing to tell is one that waits.
+                   ((string-suffix-p "/sync" path) nil)
+                   ((string-search "/join/%23ops" path)
+                    '(200 . "{\"room_id\":\"!real:example.org\"}"))
+                   ((string-match-p "/join/\\(!\\|%21\\)closed" path)
+                    '(403 . "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"You are not invited\"}"))
+                   ((string-match-p "/join/\\(!\\|%21\\)moved" path) '(302 . "{}"))
+                   (t '(200 . "{}")))))
+            (push (list method path head) cmacs-libreclaw-tests--hs-seen)
+            (when answer
+              (process-send-string
+               proc (format "HTTP/1.1 %d X\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n%s"
+                            (car answer)
+                            (if (= (car answer) 302)
+                                (format "Location: http://127.0.0.1:%d/stolen\r\n"
+                                        (process-contact proc :service))
+                              "")
+                            (length (cdr answer)) (cdr answer))))))))))
+
+(defun cmacs-libreclaw-tests--hs-asked (path)
+  "Return the request for a path ending in PATH, or nil."
+  (seq-find (lambda (seen) (string-suffix-p path (nth 1 seen)))
+            cmacs-libreclaw-tests--hs-seen))
+
+(defmacro cmacs-libreclaw-tests--with-homeserver (&rest body)
+  "Run BODY with libreclaw on a stand-in Matrix homeserver.
+`told' holds what `cmacs-libreclaw-membership-functions' heard."
+  (declare (indent 0))
+  `(let* ((ws (make-temp-file "cmacs-libreclaw-matrix-" t))
+          (cmacs-libreclaw-tests--hs-seen nil)
+          (cmacs-libreclaw-config-file (expand-file-name "config.yaml" ws))
+          (token (expand-file-name "token.json" ws))
+          (told nil)
+          (cmacs-libreclaw-membership-functions
+           (list (lambda (&rest args) (push args told))))
+          (server (make-network-process
+                   :name "cmacs-libreclaw-hs" :server t :host "127.0.0.1"
+                   :service t :family 'ipv4 :coding 'binary :noquery t
+                   :filter #'cmacs-libreclaw-tests--hs-filter)))
+     (ignore token)
+     (when (cmacs-libreclaw-running-p) (cmacs-libreclaw-stop))
+     (unwind-protect
+         (progn
+           (with-temp-file token (insert "{\"access_token\": \"syt_secret\"}"))
+           (with-temp-file cmacs-libreclaw-config-file
+             (insert (format "agent:
+  name: \"bot\"
+  workspace: %S
+ai:
+  provider: \"acp\"
+  model: \"none\"
+  command: \"/bin/false\"
+channels:
+  matrix:
+    enabled: true
+    homeserver: \"http://127.0.0.1:%d/\"
+    user_id: \"@bot:example.org\"
+    access_token_file: %S
+    rooms:
+      - room_id: \"!listed:example.org\"
+"
+                             ws (process-contact server :service) token)))
+           (cmacs-libreclaw-start)
+           ,@body)
+       (when (cmacs-libreclaw-running-p) (cmacs-libreclaw-stop))
+       (delete-process server)
+       (dolist (proc (process-list))
+         (when (string-prefix-p "cmacs-libreclaw-hs" (process-name proc))
+           (delete-process proc)))
+       (delete-directory ws t))))
+
+(defun cmacs-libreclaw-tests--await (predicate)
+  "Wait until PREDICATE is non-nil, for some seconds, and return it."
+  (let ((deadline (+ (float-time) 10)))
+    (while (and (not (funcall predicate)) (< (float-time) deadline))
+      (accept-process-output nil 0.02))
+    (funcall predicate)))
+
+(ert-deftest cmacs-libreclaw-joins-and-leaves-rooms ()
+  "A Matrix room is joined and left by asking the homeserver.
+Both were names that only signalled.  The request carries the channel's
+own token, to that server only, and what came of it is told."
+  (skip-unless (fboundp 'cmacs-libreclaw--start-internal))
+  (cmacs-libreclaw-tests--with-homeserver
+    ;; An alias, joined: the answer names the room.
+    (should (eq t (cmacs-libreclaw-join-room "matrix" "#ops/x:example.org")))
+    (should (cmacs-libreclaw-tests--await (lambda () told)))
+    (should (equal (car told) '("matrix" "!real:example.org" t nil)))
+    (let ((asked (cmacs-libreclaw-tests--hs-asked
+                  "/_matrix/client/v3/join/%23ops%2Fx%3Aexample.org")))
+      (should asked)
+      (should (equal (car asked) "POST"))
+      ;; The address in the configuration ends in a slash.
+      (should-not (string-prefix-p "//" (nth 1 asked)))
+      (should (string-match-p "^Authorization: Bearer syt_secret\r?$"
+                              (nth 2 asked))))
+
+    (setq told nil)
+    (should (eq t (cmacs-libreclaw-leave-room "matrix" "!real:example.org")))
+    (should (cmacs-libreclaw-tests--await (lambda () told)))
+    (should (equal (car told) '("matrix" "!real:example.org" nil nil)))
+    (should (cl-some (lambda (seen)
+                       (string-match-p "/v3/rooms/[^/]*real[^/]*/leave\\'"
+                                       (nth 1 seen)))
+                     cmacs-libreclaw-tests--hs-seen))
+
+    ;; Refused, in the server's words, and without the token.
+    (setq told nil)
+    (cmacs-libreclaw-join-room "matrix" "!closed:example.org")
+    (should (cmacs-libreclaw-tests--await (lambda () told)))
+    (should (nth 2 (car told)))
+    (should (string-search "You are not invited" (nth 3 (car told))))
+    (should-not (string-search "syt_secret" (nth 3 (car told))))
+
+    ;; Sent elsewhere is not followed: the token would go along.
+    (setq told nil)
+    (cmacs-libreclaw-join-room "matrix" "!moved:example.org")
+    (should (cmacs-libreclaw-tests--await (lambda () told)))
+    (should (nth 3 (car told)))
+    (should-not (cmacs-libreclaw-tests--hs-asked "/stolen"))))
+
+(ert-deftest cmacs-libreclaw-membership-refuses-what-is-no-room ()
+  "Nothing is asked of a homeserver for a name that is not a room's."
+  (skip-unless (fboundp 'cmacs-libreclaw--start-internal))
+  (cmacs-libreclaw-tests--with-homeserver
+    (dolist (bad '("" "nonsense" "#noserver" "!a b:example.org"))
+      (should-error (cmacs-libreclaw-join-room "matrix" bad)
+                    :type 'cmacs-libreclaw-error))
+    ;; An alias names a room to join, not one you are in.
+    (should-error (cmacs-libreclaw-leave-room "matrix" "#ops:example.org")
+                  :type 'cmacs-libreclaw-error)
+    (should-error (cmacs-libreclaw-join-room "nosuch" "!a:example.org")
+                  :type 'cmacs-libreclaw-error)
+    (delete-file token)
+    (should-error (cmacs-libreclaw-join-room "matrix" "!a:example.org")
+                  :type 'cmacs-libreclaw-error)
+    (should-not (cl-some (lambda (seen)
+                           (string-match-p "/join/\\|/leave" (nth 1 seen)))
+                         cmacs-libreclaw-tests--hs-seen))))
+
+(ert-deftest cmacs-libreclaw-membership-outlives-the-app ()
+  "An answer that comes when libreclaw is stopped harms nothing."
+  (skip-unless (fboundp 'cmacs-libreclaw--start-internal))
+  (cmacs-libreclaw-tests--with-homeserver
+    (cmacs-libreclaw-join-room "matrix" "!late:example.org")
+    (cmacs-libreclaw-stop)
+    (cmacs-libreclaw-tests--await
+     (lambda () (cmacs-libreclaw-tests--hs-asked "example.org")))
+    (accept-process-output nil 0.3)
+    (garbage-collect)
+    (should-not told)))
+
+(ert-deftest cmacs-libreclaw-rules-join-and-leave-rooms ()
+  "A podomation rule joins and leaves rooms, by position or by name."
+  (skip-unless (fboundp 'cmacs-libreclaw--start-internal))
+  (skip-unless (fboundp 'cmacs-podomation-eval-dsl))
+  (when (cmacs-podomation-running-p) (cmacs-podomation-stop))
+  (unwind-protect
+      (cmacs-libreclaw-tests--with-homeserver
+        (cmacs-podomation-eval-dsl
+         (concat
+          "pod ed = cmacs->new();"
+          "ed->on_buffer_save => cmacs_libreclaw->join_room("
+          "\"matrix\", \"!one:example.org\");"
+          "ed->on_buffer_save => cmacs_libreclaw->leave_room("
+          "room: \"!two:example.org\", channel: \"matrix\");"))
+        (cmacs-podomation-emit-event "on_buffer_save" nil)
+        (should (cmacs-libreclaw-tests--await
+                 (lambda () (= 2 (length told)))))
+        (should (member '("matrix" "!one:example.org" t nil) told))
+        (should (member '("matrix" "!two:example.org" nil nil) told)))
+    (when (cmacs-podomation-running-p) (cmacs-podomation-stop))))
+
 (ert-deftest cmacs-libreclaw-rules-wait-for-the-main-thread ()
   "A handler does its work on the main thread, not where the engine is.
 The engine calls it on a worker thread, which went through the app's
@@ -1110,7 +1304,7 @@ says has to come after that.  In a child, for its standard error."
                    (accept-process-output nil 1))))))
           (goto-char (point-min))
           (should (re-search-forward "^BUSY NO MORE" nil t))
-          (should (search-forward "'leave_room' is not implemented" nil t)))
+          (should (search-forward "no channel 'a'" nil t)))
       (delete-directory home t))))
 
 (ert-deftest cmacs-libreclaw-cmacs-channel-bang-help-round-trip ()

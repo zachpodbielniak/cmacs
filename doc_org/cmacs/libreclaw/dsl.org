@@ -38,8 +38,10 @@ shell command or an =eval=.
 | Action         | Arguments                        | Effect                          |
 |----------------|----------------------------------|---------------------------------|
 | =send_message= | =channel=, =room=, =body=           | async send; by position or by name |
-| =join_room=    | =channel=, =room=                  | not implemented; a rule that calls it fails with a warning |
-| =leave_room=   | =channel=, =room=                  | not implemented; a rule that calls it fails with a warning |
+| =join_room=    | =channel=, =room=                  | asks the homeserver to join a Matrix room, by id or =#alias= |
+| =leave_room=   | =channel=, =room=                  | asks it to leave one, by id |
+
+A rule goes on once the homeserver has been asked.  How it went is said in the echo area and passed to =cmacs-libreclaw-membership-functions=; there is no podomation event for it.  A channel that is not Matrix, or a room that is not one, fails the rule with a warning.
 
 * Example DSL
 

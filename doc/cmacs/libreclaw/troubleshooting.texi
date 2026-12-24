@@ -13,12 +13,13 @@ running.  Either:
 
 or let @code{cmacs-libreclaw-start} auto-start podomation for you.
 
-@subsection ``libreclaw 0.18.0 does not expose a public join-room API''
+@subsection The agent does not answer in a Matrix room
 
-@code{cmacs-libreclaw-join-room} and @code{-leave-room} are
-placeholders in the initial integration.  Add rooms to
-@code{auto_join} in your YAML config and call
-@code{cmacs-libreclaw-reload-config}.
+Either it has not joined, or the room is not one it listens to.
+@code{cmacs-libreclaw-join-room} joins it now, and the echo area says
+how that went.  @code{channels.matrix.rooms} in the YAML config limits
+which rooms are heard; with none listed it hears every room it is in.
+Call @code{cmacs-libreclaw-reload-config} after changing it.
 
 @subsection ``text-read-only: LibreClaw history is read-only''
 
