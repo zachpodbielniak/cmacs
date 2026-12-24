@@ -381,7 +381,7 @@ clawtilla 0.10 hands an agent's work to a *Grok bot*: a routine in Grok with a w
 - *The bots.*  Each row shows who may reach the bot, whether it has a routine key (=no key= otherwise), and whether it can report over MCP or only over HTTP.  =R= shows the standing prompt to paste into the bot's routine once (=grok.routine_prompt=).  =Y= mints the bot's MCP key (=grok.mcp_key=) after a confirmation: the key is shown once, and minting another stops the old one at once.
 - *Every job*, newest first (=grok.jobs=).  The badge's label and colour are libclawt's (the ="grok-job-state"= enum family: nick, label, tone, and whether it needs somebody), never a table in this client.  The bot's result, or its note, folds under the row and is inserted as plain text, because it was written outside the fleet.
 
-=i= hands a bot some work.  It picks the bot (the one at point, or asks), then the agent the answer goes to; only agents the bot is shared with are offered.  You write the instructions in a composer buffer: =C-c C-c= sends (=grok.send=), =C-u C-c C-c= also asks for context, and =C-c C-k= abandons it.
+=i= hands a bot some work.  It picks the bot (the one at point, or asks), then the agent the answer goes to; only agents the bot is shared with are offered.  You write the instructions in a composer buffer: =C-c C-c= sends (=grok.send=), =C-u C-c C-c= also asks for context, and =C-c C-k= abandons it.  =S= in the section's menu (=cmacs-clawtilla-grok-setup=) sets a bot up in one step.
 
 The tab says =Grok (N)= when N jobs need somebody: failed, unanswered, refused, or back with a question.  That is the daemon's =attention= count, refreshed on =grok.job_updated= and =grok.bots_changed=, so it goes down as well as up, and it is fetched even while the page is not open.
 
@@ -436,6 +436,10 @@ business (=clawtilla account login=); no credential passes through
 here.  The panel reloads on =account.changed=, so an account added from
 another client appears.  Which account an agent uses is chosen on the
 agent's page.
+
+*Matrix* is under Integrations.  =M= signs in, =L= lists rooms, =mv=
+verifies an agent's device, =mx= sets up cross-signing (=C-u= replaces
+the keys) and =ms= shows the verification status.
 
 *** Notifications and unread
 

@@ -165,6 +165,7 @@ typedef struct
   gchar    *result;        /* out, owned; NULL when error is set */
   gchar    *error;         /* out, owned */
   gboolean  done;
+  gboolean  abandoned;     /* the worker has stopped waiting */
   GMutex    lock;
   GCond     cond;
 } CmacsAiToolCall;
@@ -210,6 +211,20 @@ static gboolean
 cmacs_ai_tool__call_on_main (gpointer user)
 {
   CmacsAiToolCall *c = user;
+  gboolean abandoned;
+
+  /* Nobody is waiting any more: the run was cancelled, or the model has
+   * been told that this call timed out.  Running it now would be doing
+   * something that was called off. */
+  g_mutex_lock (&c->lock);
+  abandoned = c->abandoned;
+  g_mutex_unlock (&c->lock);
+  if (abandoned)
+    {
+      cmacs_ai_tool_call_unref (c);
+      return G_SOURCE_REMOVE;
+    }
+
   Lisp_Object key = cmacs_ai_tools__cb_key (c->exec_id, c->tool_name);
   Lisp_Object cb  = Fgethash (key, Vcmacs_ai__tool_callbacks, Qnil);
 
@@ -248,13 +263,27 @@ cmacs_ai_tool__call_on_main (gpointer user)
   return G_SOURCE_REMOVE;
 }
 
+/* The run was cancelled: wake the worker waiting on CALL.  Any thread. */
+static void
+cmacs_ai_tool__on_cancelled (GCancellable *cancellable, gpointer user)
+{
+  CmacsAiToolCall *c = user;
+
+  (void) cancellable;
+  g_mutex_lock (&c->lock);
+  g_cond_signal (&c->cond);
+  g_mutex_unlock (&c->lock);
+}
+
 static gchar *
 cmacs_ai_tool__elisp_dispatch (AiToolUse    *tool_use,
                                GCancellable *cancellable,
                                GError      **error,
                                gpointer      user_data)
 {
-  (void) cancellable;
+  if (g_cancellable_set_error_if_cancelled (cancellable, error))
+    return NULL;
+
   CmacsAiToolCtx *ctx = user_data;
   JsonNode *in = ai_tool_use_get_input (tool_use);
   g_autofree gchar *input_str = in
@@ -264,6 +293,7 @@ cmacs_ai_tool__elisp_dispatch (AiToolUse    *tool_use,
                             ai_tool_use_get_id (tool_use));
   gchar *result = NULL;
   gboolean timed_out = FALSE;
+  gboolean cancelled = FALSE;
 
   if (cmacs_ai__main_gthread != NULL
       && g_thread_self () == cmacs_ai__main_gthread)
@@ -283,17 +313,33 @@ cmacs_ai_tool__elisp_dispatch (AiToolUse    *tool_use,
        * to an in-process agent. */
       gint64 deadline = g_get_monotonic_time ()
         + cmacs_ai_tool_call_timeout * G_TIME_SPAN_SECOND;
+      gulong cancel_id = cancellable == NULL ? 0
+        : g_cancellable_connect (cancellable,
+                                 G_CALLBACK (cmacs_ai_tool__on_cancelled),
+                                 call, NULL);
 
       g_main_context_invoke (cmacs_glib_get_context (),
                              cmacs_ai_tool__call_on_main, call);
 
       g_mutex_lock (&call->lock);
-      while (!call->done && !timed_out)
+      while (!call->done && !timed_out && !cancelled)
         {
-          if (!g_cond_wait_until (&call->cond, &call->lock, deadline))
-            timed_out = TRUE;
+          if (g_cancellable_is_cancelled (cancellable))
+            cancelled = TRUE;
+          else if (!g_cond_wait_until (&call->cond, &call->lock, deadline))
+            timed_out = !call->done;
         }
+      call->abandoned = !call->done;
       g_mutex_unlock (&call->lock);
+      /* Waits for a handler that is running, so not under the lock. */
+      g_cancellable_disconnect (cancellable, cancel_id);
+    }
+
+  if (cancelled)
+    {
+      g_cancellable_set_error_if_cancelled (cancellable, error);
+      cmacs_ai_tool_call_unref (call);
+      return NULL;
     }
 
   if (timed_out)
@@ -464,6 +510,21 @@ invokes the tool.  */)
   return Qt;
 }
 
+DEFUN ("cmacs-ai-tools-callback", Fcmacs_ai_tools_callback,
+       Scmacs_ai_tools_callback, 2, 2, 0,
+       doc: /* Return the Lisp callback of the tool NAME on EXECUTOR, or nil.
+Nil when EXECUTOR has no such tool or the tool is not a Lisp one.  Of
+several registered under one name it is the last, the one that runs.  */)
+  (Lisp_Object executor, Lisp_Object name)
+{
+  CHECK_FIXNAT (executor);
+  CHECK_STRING (name);
+  if (NILP (Vcmacs_ai__tool_callbacks))
+    return Qnil;
+  return Fgethash (cmacs_ai_tools__cb_key (XFIXNUM (executor), SSDATA (name)),
+                   Vcmacs_ai__tool_callbacks, Qnil);
+}
+
 /* ── Async tool-loop runner ─────────────────────────────────────── */
 
 /* Read once, on the main thread, at the point of use.  DEFVAR_INT
@@ -483,6 +544,9 @@ typedef struct
   gchar          *system_prompt;
   gint            max_tokens;
   uint64_t        cb_cookie;
+  /* The session's, so `cmacs-ai-chat-cancel' and freeing the session
+   * reach the run: it is asked before each request and inside tools. */
+  GCancellable   *cancellable; /* owned ref */
   gchar          *result;   /* set in worker; read on main */
   GError         *error;    /* set in worker; read on main */
   /* Which session to fold the run's own messages back into, by handle
@@ -501,6 +565,7 @@ cmacs_ai_tools_job__free (CmacsAiToolsJob *j)
   if (!j) return;
   g_clear_object (&j->exec);
   g_clear_object (&j->provider);
+  g_clear_object (&j->cancellable);
   g_list_free_full (j->messages, g_object_unref);
   g_list_free_full (j->new_messages, g_object_unref);
   g_free (j->system_prompt);
@@ -514,6 +579,9 @@ cmacs_ai_tools__main_done (gpointer user)
 {
   CmacsAiToolsJob *j = user;
   Lisp_Object payload;
+
+  cmacs_ai_session_clear_cancellable (cmacs_ai_session_lookup (j->session_id),
+                                      j->cancellable);
 
   /* Fold the run's own messages back into the session before the
    * callback fires, so anything the callback does -- including starting
@@ -581,7 +649,7 @@ cmacs_ai_tools__worker (gpointer user)
 
   j->result = ai_tool_executor_run_full (j->exec, j->provider,
                                          j->messages, j->system_prompt,
-                                         j->max_tokens, NULL,
+                                         j->max_tokens, j->cancellable,
                                          &j->new_messages, &j->error);
 
   g_main_context_pop_thread_default (ctx);
@@ -597,6 +665,10 @@ DEFUN ("cmacs-ai-tools-run-async", Fcmacs_ai_tools_run_async,
        doc: /* Run the multi-turn tool loop on SESSION using EXECUTOR.
 CALLBACK is fired once with (:text TEXT) on success or (:error MSG) on
 failure.  All current session messages are sent.
+
+`cmacs-ai-chat-cancel' on SESSION, or freeing it, stops the run: no
+further request is sent, a tool that can be stopped is, and CALLBACK gets
+the (:error MSG).
 
 The messages the run produces -- the assistant's turns and the results of
 any tools it called -- are appended back onto SESSION before CALLBACK
@@ -631,6 +703,7 @@ rather than restarting it.  The session is then trimmed to
   j->max_tokens = 4096;
   j->session_id = XFIXNUM (session);
   j->cb_cookie  = cmacs_dispatch_callback_register (callback);
+  j->cancellable = g_object_ref (cmacs_ai_session_install_cancellable (sess));
 
   GThread *t = g_thread_new ("cmacs-ai-tools", cmacs_ai_tools__worker, j);
   g_thread_unref (t);
@@ -1104,22 +1177,26 @@ if JOB was still running, nil if it had already finished.  */)
 
 DEFUN ("cmacs-ai-tools-skip-into-session",
        Fcmacs_ai_tools_skip_into_session,
-       Scmacs_ai_tools_skip_into_session, 4, 4, 0,
+       Scmacs_ai_tools_skip_into_session, 4, 5, 0,
        doc: /* Answer a tool call in SESSION without running it.
 
 Appends an error tool_result for TOOL-ID / TOOL-NAME whose text is
 REASON.  For the calls still queued when the user cancels a turn: the
 model asked for them, and a provider rejects the next request on a
-session that leaves a tool call unanswered.  Returns nil.  */)
+session that leaves a tool call unanswered.  Returns nil.
+
+Non-nil OK means the call did succeed, elsewhere, and REASON is its
+result: for a tool whose work Lisp does without blocking.  */)
   (Lisp_Object session, Lisp_Object tool_name, Lisp_Object tool_id,
-   Lisp_Object reason)
+   Lisp_Object reason, Lisp_Object ok)
 {
   CHECK_FIXNAT (session);
   CHECK_STRING (tool_name);
   CHECK_STRING (tool_id);
   CHECK_STRING (reason);
   cmacs_ai_tools__append_result (XFIXNUM (session), SSDATA (tool_id),
-                                 SSDATA (tool_name), SSDATA (reason), TRUE);
+                                 SSDATA (tool_name), SSDATA (reason),
+                                 NILP (ok));
   return Qnil;
 }
 
@@ -1390,6 +1467,7 @@ are watching the cost yourself.  */);
   defsubr (&Scmacs_ai_tools_register);
   defsubr (&Scmacs_ai_tools_run_async);
   defsubr (&Scmacs_ai_tools_steer);
+  defsubr (&Scmacs_ai_tools_callback);
   defsubr (&Scmacs_ai_tools_execute_into_session);
   defsubr (&Scmacs_ai_tools_execute_into_session_async);
   defsubr (&Scmacs_ai_tools_cancel_job);

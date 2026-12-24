@@ -395,6 +395,33 @@ one that mangles somebody's message about HTML."
 
 (declare-function cmacs-clawtilla--markdown "cmacs-clawtilla-defuns.c")
 
+;;;; Text to read or copy.
+
+(defun cmacs-clawtilla-show-text (title lead text &optional once)
+  "Show TEXT in a read-only buffer named after TITLE, under LEAD.
+With ONCE non-nil TEXT is a secret this is the only showing of: q kills
+the buffer instead of burying it, and nothing of it is kept."
+  (with-current-buffer (get-buffer-create (format "*clawtilla %s*" title))
+    (let ((inhibit-read-only t))
+      (buffer-disable-undo)
+      (erase-buffer)
+      (insert (propertize lead 'face 'cmacs-clawtilla-dim) "\n\n" text)
+      (unless (bolp) (insert "\n"))
+      (goto-char (point-min))
+      (special-mode))
+    (when once
+      (use-local-map (make-composed-keymap
+                      (define-keymap
+                        "q" #'cmacs-clawtilla-discard-text)
+                      special-mode-map)))
+    (cmacs-clawtilla-display (current-buffer))
+    (current-buffer)))
+
+(defun cmacs-clawtilla-discard-text ()
+  "Close a text that was shown once, and forget it."
+  (interactive)
+  (quit-window t))
+
 (provide 'cmacs-clawtilla-ui)
 
 ;;; cmacs-clawtilla-ui.el ends here

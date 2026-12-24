@@ -166,7 +166,11 @@ They are asynchronous on purpose. =agent_spawn= does not wait: a blocking spawn 
 
 Spawning is deliberately *not* named =brigade_spawn=. The allowlist refuses every =brigade_= and =ai_= name outright, so an agent cannot reach back into the orchestrator and start work outside its budget accounting; these five are the sanctioned way through that wall. They go through the same queue, concurrency cap and state machine as a task you started by hand, and a spawned task appears in =subagents.org= like any other.
 
-=cmacs-brigade-subagent-max-depth= (2) bounds nesting: a subagent that can spawn can spawn something that spawns, and a runaway tree is expensive in a way that is not noticed until the bill.
+=cmacs-brigade-subagent-max-depth= (2) bounds nesting: a subagent that can spawn can spawn something that spawns, and a runaway tree is expensive in a way that is not noticed until the bill. =agent_spawn= records its caller as the parent, so the limit applies however the call came in and after a restart.
+
+An agent can cancel, send to, drop from or close only what it spawned, and what that spawned in turn. You and external clients are not limited.
+
+Naming another agent is delegation: the run has the tools of that agent's own definition, which may be more than the caller has. So give =agent_spawn= and =schedule_create= only to agents you would let use every agent you have defined.
 
 ** On every surface
 
@@ -207,7 +211,7 @@ ai-glib's CLI clients ignore the tools argument entirely (=(void)tools= in the c
 
 Nothing asks for confirmation by default: =cmacs-brigade-auto-approve= is =t=.
 
-=*= likewise grants everything an agent could call — =eval=, =shell=, =bash=, =execute_command=, =send_keys=, =crispy_eval=, =bacon_eval= and the C-patching tools included. Both defaults are deliberate: it is your editor and your agents, and the prompt that used to stand in front of these was unanswerable anyway on the surface that reaches them.
+=*= likewise grants everything an agent could call — =eval=, =shell=, =bash=, =execute_command=, =send_keys=, =crispy_eval=, =bacon_eval=, the C-patching tools and the rest of the [[*Allowlists and the relay][privileged set]] included. Both defaults are deliberate: it is your editor and your agents, and the prompt that used to stand in front of these was unanswerable anyway on the surface that reaches them.
 
 To put the dangerous end back behind a deliberate naming, so an agent granted =*= cannot reach it and a definition has to list each one:
 
@@ -234,10 +238,14 @@ Worth knowing what =t= now covers that a prompt used to: an agent granted =proje
 
 Abnormal hooks fire on every lifecycle edge:
 
-- =cmacs-brigade-before-agent-start-functions=
-- =cmacs-brigade-after-agent-finish-functions=
+- =cmacs-brigade-turn-finished-functions= — once per turn, with the task
+  id, the turn number and the output
+- =cmacs-brigade-run-finished-functions= — once, when the conversation is
+  over, with the task id and the final state
 - =cmacs-brigade-before-tool-call-functions= — *may veto*, which is how you
   implement your own policy layer without touching the C gate
+- =cmacs-brigade-after-tool-call-functions=
+- =cmacs-brigade-tool-denied-functions=
 
 The same edges are published as podomation events, so a pod can react
 with no Elisp at all: =on_brigade_task_state=, =on_brigade_task_done=,
@@ -322,15 +330,21 @@ Two rules the relay enforces without needing a registry at all:
 - Tools named =ai_*= or =brigade_*= are refused unconditionally, so an agent
   cannot spawn agents outside the orchestrator's budget accounting.
 - The *privileged set* — =eval=, =bash=, =shell=, =execute_command=, =send_keys=,
-  the C-patching tools, =crispy_eval=, =bacon_eval=, the podomation evaluators —
-  is unreachable through =*= or a group.  Granting one is a deliberate act:
-  name it outright or the agent does not get it.
+  the C-patching tools, =crispy_eval=, =bacon_eval=, the podomation evaluators,
+  the gowl input-recording tools, =gsurf_eval_js=, =gowl_spawn=,
+  =stage_spawn=, =desktop_launch=, =lql_query=, =lql_watch=,
+  =lql_chart=, =cad_eval=, =cad_set_source=, =cad_patch_source=,
+  =schedule_create=, =podomation_emit_event= —
+  is never reachable through a group, and is withheld from =*= when
+  =cmacs-brigade-restrict-privileged-tools= is set.  Granting one under the
+  restriction is a deliberate act: name it outright or the agent does not get it.
 
 You can ask what an agent would be permitted without running it:
 
 #+begin_src elisp
 (cmacs-brigade-tool-allowed-p "weather,project_read_file" "weather_now") ;; => t
-(cmacs-brigade-tool-allowed-p "*" "eval")                               ;; => nil
+(let ((cmacs-brigade-restrict-privileged-tools t))
+  (cmacs-brigade-tool-allowed-p "*" "eval"))                            ;; => nil
 (cmacs-brigade-allowlist-expand "weather")  ;; => "weather_now"
 #+end_src
 

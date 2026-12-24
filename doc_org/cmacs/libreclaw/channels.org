@@ -124,7 +124,8 @@ channels:
 | DEFUN                                                | Purpose                                         |
 |------------------------------------------------------+-------------------------------------------------|
 | =cmacs-libreclaw-cmacs-channel-available-p=           | t if the channel is bound                        |
-| =cmacs-libreclaw-cmacs-channel-inject=                | inject inbound message (body, sender, room)      |
+| =cmacs-libreclaw-cmacs-channel-connected-p=           | t if it is bound and connected                   |
+| =cmacs-libreclaw-cmacs-channel-inject=                | inject inbound message (room, sender, body); an error while not connected |
 | =cmacs-libreclaw-cmacs-channel-register-room=         | add a room to the known-rooms set                |
 | =cmacs-libreclaw-cmacs-channel-unregister-room=       | drop a room from the known-rooms set             |
 | =cmacs-libreclaw-cmacs-channel-list-rooms=            | list known rooms                                 |

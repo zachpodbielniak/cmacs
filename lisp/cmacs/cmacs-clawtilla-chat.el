@@ -872,7 +872,9 @@ clients then say about it."
                      (completing-read
                       (format "%s: " (or (alist-get 'question decision)
                                          "Answer"))
-                      options)
+                      ;; Nothing typed can answer a device verification.
+                      options nil
+                      (equal (alist-get 'kind decision) "matrix_verification"))
                    (read-string "Answer: ")))
          (buffer (current-buffer)))
     (when (string-empty-p answer) (user-error "Nothing to answer with"))
@@ -1072,8 +1074,9 @@ reach its main conversation instead -- else the agent, else the room."
           cmacs-clawtilla-chat--room)
     (or cmacs-clawtilla-chat--agent cmacs-clawtilla-chat--room)))
 
-(defun cmacs-clawtilla-chat--send (body)
+(defun cmacs-clawtilla-chat--send (body &optional refused)
   "Send BODY to this conversation.
+REFUSED, a function of no arguments, is called if it was not taken.
 
 Each complete, known `:shortcode:' in BODY is sent as its emoji, as
 every client does on send (`clawt_emoji_expand'); code spans and fences
@@ -1087,7 +1090,8 @@ are left as typed."
      (list (cons 'target target) (cons 'body body) (cons 'from "user"))
      (lambda (data err)
        (cond
-        (err (message "clawtilla: %s" err))
+        (err (message "clawtilla: %s" err)
+             (when refused (funcall refused)))
         ;; A stopped agent accepts mail -- that is what the mailbox is
         ;; for -- but nothing will read it until it starts, and a client
         ;; that cannot say so shows a spinner that never resolves.
@@ -1217,6 +1221,32 @@ Kept in the file every clawtilla client shares, under the same key."
   (unless cmacs-clawtilla-chat--sent
     (cmacs-clawtilla-chat--draft (string-trim (buffer-string)))))
 
+(defun cmacs-clawtilla-chat--keep-unsent (parent body)
+  "Give BODY, a message PARENT's conversation did not take, back.
+It goes into the compose buffer if one is open again, else into the
+draft the next one starts from -- in front of whatever is there."
+  (let ((compose (seq-find
+                  (lambda (buffer)
+                    (with-current-buffer buffer
+                      (and (derived-mode-p 'cmacs-clawtilla-chat-compose-mode)
+                           (eq cmacs-clawtilla-chat--parent parent))))
+                  (buffer-list))))
+    (cond
+     (compose
+      (with-current-buffer compose
+        (save-excursion
+          (goto-char (point-min))
+          (insert body (if (eobp) "" "\n\n")))))
+     ((buffer-live-p parent)
+      (with-temp-buffer
+        (setq-local cmacs-clawtilla-chat--parent parent)
+        (let ((draft (cmacs-clawtilla-chat--draft)))
+          (cmacs-clawtilla-chat--draft
+           (if (or (null draft) (string-empty-p draft))
+               body
+             (concat body "\n\n" draft))))))
+     (t (kill-new body)))))
+
 (defcustom cmacs-clawtilla-chat-compose-height 10
   "How many lines the compose buffer gets."
   :type 'integer
@@ -1266,7 +1296,8 @@ rather than sent, so `/help' does not have to be typed somewhere else."
       (with-current-buffer parent
         (if (string-prefix-p "/" body)
             (cmacs-clawtilla-chat--slash body)
-          (cmacs-clawtilla-chat--send body)))
+          (cmacs-clawtilla-chat--send
+           body (lambda () (cmacs-clawtilla-chat--keep-unsent parent body)))))
       (setq cmacs-clawtilla-chat--sent t)
       (cmacs-clawtilla-chat--draft "")
       (cmacs-clawtilla-chat--close-compose window))))

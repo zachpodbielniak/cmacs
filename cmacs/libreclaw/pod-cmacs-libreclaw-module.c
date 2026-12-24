@@ -31,6 +31,8 @@
 #include <libreclaw.h>
 #include <podomation.h>
 
+#include "cmacs-libreclaw.h"
+#include "cmacs-podomation.h"
 #include "pod-cmacs-libreclaw-module.h"
 
 /* ── Type boilerplate ─────────────────────────────────────────────── */
@@ -45,8 +47,6 @@ G_DECLARE_FINAL_TYPE (PodCmacsLibreclawModule,
 
 struct _PodCmacsLibreclawModule {
   PodModule parent_instance;
-
-  LcApp    *app;   /* borrowed — set via set_app, no ref */
 };
 
 static void cmls_source_init  (PodEventSourceInterface  *iface);
@@ -131,72 +131,63 @@ cmls_handler_get_supported (PodEventHandler *self)
   return handler_funcs;
 }
 
-static gboolean
-cmls_handle_event (PodEventHandler  *self,
-                   const gchar      *event_name,
-                   GVariant         *event_data,
-                   GVariant         *params,
-                   GVariant        **result)
+/* What `send_message' takes, in order: the engine passes a tuple, and
+   asks for the names when a rule gives its arguments by name.  */
+static const PodHandlerParamInfo send_message_params[] = {
+  { "channel", "string", "Id of the channel to send on", TRUE },
+  { "room",    "string", "Room to send to",              TRUE },
+  { "body",    "string", "Text of the message",          TRUE },
+};
+
+static const PodHandlerParamInfo *
+cmls_handler_get_params (PodEventHandler *self, const gchar *handler_name,
+                         guint *n_params)
 {
-  PodCmacsLibreclawModule *cm = POD_CMACS_LIBRECLAW_MODULE (self);
-  const gchar *channel = NULL;
-  const gchar *room    = NULL;
-  const gchar *body    = NULL;
-  GVariant    *v;
+  (void) self;
+  if (g_strcmp0 (handler_name, "send_message") == 0)
+    {
+      *n_params = G_N_ELEMENTS (send_message_params);
+      return send_message_params;
+    }
+  *n_params = 0;
+  return NULL;
+}
+
+/* The work of a handler, from Emacs's own loop: the LcApp, its channels
+   and their list belong to the main thread, and the app may be stopped
+   there at any moment.  That is also why it is asked for here and not
+   remembered by the module.  */
+static gboolean
+cmls_handle_on_main (const gchar *event_name, GVariant *params,
+                     GVariant **result)
+{
+  LcApp *app = cmacs_libreclaw_get_app ();
+  const gchar *channel, *room, *body;
   LcChannelManager *mgr;
   GList *channels, *l;
   LcChannel *ch = NULL;
   LcOutboundMessage *msg;
 
-  (void) event_name;  /* invoked by binding; routing by handler name
-                       * happens via the DSL parser before we get here */
-  (void) event_data;
+  (void) result;
 
-  if (result != NULL)
-    *result = NULL;
-
-  if (cm->app == NULL)
-    return FALSE;
-
-  if (params == NULL ||
-      !g_variant_is_of_type (params, G_VARIANT_TYPE ("a{sv}")))
-    return FALSE;
-
-  if ((v = g_variant_lookup_value (params, "channel",
-                                   G_VARIANT_TYPE_STRING)))
+  /* `join_room' and `leave_room' are names without a body so far.  */
+  if (g_strcmp0 (event_name, "send_message") != 0)
     {
-      channel = g_variant_get_string (v, NULL);
-      g_variant_unref (v);
+      g_warning ("cmacs_libreclaw: '%s' is not implemented", event_name);
+      return FALSE;
     }
-  if ((v = g_variant_lookup_value (params, "room",
-                                   G_VARIANT_TYPE_STRING)))
-    {
-      room = g_variant_get_string (v, NULL);
-      g_variant_unref (v);
-    }
-  if ((v = g_variant_lookup_value (params, "body",
-                                   G_VARIANT_TYPE_STRING)))
-    {
-      body = g_variant_get_string (v, NULL);
-      g_variant_unref (v);
-    }
-
-  if (channel == NULL || room == NULL || body == NULL)
+  if (app == NULL || params == NULL
+      || !g_variant_is_of_type (params, G_VARIANT_TYPE ("(sss)")))
     return FALSE;
+  g_variant_get (params, "(&s&s&s)", &channel, &room, &body);
 
-  mgr = lc_app_get_channel_manager (cm->app);
+  mgr = lc_app_get_channel_manager (app);
   if (mgr == NULL)
     return FALSE;
   channels = lc_channel_manager_list_channels (mgr);
-  for (l = channels; l != NULL; l = l->next)
-    {
-      LcChannel *c = l->data;
-      if (g_strcmp0 (lc_channel_get_id (c), channel) == 0)
-        {
-          ch = c;
-          break;
-        }
-    }
+  for (l = channels; l != NULL && ch == NULL; l = l->next)
+    if (g_strcmp0 (lc_channel_get_id (l->data), channel) == 0)
+      ch = l->data;
   g_list_free (channels);
   if (ch == NULL)
     return FALSE;
@@ -207,10 +198,44 @@ cmls_handle_event (PodEventHandler  *self,
   return TRUE;
 }
 
+/* The engine calls these on a worker thread or on a stack of its own
+   making; cmacs-podomation.h says why neither will do.  */
+static gboolean
+cmls_handle_event (PodEventHandler  *self,
+                   const gchar      *event_name,
+                   GVariant         *event_data,
+                   GVariant         *params,
+                   GVariant        **result)
+{
+  (void) self;
+  (void) event_data;
+
+  if (result != NULL)
+    *result = NULL;
+  return cmacs_podomation_handle (cmls_handle_on_main, event_name, params,
+                                  result);
+}
+
+static void
+cmls_handle_event_async (PodEventHandler     *self,
+                         const gchar         *event_name,
+                         GVariant            *event_data,
+                         GVariant            *params,
+                         GCancellable        *cancellable,
+                         GAsyncReadyCallback  callback,
+                         gpointer             user_data)
+{
+  cmacs_podomation_handle_async (self, cmls_handle_on_main, event_name,
+                                 event_data, params, cancellable, callback,
+                                 user_data);
+}
+
 static void
 cmls_handler_init (PodEventHandlerInterface *iface)
 {
   iface->handle_event           = cmls_handle_event;
+  iface->handle_event_async     = cmls_handle_event_async;
+  iface->get_handler_params     = cmls_handler_get_params;
   iface->get_supported_handlers = cmls_handler_get_supported;
 }
 
@@ -256,7 +281,7 @@ pod_cmacs_libreclaw_module_class_init (PodCmacsLibreclawModuleClass *klass)
 static void
 pod_cmacs_libreclaw_module_init (PodCmacsLibreclawModule *self)
 {
-  self->app = NULL;
+  (void) self;
 }
 
 /* ── Public API ────────────────────────────────────────────────────── */
@@ -265,16 +290,6 @@ PodModule *
 pod_cmacs_libreclaw_module_new (void)
 {
   return POD_MODULE (g_object_new (POD_TYPE_CMACS_LIBRECLAW_MODULE, NULL));
-}
-
-void
-pod_cmacs_libreclaw_module_set_app (PodModule *self_mod, LcApp *app)
-{
-  PodCmacsLibreclawModule *self;
-
-  g_return_if_fail (POD_IS_CMACS_LIBRECLAW_MODULE (self_mod));
-  self = POD_CMACS_LIBRECLAW_MODULE (self_mod);
-  self->app = app;  /* borrowed, no ref */
 }
 
 #endif /* HAVE_CMACS_LIBRECLAW */

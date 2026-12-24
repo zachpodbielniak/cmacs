@@ -100,7 +100,8 @@ list item, =TAB= to cycle visibility, etc.
 Type below the =* Compose= heading and press =C-c C-c=.  The compose
 region is read, cleared, sent async through the libreclaw channel,
 and inserted as a new =** TIMESTAMP you= heading above the sentinel
-as a local echo.
+as a local echo.  While the channel is not connected yet the message is
+refused and your text stays in the compose region: send again in a moment.
 
 Useful bindings (all buffer-local to =cmacs-libreclaw-room-mode=):
 

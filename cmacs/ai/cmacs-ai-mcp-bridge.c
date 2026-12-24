@@ -124,7 +124,18 @@ build_ai_tool_params (AiTool *tool, JsonNode *schema, const gchar *tool_name)
         }
 
       gboolean is_req = g_hash_table_contains (req_set, pname);
-      ai_tool_add_parameter (tool, pname, ptype, pdesc, is_req);
+      /* An array that says what one element is keeps saying so.  Without
+       * its `items' the model has to guess, and Gemini refuses the whole
+       * request over one such tool. */
+      if (g_strcmp0 (ptype, "array") == 0
+          && json_object_has_member (po, "items"))
+        {
+          g_autofree gchar *items =
+            json_to_string (json_object_get_member (po, "items"), FALSE);
+          ai_tool_add_array_parameter (tool, pname, pdesc, items, is_req);
+        }
+      else
+        ai_tool_add_parameter (tool, pname, ptype, pdesc, is_req);
     }
   g_list_free (names);
   g_hash_table_destroy (req_set);
@@ -187,7 +198,9 @@ cmacs_ai_mcp_bridge_callback (AiToolUse    *tool_use,
                               GError      **error,
                               gpointer      user_data)
 {
-  (void) cancellable;
+  if (g_cancellable_set_error_if_cancelled (cancellable, error))
+    return NULL;
+
   CmacsAiMcpCtx *ctx = user_data;
   if (ctx == NULL || ctx->server == NULL)
     {

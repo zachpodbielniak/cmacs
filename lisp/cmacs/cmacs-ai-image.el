@@ -154,12 +154,19 @@ Only applies to the org-babel path; interactive commands are async."
   (unless (cmacs-ai-image--available-p)
     (user-error "cmacs was built without ai-glib image support")))
 
+(defun cmacs-ai-image--default-model (provider)
+  "The model to use on PROVIDER, nil for the default, when none was named."
+  (and (or (null provider) (eq provider cmacs-ai-image-provider))
+       cmacs-ai-image-model))
+
 (defun cmacs-ai-image--client (&optional provider model)
   "Return a fresh client handle for PROVIDER, model MODEL.
+`cmacs-ai-image-model' names a model of `cmacs-ai-image-provider', so
+another PROVIDER with no MODEL uses its own default.
 The caller owns it and must `cmacs-ai-client-free' it."
   (cmacs-ai-image--ensure)
   (let ((p (or provider cmacs-ai-image-provider))
-        (m (or model cmacs-ai-image-model)))
+        (m (or model (cmacs-ai-image--default-model provider))))
     (condition-case err
         (cmacs-ai-client-new p m)
       (error
@@ -340,7 +347,14 @@ The client is freed whichever way the request ends."
   (let* ((handle (cmacs-ai-image--client (plist-get options :provider)
                                          (plist-get options :model)))
          (opts   (cmacs-ai-image--options
-                  (org-plist-delete (copy-sequence options) :provider))))
+                  (append
+                   (list :model
+                         (or (plist-get options :model)
+                             (cmacs-ai-image--default-model
+                              (plist-get options :provider))))
+                   (org-plist-delete
+                    (org-plist-delete (copy-sequence options) :provider)
+                    :model)))))
     (message "cmacs-ai-image: generating...")
     (condition-case err
         (cmacs-ai-image-generate-async
@@ -577,7 +591,8 @@ prefix argument each reference is also given a role."
 (defun cmacs-ai-image-regenerate ()
   "Regenerate the image at point from its #+CAPTION prompt.
 The new image replaces the link in place, keeping whatever caption
-was there.  Only works where `cmacs-ai-image-insert-caption' recorded
+was there -- once it is here: until then, and if the request fails, the
+old link stays.  Only works where `cmacs-ai-image-insert-caption' recorded
 the prompt in the first place."
   (interactive)
   (unless (derived-mode-p 'org-mode)
@@ -585,19 +600,38 @@ the prompt in the first place."
   (let ((prompt nil) (lbeg nil) (lend nil))
     (save-excursion
       (beginning-of-line)
-      (unless (looking-at-p org-link-bracket-re)
-        (when (re-search-forward org-link-bracket-re (line-end-position) t)
-          (goto-char (match-beginning 0))))
-      (beginning-of-line)
-      (setq lbeg (point) lend (line-end-position))
+      (unless (re-search-forward org-link-bracket-re (line-end-position) t)
+        (user-error "No image link on this line"))
+      (setq lbeg (match-beginning 0) lend (match-end 0))
       (forward-line -1)
       (when (looking-at "^#\\+CAPTION: *\\(.*\\)$")
         (setq prompt (match-string-no-properties 1))))
     (unless prompt
       (user-error "No #+CAPTION above point to regenerate from"))
-    (delete-region lbeg (min (1+ lend) (point-max)))
-    (cmacs-ai-image--run prompt nil (current-buffer) lbeg
-                         (cmacs-ai-image--default-done prompt))))
+    (let ((old (cons (copy-marker lbeg t) (copy-marker lend))))
+      (cmacs-ai-image--run
+       prompt nil (current-buffer)
+       (copy-marker (save-excursion (goto-char lbeg) (line-beginning-position)))
+       (lambda (images buffer position)
+         ;; The caption above the old link is this one's as well.
+         (let* ((cmacs-ai-image-insert-caption nil)
+                (n (cmacs-ai-image--place images prompt buffer position)))
+           (when (and (> n 0) (buffer-live-p buffer))
+             (with-current-buffer buffer
+               (cmacs-ai-image--remove-link (car old) (cdr old))))
+           (message "cmacs-ai-image: %s"
+                    (if (> n 0) "replaced" "nothing came back; image kept"))))))))
+
+(defun cmacs-ai-image--remove-link (beg end)
+  "Delete the link between the markers BEG and END, and its line if emptied."
+  (save-excursion
+    (goto-char beg)
+    (delete-region beg end)
+    (beginning-of-line)
+    (when (looking-at "[ \t]*\\(?:\n\\|\\'\\)")
+      (delete-region (match-beginning 0) (match-end 0))))
+  (set-marker beg nil)
+  (set-marker end nil))
 
 ;;;###autoload
 (defun cmacs-ai-image-variations (prompt count)

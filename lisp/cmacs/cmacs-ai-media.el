@@ -438,10 +438,10 @@ ACE-Step timeout."
 
 (defun cmacs-ai-media--one-charge (service model json)
   "The parameters JSON of a job of SERVICE and MODEL, made to charge once.
-Meshy's text-to-3d without a mode is two paid jobs under one id, and the
-second is submitted by a poll.  A poll whose answer is lost would submit
-it again, and nobody would have been asked.  So it is asked for as a
-preview, and `cmacs-ai-media-refine' asks for the other half."
+Meshy's text-to-3d without a mode makes the shape and the texture at one
+price (before its API v2 it was two paid jobs under one id, the second
+submitted by a poll).  It is asked for as a preview, the cheaper half,
+and `cmacs-ai-media-refine' asks for the other, with its own approval."
   (if (not (and (eq service 'meshy) (equal model "text-to-3d")))
       json
     (let ((params (if json (json-parse-string json)

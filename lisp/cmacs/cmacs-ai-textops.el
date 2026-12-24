@@ -290,7 +290,8 @@ without writing this loop again."
      #'cmacs-ai-chat-stream
      (cdr pair) prompt
      (lambda (payload)
-       (pcase (car-safe payload)
+       (pcase (and (cmacs-ai-output-current-p buf pair)
+                   (car-safe payload))
          (:start nil)
          (:delta
           (let ((chunk (cadr payload)))

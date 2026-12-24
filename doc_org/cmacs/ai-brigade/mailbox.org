@@ -74,7 +74,7 @@ Five tools in the =mailbox= group:
 
 =agent_result= gained an optional =turn=, so the reply to one message can still be read after later ones have arrived.
 
-An agent must be granted the =mailbox= group to reach these. Granting =agent= alone does *not* include them — a subagent that can read logs is a different thing from one that can spend money starting turns.
+An agent can send to, drop from or close only the tasks it spawned; you and external clients are not limited. An agent must be granted the =mailbox= group to reach these. Granting =agent= alone does *not* include them — a subagent that can read logs is a different thing from one that can spend money starting turns.
 
 ** From the shell
 

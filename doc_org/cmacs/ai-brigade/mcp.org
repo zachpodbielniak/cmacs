@@ -132,7 +132,10 @@ Two rules the relay enforces with no registry at all:
   cannot spawn agents outside the orchestrator's budget accounting.
 - The *privileged set* — =eval=, =bash=, =shell=, =execute_command=,
   =send_keys=, the C-patching tools, =crispy_eval=, =bacon_eval=, the podomation
-  evaluators, the gowl input-recording tools and =gsurf_eval_js= — is never
+  evaluators, the gowl input-recording tools, =gsurf_eval_js=, =gowl_spawn=,
+  =stage_spawn=, =desktop_launch=, =lql_query=, =lql_watch=,
+  =lql_chart=, =cad_eval=, =cad_set_source=, =cad_patch_source=,
+  =schedule_create=, =podomation_emit_event= — is never
   reachable through a group, and is withheld from =*= when
   =cmacs-brigade-restrict-privileged-tools= is set (off by default: the wildcard
   is the user's call about their own editor). Granting one under the
@@ -197,8 +200,8 @@ group, so =group:web= in an allowlist grants both:
 
 | Tool | Args | Returns |
 |---+---+---|
-| =web_research= | =question=, =deep= (opt), =pages= (opt, 1-20) | a cited answer: the text with =[n]= citations, then the numbered sources |
-| =web_lql= | =query=, =explain= (opt) | an LQL result (at most 100 rows), or its plan |
+| =web_research= | =question=, =deep= (opt), =pages= (opt, 1-20) | a cited answer: the text with =[n]= citations, then the numbered sources; asynchronous |
+| =web_lql= | =query=, =explain= (opt) | an LQL result (at most 100 rows), or its plan; asynchronous |
 
 They talk to the libresearch server named by =cmacs-ai-libresearch-url=,
 with the auth-source token (see the Research section of the cmacs-ai

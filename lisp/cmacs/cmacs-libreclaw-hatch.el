@@ -494,12 +494,13 @@ Paste a multi-line DSL block or type \"none\" to enable
 podomation without any pre-declared pods.  You can write a
 block like:
 
-    pod lc = cmacs_libreclaw->new();
-    lc->on_cm_lc_message
+    pod c = cmacs->new();
+    c->on_buffer_save
+        where event->major_mode == \"org-mode\"
         => cmacs_libreclaw->send_message(
-             channel = event->channel_id,
-             room    = event->room_id,
-             body    = \"ack\");"))))
+             channel: \"matrix\",
+             room: \"!abc:example.org\",
+             body: \"Saved {event->buffer_name}\");"))))
 
 (defun cmacs-libreclaw-hatch--step-podomation-dsl (answer)
   (let ((dsl (if (string-equal (downcase answer) "none") nil answer)))

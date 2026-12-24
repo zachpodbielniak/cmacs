@@ -144,10 +144,12 @@ changes its mind, so these run in an Emacs on a terminal:
        ,@body)))
 
 (defun cmacs-ai-media-tests--meshy (method path)
-  "Meshy, agreeing with everything."
-  (cond ((equal method "POST") '(202 . "{\"result\":\"018a-task\"}"))
+  "Meshy's API v2, agreeing with everything: a submission and a poll both
+answer the task object, and what it made is under `output'."
+  (cond ((equal method "POST")
+         '(202 . "{\"id\":\"018a-task\",\"status\":\"PENDING\"}"))
         ((string-search "/files/" path) '(200 . "GLBBYTES"))
-        (t (cons 200 (format "{\"id\":\"018a-task\",\"status\":\"SUCCEEDED\",\"model_urls\":{\"glb\":\"%s/files/model.glb?sig=1\"},\"consumed_credits\":20}"
+        (t (cons 200 (format "{\"id\":\"018a-task\",\"status\":\"SUCCEEDED\",\"output\":{\"model_urls\":{\"glb\":\"%s/files/model.glb?sig=1\"}},\"consumed_credits\":20}"
                              (cdr (assq 'meshy cmacs-ai-media-urls)))))))
 
 (defconst cmacs-ai-media-tests--graph
@@ -244,6 +246,24 @@ changes its mind, so these run in an Emacs on a terminal:
                       (cmacs-ai-media-approve (cmacs-ai-media-job-id job))))
       (should-error (cmacs-ai-media-approve (cmacs-ai-media-job-id job)))
       (should (eq 'pending (cmacs-ai-media-job-state job))))))
+
+(cmacs-ai-media-tests--deftest-live meshy-sends-what-was-priced
+  "One submission, a preview, whose price is the one in the question."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
+    (let* ((job (cmacs-ai-media-create 'meshy "text-to-3d" "a chair"))
+           (q (cmacs-ai-media-tests--as-user t
+                (cmacs-ai-media-approve (cmacs-ai-media-job-id job)))))
+      (should (string-search "20 credits" q))
+      (cmacs-ai-media-tests--until (lambda () (cmacs-ai-media-job-job-id job)))
+      (cmacs-ai-media-check job)
+      (cmacs-ai-media-tests--until (lambda () (cmacs-ai-media-job-files job)))
+      ;; Polling it to its end asked for nothing more.
+      (should (= 1 (cmacs-ai-media-tests--posts)))
+      (let* ((post (assoc "POST" cmacs-ai-media-tests--seen))
+             (body (json-parse-string (nth 2 post) :object-type 'alist)))
+        (should (string-suffix-p "/v2/text-to-3d" (nth 1 post)))
+        (should (equal "preview" (alist-get 'mode body)))
+        (should (equal "a chair" (alist-get 'prompt body)))))))
 
 (cmacs-ai-media-tests--deftest-live approve-submit-poll-download
   "The whole of it: asked, sent once, polled, downloaded."
@@ -656,20 +676,24 @@ changes its mind, so these run in an Emacs on a terminal:
 
 ;;;; On a terminal
 
-(cmacs-ai-media-tests--deftest on-a-terminal
-  "The tests that say yes pass, in an Emacs with a person's terminal."
-  (skip-unless (executable-find "script"))
-  (let* ((out (make-temp-file "cmacs-ai-media-live"))
+(defun cmacs-ai-media-tests--on-a-terminal (selector least &optional bus)
+  "Run the tests SELECTOR in an Emacs on a pty; at least LEAST must pass.
+With BUS it has a session bus of its own, which can activate nothing."
+  (unless (executable-find "script") (ert-skip "no script(1)"))
+  (let* ((dir (make-temp-file "cmacs-ai-media-live" t))
+         (out (expand-file-name "out" dir))
+         (conf (expand-file-name "bus.conf" dir))
          (form `(progn
                   (require 'ert)
                   (add-to-list 'load-path ,(expand-file-name "lisp/cmacs" source-directory))
                   (load ,(expand-file-name "test/cmacs/cmacs-ai-media-tests.el"
                                            source-directory)
                         nil t)
-                  (run-with-timer
-                   0.2 nil
+                  ;; Not from a timer: nothing is approved from one.
+                  (add-hook
+                   'window-setup-hook
                    (lambda ()
-                     (let ((stats (ert-run-tests "cmacs-ai-media-live-" #'ignore)))
+                     (let ((stats (ert-run-tests ,selector #'ignore)))
                        (with-temp-file ,out
                          (prin1 (list (ert-stats-completed-expected stats)
                                       (ert-stats-completed-unexpected stats)
@@ -683,13 +707,24 @@ changes its mind, so these run in an Emacs on a terminal:
                                                                (ert-test-result-with-condition-condition r))))
                                 (current-buffer)))
                        (kill-emacs 0))))))
-         (process-environment (append '("TERM=xterm" "DISPLAY" "WAYLAND_DISPLAY")
-                                      process-environment))
+         (process-environment
+          (append '("TERM=xterm" "DISPLAY" "WAYLAND_DISPLAY")
+                  (and bus (list (concat "XDG_RUNTIME_DIR=" dir)
+                                 "DBUS_SESSION_BUS_ADDRESS"
+                                 "CMACS_AI_MEDIA_TEST_BUS=1"))
+                  process-environment))
+         (_ (with-temp-file conf
+              (insert "<busconfig><type>session</type><listen>unix:dir=" dir
+                      "</listen><policy context=\"default\">"
+                      "<allow send_destination=\"*\"/><allow own=\"*\"/>"
+                      "<allow receive_sender=\"*\"/></policy></busconfig>")))
          (proc (start-process
                 "cmacs-ai-media-live" nil "script" "-qec"
                 (mapconcat #'shell-quote-argument
-                           (list (expand-file-name invocation-name invocation-directory)
-                                 "-Q" "-nw" "--eval" (prin1-to-string form))
+                           `(,@(and bus (list "dbus-run-session"
+                                              (concat "--config-file=" conf) "--"))
+                             ,(expand-file-name invocation-name invocation-directory)
+                             "-Q" "-nw" "--eval" ,(prin1-to-string form))
                            " ")
                 "/dev/null"))
          (n 0))
@@ -699,14 +734,101 @@ changes its mind, so these run in an Emacs on a terminal:
           (while (and (process-live-p proc) (< n 600))
             (accept-process-output proc 0.1)
             (cl-incf n))
-          (let ((result (with-temp-buffer (insert-file-contents out)
-                                          (and (> (buffer-size) 0)
-                                               (read (current-buffer))))))
+          (let ((result (with-temp-buffer
+                          (when (file-exists-p out) (insert-file-contents out))
+                          (and (> (buffer-size) 0) (read (current-buffer))))))
             (unless (and result (= 0 (nth 1 result)) (= 0 (nth 2 result))
-                         (>= (nth 0 result) 8))
-              (ert-fail result))))
+                         (>= (nth 0 result) least))
+              (ert-fail (list "on the terminal" result)))))
       (when (process-live-p proc) (kill-process proc))
-      (delete-file out))))
+      (delete-directory dir t))))
+
+(cmacs-ai-media-tests--deftest on-a-terminal
+  "The tests that say yes pass, in an Emacs with a person's terminal."
+  (cmacs-ai-media-tests--on-a-terminal "cmacs-ai-media-live-" 8))
+
+(cmacs-ai-media-tests--deftest rpc-on-a-terminal
+  "The same, for what a client of the D-Bus service can do."
+  (skip-unless (and (fboundp 'cmacs-dbus-start) (executable-find "gdbus")
+                    (executable-find "dbus-run-session")))
+  (cmacs-ai-media-tests--on-a-terminal "cmacs-ai-media-bus-" 1 'bus))
+
+(defconst cmacs-ai-media-tests--forged-approval
+  '(cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+     (let ((inhibit-interaction nil) (noninteractive nil)
+           (executing-kbd-macro nil) (cmacs-brigade-current-call nil)
+           (this-command 'cmacs-ai-media-approve))
+       (condition-case err
+           (cmacs-ai-media--approve
+            (cmacs-ai-media--client 'meshy '(:url "http://127.0.0.1:9" :key "k"))
+            "text-to-3d" "a chair" nil "1 credit")
+         (error (error-message-string err)))))
+  "An approval with everything Lisp can bind bound to look like the user's.")
+
+(cmacs-ai-media-tests--deftest-live no-approval-from-aside
+  "The forged approval is the user's in a command, and nobody's elsewhere.
+The first half is what makes the second mean anything: the checks Lisp can
+rebind let it through."
+  (let ((refused (lambda (answer)
+                   (and (stringp answer) (string-search "never approved" answer))))
+        (forged (lambda () (eval cmacs-ai-media-tests--forged-approval t)))
+        timer idle thread)
+    (should-not (funcall refused (funcall forged)))
+    (run-at-time 0 nil (lambda () (setq timer (funcall forged))))
+    (cmacs-glib-idle-add (lambda () (setq idle (funcall forged)) nil))
+    (cmacs-ai-media-tests--until (lambda () (and timer idle)))
+    (setq thread (thread-join (make-thread forged)))
+    (dolist (answer (list timer idle thread))
+      (should (funcall refused answer)))
+    ;; And the user's still goes through.
+    (should-not (funcall refused (funcall forged)))))
+
+(cmacs-ai-media-tests--deftest one-check-for-the-person
+  "What only a person may do is decided in one place.
+It was written three times.  Each gate asks the shared function, and
+nothing else in cmacs looks for a timer on the stack by itself."
+  (let ((dir (expand-file-name "cmacs" source-directory)))
+    (skip-unless (file-directory-p dir))
+    (dolist (gate '(("gowl/cmacs-gowl.c" . "^DEFUN (\"gowl-unlock\"")
+                    ("ai/cmacs-ai-media.c" . "^DEFUN (\"cmacs-ai-media--approve\"")
+                    ("gsurf/cmacs-gsurf-control.c"
+                     . "^DEFUN (\"cmacs-gsurf--fill-secret\"")))
+      (with-temp-buffer
+        (insert-file-contents (expand-file-name (car gate) dir))
+        (re-search-forward (cdr gate))
+        (should (search-forward "if (cmacs_dispatch_asked_from_aside_p ()"
+                                (save-excursion (re-search-forward "^}")) t))))
+    (dolist (file (directory-files-recursively dir "\\.c\\'"))
+      (unless (string-suffix-p "/cmacs-eval-dispatch.c" file)
+        (with-temp-buffer
+          (insert-file-contents file)
+          (should-not (search-forward "Qtimer_event_handler" nil t))))))
+  ;; An agent's tool call counts, whichever gate it is.
+  (when (fboundp 'cmacs-gsurf--asked-from-aside-p)
+    (should-not (cmacs-gsurf--asked-from-aside-p))
+    (dolist (var '(inhibit-interaction cmacs-brigade-current-call
+                   cmacs-redact--as-model cmacs-redact--in-tool-call
+                   cmacs-journal--in-tool-call))
+      (cl-progv (list var) '(t)
+        (should (cmacs-gsurf--asked-from-aside-p))))))
+
+(when (getenv "CMACS_AI_MEDIA_TEST_BUS")
+  (ert-deftest cmacs-ai-media-bus-no-approval-over-rpc ()
+    "A form sent over D-Bus gets no token, whatever it binds."
+    (cmacs-dbus-start)
+    (with-temp-buffer
+      (let ((proc (make-process
+                   :name "gdbus" :buffer (current-buffer) :sentinel #'ignore
+                   :connection-type 'pipe
+                   :command (list "gdbus" "call" "--session" "--timeout" "20"
+                                  "--dest" (cmacs-dbus-name)
+                                  "--object-path" "/org/cmacs/Editor"
+                                  "--method" "org.cmacs.Editor1.Eval"
+                                  (prin1-to-string
+                                   cmacs-ai-media-tests--forged-approval)))))
+        (cmacs-ai-media-tests--until (lambda () (not (process-live-p proc))))
+        (accept-process-output proc 0.1)
+        (should (string-search "never approved" (buffer-string)))))))
 
 (cmacs-ai-media-tests--deftest binding-noninteractive-changes-nothing
   "No Lisp binding makes the C half think somebody is there."

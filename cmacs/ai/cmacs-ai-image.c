@@ -206,13 +206,23 @@ cmacs_ai_image__as_string (Lisp_Object val)
   return NULL;
 }
 
+/* Signal ERR (taken), or FALLBACK when it is NULL. */
+static _Noreturn void
+cmacs_ai_image__signal (GError *err, const char *fallback)
+{
+  Lisp_Object msg = build_string (err != NULL ? err->message : fallback);
+
+  g_clear_error (&err);
+  error ("cmacs-ai: %s", SSDATA (msg));
+}
+
 /* Add one reference: either "PATH" or (PATH . "role") / (PATH "role"). */
 static void
 cmacs_ai_image__add_reference (AiImageRequest *req, Lisp_Object entry)
 {
   Lisp_Object path = entry;
   const gchar *role = NULL;
-  g_autoptr (GError) err = NULL;
+  GError *err = NULL;
 
   if (CONSP (entry))
     {
@@ -227,7 +237,7 @@ cmacs_ai_image__add_reference (AiImageRequest *req, Lisp_Object entry)
   CHECK_STRING (path);
 
   if (!ai_image_request_add_reference_file (req, SSDATA (path), role, &err))
-    error ("cmacs-ai: %s", err ? err->message : "could not read reference");
+    cmacs_ai_image__signal (err, "could not read reference");
 }
 
 static void
@@ -309,14 +319,13 @@ cmacs_ai_image__apply_options (AiImageRequest *req, Lisp_Object options)
 
             case OPT_MASK:
               {
-                g_autoptr (GError) err = NULL;
+                GError *err = NULL;
                 AiImage *mask;
 
                 CHECK_STRING (val);
                 mask = ai_image_new_from_file (SSDATA (val), &err);
                 if (mask == NULL)
-                  error ("cmacs-ai: %s",
-                         err ? err->message : "could not read mask");
+                  cmacs_ai_image__signal (err, "could not read mask");
                 ai_image_request_set_mask (req, mask);
                 ai_image_free (mask);
               }
@@ -574,9 +583,16 @@ cmacs_ai_image__generator (Lisp_Object client)
 /* Build the request.  Defaults to base64 rather than the library's URL
  * default: this layer always wants bytes, and a URL costs an extra
  * round trip against a link that expires. */
+static void
+cmacs_ai_image__request_unwind (void *req)
+{
+  ai_image_request_free (req);
+}
+
 static AiImageRequest *
 cmacs_ai_image__build (Lisp_Object prompt, Lisp_Object options)
 {
+  specpdl_ref count = SPECPDL_INDEX ();
   AiImageRequest *req;
 
   CHECK_STRING (prompt);
@@ -584,8 +600,12 @@ cmacs_ai_image__build (Lisp_Object prompt, Lisp_Object options)
   req = ai_image_request_new (SSDATA (prompt));
   ai_image_request_set_response_format (req, AI_IMAGE_RESPONSE_BASE64);
 
-  /* apply_options can signal; the caller must own `req' by then. */
+  /* apply_options can signal, which frees REQ; a normal return hands it
+   * to the caller. */
+  record_unwind_protect_ptr (cmacs_ai_image__request_unwind, req);
   cmacs_ai_image__apply_options (req, options);
+  clear_unwind_protect (count);
+  unbind_to (count, Qnil);
 
   return req;
 }
@@ -763,13 +783,12 @@ org-babel.  Everything else should use the asynchronous form.  */)
    * context: a longjmp past the pop would leave the thread-default
    * stack unbalanced for the rest of the session. */
   gen = cmacs_ai_image__generator (client);
-  req = cmacs_ai_image__build (prompt, options);
-
   if (!NILP (timeout))
     {
       CHECK_FIXNAT (timeout);
       seconds = (guint) XFIXNUM (timeout);
     }
+  req = cmacs_ai_image__build (prompt, options);
 
   ctx = g_main_context_new ();
   g_main_context_push_thread_default (ctx);
@@ -838,6 +857,8 @@ org-babel.  Everything else should use the asynchronous form.  */)
                                       : "image generation failed");
       g_clear_error (&st.error);
       g_clear_pointer (&job.bytes, g_ptr_array_unref);
+      g_clear_object (&cancellable);
+      g_clear_pointer (&req, ai_image_request_free);
       xsignal1 (intern ("cmacs-ai-error"), msg);
     }
 

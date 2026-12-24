@@ -246,25 +246,32 @@ handshake, or a tailnet that has moved can take seconds, and under
 }
 
 DEFUN ("cmacs-clawtilla--request", Fcmacs_clawtilla__request,
-       Scmacs_clawtilla__request, 4, 4, 0,
+       Scmacs_clawtilla__request, 4, 5, 0,
        doc: /* Send KIND with PAYLOAD on HANDLE; call CALLBACK with the reply.
 
 PAYLOAD is a JSON string or nil.  CALLBACK receives (PAYLOAD ERROR) as
 `cmacs-clawtilla--connect-local' describes.
+
+TIMEOUT is how many seconds to wait for the reply before CALLBACK gets
+an error instead; nil or 0 means no limit.  A reply that comes after
+that is dropped, so CALLBACK is called once either way.
 
 There is deliberately no synchronous form.  The library's blocking
 request turns the caller's main context while it waits, and here that
 context is the editor's -- turning it from inside a primitive re-enters
 Lisp where Emacs does not expect it.  */)
   (Lisp_Object handle, Lisp_Object kind, Lisp_Object payload,
-   Lisp_Object callback)
+   Lisp_Object callback, Lisp_Object timeout)
 {
   char *c_kind;
   char *c_payload = NULL;
   uint64_t cookie;
+  unsigned int c_timeout = 0;
   bool sent;
 
   CHECK_INTEGER (handle);
+  if (!NILP (timeout))
+    c_timeout = (unsigned int) check_integer_range (timeout, 0, G_MAXINT / 1000);
   c_kind = cmacs_clawt_dup (kind);
 
   if (!NILP (payload))
@@ -272,8 +279,11 @@ Lisp where Emacs does not expect it.  */)
 
   cookie = cmacs_dispatch_callback_register (callback);
   sent = cmacs_clawt_request (cmacs_clawt_uint (handle), c_kind, c_payload,
-                              cookie);
+                              c_timeout, cookie);
   xfree (c_kind);
+  /* A payload can hold a password or a key.  */
+  if (c_payload != NULL)
+    explicit_bzero (c_payload, strlen (c_payload));
   xfree (c_payload);
 
   if (!sent)

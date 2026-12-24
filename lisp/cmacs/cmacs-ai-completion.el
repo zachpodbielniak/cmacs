@@ -8,7 +8,9 @@
 ;; Copilot/Cursor-style inline ghost-text completion driven by
 ;; ai-glib.  Idle-timer fires after `cmacs-ai-completion-idle-delay'
 ;; seconds with no input; an in-flight request is cancelled on the
-;; next keypress.  Ghost text is shown via an after-string overlay
+;; next keypress.  Nothing here waits for the model: the request is a
+;; streamed one whose answer is shown when it is whole, and only if the
+;; buffer and point are still what it was asked about.  Ghost text is shown via an after-string overlay
 ;; (face `shadow') and accepted with TAB.
 ;;
 ;; The completion provider defaults to a CLI wrapper
@@ -20,6 +22,13 @@
 ;;; Code:
 
 (require 'cmacs-ai)
+
+(declare-function cmacs-ai-chat-stream "cmacs-ai-stream.c"
+                  (session prompt callback &optional executor images))
+
+;; Defined by `define-minor-mode' below.  Bound dynamically before that,
+;; which without this would be a lexical binding nobody else sees.
+(defvar cmacs-ai-completion-mode)
 
 (defcustom cmacs-ai-completion-idle-delay 0.3
   "Idle seconds before a completion request fires."
@@ -43,7 +52,8 @@
 
 (defvar-local cmacs-ai-completion--overlay nil)
 (defvar-local cmacs-ai-completion--timer nil)
-(defvar-local cmacs-ai-completion--session-pair nil)
+(defvar-local cmacs-ai-completion--session-pair nil
+  "The (CLIENT . SESSION) of the request in flight, or nil.")
 
 (defface cmacs-ai-completion-face
   '((t :inherit shadow :slant italic))
@@ -62,6 +72,31 @@
              (overlayp cmacs-ai-completion--overlay))
     (delete-overlay cmacs-ai-completion--overlay))
   (setq cmacs-ai-completion--overlay nil))
+
+(defun cmacs-ai-completion--abort ()
+  "Drop the request in flight, if any; its answer will be ignored."
+  (when-let* ((pair cmacs-ai-completion--session-pair))
+    (setq cmacs-ai-completion--session-pair nil)
+    ;; Freeing a session cancels what is running on it.
+    (ignore-errors (cmacs-ai-free-session pair))))
+
+(defun cmacs-ai-completion--cancel-timer ()
+  "Forget the request that was going to be made."
+  (when cmacs-ai-completion--timer
+    (cancel-timer cmacs-ai-completion--timer)
+    (setq cmacs-ai-completion--timer nil)))
+
+(defun cmacs-ai-completion--pre-command ()
+  "Dismiss the suggestion, unless the command is the one that takes it."
+  (unless (eq this-command 'cmacs-ai-completion-accept-or-fallback)
+    (cmacs-ai-completion--clear))
+  (cmacs-ai-completion--abort))
+
+(defun cmacs-ai-completion--teardown ()
+  "Leave nothing of this buffer's completion behind."
+  (cmacs-ai-completion--cancel-timer)
+  (cmacs-ai-completion--abort)
+  (cmacs-ai-completion--clear))
 
 (defun cmacs-ai-completion--show (text)
   (cmacs-ai-completion--clear)
@@ -106,7 +141,49 @@ statement.  If unsure, return an empty response."
    (point)
    (min (point-max) (+ (point) cmacs-ai-completion-max-suffix-chars))))
 
-(defun cmacs-ai-completion--fire ()
+(defun cmacs-ai-completion--request (prompt system)
+  "Ask for the completion of PROMPT under SYSTEM; show it if still wanted."
+  (cmacs-ai-completion--abort)
+  (let* ((buf (current-buffer))
+         (pt (point))
+         (tick (buffer-chars-modified-tick))
+         ;; The default model belongs to the default provider; the one
+         ;; used here has its own.
+         (pair (let ((cmacs-ai-default-model nil))
+                 (cmacs-ai-make-session cmacs-ai-completion-provider
+                                        nil system)))
+         (text ""))
+    (setq cmacs-ai-completion--session-pair pair)
+    (condition-case nil
+        (cmacs-ai-chat-stream
+         (cdr pair) prompt
+         (lambda (payload)
+           ;; Anything else is the end of a request already abandoned.
+           (when (and (buffer-live-p buf)
+                      (eq pair (buffer-local-value
+                                'cmacs-ai-completion--session-pair buf)))
+             (with-current-buffer buf
+               (pcase (car-safe payload)
+                 (:delta (setq text (concat text (or (cadr payload) ""))))
+                 (:end
+                  (cmacs-ai-completion--abort)
+                  (when (string-empty-p text)
+                    (setq text (or (plist-get (cdr payload) :text) "")))
+                  (when (and cmacs-ai-completion-mode
+                             (= pt (point))
+                             (= tick (buffer-chars-modified-tick)))
+                    (cmacs-ai-completion--show text)))
+                 (:error (cmacs-ai-completion--abort)))))))
+      (error (cmacs-ai-completion--abort)))))
+
+(defun cmacs-ai-completion--fire (buf)
+  "Ask for a completion at point in BUF, if BUF is still where the user is."
+  (when (and (buffer-live-p buf) (eq buf (current-buffer)))
+    (setq cmacs-ai-completion--timer nil)
+    (cmacs-ai-completion--ask)))
+
+(defun cmacs-ai-completion--ask ()
+  "Ask for a completion at point."
   (cmacs-ai-completion--clear)
   (when (and cmacs-ai-completion-mode
              (>= (- (point) (line-beginning-position))
@@ -117,26 +194,14 @@ statement.  If unsure, return an empty response."
            (prefix (cmacs-ai-completion--prefix))
            (suffix (cmacs-ai-completion--suffix))
            (prompt (format "<|fim_prefix|>%s<|fim_suffix|>%s<|fim_middle|>"
-                           prefix suffix))
-           (buf (current-buffer))
-           (pt  (point)))
-      (condition-case _err
-          (let ((out (cmacs-ai-prompt-sync
-                      prompt cmacs-ai-completion-provider system)))
-            (when (and (buffer-live-p buf)
-                       (eq buf (current-buffer))
-                       (= pt (point))
-                       (stringp out))
-              (cmacs-ai-completion--show out)))
-        (error nil)))))
+                           prefix suffix)))
+      (cmacs-ai-completion--request prompt system))))
 
 (defun cmacs-ai-completion--schedule ()
-  (when cmacs-ai-completion--timer
-    (cancel-timer cmacs-ai-completion--timer))
-  (cmacs-ai-completion--clear)
+  (cmacs-ai-completion--teardown)
   (setq cmacs-ai-completion--timer
         (run-with-idle-timer cmacs-ai-completion-idle-delay nil
-                             #'cmacs-ai-completion--fire)))
+                             #'cmacs-ai-completion--fire (current-buffer))))
 
 (defun cmacs-ai-completion--after-change (_b _e _l)
   (when cmacs-ai-completion-mode
@@ -156,14 +221,16 @@ in-flight request."
         (cmacs-ai--ensure)
         (add-hook 'after-change-functions
                   #'cmacs-ai-completion--after-change nil t)
-        (add-hook 'pre-command-hook #'cmacs-ai-completion--clear nil t))
-    (when cmacs-ai-completion--timer
-      (cancel-timer cmacs-ai-completion--timer)
-      (setq cmacs-ai-completion--timer nil))
-    (cmacs-ai-completion--clear)
+        (add-hook 'pre-command-hook #'cmacs-ai-completion--pre-command nil t)
+        (add-hook 'kill-buffer-hook #'cmacs-ai-completion--teardown nil t)
+        (add-hook 'change-major-mode-hook
+                  #'cmacs-ai-completion--teardown nil t))
+    (cmacs-ai-completion--teardown)
     (remove-hook 'after-change-functions
                  #'cmacs-ai-completion--after-change t)
-    (remove-hook 'pre-command-hook #'cmacs-ai-completion--clear t)))
+    (remove-hook 'pre-command-hook #'cmacs-ai-completion--pre-command t)
+    (remove-hook 'kill-buffer-hook #'cmacs-ai-completion--teardown t)
+    (remove-hook 'change-major-mode-hook #'cmacs-ai-completion--teardown t)))
 
 (provide 'cmacs-ai-completion)
 ;;; cmacs-ai-completion.el ends here

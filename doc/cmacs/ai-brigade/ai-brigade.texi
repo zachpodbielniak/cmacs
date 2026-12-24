@@ -269,7 +269,11 @@ the orchestrator's budget accounting.
 The @dfn{privileged set}---@code{eval}, @code{bash}, @code{shell},
 @code{execute_command}, @code{send_keys}, the C-patching tools,
 @code{crispy_eval}, @code{bacon_eval}, the podomation evaluators, the
-gowl input-recording tools and @code{gsurf_eval_js}---is never
+gowl input-recording tools, @code{gsurf_eval_js}, @code{gowl_spawn},
+@code{stage_spawn}, @code{desktop_launch}, @code{lql_query},
+@code{lql_watch}, @code{lql_chart}, @code{cad_eval},
+@code{cad_set_source}, @code{cad_patch_source}, @code{schedule_create}
+and @code{podomation_emit_event}---is never
 reachable through a group, and is withheld from @samp{*} when
 @code{cmacs-brigade-restrict-privileged-tools} is set (off by default).
 Granting one under the restriction is a deliberate act: name it
@@ -1016,7 +1020,8 @@ Agents with the @code{schedule} tool group get @code{schedule_list},
 @code{schedule_preview} is unconfirmed so the model is not discouraged
 from checking itself; the three that change things are
 @code{:destructive} and confirmed, because creating a recurring job
-commits the user to spend on a timer.
+commits the user to spend on a timer.  @code{schedule_create} cannot name
+tools its caller lacks.
 
 @subsection Missed runs
 
@@ -1303,6 +1308,15 @@ granted only @code{agent} does @emph{not} get these: being able to read
 another agent's log is a different capability from being able to spend
 money starting turns.
 
+An agent can cancel, send to, drop from or close only what it spawned,
+and what that spawned in turn; you and external clients are not limited.
+@code{agent_spawn} records its caller as the parent, so
+@code{cmacs-brigade-subagent-max-depth} applies.  Naming another agent is
+delegation: the run has the tools of that agent's own definition, which
+may be more than the caller has.  So give @code{agent_spawn} and
+@code{schedule_create} only to agents you would let use every agent you
+have defined.
+
 The same verbs exist on every other surface --- @code{emacsctl brigade
 send/inbox/drop/log/close}, the identically named methods on
 @code{org.cmacs.Editor1.Brigade}, and @code{brigade} in bacon.
@@ -1371,6 +1385,11 @@ The render writes @code{:BRIGADE-STATE:}, @code{:BRIGADE-TURNS:},
 @code{:BRIGADE-TOKENS:}, @code{:BRIGADE-COST:} and the TODO keyword; it
 refuses a file that changed on disk underneath it or carries conflict
 markers, and it updates plans whose buffer has been killed.
+
+Text an agent supplies for a task or a schedule is stored verbatim as
+fixed-width lines (each starts with a colon) under @code{:BRIGADE-BODY:},
+and reads back unchanged.  It cannot create headlines, properties or
+keywords.
 
 @emph{The plans are adopted again on startup.}
 @code{cmacs-brigade-plan-restore} scans

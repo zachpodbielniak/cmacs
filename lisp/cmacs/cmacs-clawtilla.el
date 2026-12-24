@@ -101,14 +101,35 @@ a prompt respectively."
   :type 'boolean
   :group 'cmacs-clawtilla)
 
-(defcustom cmacs-clawtilla-request-timeout 30
-  "Seconds to wait for a reply before giving up on it.
+(defcustom cmacs-clawtilla-request-timeout 120
+  "Seconds to wait for a reply before giving up on it; 0 waits for ever.
 
 Only the bookkeeping here gives up.  The frame stays sent, so a reply
 that arrives afterwards is discarded rather than mistaken for the
-answer to whatever was asked next."
-  :type 'integer
+answer to whatever was asked next.  The default is what clawtilla's own
+clients wait.  A request that waits for a person, or for an agent and
+its homeserver, gets longer: `cmacs-clawtilla--slow-requests'."
+  :type 'natnum
   :group 'cmacs-clawtilla)
+
+(defconst cmacs-clawtilla--slow-requests
+  '(("connector.await" . 900)
+    ("integration.matrix_login_await" . 600)
+    ;; The daemon gives the agent three minutes.
+    ("matrix.verify.start" . 240)
+    ("matrix.verify.bootstrap" . 240)
+    ;; A command somebody runs in a computer takes as long as it takes.
+    ("computer.exec" . 0))
+  "Frame kinds that wait longer than `cmacs-clawtilla-request-timeout'.
+Each with its own number of seconds, 0 for no limit.")
+
+(defun cmacs-clawtilla--timeout (kind)
+  "Return how many seconds to wait for the reply to KIND, 0 for ever."
+  (let ((usual cmacs-clawtilla-request-timeout)
+        (slow (alist-get kind cmacs-clawtilla--slow-requests nil nil #'equal)))
+    (cond ((null slow) usual)
+          ((or (zerop slow) (zerop usual)) 0)
+          (t (max slow usual)))))
 
 (defcustom cmacs-clawtilla-display-buffer-function
   #'pop-to-buffer-same-window
@@ -304,7 +325,18 @@ timeout."
     (cmacs-clawtilla--request
      handle kind (cmacs-clawtilla--encode payload)
      (lambda (json error)
-       (cmacs-clawtilla--handle-reply json error callback)))))
+       (cmacs-clawtilla--handle-reply json error callback))
+     (cmacs-clawtilla--timeout kind))))
+
+(defun cmacs-clawtilla-request-secret (conn kind payload callback)
+  "Like `cmacs-clawtilla-request', for a PAYLOAD that holds a secret.
+Sends KIND on CONN, with CALLBACK for the reply.  The text that was sent
+is overwritten here once it is; the strings in PAYLOAD are the caller's
+to overwrite."
+  (let ((json (cmacs-clawtilla--encode payload)))
+    (unwind-protect
+        (cmacs-clawtilla-request conn kind json callback)
+      (clear-string json))))
 
 (defun cmacs-clawtilla--handle-reply (json error callback)
   "Turn a raw reply into (DATA ERROR) and hand it to CALLBACK."
@@ -335,7 +367,8 @@ CALLBACK receives (JSON ERROR)."
       (user-error "%s" (cmacs-clawtilla-link-notice conn)))
     (cmacs-clawtilla--request
      handle kind (cmacs-clawtilla--encode payload)
-     (lambda (json error) (when callback (funcall callback json error))))))
+     (lambda (json error) (when callback (funcall callback json error)))
+     (cmacs-clawtilla--timeout kind))))
 
 (defun cmacs-clawtilla-member-json (json member)
   "Return MEMBER of the JSON object text JSON, itself as JSON text.

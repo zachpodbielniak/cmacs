@@ -95,12 +95,28 @@ cmacs_ai_embed__callback_drop (guint id)
 
 /* ── Provider construction ──────────────────────────────────────── */
 
-/* Build an embedder for PROVIDER_SYM, or nil for the default.
+/* Signalling jumps past every g_auto variable, so throughout this file
+ * whatever may signal is asked before anything is allocated.
+ *
+ * cmacs_ai_embed__check_provider signals for a provider that does not
+ * embed; cmacs_ai_embed__make builds an embedder for a checked
+ * PROVIDER_SYM, or nil for the default.
  *
  * Deliberately a short list rather than a call into the generic client
  * factory: a caller who asks claude-code for a vector has made a
  * category error, and saying which providers embed is more useful than
  * constructing a client and failing an interface check later. */
+static void
+cmacs_ai_embed__check_provider (Lisp_Object provider_sym)
+{
+  CHECK_SYMBOL (provider_sym);
+  if (!NILP (provider_sym) && !EQ (provider_sym, intern ("ollama"))
+      && !EQ (provider_sym, intern ("openai")))
+    error ("cmacs-ai-embed: provider %s does not serve embeddings "
+           "(use ollama or openai)",
+           SSDATA (SYMBOL_NAME (provider_sym)));
+}
+
 static AiEmbedder *
 cmacs_ai_embed__make (Lisp_Object provider_sym)
 {
@@ -113,18 +129,25 @@ cmacs_ai_embed__make (Lisp_Object provider_sym)
    * requests keep going to the default host and appear to succeed. */
   AiConfig *config = ai_config_get_default ();
 
-  if (NILP (provider_sym) || EQ (provider_sym, intern ("ollama")))
-    return AI_EMBEDDER (ai_ollama_client_new_with_config (config));
   if (EQ (provider_sym, intern ("openai")))
     return AI_EMBEDDER (ai_openai_client_new_with_config (config));
-  error ("cmacs-ai-embed: provider %s does not serve embeddings "
-         "(use ollama or openai)",
-         SSDATA (SYMBOL_NAME (provider_sym)));
+  return AI_EMBEDDER (ai_ollama_client_new_with_config (config));
 }
 
 /* ── Lisp <-> C conversions ─────────────────────────────────────── */
 
-/* TEXTS is a string or a list of strings; return a NULL-terminated
+/* Signal unless TEXTS is a string or a proper list of strings. */
+static void
+cmacs_ai_embed__check_texts (Lisp_Object texts)
+{
+  if (STRINGP (texts))
+    return;
+  CHECK_LIST (texts);
+  for (ptrdiff_t n = list_length (texts); n > 0; n--, texts = XCDR (texts))
+    CHECK_STRING (XCAR (texts));
+}
+
+/* TEXTS, checked, as a NULL-terminated
  * argv-style array.  The strings point into Lisp string data, which is
  * stable for the duration of a call that does not itself run Lisp. */
 static gchar **
@@ -142,16 +165,11 @@ cmacs_ai_embed__texts_to_argv (Lisp_Object texts, gsize *n_out)
       return argv;
     }
 
-  CHECK_LIST (texts);
   n = list_length (texts);
   argv = g_new0 (gchar *, n + 1);
 
   for (i = 0, tail = texts; i < n; i++, tail = XCDR (tail))
-    {
-      Lisp_Object s = XCAR (tail);
-      CHECK_STRING (s);
-      argv[i] = SSDATA (s);
-    }
+    argv[i] = SSDATA (XCAR (tail));
 
   *n_out = n;
   return argv;
@@ -197,36 +215,35 @@ cmacs_ai_embed__embedding_to_lisp (AiEmbedding *emb, bool single)
   return out;
 }
 
-/* A Lisp vector (or list) of numbers as a float array. */
+/* Signal unless V is a Lisp vector or a proper list of numbers. */
+static void
+cmacs_ai_embed__check_vector (Lisp_Object v)
+{
+  if (VECTORP (v))
+    {
+      for (ptrdiff_t i = 0; i < ASIZE (v); i++)
+        CHECK_NUMBER (AREF (v, i));
+      return;
+    }
+  CHECK_LIST (v);
+  for (ptrdiff_t n = list_length (v); n > 0; n--, v = XCDR (v))
+    CHECK_NUMBER (XCAR (v));
+}
+
+/* V, checked, as a float array. */
 static gfloat *
 cmacs_ai_embed__lisp_to_vector (Lisp_Object v, gsize *dim_out)
 {
-  gfloat *out;
-  gsize n, i;
+  gsize n = VECTORP (v) ? ASIZE (v) : list_length (v);
+  gfloat *out = g_new0 (gfloat, n ? n : 1);
 
-  if (VECTORP (v))
+  for (gsize i = 0; i < n; i++)
     {
-      n = ASIZE (v);
-      out = g_new0 (gfloat, n ? n : 1);
-      for (i = 0; i < n; i++)
-        {
-          Lisp_Object e = AREF (v, i);
-          CHECK_NUMBER (e);
-          out[i] = (gfloat) XFLOATINT (e);
-        }
-    }
-  else
-    {
-      Lisp_Object tail;
-      CHECK_LIST (v);
-      n = list_length (v);
-      out = g_new0 (gfloat, n ? n : 1);
-      for (i = 0, tail = v; i < n; i++, tail = XCDR (tail))
-        {
-          Lisp_Object e = XCAR (tail);
-          CHECK_NUMBER (e);
-          out[i] = (gfloat) XFLOATINT (e);
-        }
+      Lisp_Object e = VECTORP (v) ? AREF (v, i) : XCAR (v);
+
+      out[i] = (gfloat) XFLOATINT (e);
+      if (!VECTORP (v))
+        v = XCDR (v);
     }
 
   *dim_out = n;
@@ -274,6 +291,8 @@ on failure.  */)
   bool single = STRINGP (texts);
 
   if (!NILP (model)) CHECK_STRING (model);
+  cmacs_ai_embed__check_provider (provider);
+  cmacs_ai_embed__check_texts (texts);
 
   argv = cmacs_ai_embed__texts_to_argv (texts, &n);
   if (n == 0)
@@ -288,8 +307,14 @@ on failure.  */)
   g_object_unref (embedder);
 
   if (!emb)
-    xsignal1 (intern ("cmacs-ai-error"),
-              build_string (error ? error->message : "embedding failed"));
+    {
+      Lisp_Object msg = build_string (error ? error->message
+                                            : "embedding failed");
+
+      g_clear_error (&error);
+      g_clear_pointer (&argv, g_free);
+      xsignal1 (intern ("cmacs-ai-error"), msg);
+    }
 
   return cmacs_ai_embed__embedding_to_lisp (emb, single);
 }
@@ -363,10 +388,15 @@ since such a thread keeps the global Lisp lock.  */)
   guint id;
 
   if (!NILP (model)) CHECK_STRING (model);
+  cmacs_ai_embed__check_provider (provider);
+  cmacs_ai_embed__check_texts (texts);
 
   argv = cmacs_ai_embed__texts_to_argv (texts, &n);
   if (n == 0)
-    error ("cmacs-ai-embed-async: nothing to embed");
+    {
+      g_clear_pointer (&argv, g_free);
+      error ("cmacs-ai-embed-async: nothing to embed");
+    }
 
   embedder = cmacs_ai_embed__make (provider);
 
@@ -425,6 +455,8 @@ DEFUN ("cmacs-ai-embed-default-model", Fcmacs_ai_embed_default_model,
 PROVIDER is `ollama' (the default) or `openai'.  */)
   (Lisp_Object provider)
 {
+  cmacs_ai_embed__check_provider (provider);
+
   AiEmbedder *embedder = cmacs_ai_embed__make (provider);
   const gchar *name = ai_embedder_get_default_embedding_model (embedder);
   Lisp_Object out = name ? build_string (name) : Qnil;
@@ -445,6 +477,8 @@ model almost always changes it, which invalidates existing vectors.
 Returns nil when the provider publishes no table.  */)
   (Lisp_Object provider)
 {
+  cmacs_ai_embed__check_provider (provider);
+
   AiEmbedder *embedder = cmacs_ai_embed__make (provider);
   GList *models = ai_embedder_list_embedding_models (embedder);
   Lisp_Object out = Qnil;
@@ -476,16 +510,20 @@ opposite -1.0.  */)
 {
   g_autofree gfloat *va = NULL;
   g_autofree gfloat *vb = NULL;
-  gsize da = 0, db = 0;
+  gsize da, db;
 
-  va = cmacs_ai_embed__lisp_to_vector (a, &da);
-  vb = cmacs_ai_embed__lisp_to_vector (b, &db);
-
+  cmacs_ai_embed__check_vector (a);
+  cmacs_ai_embed__check_vector (b);
+  da = VECTORP (a) ? ASIZE (a) : list_length (a);
+  db = VECTORP (b) ? ASIZE (b) : list_length (b);
   if (da != db)
     error ("cmacs-ai-embed-cosine: length mismatch (%u vs %u)",
            (unsigned) da, (unsigned) db);
   if (da == 0)
     error ("cmacs-ai-embed-cosine: empty vectors");
+
+  va = cmacs_ai_embed__lisp_to_vector (a, &da);
+  vb = cmacs_ai_embed__lisp_to_vector (b, &db);
 
   return make_float (ai_embedding_cosine (va, vb, da));
 }

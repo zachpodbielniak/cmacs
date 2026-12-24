@@ -63,7 +63,8 @@
                            callback))
 (declare-function cmacs-ai-tools-cancel-job "cmacs-ai-tools.c" (job))
 (declare-function cmacs-ai-tools-skip-into-session "cmacs-ai-tools.c"
-                  (session tool-name tool-id reason))
+                  (session tool-name tool-id reason &optional ok))
+(declare-function cmacs-ai-tools-callback "cmacs-ai-tools.c" (executor name))
 (declare-function cmacs-ai-tools-set-working-directory "cmacs-ai-tools.c"
                   (executor directory))
 
@@ -104,6 +105,15 @@ model segment.  This is also what tells anything asking whether the
 chat is busy that a tool loop is still running, since the segment
 marker is nil in the gaps between streams.")
 
+(defvar-local cmacs-ai-chat--busy nil
+  "The turn in progress, an object unique to it, or nil when idle.
+
+Set from the moment a message is sent until its turn is closed, tool
+loop included -- unlike `cmacs-ai-chat--turn-open', which is set by the
+first text of a reply.  A second message is refused while it is set, and
+what a stream delivers is dropped once the turn it was started for is no
+longer this one (see `cmacs-ai-chat--receiver').")
+
 (defvar-local cmacs-ai-chat--assistant-start nil
   "Non-advancing marker at the start of the current assistant body.
 Paired with `cmacs-ai-chat--assistant-marker' (which tracks the end)
@@ -130,7 +140,9 @@ relative or omitted path against it, and a CLI agent starts there.")
 
 (defvar-local cmacs-ai-chat--tool-job nil
   "Id of the tool call running off the command loop, or nil.
-See `cmacs-ai-tools-execute-into-session-async'.  Cancelled by
+See `cmacs-ai-tools-execute-into-session-async'.  For a tool whose work
+Lisp does without blocking it is a function that cancels it instead (see
+`cmacs-ai-chat--start-async-tool').  Cancelled by
 `cmacs-ai-chat-cancel-stream' and when the buffer is killed.")
 
 (defvar-local cmacs-ai-chat--tools-cancelled nil
@@ -395,6 +407,15 @@ ai-glib's web_search backend.  Shared by `cmacs-ai-chat--init' and
   ;; agents take tools.
   (cmacs-ai-chat--wire-cli-tools))
 
+(defvar-local cmacs-ai-chat--cli-endpoint nil
+  "Provisioned MCP endpoint for a CLI provider in this buffer.")
+
+(defvar-local cmacs-ai-chat--cli-id nil
+  "What `cmacs-ai-chat--cli-endpoint' was provisioned as.")
+
+(defvar cmacs-ai-chat--cli-serial 0
+  "How many MCP endpoints chats have been given in this Emacs.")
+
 (defun cmacs-ai-chat--wire-cli-tools ()
   "Give a CLI provider its tools over MCP, since it ignores the executor."
   (let ((client (car-safe cmacs-ai-chat-session-pair)))
@@ -419,28 +440,33 @@ ai-glib's web_search backend.  Shared by `cmacs-ai-chat--init' and
         (message "cmacs-ai: %s takes tools over MCP; needs --with-cmacs-ai-brigade to provision one"
                  cmacs-ai-chat-provider))
        (t
-        (let ((endpoint (cmacs-brigade-host-provision
-                         (format "chat-%s" (buffer-name))
-                         cmacs-ai-chat-cli-tool-allowlist)))
+        ;; Numbered: a buffer can be renamed, and its old name reused
+        ;; by another chat whose credential must not be the one revoked.
+        (let* ((id (format "chat-%s-%d" (buffer-name)
+                           (cl-incf cmacs-ai-chat--cli-serial)))
+               (endpoint (cmacs-brigade-host-provision
+                          id cmacs-ai-chat-cli-tool-allowlist)))
           (cond
            ((null endpoint)
             (message "cmacs-ai: could not provision MCP tools for %s"
                      cmacs-ai-chat-provider))
            ((not (cmacs-ai-client-set-mcp-config client
                                                  (plist-get endpoint :path)))
+            (ignore-errors (cmacs-brigade-host-revoke id))
             (message "cmacs-ai: %s does not accept an MCP config; this session has no tools" cmacs-ai-chat-provider))
-           (t (setq-local cmacs-ai-chat--cli-endpoint endpoint)))))))))
+           (t (cmacs-ai-chat--revoke-cli-tools)
+              (setq-local cmacs-ai-chat--cli-endpoint endpoint
+                          cmacs-ai-chat--cli-id id)))))))))
 
-(defvar-local cmacs-ai-chat--cli-endpoint nil
-  "Provisioned MCP endpoint for a CLI provider in this buffer.")
 
 (defun cmacs-ai-chat--revoke-cli-tools ()
   "Drop this buffer's MCP credential when the buffer goes."
   (when (and cmacs-ai-chat--cli-endpoint
              (fboundp 'cmacs-brigade-host-revoke))
     (ignore-errors
-      (cmacs-brigade-host-revoke (format "chat-%s" (buffer-name))))
-    (setq cmacs-ai-chat--cli-endpoint nil)))
+      (cmacs-brigade-host-revoke cmacs-ai-chat--cli-id))
+    (setq cmacs-ai-chat--cli-endpoint nil
+          cmacs-ai-chat--cli-id nil)))
 
 (defun cmacs-ai-chat--init (buf provider &optional model directory)
   (with-current-buffer buf
@@ -689,7 +715,9 @@ opens the heading; text after a tool call continues underneath it."
                                    cmacs-ai-chat--assistant-marker)
     (setq cmacs-ai-chat--assistant-marker nil
           cmacs-ai-chat--assistant-start nil
-          cmacs-ai-chat--turn-open nil)
+          cmacs-ai-chat--turn-open nil
+          cmacs-ai-chat--tool-loop-depth 0
+          cmacs-ai-chat--busy nil)
     ;; The streamed response is finished text now, so it becomes
     ;; unmodifiable like the rest of the transcript.
     (cmacs-ai-chat--seal-history)))
@@ -705,6 +733,50 @@ opens the heading; text after a tool call continues underneath it."
           (insert text))))))
 
 ;;;; Send / receive -------------------------------------------------
+
+(defun cmacs-ai-chat--check-idle ()
+  "Signal a `user-error' while this chat's last message is being answered.
+Call it before the compose region is read, so what was typed stays."
+  (when cmacs-ai-chat--busy
+    (user-error "%s"
+                (substitute-command-keys
+                 "Still answering; wait, or stop it with \\<cmacs-ai-chat-mode-map>\\[cmacs-ai-chat-cancel-stream]"))))
+
+(defun cmacs-ai-chat--begin-turn ()
+  "Mark this chat busy with a new turn."
+  (setq cmacs-ai-chat--pending-tool-uses nil
+        cmacs-ai-chat--tools-cancelled nil
+        cmacs-ai-chat--tool-loop-depth 0
+        cmacs-ai-chat--busy (list 'turn)))
+
+(defun cmacs-ai-chat--receiver (buf &optional function)
+  "Return the stream callback of the turn now in progress in BUF.
+It calls FUNCTION, by default `cmacs-ai-chat--stream-callback', with BUF
+and each payload, until that turn is over: a cancelled request still
+reports its end, by when the next one may be under way."
+  (let ((turn (buffer-local-value 'cmacs-ai-chat--busy buf)))
+    (lambda (payload)
+      (when (and (buffer-live-p buf)
+                 (eq turn (buffer-local-value 'cmacs-ai-chat--busy buf)))
+        (funcall (or function #'cmacs-ai-chat--stream-callback)
+                 buf payload)))))
+
+(defmacro cmacs-ai-chat--starting (&rest body)
+  "Run BODY, which starts a request; if it signals, the turn is over."
+  (declare (indent 0) (debug t))
+  `(condition-case err
+       (progn ,@body)
+     (error
+      (cmacs-ai-chat--close-turn (current-buffer))
+      (signal (car err) (cdr err)))))
+
+(defun cmacs-ai-chat--answer-unrun (session pending reason)
+  "Answer the tool calls PENDING in SESSION with REASON, without running them.
+A provider refuses the next request of a conversation in which a tool
+call was left without a result."
+  (when session
+    (dolist (tu pending)
+      (cmacs-ai-tools-skip-into-session session (nth 0 tu) (nth 2 tu) reason))))
 
 (defun cmacs-ai-chat--read-compose ()
   "Return the trimmed compose-region content and clear it.
@@ -784,14 +856,18 @@ non-tool stop reason or `cmacs-ai-chat-tool-loop-max-turns' is reached."
         ;; Tools disabled but model emitted tool_use anyway -- show as error.
         (cmacs-ai-chat--insert-heading
          buf "error"
-         "model emitted tool_use but no executor is configured"))
+         "model emitted tool_use but no executor is configured")
+        (cmacs-ai-chat--answer-unrun session pending "tools are disabled")
+        (cmacs-ai-chat--close-turn buf))
        ((>= cmacs-ai-chat--tool-loop-depth
             cmacs-ai-chat-tool-loop-max-turns)
         (cmacs-ai-chat--insert-heading
          buf "tool-loop-aborted"
          (format "Reached %d turns; abandoning tool loop."
                  cmacs-ai-chat-tool-loop-max-turns))
-        (setq cmacs-ai-chat--tool-loop-depth 0))
+        (cmacs-ai-chat--answer-unrun
+         session pending "not run: too many rounds of tool calls in one turn")
+        (cmacs-ai-chat--close-turn buf))
        (t
         (cl-incf cmacs-ai-chat--tool-loop-depth)
         (setq cmacs-ai-chat--tools-cancelled nil)
@@ -809,34 +885,35 @@ are answered as cancelled without running and the turn is closed."
   (cond
    ((not (buffer-live-p buf)) nil)
    ((buffer-local-value 'cmacs-ai-chat--tools-cancelled buf)
-    (dolist (tu pending)
-      (cmacs-ai-tools-skip-into-session session (nth 0 tu) (nth 2 tu)
-                                        "cancelled by the user"))
+    (cmacs-ai-chat--answer-unrun session pending "cancelled by the user")
     (with-current-buffer buf
-      (setq cmacs-ai-chat--tool-loop-depth 0
-            cmacs-ai-chat--tools-cancelled nil)
+      (setq cmacs-ai-chat--tools-cancelled nil)
       (cmacs-ai-chat--close-turn buf)))
    ((null pending)
     ;; Re-stream so the model sees the new tool_result messages.
-    (cmacs-ai-chat-continue-stream
-     session
-     (lambda (payload)
-       (cmacs-ai-chat--stream-callback buf payload))
-     executor))
+    (condition-case err
+        (cmacs-ai-chat-continue-stream
+         session (cmacs-ai-chat--receiver buf) executor)
+      (error
+       ;; Usually called from a tool's answer, where nobody would see it.
+       (cmacs-ai-chat--stream-callback
+        buf (list :error (error-message-string err))))))
    (t
     (let* ((tu (car pending))
            (name (nth 0 tu))
            (input (nth 1 tu))
            (id (nth 2 tu))
-           (job (and (fboundp 'cmacs-ai-tools-execute-into-session-async)
-                     (condition-case nil
-                         (cmacs-ai-tools-execute-into-session-async
-                          session executor name input id
-                          (lambda (payload)
-                            (cmacs-ai-chat--tool-finished
-                             buf session executor (cdr pending)
-                             name id payload)))
-                       (error nil)))))
+           (finished (lambda (payload)
+                       (cmacs-ai-chat--tool-finished
+                        buf session executor (cdr pending)
+                        name id payload)))
+           (job (or (cmacs-ai-chat--start-async-tool
+                     buf session executor name input id finished)
+                    (and (fboundp 'cmacs-ai-tools-execute-into-session-async)
+                         (condition-case nil
+                             (cmacs-ai-tools-execute-into-session-async
+                              session executor name input id finished)
+                           (error nil))))))
       (if job
           (with-current-buffer buf
             (setq cmacs-ai-chat--tool-job job))
@@ -847,6 +924,49 @@ are answered as cancelled without running and the turn is closed."
                         (error (format "tool error: %S" err)))))
           (cmacs-ai-chat--render-tool-result buf name id result)
           (cmacs-ai-chat--run-tools buf session executor (cdr pending))))))))
+
+(defun cmacs-ai-chat--start-async-tool (buf session executor name input id
+                                            finished)
+  "Start the tool call NAME, INPUT, ID when its tool can run by itself.
+
+A Lisp tool answers by returning, so one that waits for a network would
+hold up Emacs.  When the symbol registered as its callback on EXECUTOR
+has a `cmacs-ai-chat-async' property, that is called instead, with INPUT,
+BUF and a function to call once, later, with (OK . TEXT); it returns a
+function that cancels the work.  The answer goes into SESSION and then FINISHED is
+called with it as `cmacs-ai-chat--tool-finished' takes it.
+
+Returns that cancel function, or nil when the call has to be made the
+ordinary way."
+  (when-let* (((fboundp 'cmacs-ai-tools-callback))
+              (callback (cmacs-ai-tools-callback executor name))
+              ((symbolp callback))
+              (start (get callback 'cmacs-ai-chat-async)))
+    (let* ((answered nil)
+           (answer
+            (lambda (result)
+              (unless answered
+                (setq answered t)
+                (when (buffer-live-p buf)
+                  (cmacs-ai-tools-skip-into-session
+                   session name id (cdr result) (car result))
+                  (funcall finished
+                           (if (car result)
+                               (list :text (cdr result))
+                             (list :error (cdr result)))))))))
+      (condition-case err
+          (funcall start input buf answer)
+        (error
+         ;; Not now: the caller has yet to note that a tool is running.
+         (run-at-time 0 nil answer (cons nil (error-message-string err)))
+         #'ignore)))))
+
+(defun cmacs-ai-chat--cancel-tool-job ()
+  "Cancel the tool call that is running, if one is."
+  (when cmacs-ai-chat--tool-job
+    (if (functionp cmacs-ai-chat--tool-job)
+        (funcall cmacs-ai-chat--tool-job)
+      (cmacs-ai-tools-cancel-job cmacs-ai-chat--tool-job))))
 
 (defun cmacs-ai-chat--tool-finished (buf session executor rest name id payload)
   "Render the off-thread tool call NAME / ID in BUF, then run REST.
@@ -911,8 +1031,15 @@ the session already has the matching tool_result."
              (progn
                (setq cmacs-ai-chat--assistant-marker nil)
                (cmacs-ai-chat--drive-tool-loop buf))
-           (cmacs-ai-chat--close-turn buf)
-           (setq cmacs-ai-chat--tool-loop-depth 0)))
+           ;; Cut off in the middle of asking: those calls are in the
+           ;; session, and nobody else is going to answer them.
+           (when cmacs-ai-chat--pending-tool-uses
+             (cmacs-ai-chat--answer-unrun
+              (cdr cmacs-ai-chat-session-pair)
+              (nreverse cmacs-ai-chat--pending-tool-uses)
+              "not run: the reply ended before the call was made")
+             (setq cmacs-ai-chat--pending-tool-uses nil))
+           (cmacs-ai-chat--close-turn buf)))
         (:error
          ;; (:error MESSAGE) or (:error MESSAGE :kind K :reset R).  A
          ;; usage limit, a rate limit, a lapsed login and an empty
@@ -924,7 +1051,6 @@ the session already has the matching tool_result."
          (cmacs-ai-chat--insert-heading
           buf "error" (cmacs-ai-error-payload-sentence payload))
          (cmacs-ai-chat--close-turn buf)
-         (setq cmacs-ai-chat--tool-loop-depth 0)
          (setq cmacs-ai-chat--pending-tool-uses nil))))))
 
 ;;;; Inline image preview ------------------------------------------
@@ -1315,6 +1441,14 @@ you typed where it was.  See `cmacs-ai-vision-compose-images'."
                 (error (user-error "%s" (error-message-string err))))))
           images)))))
 
+(defun cmacs-ai-chat--compose-command-p ()
+  "Non-nil when the compose region holds what looks like a slash command."
+  (and cmacs-ai-chat--compose-marker
+       (string-match-p
+        "\\`[ \t\n\r]*/[[:alpha:]]"
+        (buffer-substring-no-properties cmacs-ai-chat--compose-marker
+                                        (point-max)))))
+
 (defun cmacs-ai-chat-send-compose ()
   "Send the contents of the compose region and stream the reply.
 
@@ -1333,8 +1467,14 @@ result, and continue the stream until the model stops.
 Image links in the compose area -- [[file:x.png]], an image
 attachment, a capture from \[cmacs-ai-chat-attach-image] -- send the
 pictures with the message.  When the chat's model cannot take images
-nothing is sent and the compose area is left as it was."
+nothing is sent and the compose area is left as it was.
+
+While the previous message is still being answered this is refused, and
+the compose area is left as it was then too; the slash commands, which
+ask the chat's model nothing, still work."
   (interactive)
+  (unless (cmacs-ai-chat--compose-command-p)
+    (cmacs-ai-chat--check-idle))
   (let* ((images (cmacs-ai-chat--compose-images))
          (text (cmacs-ai-chat--read-compose)))
     (unless text (user-error "Compose is empty"))
@@ -1351,15 +1491,17 @@ nothing is sent and the compose area is left as it was."
         ;; something to send on.  `cmacs-ai-chat--read-compose' has
         ;; already emptied the region.
         nil
+      ;; It looked like a command and was not one.
+      (when cmacs-ai-chat--busy
+        (save-excursion (goto-char (point-max)) (insert text))
+        (cmacs-ai-chat--check-idle))
       (cmacs-ai-chat--insert-heading
        (current-buffer) (cmacs-ai-chat--user-label) text)
       ;; Persist the user turn before the network round-trip, so the
       ;; message survives a crash / cancel before the model replies.
       (when cmacs-ai-chat-autosave (cmacs-ai-chat-save-quietly))
-      ;; Reset per-turn state.
-      (setq cmacs-ai-chat--pending-tool-uses nil
-            cmacs-ai-chat--tool-loop-depth 0)
-      (let* ((buf (current-buffer))
+      (cmacs-ai-chat--begin-turn)
+      (let* ((receiver (cmacs-ai-chat--receiver (current-buffer)))
              (session (cdr cmacs-ai-chat-session-pair))
              (executor cmacs-ai-chat-tool-executor)
              ;; Before the first request only, and invisible in the
@@ -1375,36 +1517,38 @@ nothing is sent and the compose area is left as it was."
                                text)
                      text))
              (sent (cmacs-ai-chat--apply-pre-prompt body)))
-        (if images
-            ;; The links stay in the text, so the model -- and the saved
-            ;; transcript -- can tell which picture is which.
-            (cmacs-ai-chat-stream
-             session sent
-             (lambda (payload)
-               (cmacs-ai-chat--stream-callback buf payload))
-             executor images)
-          (cmacs-ai-chat-stream
-           session sent
-           (lambda (payload)
-             (cmacs-ai-chat--stream-callback buf payload))
-           executor))))))
+        (cmacs-ai-chat--starting
+          (if images
+              ;; The links stay in the text, so the model -- and the saved
+              ;; transcript -- can tell which picture is which.
+              (cmacs-ai-chat-stream session sent receiver executor images)
+            (cmacs-ai-chat-stream session sent receiver executor)))))))
 
 (defun cmacs-ai-chat-cancel-stream ()
   "Cancel any in-flight chat request on this buffer."
   (interactive)
   (when-let* ((session (cdr cmacs-ai-chat-session-pair)))
     (cmacs-ai-chat-cancel session)
-    ;; A tool running off the command loop is part of the turn too:
-    ;; stop it, and answer whatever is still queued without running it.
-    (when cmacs-ai-chat--tool-job
+    (cond
+     ;; A tool running off the command loop is part of the turn too:
+     ;; stop it, and answer whatever is still queued without running it.
+     ;; The turn closes when that is done, for its answer has to be in
+     ;; the session before another message is.
+     (cmacs-ai-chat--tool-job
       (setq cmacs-ai-chat--tools-cancelled t)
-      (cmacs-ai-tools-cancel-job cmacs-ai-chat--tool-job))
-    (setq cmacs-ai-chat--assistant-marker nil)
+      (cmacs-ai-chat--cancel-tool-job))
+     ;; The request itself reports its end later; do not wait for it, so
+     ;; the next message can be sent at once (`cmacs-ai-chat--receiver').
+     (cmacs-ai-chat--busy
+      (cmacs-ai-chat--stream-callback (current-buffer)
+                                      (list :error "cancelled"))))
     (message "cmacs-ai: cancelled")))
 
 (defun cmacs-ai-chat-clear-history ()
   "Clear conversation history (server-side and visible)."
   (interactive)
+  ;; The answer on its way would be the start of the new conversation.
+  (cmacs-ai-chat--check-idle)
   (when-let* ((session (cdr cmacs-ai-chat-session-pair)))
     (cmacs-ai-session-clear session))
   (let ((inhibit-read-only t)
@@ -1714,7 +1858,7 @@ closed chat can be resumed with `cmacs-ai-resume-chat'."
     (ignore-errors (cmacs-ai-chat-save-quietly)))
   ;; Nothing is left to read a running tool's answer.
   (when cmacs-ai-chat--tool-job
-    (ignore-errors (cmacs-ai-tools-cancel-job cmacs-ai-chat--tool-job))
+    (ignore-errors (cmacs-ai-chat--cancel-tool-job))
     (setq cmacs-ai-chat--tool-job nil))
   (when cmacs-ai-chat-session-pair
     (cmacs-ai-free-session cmacs-ai-chat-session-pair)

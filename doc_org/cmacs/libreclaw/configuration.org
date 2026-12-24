@@ -194,8 +194,7 @@ M-x cmacs-libreclaw-reload-config
 #+end_src
 
 This re-parses the file and fires libreclaw's =config-reloaded=
-signal, which the podomation bridge translates into
-=on_cm_lc_config_reloaded= for DSL rules.  Channel creation /
+signal.  No podomation event comes of it.  Channel creation /
 destruction on reload is subject to libreclaw's own rules — see its
 docs for which fields can change at runtime.
 

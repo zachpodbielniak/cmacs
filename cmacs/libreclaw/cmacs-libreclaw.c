@@ -36,8 +36,6 @@
 
 /* Forward decl from pod-cmacs-libreclaw-module.c. */
 extern PodModule *pod_cmacs_libreclaw_module_new (void);
-extern void
-pod_cmacs_libreclaw_module_set_app (PodModule *self, LcApp *app);
 
 /* The sibling files' syms_of_ entry points are declared in
    cmacs-libreclaw.h, included above -- repeating them here was a
@@ -291,14 +289,10 @@ existing PodEngine obtained from `cmacs-podomation-get-engine'.  */)
                                       shared_engine);
   if (cmacs_lc_app == NULL)
     {
-      g_clear_object (&cmacs_lc_pod_module);
+      cmacs_lc_pod_module = NULL;   /* the manager owns it */
       xsignal1 (Qcmacs_libreclaw_error,
                 build_string ("lc_app_new_embedded returned NULL"));
     }
-
-  /* Point the bridge module at the app so it can emit events and
-   * execute handler actions. */
-  pod_cmacs_libreclaw_module_set_app (cmacs_lc_pod_module, cmacs_lc_app);
 
   if (!lc_app_start_embedded (cmacs_lc_app, &error))
     {
@@ -307,7 +301,7 @@ existing PodEngine obtained from `cmacs-podomation-get-engine'.  */)
       if (error)
         g_error_free (error);
       g_clear_object (&cmacs_lc_app);
-      g_clear_object (&cmacs_lc_pod_module);
+      cmacs_lc_pod_module = NULL;   /* the manager owns it */
       xsignal1 (Qcmacs_libreclaw_error, msg);
     }
 
@@ -345,15 +339,22 @@ DEFUN ("cmacs-libreclaw-stop", Fcmacs_libreclaw_stop,
    * pointer — the manager took the ref at register time.
    * Do NOT unref or g_clear_object it; that would drop the
    * manager's ref and leave a dangling pointer in its hash
-   * table.  Instead: clear the borrowed LcApp pointer, deactivate
-   * the module (disconnects live signals), and null out our own
+   * table.  Instead: deactivate the module and null out our own
    * variable so the next start re-discovers the module via
    * pod_module_manager_get_module.  Matches the same ownership
-   * dance cmacs-podomation.c does for pod_cmacs_module. */
+   * dance cmacs-podomation.c does for pod_cmacs_module.
+   *
+   * An engine stopped before us took the module with it: only touch
+   * one that a running engine still holds. */
   if (cmacs_lc_pod_module != NULL)
     {
-      pod_cmacs_libreclaw_module_set_app (cmacs_lc_pod_module, NULL);
-      pod_module_deactivate (cmacs_lc_pod_module);
+      PodEngine *engine = cmacs_podomation_get_engine ();
+
+      if (engine != NULL
+          && (pod_module_manager_get_module
+              (pod_engine_get_module_manager (engine), "cmacs_libreclaw")
+              == cmacs_lc_pod_module))
+        pod_module_deactivate (cmacs_lc_pod_module);
       cmacs_lc_pod_module = NULL;
     }
 

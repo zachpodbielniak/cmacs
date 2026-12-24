@@ -143,13 +143,19 @@ Return =t= if the in-process LcCmacsChannel is bound.  Requires
 both =(cmacs-libreclaw-running-p)= and a
 =channels: cmacs: enabled: true= block in the loaded YAML.
 
+** =cmacs-libreclaw-cmacs-channel-connected-p= (C DEFUN)
+
+Return =t= if that channel is bound and connected, so that a message
+injected now is taken.  It is not for a moment after a start.
+
 ** =cmacs-libreclaw-cmacs-channel-inject ROOM-ID SENDER-ID BODY &optional SENDER-NAME= (C DEFUN)
 
 Push BODY as an inbound message on ROOM-ID into libreclaw's
 pipeline.  Routes through =LcChannelManager=, =LcRouter=, and
 =LcSessionManager= exactly the same way a Matrix message would,
 so the AI provider generates a response that eventually arrives
-back through =cmacs-libreclaw--on-cmacs-response=.
+back through =cmacs-libreclaw--on-cmacs-response=.  Signals
+=cmacs-libreclaw-error= while the channel is not connected.
 
 ** =cmacs-libreclaw-cmacs-channel-register-room ROOM-ID= (C DEFUN)
 

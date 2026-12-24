@@ -483,6 +483,14 @@ reason."
 
 ;;;; Sessions -----------------------------------------------------------
 
+(defun cmacs-ai-output-current-p (buf session)
+  "Non-nil when SESSION is still the conversation of the result window BUF.
+A result window is reused by the next answer under the same title, which
+cancels the last one; what that one still delivers -- its end, at least
+-- is no longer about this buffer."
+  (and (buffer-live-p buf)
+       (eq session (buffer-local-value 'cmacs-ai-output--session buf))))
+
 (defun cmacs-ai-output--ensure-session ()
   "Return this buffer's session pair, making one if the producer made none.
 
@@ -584,6 +592,9 @@ whether the provider takes images.")
   (unless cmacs-ai-output--compose-marker
     (user-error "cmacs-ai: no follow-up region here%s"
                 (if cmacs-ai-output--done "" " yet -- still generating")))
+  ;; Before the compose region is read: what was typed stays there.
+  (unless cmacs-ai-output--done
+    (user-error "cmacs-ai: still generating; send this when it is done"))
   (let ((text (cmacs-ai-output--read-compose)))
     (unless text (user-error "cmacs-ai: follow-up is empty"))
     (let* ((buf (current-buffer))
@@ -597,20 +608,21 @@ whether the provider takes images.")
        #'cmacs-ai-chat-stream
        (cdr pair) text
        (lambda (payload)
-         (pcase (car-safe payload)
-           (:delta
-            (let ((chunk (cadr payload)))
-              (when chunk
-                (setq streamed (+ streamed (length chunk)))
-                (cmacs-ai-output-append buf chunk))))
-           (:end
-            (let ((final (plist-get (cdr payload) :text)))
-              (when (and final (zerop streamed))
-                (cmacs-ai-output-append buf final)))
-            (cmacs-ai-output--settle-followup buf nil))
-           (:error
-            (cmacs-ai-output--settle-followup
-             buf (or (cadr payload) "stream error")))))
+         (when (cmacs-ai-output-current-p buf pair)
+           (pcase (car-safe payload)
+             (:delta
+              (let ((chunk (cadr payload)))
+                (when chunk
+                  (setq streamed (+ streamed (length chunk)))
+                  (cmacs-ai-output-append buf chunk))))
+             (:end
+              (let ((final (plist-get (cdr payload) :text)))
+                (when (and final (zerop streamed))
+                  (cmacs-ai-output-append buf final)))
+              (cmacs-ai-output--settle-followup buf nil))
+             (:error
+              (cmacs-ai-output--settle-followup
+               buf (or (cadr payload) "stream error"))))))
        ;; Only when there are images: an older primitive takes four.
        (and cmacs-ai-output-followup-images
             (list nil cmacs-ai-output-followup-images))))))
@@ -642,6 +654,9 @@ so the model keeps the context it already has and nothing is re-sent."
   (require 'cmacs-ai-chat)
   (unless cmacs-ai-output--session
     (user-error "cmacs-ai: nothing to promote -- no conversation here"))
+  ;; The rest of the answer would have nowhere to go.
+  (unless cmacs-ai-output--done
+    (user-error "cmacs-ai: still generating; promote it when it is done"))
   (let* ((pair cmacs-ai-output--session)
          (req cmacs-ai-output--request)
          (turns cmacs-ai-output--turns)

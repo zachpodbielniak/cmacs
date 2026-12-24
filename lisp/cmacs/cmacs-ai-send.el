@@ -936,7 +936,8 @@ every completed request would stay \"in flight\" forever."
 
 Returns (BLOCK-BEG . BODY-MARKER): where the whole insertion starts, for
 the single undo entry, and where response text goes, advancing as it
-arrives."
+arrives.  Both are markers: the answer takes a while, and the buffer is
+being edited meanwhile."
   (save-excursion
     (goto-char pos)
     (let ((beg (point)))
@@ -949,7 +950,9 @@ arrives."
       (insert (format (cmacs-ai-send-format-begin fmt) annotation) "\n")
       (let ((body (point-marker)))
         (set-marker-insertion-type body t)
-        (cons beg body)))))
+        ;; Advances too: what you type right above the block is yours,
+        ;; not part of it.
+        (cons (copy-marker beg t) body)))))
 
 (defun cmacs-ai-send--close-block (fmt body)
   "Insert FMT's closing delimiter after BODY.  Returns the end position."
@@ -986,9 +989,24 @@ improper list that breaks undo for the whole buffer."
 
 ;;;; The command --------------------------------------------------------
 
+(defun cmacs-ai-send--remove-block (fmt beg end)
+  "Delete the empty block of FMT between BEG and END.
+Only the block: between the blank line it opened with and its delimiter
+somebody may have typed, and that is theirs."
+  (save-excursion
+    (goto-char end)
+    ;; From the closing line back to the nearest opening one.
+    (forward-line -1)
+    (unless (and (re-search-backward (cmacs-ai-send-format-begin-re fmt) beg t)
+                 (progn (beginning-of-line) (> (point) beg))
+                 (not (string-blank-p (buffer-substring beg (point)))))
+      (goto-char beg))
+    (delete-region (point) end)))
+
 (defun cmacs-ai-send--settle (fmt beg body acc streamed)
   "Close the response block and make it one undo step.
 
+BEG and BODY are the markers `cmacs-ai-send--open-block' returned.
 ACC is everything the model produced and STREAMED how much of it is
 already in the buffer -- non-streaming providers, and
 `cmacs-ai-send-stream' set to nil, leave that at zero and deliver
@@ -1009,11 +1027,25 @@ answer leaves no empty block behind."
                    (insert (substring acc streamed)))))
                (cmacs-ai-send--close-block fmt body))))
     (if (string-empty-p (string-trim acc))
-        (cmacs-ai-send--silently (delete-region beg end))
-      (cmacs-ai-send--record-undo beg end))
-    ;; The marker has done its job; a marker left pointing into the
+        (cmacs-ai-send--silently (cmacs-ai-send--remove-block fmt beg end))
+      (cmacs-ai-send--record-undo (marker-position beg) end))
+    ;; The markers have done their job; a marker left pointing into the
     ;; buffer taxes every subsequent edit in it.
+    (set-marker beg nil)
     (set-marker body nil)))
+
+(defun cmacs-ai-send--start (fmt pair beg body buffer prompt callback)
+  "Send PROMPT on PAIR, its answer going to CALLBACK.
+When it cannot be sent at all, the block opened for it in BUFFER (FMT,
+BEG and BODY as for `cmacs-ai-send--settle') is taken out again."
+  (condition-case err
+      (cmacs-ai-chat-stream (cdr pair) prompt callback)
+    (error
+     (with-current-buffer buffer
+       (cmacs-ai-send--settle fmt beg body "" 0)
+       (cmacs-ai-send--forget pair))
+     (ignore-errors (cmacs-ai-free-session pair))
+     (signal (car err) (cdr err)))))
 
 (defun cmacs-ai-send--stream (fmt pair request buffer pos)
   "Stream REQUEST for FMT into BUFFER at POS using session PAIR."
@@ -1032,8 +1064,8 @@ answer leaves no empty block behind."
     ;; new turn is appended to it.
     (dolist (turn (plist-get request :history))
       (cmacs-ai-session-append-message (cdr pair) (car turn) (cdr turn)))
-    (cmacs-ai-chat-stream
-     (cdr pair) (plist-get request :prompt)
+    (cmacs-ai-send--start
+     fmt pair beg body buffer (plist-get request :prompt)
      (lambda (payload)
        (when (buffer-live-p buffer)
          (with-current-buffer buffer

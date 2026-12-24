@@ -179,14 +179,19 @@ extern AiProvider *cmacs_ai_session_get_provider       (CmacsAiSession *s);
 extern GList      *cmacs_ai_session_get_messages       (CmacsAiSession *s);
 extern void        cmacs_ai_session_append_message_obj (CmacsAiSession *s,
                                                         AiMessage *msg);
-/* Drop the oldest messages until at most LIMIT remain; LIMIT <= 0 is a
- * no-op.  For sessions that live across turns, where the whole list is
- * re-sent every time. */
+/* Drop the oldest exchanges until about LIMIT messages remain; LIMIT <= 0
+ * is a no-op.  For sessions that live across turns, where the whole list
+ * is re-sent every time.  Only whole exchanges are dropped, so what is
+ * left always starts with something the user said. */
 extern void        cmacs_ai_session_trim               (CmacsAiSession *s,
                                                         gint limit);
 extern AiToolExecutor *cmacs_ai_session_ensure_executor (CmacsAiSession *s);
+/* A cancellable for one request on S (transfer none: ref it to keep it).
+ * The request hands that same object to _clear_cancellable when it ends;
+ * _cancel_current, and freeing S, cancel every one still installed. */
 extern GCancellable *cmacs_ai_session_install_cancellable (CmacsAiSession *s);
-extern void        cmacs_ai_session_clear_cancellable  (CmacsAiSession *s);
+extern void        cmacs_ai_session_clear_cancellable  (CmacsAiSession *s,
+                                                        GCancellable *c);
 extern void        cmacs_ai_session_cancel_current     (CmacsAiSession *s);
 
 /* ── Image input (cmacs-ai-vision.c) ─────────────────────────────────

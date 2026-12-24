@@ -1725,7 +1725,12 @@ being asked to do."
                                       (cons "SOUL.org" "you are Gnuisaince"))
     (let (turns (cmacs-ai-chat-autosave nil))
       (cl-letf (((symbol-function 'cmacs-ai-chat-stream)
-                 (lambda (_s text &rest _) (push text turns) t)))
+                 ;; Answered at once: the next message is refused while
+                 ;; this one is not.
+                 (lambda (_s text callback &rest _)
+                   (push text turns)
+                   (funcall callback '(:end :text "" :stop end-turn))
+                   t)))
         (let ((buf (cmacs-ai-chat-open 'claude nil dir)))
           (unwind-protect
               (with-current-buffer buf
@@ -2275,6 +2280,173 @@ And refuses, with a `user-error', where there is nothing to fork."
                          (car cmacs-ai-chat-session-pair)))))
       (dolist (b (list src http branch))
         (when (buffer-live-p b) (kill-buffer b))))))
+
+;;;; One turn at a time, and every tool call answered
+
+(ert-deftest cmacs-ai-chat-refuses-a-second-send ()
+  "While an answer is coming, another message stays in the compose area."
+  (skip-unless (fboundp 'cmacs-ai-chat-send-compose))
+  (let ((sent nil) (callback nil) (cmacs-ai-chat-autosave nil)
+        (buf (cmacs-ai-chat-open 'claude nil)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'cmacs-ai-chat-stream)
+                   (lambda (_s text cb &rest _) (push text sent) (setq callback cb) t)))
+          (with-current-buffer buf
+            (goto-char (point-max)) (insert "first")
+            (cmacs-ai-chat-send-compose)
+            (goto-char (point-max)) (insert "second")
+            (should-error (cmacs-ai-chat-send-compose) :type 'user-error)
+            (should (= 1 (length sent)))
+            (should (string-suffix-p "second" (string-trim (buffer-string))))
+            (funcall callback '(:end :text "answer" :stop end-turn))
+            (cmacs-ai-chat-send-compose)
+            (should (= 2 (length sent)))))
+      (kill-buffer buf))))
+
+(ert-deftest cmacs-ai-chat-answers-the-tools-it-will-not-run ()
+  "At the limit every pending tool call still gets a result."
+  (skip-unless (fboundp 'cmacs-ai-tools-skip-into-session))
+  (let ((answered nil) (buf (generate-new-buffer " *tools*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (cmacs-ai-chat-mode)
+          (let ((inhibit-read-only t)) (insert "* Conversation\n\n* Compose\n"))
+          (setq-local cmacs-ai-chat--compose-marker (copy-marker (point-max))
+                      cmacs-ai-chat-session-pair '(1 . 2)
+                      cmacs-ai-chat-tool-executor 3
+                      cmacs-ai-chat--tool-loop-depth cmacs-ai-chat-tool-loop-max-turns
+                      cmacs-ai-chat--pending-tool-uses
+                      (list (list "b" "{}" "id-b") (list "a" "{}" "id-a")))
+          (cl-letf (((symbol-function 'cmacs-ai-tools-skip-into-session)
+                     (lambda (session _name id &rest _)
+                       (push (cons session id) answered) nil))
+                    ((symbol-function 'cmacs-ai-chat--assistant-label)
+                     (lambda () "m"))
+                    ((symbol-function 'cmacs-ai-chat-save-quietly) #'ignore))
+            (cmacs-ai-chat--drive-tool-loop buf))
+          (should (equal '((2 . "id-a") (2 . "id-b")) (nreverse answered))))
+      (kill-buffer buf))))
+
+;;;; Inline completion
+
+(require 'cmacs-ai-completion nil 'noerror)
+(defvar cmacs-ai-completion--overlay)
+(defvar cmacs-ai-completion-min-prefix)
+
+(defmacro cmacs-ai-tests--with-completion (&rest body)
+  "Run BODY in a completing buffer; CALLBACKS are the requests', newest first."
+  (declare (indent 0))
+  `(let ((callbacks nil) (freed nil) (serial 0) (cmacs-ai-completion-min-prefix 1))
+     (cl-letf (((symbol-function 'cmacs-ai--ensure) #'ignore)
+               ((symbol-function 'cmacs-ai-make-session)
+                (lambda (&rest _) (cl-incf serial) (cons serial serial)))
+               ((symbol-function 'cmacs-ai-free-session)
+                (lambda (pair) (push pair freed)))
+               ((symbol-function 'cmacs-ai-chat-stream)
+                (lambda (_s _prompt cb &rest _) (push cb callbacks) t)))
+       (with-temp-buffer
+         (insert "int x")
+         (cmacs-ai-completion-mode 1)
+         ,@body))))
+
+(ert-deftest cmacs-ai-completion-does-not-wait-and-drops-stale-answers ()
+  "Asking returns at once; only the last request, still in place, shows."
+  (skip-unless (fboundp 'cmacs-ai-completion--ask))
+  (cmacs-ai-tests--with-completion
+    (cmacs-ai-completion--ask)
+    (cmacs-ai-completion--ask)
+    (should (= 2 (length callbacks)))
+    (should (equal '((1 . 1)) freed))
+    (funcall (cadr callbacks) '(:end :text " = 1;"))
+    (should-not cmacs-ai-completion--overlay)
+    (funcall (car callbacks) '(:end :text " = 2;"))
+    (should (equal " = 2;" (substring-no-properties
+                            (overlay-get cmacs-ai-completion--overlay
+                                         'after-string))))
+    ;; An answer for text that has changed since is no answer.
+    (cmacs-ai-completion--ask)
+    (insert "y")
+    (funcall (car callbacks) '(:end :text " = 3;"))
+    (should-not cmacs-ai-completion--overlay)))
+
+(ert-deftest cmacs-ai-completion-tab-accepts-or-falls-back ()
+  "TAB takes the suggestion, and without one is the mode's own TAB."
+  (skip-unless (fboundp 'cmacs-ai-completion--ask))
+  (cmacs-ai-tests--with-completion
+    (cmacs-ai-completion--ask)
+    (funcall (car callbacks) '(:end :text " = 2;"))
+    (let ((this-command 'cmacs-ai-completion-accept-or-fallback))
+      (run-hooks 'pre-command-hook)
+      (cmacs-ai-completion-accept-or-fallback))
+    (should (equal "int x = 2;" (buffer-string)))
+    (let ((ran 0))
+      (use-local-map (define-keymap "TAB" (lambda () (interactive) (cl-incf ran))))
+      (cmacs-ai-completion-accept-or-fallback)
+      (should (= 1 ran)))))
+
+;;;; Images from a chat
+
+(ert-deftest cmacs-ai-image-chat-does-not-wait ()
+  "The tool starts the image and leaves; the model hears when it is there."
+  (skip-unless (fboundp 'cmacs-ai-image-chat--start))
+  (let ((client nil) (options nil) (deliver nil) (answers nil))
+    (cl-letf (((symbol-function 'cmacs-ai-image--client)
+               (lambda (&rest args) (setq client args) 7))
+              ((symbol-function 'cmacs-ai-client-free) #'ignore)
+              ((symbol-function 'cmacs-ai-image-generate-sync)
+               (lambda (&rest _) (ert-fail "waited")))
+              ((symbol-function 'cmacs-ai-image-generate-async)
+               (lambda (_h _p cb opts) (setq deliver cb options opts) 1))
+              ((symbol-function 'cmacs-ai-image--place)
+               (lambda (images &rest _) (length images))))
+      (with-temp-buffer
+        (cmacs-ai-image-chat--start
+         "{\"prompt\":\"a cat\",\"provider\":\"Gemini\",\"references\":\"a.png::style\"}"
+         (current-buffer) (lambda (result) (push result answers)))
+        ;; A symbol: a string is not a provider to anything below.
+        (should (eq 'gemini (car client)))
+        (should (plist-get options :references))
+        (should-not answers)
+        (funcall deliver '(:images (x)))
+        (should (= 1 (length answers)))
+        (should (car (car answers)))
+        (should-error (cmacs-ai-image-chat--start
+                       "{\"prompt\":\"a\",\"provider\":\"made-up\"}"
+                       (current-buffer) #'ignore))))))
+
+(ert-deftest cmacs-ai-image-chat-publishes-references ()
+  "The tool's schema offers every argument the tool reads."
+  (skip-unless (fboundp 'cmacs-ai-image-chat-tool-spec))
+  (should (string-search "references"
+                         (format "%S" (cmacs-ai-image-chat-tool-spec)))))
+
+(ert-deftest cmacs-ai-image-regenerate-keeps-the-old-until-the-new ()
+  "A failed regeneration leaves the picture that was there."
+  (skip-unless (fboundp 'cmacs-ai-image-regenerate))
+  (dolist (images (list nil (cmacs-ai-tests--one-image)))
+    (let ((finish nil))
+      (cl-letf (((symbol-function 'cmacs-ai-image--ensure) #'ignore)
+                ((symbol-function 'cmacs-ai-image--run)
+                 (lambda (_prompt _o buffer position done)
+                   (setq finish (lambda () (funcall done images buffer position)))))
+                ((symbol-function 'cmacs-ai-image--place)
+                 (lambda (images _p buffer position)
+                   (with-current-buffer buffer
+                     (when images
+                       (save-excursion (goto-char position)
+                                       (insert "[[file:new.png]]\n"))))
+                   (length images))))
+        (with-temp-buffer
+          (org-mode)
+          (insert "#+CAPTION: a cat\n[[file:old.png]]\n")
+          (goto-char (point-min)) (forward-line 1)
+          (cmacs-ai-image-regenerate)
+          (should (string-search "old.png" (buffer-string)))
+          (funcall finish)
+          (should (eq (null images)
+                      (and (string-search "old.png" (buffer-string)) t)))
+          (should (eq (and images t)
+                      (and (string-search "new.png" (buffer-string)) t))))))))
 
 (provide 'cmacs-ai-tests)
 ;;; cmacs-ai-tests.el ends here

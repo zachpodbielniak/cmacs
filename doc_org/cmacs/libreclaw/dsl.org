@@ -2,16 +2,19 @@
 #+AUTHOR: Zach Podbielniak
 
 The =pod-cmacs-libreclaw-module= (built into temacs and registered
-on cmacs's shared PodEngine at =cmacs-libreclaw-start= time) exposes
-libreclaw events and actions to podomation DSL rules.
+on cmacs's shared PodEngine at =cmacs-libreclaw-start= time) gives
+podomation DSL rules libreclaw's actions, and reserves its event names.
 
-* Events emitted
+* Reserved events
 
-All events use the =on_cm_lc_= prefix so they don't collide with
+These names are reserved and *do not fire yet*: nothing in cmacs emits
+them, so a rule bound to one never runs.
+
+All of them use the =on_cm_lc_= prefix so they don't collide with
 =pod-cmacs-module= (=on_buffer_save=, etc.) or =pod-gowl-module=
 (=on_cm_gowl_*=).
 
-| Event                         | Fires on                                |
+| Event                         | Meant for                               |
 |-------------------------------|-----------------------------------------|
 | =on_cm_lc_message=             | inbound message received                |
 | =on_cm_lc_response=            | outbound message sent                   |
@@ -23,35 +26,31 @@ All events use the =on_cm_lc_= prefix so they don't collide with
 | =on_cm_lc_session_created=     | AI session spawned                       |
 | =on_cm_lc_session_destroyed=   | AI session reaped                        |
 
-Event payloads are =GVariant a{sv}= dicts with string-valued keys
-matching libreclaw's native signal argument names (e.g.
-=channel_id=, =sender_id=, =body=, =room_id=).
-
 * Actions supported
 
 | Action         | Arguments                        | Effect                          |
 |----------------|----------------------------------|---------------------------------|
-| =send_message= | =channel=, =room=, =body=           | async send                       |
-| =join_room=    | =channel=, =room=                  | (placeholder — 0.18.0)           |
-| =leave_room=   | =channel=, =room=                  | (placeholder — 0.18.0)           |
+| =send_message= | =channel=, =room=, =body=           | async send; by position or by name |
+| =join_room=    | =channel=, =room=                  | not implemented; a rule that calls it fails with a warning |
+| =leave_room=   | =channel=, =room=                  | not implemented; a rule that calls it fails with a warning |
 
 * Example DSL
 
 #+begin_src
-pod lc = cmacs_libreclaw->new();
+pod c = cmacs->new();
 
-;; Auto-reply to bot mentions on matrix.
-lc->on_cm_lc_message where event->body contains "@bot"
+/* Tell a room when an Org file is saved. */
+c->on_buffer_save
+    where event->major_mode == "org-mode"
     => cmacs_libreclaw->send_message(
-         channel = event->channel_id,
-         room    = event->room_id,
-         body    = "You rang?");
-
-;; Log channel errors into the Emacs *Messages* buffer via the
-;; cmacs bridge module.
-lc->on_cm_lc_channel_error
-    => cmacs->log("channel {event->channel_id} error: {event->error}");
+         channel: "matrix",
+         room: "!abc:example.org",
+         body: "Saved {event->buffer_name}");
 #+end_src
 
+Named arguments are written =name: value=; the parser rejects =name = value=.
+The module exists only once libreclaw has started: load rules that name it
+after that, or they are refused.
+
 The =cmacs_libreclaw= pod and the =cmacs= pod run on the same
-engine, so pods in either can cross-reference each other.
+engine, so an event of one can call an action of the other.

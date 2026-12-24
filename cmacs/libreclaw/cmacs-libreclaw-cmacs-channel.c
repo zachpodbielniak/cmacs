@@ -243,6 +243,20 @@ enabled: true' block in the YAML config that was loaded.  */)
   return get_cmacs_channel () != NULL ? Qt : Qnil;
 }
 
+DEFUN ("cmacs-libreclaw-cmacs-channel-connected-p",
+       Fcmacs_libreclaw_cmacs_channel_connected_p,
+       Scmacs_libreclaw_cmacs_channel_connected_p, 0, 0, 0,
+       doc: /* Return non-nil if the cmacs channel can take a message now.
+libreclaw connects its channels once its saved sessions are loaded,
+which it does in the background: for a moment after
+`cmacs-libreclaw-start' the channel is bound and not yet connected.  */)
+  (void)
+{
+  LcCmacsChannel *ch = get_cmacs_channel ();
+
+  return ch != NULL && lc_channel_is_connected (LC_CHANNEL (ch)) ? Qt : Qnil;
+}
+
 DEFUN ("cmacs-libreclaw-cmacs-channel-inject",
        Fcmacs_libreclaw_cmacs_channel_inject,
        Scmacs_libreclaw_cmacs_channel_inject, 3, 4, 0,
@@ -256,7 +270,8 @@ provider.  The AI response eventually flows back through the
 registered response callback and lands in the matching Emacs
 buffer via `cmacs-libreclaw--on-cmacs-response'.
 
-Signals `cmacs-libreclaw-error' if the cmacs channel is not bound.  */)
+Signals `cmacs-libreclaw-error' if the cmacs channel is not bound, or
+not connected (`cmacs-libreclaw-cmacs-channel-connected-p').  */)
   (Lisp_Object room_id, Lisp_Object sender_id, Lisp_Object body,
    Lisp_Object sender_name)
 {
@@ -272,6 +287,12 @@ Signals `cmacs-libreclaw-error' if the cmacs channel is not bound.  */)
     xsignal1 (Qcmacs_libreclaw_error,
               build_string ("cmacs channel not bound; "
                             "check (channels.cmacs.enabled: true) in YAML"));
+
+  /* libreclaw drops a message injected before that, with a warning on
+     stderr and nothing here to tell anybody.  */
+  if (!lc_channel_is_connected (LC_CHANNEL (ch)))
+    xsignal1 (Qcmacs_libreclaw_error,
+              build_string ("cmacs channel is not connected yet"));
 
   name = NILP (sender_name) ? NULL : (CHECK_STRING (sender_name),
                                        SSDATA (sender_name));
@@ -368,6 +389,7 @@ syms_of_cmacs_libreclaw_cmacs_channel (void)
           "cmacs-libreclaw--on-cmacs-response");
 
   defsubr (&Scmacs_libreclaw_cmacs_channel_available_p);
+  defsubr (&Scmacs_libreclaw_cmacs_channel_connected_p);
   defsubr (&Scmacs_libreclaw_cmacs_channel_inject);
   defsubr (&Scmacs_libreclaw_cmacs_channel_register_room);
   defsubr (&Scmacs_libreclaw_cmacs_channel_unregister_room);

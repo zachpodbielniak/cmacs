@@ -150,12 +150,15 @@ Offered from the library's own list rather than one written here."
        (cmacs-clawtilla-settings--draw-rows
         (lambda (row)
           (format "%-16s %-12s %-10s %s"
-                  (or (alist-get 'id row) "?")
+                  (or (alist-get 'name row) "?")
                   (or (alist-get 'type row) "")
-                  (propertize (or (alist-get 'health row) "")
-                              'face (cmacs-clawtilla-state-face
-                                     (alist-get 'health row)))
-                  (cmacs-clawtilla-dim (or (alist-get 'agent row) ""))))
+                  (if (eq t (alist-get 'enabled row))
+                      ""
+                    (propertize "off" 'face 'cmacs-clawtilla-stopped))
+                  (cmacs-clawtilla-dim
+                   (or (alist-get 'shadow_reason row)
+                       (mapconcat (lambda (agent) (format "%s" agent))
+                                  (alist-get 'effective_agents row) ", ")))))
         "no integrations"))
       ("connectors"
        (cmacs-clawtilla-settings--draw-rows
@@ -329,38 +332,63 @@ Offered from the library's own list rather than one written here."
     (_ (user-error "Nothing to change here")))
   (cmacs-clawtilla-settings--draw))
 
+(defvar-local cmacs-clawtilla-settings--flow nil
+  "The id of the authorization last begun from this buffer, or nil.")
+
+(defun cmacs-clawtilla-settings--begin (conn name buffer)
+  "Begin authorizing the connector NAME on CONN, from the settings BUFFER."
+  (cmacs-clawtilla-request
+   conn "connector.begin" (list (cons 'name name))
+   (lambda (begun err)
+     (if err
+         (message "clawtilla: %s" err)
+       (let ((url (cmacs-clawtilla-get begun 'authorize_url)))
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (setq cmacs-clawtilla-settings--flow
+                   (cmacs-clawtilla-get begun 'flow))))
+         (if url
+             (progn
+               (kill-new url)
+               (message "clawtilla: open %s to authorise (copied), then w waits for it"
+                        url))
+           (message "clawtilla: %s" "the daemon returned no URL"))))
+     (when (buffer-live-p buffer)
+       (cmacs-clawtilla-settings--load buffer)))))
+
 (defun cmacs-clawtilla-settings-connect-account ()
-  "Connect an account.
+  "Connect an account: the one at point, or a new one.
 
 The daemon holds the credential and the agents are given the tools; no
 secret is shown here and none is accepted."
   (interactive)
-  (let ((buffer (current-buffer)))
-    (cmacs-clawtilla-request
-     (cmacs-clawtilla-current) "connector.catalog" nil
-     (lambda (data err)
-       (if err
-           (message "clawtilla: %s" err)
-         (let* ((entries (cmacs-clawtilla-get data 'connectors))
-                (choice (completing-read
-                         "Connect which service: "
-                         (mapcar (lambda (e) (alist-get 'id e)) entries)
-                         nil t)))
-           (cmacs-clawtilla-request
-            (cmacs-clawtilla-current) "connector.begin"
-            (list (cons 'connector choice))
-            (lambda (begun begin-err)
-              (if begin-err
-                  (message "clawtilla: %s" begin-err)
-                (let ((url (cmacs-clawtilla-get begun 'authorize_url)))
-                  (if url
-                      (progn
-                        (kill-new url)
-                        (message "clawtilla: open %s to authorise (copied)"
-                                 url))
-                    (message "clawtilla: %s" "the daemon returned no URL"))
-                  (when (buffer-live-p buffer)
-                    (cmacs-clawtilla-settings--load buffer))))))))))))
+  (let* ((buffer (current-buffer))
+         (conn (cmacs-clawtilla-current))
+         (row (and (equal cmacs-clawtilla-settings--panel "connectors")
+                   (cmacs-clawtilla-value-at-point 'setting-row))))
+    (if row
+        (cmacs-clawtilla-settings--begin conn (alist-get 'name row) buffer)
+      (cmacs-clawtilla-request
+       conn "connector.catalog" nil
+       (lambda (data err)
+         (if err
+             (message "clawtilla: %s" err)
+           (let* ((entries (cmacs-clawtilla-get data 'connectors))
+                  (service (completing-read
+                            "Connect which service: "
+                            (mapcar (lambda (e) (alist-get 'id e)) entries)
+                            nil t))
+                  (name (read-string "Call it: " service)))
+             ;; An account is an integration of type `connector'; the
+             ;; authorization is of that, by name.
+             (cmacs-clawtilla-request
+              conn "integration.add"
+              (list (cons 'name name) (cons 'type "connector")
+                    (cons 'provider service))
+              (lambda (_data add-err)
+                (if add-err
+                    (message "clawtilla: %s" add-err)
+                  (cmacs-clawtilla-settings--begin conn name buffer)))))))))))
 
 (defun cmacs-clawtilla-settings-revoke ()
   "Revoke the connected account at point."
@@ -372,31 +400,44 @@ secret is shown here and none is accepted."
     (when (yes-or-no-p (format "Revoke %s? " id))
       (cmacs-clawtilla-request
        (cmacs-clawtilla-current) "connector.revoke"
-       (list (cons 'connector id))
+       (list (cons 'name id))
        (lambda (_d e)
          (message "clawtilla: %s" (or e "revoked"))
          (when (buffer-live-p buffer)
            (cmacs-clawtilla-settings--load buffer)))))))
 
-(defun cmacs-clawtilla-settings-health ()
-  "Check the integration at point."
-  (interactive)
+(defun cmacs-clawtilla-settings-health (agent)
+  "Check the integration at point, as AGENT has it."
+  (interactive
+   (progn (cmacs-clawtilla-settings--row-id)
+          (list (cmacs-clawtilla-settings--read-served-agent "Check it for: "))))
+  (cmacs-clawtilla-request
+   (cmacs-clawtilla-current) "integration.health"
+   (list (cons 'agent agent)
+         (cons 'integration (cmacs-clawtilla-settings--row-id)))
+   (lambda (data err)
+     (message
+      "clawtilla: %s"
+      (or err
+          (let ((checks (cmacs-clawtilla-get data 'checks)))
+            (if (null checks)
+                (format "%s does not have it" agent)
+              (mapconcat (lambda (check)
+                           (if (eq t (alist-get 'ok check))
+                               "it answered"
+                             (or (alist-get 'error check)
+                                 "it did not answer")))
+                         checks "; "))))))))
+
+(defun cmacs-clawtilla-settings--read-served-agent (prompt)
+  "Read with PROMPT one of the agents the integration at point serves."
   (let* ((row (cmacs-clawtilla-value-at-point 'setting-row))
-         (id (and row (alist-get 'id row))))
-    (unless id (user-error "No integration at point"))
-    (cmacs-clawtilla-request
-     (cmacs-clawtilla-current) "integration.health"
-     (list (cons 'id id))
-     (lambda (data err)
-       (message "clawtilla: %s"
-                (or err
-                    (cmacs-clawtilla-get data 'detail)
-                    (cmacs-clawtilla-get data 'error)
-                    (let ((ok (cmacs-clawtilla-get data 'healthy)))
-                      (cond ((eq ok t) "healthy")
-                            ((eq ok nil) nil)))
-                    (format "%s" (or (cmacs-clawtilla-get data 'health)
-                                     "checked"))))))))
+         (agents (mapcar (lambda (agent) (format "%s" agent))
+                         (alist-get 'effective_agents row)))
+         (agent (if agents
+                    (completing-read prompt agents nil t nil nil (car agents))
+                  (cmacs-clawtilla-read-agent prompt))))
+    (or agent (user-error "Name an agent"))))
 
 
 ;;;; Integrations.
@@ -441,9 +482,10 @@ a client holding its own copy is one that disagrees after an upgrade."
                 (agent (read-string "For which agent (blank for all): ")))
            (cmacs-clawtilla-request
             (cmacs-clawtilla-current) "integration.add"
-            (append (list (cons 'id id) (cons 'type type))
+            (append (list (cons 'name id) (cons 'type type))
                     (unless (string-empty-p agent)
-                      (list (cons 'agent agent))))
+                      (list (cons 'scope "selected")
+                            (cons 'agents (vector agent)))))
             (with-current-buffer buffer
               (cmacs-clawtilla-settings--reload)))))))))
 
@@ -455,7 +497,7 @@ a client holding its own copy is one that disagrees after an upgrade."
          (value (read-string (format "%s: " field))))
     (cmacs-clawtilla-request
      (cmacs-clawtilla-current) "integration.update"
-     (list (cons 'id id) (cons field value))
+     (list (cons 'name id) (cons (intern field) value))
      (cmacs-clawtilla-settings--reload))))
 
 (defun cmacs-clawtilla-settings-integration-remove ()
@@ -464,7 +506,7 @@ a client holding its own copy is one that disagrees after an upgrade."
   (let ((id (cmacs-clawtilla-settings--row-id)))
     (when (yes-or-no-p (format "Remove %s? " id))
       (cmacs-clawtilla-request
-       (cmacs-clawtilla-current) "integration.remove" (list (cons 'id id))
+       (cmacs-clawtilla-current) "integration.remove" (list (cons 'name id))
        (cmacs-clawtilla-settings--reload)))))
 
 (defun cmacs-clawtilla-settings-notify-test ()
@@ -472,28 +514,127 @@ a client holding its own copy is one that disagrees after an upgrade."
   (interactive)
   (cmacs-clawtilla-request
    (cmacs-clawtilla-current) "integration.notify_test"
-   (list (cons 'id (cmacs-clawtilla-settings--row-id)))
+   (list (cons 'integration (cmacs-clawtilla-settings--row-id)))
    (lambda (_d e) (message "clawtilla: %s" (or e "test sent")))))
 
 (defun cmacs-clawtilla-settings-matrix-login (user password)
-  "Sign an integration in to Matrix as USER.
+  "Sign the integration at point in to Matrix as USER.
 
 The password is sent to the daemon and never stored here.  It is read
 with `read-passwd' so it does not land in the minibuffer history, which
 is a file."
   (interactive (list (read-string "Matrix user: ") (read-passwd "Password: ")))
+  (cmacs-clawtilla-settings--matrix-password
+   (cmacs-clawtilla-current) (cmacs-clawtilla-settings--row-id) nil
+   user password))
+
+(defun cmacs-clawtilla-settings--matrix-password
+    (conn name homeserver user password)
+  "Sign the integration NAME on CONN in as USER with PASSWORD, wiped after.
+HOMESERVER nil is the one the integration is configured with."
+  (unwind-protect
+      (cmacs-clawtilla-request-secret
+       conn "integration.matrix_login"
+       (append (list (cons 'integration name) (cons 'user user)
+                     (cons 'password password))
+               (and homeserver (list (cons 'homeserver homeserver))))
+       #'cmacs-clawtilla-settings--matrix-signed-in)
+    (clear-string password)))
+
+(defun cmacs-clawtilla-settings--matrix-signed-in (data err)
+  "Say how a Matrix sign-in ended, from the reply DATA or ERR."
+  (message "clawtilla: %s"
+           (or err
+               (format "signed in%s.  The token is on the daemon's disk, not here."
+                       (let ((user (cmacs-clawtilla-get data 'user_id)))
+                         (if user (format " as %s" user) ""))))))
+
+(defun cmacs-clawtilla-settings-matrix-sign-in (homeserver)
+  "Sign the integration at point in to Matrix, however HOMESERVER lets you.
+
+Asks the server what it offers first: a password, or its own page in a
+browser (single sign-on).  Either way the access token stays with the
+daemon.  HOMESERVER empty is the one the integration is configured
+with."
+  (interactive
+   (progn (cmacs-clawtilla-settings--row-id)
+          (list (string-trim
+                 (read-string "Homeserver (empty: as configured): ")))))
+  (let ((conn (cmacs-clawtilla-current))
+        (name (cmacs-clawtilla-settings--row-id))
+        (homeserver (and (not (string-empty-p homeserver)) homeserver)))
+    (cmacs-clawtilla-request
+     conn "integration.matrix_flows"
+     (append (list (cons 'integration name))
+             (and homeserver (list (cons 'homeserver homeserver))))
+     (lambda (data err)
+       (when err (message "clawtilla: %s" err))
+       ;; From a timer: a question asked in here would hold up whatever
+       ;; else the daemon has to say until it was answered.
+       (run-at-time 0 nil #'cmacs-clawtilla-settings--matrix-choose
+                    conn name homeserver
+                    (cmacs-clawtilla-settings--matrix-choices
+                     (cmacs-clawtilla-get data 'flows)))))))
+
+(defun cmacs-clawtilla-settings--matrix-choose (conn name homeserver flows)
+  "Sign the integration NAME on CONN in by one of FLOWS, asking which.
+HOMESERVER nil is the one the integration is configured with."
+  (let ((flow (if (cdr flows)
+                  (cdr (assoc (completing-read "Sign in with: " flows nil t)
+                              flows))
+                (cdar flows))))
+    (if (equal (alist-get 'type flow) "password")
+        (cmacs-clawtilla-settings--matrix-password
+         conn name homeserver
+         (read-string "Matrix user: ") (read-passwd "Password: "))
+      (cmacs-clawtilla-settings--matrix-browser conn name homeserver flow))))
+
+(defun cmacs-clawtilla-settings--matrix-choices (flows)
+  "Return FLOWS, as a homeserver offers them, as an alist to choose from.
+Nothing to choose from still leaves the password: that login does not
+ask the server what it offers."
+  (or (cl-loop
+       for flow in flows
+       for type = (alist-get 'type flow)
+       for label = (alist-get 'name flow)
+       when (member type '("password" "sso" "oidc"))
+       collect (cons (cond ((equal type "password") "password")
+                           ((and label (not (string-empty-p label))) label)
+                           (t "the browser"))
+                     flow))
+      '(("password" (type . "password")))))
+
+(defun cmacs-clawtilla-settings--matrix-browser (conn name homeserver flow)
+  "Sign the integration NAME on CONN in through FLOW, in a browser.
+HOMESERVER nil is the one the integration is configured with."
   (cmacs-clawtilla-request
-   (cmacs-clawtilla-current) "integration.matrix_login"
-   (list (cons 'id (cmacs-clawtilla-settings--row-id))
-         (cons 'user user) (cons 'password password))
-   (lambda (_d e) (message "clawtilla: %s" (or e "signed in")))))
+   conn "integration.matrix_login"
+   (append (list (cons 'integration name) (cons 'flow (alist-get 'type flow)))
+           (and homeserver (list (cons 'homeserver homeserver)))
+           (and (equal (alist-get 'type flow) "sso") (alist-get 'id flow)
+                (list (cons 'idp (alist-get 'id flow)))))
+   (lambda (data err)
+     (let ((url (cmacs-clawtilla-get data 'authorize_url))
+           (id (cmacs-clawtilla-get data 'flow)))
+       (cond
+        (err (message "clawtilla: %s" err))
+        ;; The homeserver chose this address; a browser gets no other kind.
+        ((not (and (stringp url) (string-match-p "\\`https?://" url)))
+         (message "clawtilla: the homeserver gave no page to sign in on"))
+        (t
+         ;; Asked for before the browser is: it can come back at once.
+         (cmacs-clawtilla-request
+          conn "integration.matrix_login_await" (list (cons 'flow id))
+          #'cmacs-clawtilla-settings--matrix-signed-in)
+         (message "clawtilla: sign in at %s" url)
+         (browse-url url)))))))
 
 (defun cmacs-clawtilla-settings-matrix-rooms ()
   "List the Matrix rooms the integration at point can see."
   (interactive)
   (cmacs-clawtilla-request
    (cmacs-clawtilla-current) "integration.matrix_rooms"
-   (list (cons 'id (cmacs-clawtilla-settings--row-id)))
+   (list (cons 'integration (cmacs-clawtilla-settings--row-id)))
    (lambda (data err)
      (if err
          (message "clawtilla: %s" err)
@@ -503,10 +644,116 @@ is a file."
            (dolist (room (cmacs-clawtilla-get data 'rooms))
              (insert (format "%-40s %s\n"
                              (or (alist-get 'id room) "?")
-                             (or (alist-get 'name room) ""))))
+                             (or (alist-get 'label room)
+                                 (alist-get 'name room) ""))))
            (goto-char (point-min))
            (special-mode))
          (cmacs-clawtilla-display (current-buffer)))))))
+
+
+;;;; Matrix device verification.
+
+(defun cmacs-clawtilla-settings-matrix-verify (agent user &optional device)
+  "Verify AGENT's Matrix device with USER, a Matrix user id.
+
+With DEVICE, that one device of theirs is asked; without, the request
+goes to an encrypted room they share.  The comparison is a card in
+Decisions: match the emoji there."
+  (interactive
+   (list (cmacs-clawtilla-settings--read-matrix-agent)
+         (string-trim (read-string "Verify with (user id): "))
+         (string-trim (read-string "Their device (optional): "))))
+  (when (string-empty-p user)
+    (user-error "Name who to verify with"))
+  (cmacs-clawtilla-request
+   (cmacs-clawtilla-current) "matrix.verify.start"
+   (append (list (cons 'agent agent) (cons 'user user))
+           (and device (not (string-empty-p device))
+                (list (cons 'device device))))
+   (lambda (_data err)
+     (message "clawtilla: %s"
+              (or err "asked; the verification is a card in Decisions")))))
+
+(defun cmacs-clawtilla-settings--read-matrix-agent ()
+  "Read the agent whose Matrix device or keys something is about."
+  (or (cmacs-clawtilla-read-agent "Agent: ")
+      (user-error "Name an agent")))
+
+(defun cmacs-clawtilla-settings-matrix-cross-sign
+    (agent password &optional reset abandon-late)
+  "Set up cross-signing for AGENT's Matrix account, whose PASSWORD it takes.
+
+The daemon uses the password once.  What comes back is a recovery key,
+shown once.  RESET replaces keys the account has already: everybody who
+verified the agent has to do so again, so that is asked about.
+ABANDON-LATE gives up on an earlier attempt that timed out; a key that
+one still sends is then not written.  Interactively, a prefix argument
+asks about both."
+  (interactive
+   (let ((agent (cmacs-clawtilla-settings--read-matrix-agent)))
+     (list agent
+           (read-passwd (format "Password of %s's Matrix account: " agent))
+           (and current-prefix-arg
+                (y-or-n-p "Replace existing cross-signing keys? "))
+           (and current-prefix-arg
+                (y-or-n-p "Give up on an attempt that timed out? ")))))
+  (unwind-protect
+      (progn
+        (when (string-empty-p password)
+          (user-error "It needs the account's password"))
+        (when (and reset
+                   (not (yes-or-no-p "The agent gets new cross-signing keys, \
+and everyone who verified it has to verify it again.  Reset them? ")))
+          (user-error "Nothing was changed"))
+        (cmacs-clawtilla-request-secret
+         (cmacs-clawtilla-current) "matrix.verify.bootstrap"
+         (append (list (cons 'agent agent) (cons 'password password))
+                 (and reset (list (cons 'reset t)))
+                 (and abandon-late (list (cons 'abandon_late t))))
+         #'cmacs-clawtilla-settings--show-recovery-key))
+    (clear-string password)))
+
+(defun cmacs-clawtilla-settings--show-recovery-key (data err)
+  "Show the recovery key in the reply DATA, the one time it comes, or ERR."
+  (if err
+      (message "clawtilla: %s" err)
+    (let ((file (cmacs-clawtilla-get data 'recovery_key_file))
+          (key (cmacs-clawtilla-get data 'recovery_key)))
+      (cmacs-clawtilla-show-text
+       "recovery key"
+       "Cross-signing is set up.  Write this recovery key down now: it \
+restores the agent's keys, and this is the only time it is shown.  q \
+discards it."
+       (concat (or key "?") "\n\n"
+               (if file
+                   (format "A copy is kept, 0600, at %s" file)
+                 (format "No copy could be kept: %s"
+                         (or (cmacs-clawtilla-get data 'recovery_key_file_error)
+                             "the daemon did not say why"))))
+       t)
+      (when (stringp key) (clear-string key)))))
+
+(defun cmacs-clawtilla-settings-matrix-verify-status (agent)
+  "Say whether AGENT can verify Matrix devices, and where its key is."
+  (interactive (list (cmacs-clawtilla-settings--read-matrix-agent)))
+  (cmacs-clawtilla-request
+   (cmacs-clawtilla-current) "matrix.verify.status" (list (cons 'agent agent))
+   (lambda (data err)
+     (message
+      "clawtilla: %s"
+      (cond
+       (err err)
+       ((not (eq t (cmacs-clawtilla-get data 'can_verify)))
+        (if (eq t (cmacs-clawtilla-get data 'linked))
+            (format "%s has no encrypted Matrix channel: it needs libreclaw \
+built with MATRIX_GLIB=1 and encryption on" agent)
+          (format "%s is not running" agent)))
+       ;; The path only: the daemon never sends the key again.
+       ((eq t (cmacs-clawtilla-get data 'recovery_key_saved))
+        (format "%s's recovery key is kept at %s" agent
+                (or (cmacs-clawtilla-get data 'recovery_key_file) "?")))
+       (t (format "%s has no recovery key kept yet: set up cross-signing \
+to make one" agent)))))))
 
 
 ;;;; Connectors.
@@ -516,7 +763,8 @@ is a file."
   (interactive)
   (cmacs-clawtilla-request
    (cmacs-clawtilla-current) "connector.await"
-   (list (cons 'connector (cmacs-clawtilla-settings--row-id)))
+   (list (cons 'flow (or cmacs-clawtilla-settings--flow
+                         (user-error "Connect an account first (c)"))))
    (cmacs-clawtilla-settings--reload)))
 
 (defun cmacs-clawtilla-settings-connector-key (key)
@@ -526,18 +774,20 @@ For the services that have no authorisation dance.  The key goes to the
 daemon and is never held here; `read-passwd' keeps it out of the
 minibuffer history."
   (interactive (list (read-passwd "API key: ")))
-  (cmacs-clawtilla-request
-   (cmacs-clawtilla-current) "connector.key"
-   (list (cons 'connector (cmacs-clawtilla-settings--row-id))
-         (cons 'key key))
-   (cmacs-clawtilla-settings--reload)))
+  (unwind-protect
+      (cmacs-clawtilla-request-secret
+       (cmacs-clawtilla-current) "connector.key"
+       (list (cons 'name (cmacs-clawtilla-settings--row-id))
+             (cons 'key key))
+       (cmacs-clawtilla-settings--reload))
+    (clear-string key)))
 
 (defun cmacs-clawtilla-settings-connector-refresh ()
   "Refresh the credential of the account at point."
   (interactive)
   (cmacs-clawtilla-request
    (cmacs-clawtilla-current) "connector.refresh"
-   (list (cons 'connector (cmacs-clawtilla-settings--row-id)))
+   (list (cons 'name (cmacs-clawtilla-settings--row-id)))
    (cmacs-clawtilla-settings--reload)))
 
 (defun cmacs-clawtilla-settings-registry-refresh ()
@@ -589,11 +839,11 @@ to a team by it."
                   (read-string (format "%s: " field)))))
     (cmacs-clawtilla-request
      (cmacs-clawtilla-current) "team.set"
-     ;; Tags go as a key and its values; the rest as their own member.
+     ;; Tags go as a list; the daemon splits another list at its commas.
      (if (equal field "tags")
          (list (cons 'team id) (cons 'key "tags")
                (cons 'values (vconcat value)))
-       (list (cons 'id id) (cons field value)))
+       (list (cons 'team id) (cons 'key field) (cons 'value value)))
      (cmacs-clawtilla-settings--reload))))
 
 (defun cmacs-clawtilla-settings-account-add (id provider config-dir description)
@@ -666,7 +916,7 @@ asking."
         (buffer (current-buffer)))
     (when (yes-or-no-p (format "Remove team %s? " id))
       (cmacs-clawtilla-request
-       (cmacs-clawtilla-current) "team.remove" (list (cons 'id id))
+       (cmacs-clawtilla-current) "team.remove" (list (cons 'team id))
        (lambda (data err)
          (if err
              (message "clawtilla: %s" err)
@@ -833,8 +1083,14 @@ between trying again and not."
     ("U" "update" cmacs-clawtilla-settings-integration-update)
     ("R" "remove" cmacs-clawtilla-settings-integration-remove)]
    [("n" "send a test" cmacs-clawtilla-settings-notify-test)
-    ("M" "matrix sign-in" cmacs-clawtilla-settings-matrix-login)
-    ("L" "matrix rooms" cmacs-clawtilla-settings-matrix-rooms)]]
+    ("M" "matrix sign-in" cmacs-clawtilla-settings-matrix-sign-in)
+    ("L" "matrix rooms" cmacs-clawtilla-settings-matrix-rooms)]
+   [("mv" "verify an agent's matrix device"
+     cmacs-clawtilla-settings-matrix-verify)
+    ("mx" "matrix cross-signing (C-u: replace keys)"
+     cmacs-clawtilla-settings-matrix-cross-sign)
+    ("ms" "matrix verification status"
+     cmacs-clawtilla-settings-matrix-verify-status)]]
   ["Connectors"
    [("c" "connect an account" cmacs-clawtilla-settings-connect-account)
     ("w" "wait for it" cmacs-clawtilla-settings-connector-await)

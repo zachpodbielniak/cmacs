@@ -480,6 +480,32 @@ are; the live handle costs nothing and loses nothing."
     (cmacs-ai-output-tests--in (cmacs-ai-output-tests--answered "nada" nil)
       (should-error (cmacs-ai-output-promote-to-chat) :type 'user-error))))
 
+;;;; A window that is reused, and one that is still answering
+
+(ert-deftest cmacs-ai-output-late-end-of-the-last-request-is-ignored ()
+  "Re-running an action cancels the old request, whose end is not the new one's."
+  (skip-unless (require 'cmacs-ai-textops nil t))
+  (cmacs-ai-output-tests--with-stubs
+    (let ((callbacks nil) (buf nil))
+      (cl-letf (((symbol-function 'cmacs-ai--ensure) #'ignore)
+                ((symbol-function 'cmacs-ai-output-show) #'ignore)
+                ((symbol-function 'cmacs-ai-chat-stream)
+                 (lambda (_s _p callback &rest _) (push callback callbacks) t)))
+        (unwind-protect
+            (progn
+              (cmacs-ai-textops-stream "reused" "s" "system" "one")
+              (setq buf (cmacs-ai-textops-stream "reused" "s" "system" "two"))
+              (funcall (cadr callbacks) '(:error "Operation was cancelled"))
+              (with-current-buffer buf
+                (should-not cmacs-ai-output--done)
+                (should-not (string-search "cancelled" (buffer-string))))
+              (funcall (car callbacks) '(:delta "the answer"))
+              (funcall (car callbacks) '(:end :text "the answer"))
+              (with-current-buffer buf
+                (should cmacs-ai-output--done)
+                (should (string-search "the answer" (buffer-string)))))
+          (when (buffer-live-p buf) (kill-buffer buf)))))))
+
 (provide 'cmacs-ai-output-tests)
 
 ;;; cmacs-ai-output-tests.el ends here

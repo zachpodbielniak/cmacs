@@ -19,7 +19,7 @@ Ask for images, video, 3D models, pixel art and music as jobs, behind a spend ga
 ## How the gate works (`cmacs/ai/cmacs-ai-media.c`)
 
 - `cmacs-ai-media--submit` refuses a charging service unless handed a one-time token.
-- Only `cmacs-ai-media--approve` mints a token. It builds the question in C (price, service, model, prompt, params) and refuses to ask in batch, under `inhibit-interaction` (every tool call / RPC), in a keyboard macro, or outside `cmacs-ai-media-approve`.
+- Only `cmacs-ai-media--approve` mints a token. It builds the question in C (price, service, model, prompt, params) and refuses to ask in batch, under `inhibit-interaction` (every tool call / RPC), in a keyboard macro, or outside `cmacs-ai-media-approve`; and, whatever Lisp binds, from an RPC, a GLib callback, a timer or a Lisp thread.
 - The token binds a SHA-256 of service, URL, model, prompt and every param (`cmacs-ai-media--request-hash`); any change voids it. One use, two-minute life.
 - Params that would override what is shown are refused: `operation`, `prompt`, `description`, `action_description` (in C for charging services); the `media_submit` tool layer refuses those and ACE-Step's `caption` for every service. A `workflow` param is refused from agents (it is a program).
 - Sending is claimed with an O_EXCL file under `sent/` beside the state file, so two Emacsen sharing the list cannot both send.

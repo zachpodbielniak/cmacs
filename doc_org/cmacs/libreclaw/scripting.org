@@ -1,9 +1,11 @@
 #+TITLE: LibreClaw Scripting via cmacs-gi
 #+AUTHOR: Zach Podbielniak
 
-Libreclaw 0.18.0 ships =Lc-1.0.gir= / =Lc-1.0.typelib= as part of the
-default build, which means cmacs-gi's auto-wiring can reach every
-libreclaw public API from Elisp without handwritten wrappers.
+Libreclaw ships =Lc-1.0.gir= / =Lc-1.0.typelib= as part of the default
+build, so =gi-call= and =gi-method= can reach its public API from Elisp
+without handwritten wrappers.  The *running* embedded app is reached
+through the =cmacs-libreclaw-*= primitives instead: its =LcApp= object is
+not handed to Lisp.
 
 * Loading the typelib
 
@@ -15,49 +17,36 @@ libreclaw public API from Elisp without handwritten wrappers.
 =cmacs-gi= is loaded.  You can also call it directly when writing
 scripts that don't go through the normal start path.
 
-* Getting the app handle
+* The running app
 
 #+begin_src elisp
-(let ((app (cmacs-libreclaw-get-app)))
-  ;; Now you can call LcApp methods directly via gi-method.
-  (gi-method app "get_channel_manager"))
+(when (cmacs-libreclaw-running-p)
+  ;; ((ID . KIND) ...), KIND a symbol such as `matrix' or `local'.
+  (dolist (ch (cmacs-libreclaw-list-channels))
+    (message "channel: %s (%s)" (car ch) (cdr ch))))
+
+;; Queue a message; returns at once.
+(cmacs-libreclaw-send-message channel-id room-id "hello")
 #+end_src
 
-=cmacs-libreclaw-get-app= returns a GObject handle wrapped by
-cmacs-gobject; cmacs-gi treats it as a real object.
+* Reacting to messages
 
-* Connecting to signals
-
-Use =gobject-connect= from cmacs-gobject:
+=cmacs-libreclaw-message-hook= runs on the Emacs main thread for every
+message, so there are no threading concerns:
 
 #+begin_src elisp
-(let* ((app (cmacs-libreclaw-get-app))
-       (mgr (gi-method app "get_channel_manager")))
-  (gobject-connect mgr "message-received"
-    (lambda (ch msg)
-      (message "Got %s from %s"
-               (gi-method msg "get_body")
-               (gi-method msg "get_sender_name")))))
+(add-hook 'cmacs-libreclaw-message-hook
+          (lambda (_channel-id _room-id msg)
+            (message "Got %s from %s"
+                     (plist-get msg :body)
+                     (plist-get msg :sender-name))))
 #+end_src
-
-The signal callback runs on the Emacs main thread via cmacs's
-dispatch guard — no threading concerns.
 
 * Calling libreclaw functions directly
 
 Any public =lc_*= function in libreclaw's headers is callable via
-=gi-call= or =gi-method=.  Examples:
-
-#+begin_src elisp
-;; List channels via the GObject Introspection path.
-(let* ((app (cmacs-libreclaw-get-app))
-       (mgr (gi-method app "get_channel_manager"))
-       (chs (gi-method mgr "list_channels")))
-  (dolist (ch chs)
-    (message "channel: %s (%s)"
-             (gi-method ch "get_id")
-             (G-OBJECT-TYPE-NAME ch))))
-#+end_src
+=gi-call= or =gi-method= on objects you create yourself; the hatch API
+below is an example.  =(gi-list-functions "Lc")= lists the functions.
 
 * Writing hatch scripts
 

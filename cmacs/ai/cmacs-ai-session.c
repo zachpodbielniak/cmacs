@@ -27,7 +27,8 @@ struct CmacsAiSession
   guint            client_handle;
   GList           *messages;          /* GList<AiMessage*> (owned) */
   AiToolExecutor  *tool_executor;     /* nullable, owned */
-  GCancellable    *current_cancel;    /* in-flight request, nullable */
+  GPtrArray       *cancels;           /* GCancellable* of each request in
+                                         flight (owned), nullable */
 };
 
 static GHashTable *cmacs_ai__sessions = NULL;   /* guint -> CmacsAiSession* */
@@ -41,11 +42,7 @@ cmacs_ai_session__free (gpointer p)
   if (!s) return;
   g_list_free_full (s->messages, g_object_unref);
   g_clear_object (&s->tool_executor);
-  if (s->current_cancel)
-    {
-      g_cancellable_cancel (s->current_cancel);
-      g_clear_object (&s->current_cancel);
-    }
+  cmacs_ai_session_cancel_current (s);
   g_free (s);
 }
 
@@ -88,9 +85,15 @@ cmacs_ai_session_lookup (guint handle)
 void
 cmacs_ai_session_destroy (guint handle)
 {
+  gpointer s = NULL;
+
+  /* Taken out under the lock and freed outside it: freeing cancels what
+   * is in flight, and a cancellation runs its handlers right there. */
   g_mutex_lock (&cmacs_ai__session_mutex);
-  g_hash_table_remove (cmacs_ai__sessions, GUINT_TO_POINTER (handle));
+  g_hash_table_steal_extended (cmacs_ai__sessions, GUINT_TO_POINTER (handle),
+                               NULL, &s);
   g_mutex_unlock (&cmacs_ai__session_mutex);
+  cmacs_ai_session__free (s);
 }
 
 /* ── Helpers exported to other ai/ files (no DEFUN bridge needed) ── */
@@ -115,9 +118,26 @@ cmacs_ai_session_append_message_obj (CmacsAiSession *s, AiMessage *msg)
   s->messages = g_list_append (s->messages, g_object_ref (msg));
 }
 
+/* Whether MSG is a turn a history may start with: something the user
+ * said.  An assistant turn may not (providers want a user turn first),
+ * and nor may a tool_result, which answers a call made in the message
+ * before it. */
+static gboolean
+cmacs_ai_session__starts_turn (AiMessage *msg)
+{
+  if (ai_message_get_role (msg) != AI_ROLE_USER)
+    return FALSE;
+  for (GList *l = ai_message_get_content_blocks (msg); l; l = l->next)
+    if (ai_content_block_get_content_type (l->data)
+        == AI_CONTENT_TYPE_TOOL_RESULT)
+      return FALSE;
+  return TRUE;
+}
+
 void
 cmacs_ai_session_trim (CmacsAiSession *s, gint limit)
 {
+  GList *cut;
   guint len;
 
   if (!s || limit <= 0) return;
@@ -133,8 +153,29 @@ cmacs_ai_session_trim (CmacsAiSession *s, gint limit)
    * The oldest end is also the right end to lose: it is the part the
    * model is least likely to still need, and the standing instructions
    * live in the system prompt rather than in this list, so they are
-   * never what gets dropped. */
-  while (g_list_length (s->messages) > (guint) limit)
+   * never what gets dropped.
+   *
+   * Only whole exchanges go.  A cut by count alone lands inside a tool
+   * exchange as soon as not, and a history that opens with a tool_result
+   * whose tool_use is gone is one every provider refuses -- on that turn
+   * and, since the history is kept, on every later one.  So the cut
+   * moves on to the next thing the user said; and when the user has said
+   * nothing since (one instruction and more tool calls than LIMIT), back
+   * to the last thing they did say, which keeps the exchange in progress
+   * whole and over the limit rather than broken. */
+  cut = g_list_nth (s->messages, len - (guint) limit);
+  while (cut != NULL && !cmacs_ai_session__starts_turn (cut->data))
+    cut = cut->next;
+  if (cut == NULL)
+    {
+      cut = g_list_nth (s->messages, len - (guint) limit);
+      while (cut != NULL && !cmacs_ai_session__starts_turn (cut->data))
+        cut = cut->prev;
+    }
+  if (cut == NULL)
+    return;
+
+  while (s->messages != cut)
     {
       GList *first = s->messages;
       s->messages = g_list_remove_link (s->messages, first);
@@ -155,31 +196,41 @@ cmacs_ai_session_ensure_executor (CmacsAiSession *s)
 GCancellable *
 cmacs_ai_session_install_cancellable (CmacsAiSession *s)
 {
+  GCancellable *c;
+
   if (!s) return NULL;
-  g_clear_object (&s->current_cancel);
-  s->current_cancel = g_cancellable_new ();
-  return s->current_cancel;
+  /* Added, not put in place of the last one: a request whose cancellable
+   * the session had forgotten could never be cancelled again. */
+  if (!s->cancels)
+    s->cancels = g_ptr_array_new_with_free_func (g_object_unref);
+  c = g_cancellable_new ();
+  g_ptr_array_add (s->cancels, c);
+  return c;
 }
 
 void
-cmacs_ai_session_clear_cancellable (CmacsAiSession *s)
+cmacs_ai_session_clear_cancellable (CmacsAiSession *s, GCancellable *c)
 {
-  if (!s) return;
-  g_clear_object (&s->current_cancel);
+  /* C is the caller's own: whatever else is in flight stays reachable. */
+  if (!s || !s->cancels || !c) return;
+  g_ptr_array_remove (s->cancels, c);
 }
 
 void
 cmacs_ai_session_cancel_current (CmacsAiSession *s)
 {
-  /* Cancel the cancellable the in-flight task was actually given.
-   * This must run on the object installed at request start -- the task
-   * holds its own reference to that one, so replacing it first (as
-   * install_cancellable does) and cancelling the replacement reaches
-   * nothing.  */
-  if (!s) return;
-  if (s->current_cancel)
-    g_cancellable_cancel (s->current_cancel);
-  g_clear_object (&s->current_cancel);
+  /* Cancel the cancellables the in-flight tasks were actually given.
+   * This must run on the objects installed at request start -- a task
+   * holds its own reference to its one, so cancelling a fresh object
+   * reaches nothing.  The array is taken first: a cancellation runs its
+   * handlers right here.  */
+  GPtrArray *cancels;
+
+  if (!s || !s->cancels) return;
+  cancels = g_steal_pointer (&s->cancels);
+  for (guint i = 0; i < cancels->len; i++)
+    g_cancellable_cancel (g_ptr_array_index (cancels, i));
+  g_ptr_array_unref (cancels);
 }
 
 /* ── DEFUNs ─────────────────────────────────────────────────────── */

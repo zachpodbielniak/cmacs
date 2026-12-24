@@ -909,6 +909,139 @@ returns nil and the bot-sender helper falls back to
     (should (equal (cmacs-libreclaw-cmacs-channel--bot-sender)
                    "FALLBACK"))))
 
+(defun cmacs-libreclaw-tests--await-channel ()
+  "Wait until the cmacs channel is connected.
+libreclaw connects its channels once its sessions are loaded, which it
+does off the main loop after `cmacs-libreclaw-start' has returned."
+  (let ((deadline (+ (float-time) 10)))
+    (while (and (not (cmacs-libreclaw-cmacs-channel-connected-p))
+                (< (float-time) deadline))
+      (accept-process-output nil 0.02))
+    (should (cmacs-libreclaw-cmacs-channel-connected-p))))
+
+(ert-deftest cmacs-libreclaw-cmacs-channel-keeps-an-early-message ()
+  "Before the channel is connected a message is refused, not lost."
+  (skip-unless (fboundp 'cmacs-libreclaw-cmacs-channel-connected-p))
+  (require 'cmacs-libreclaw-cmacs-channel)
+  (cl-letf (((symbol-function 'cmacs-libreclaw-running-p) (lambda () t))
+            ((symbol-function 'cmacs-libreclaw-cmacs-channel-available-p)
+             (lambda () t))
+            ((symbol-function 'cmacs-libreclaw-cmacs-channel-connected-p)
+             #'ignore)
+            ((symbol-function 'cmacs-libreclaw-cmacs-channel-inject)
+             (lambda (&rest _) (ert-fail "injected"))))
+    (with-temp-buffer
+      (insert "* Compose\n")
+      (setq-local cmacs-libreclaw-room--compose-marker (point-marker)
+                  cmacs-libreclaw-cmacs-channel-room-id "/projects/early")
+      (insert "do not lose me")
+      (should-error (cmacs-libreclaw-cmacs-channel-send-compose)
+                    :type 'user-error)
+      (should (string-suffix-p "do not lose me" (buffer-string))))))
+
+(ert-deftest cmacs-libreclaw-rules-send-messages ()
+  "A podomation rule sends a message, its arguments given either way.
+The handler asked for its parameters as a dictionary, which the engine
+never passes, so no rule ever sent one; and it looked through the app's
+channels wherever the engine happened to call it.  The answer has to come
+on the main thread, and a garbage collection in it is harmless."
+  (skip-unless (fboundp 'cmacs-libreclaw--start-internal))
+  (skip-unless (fboundp 'cmacs-podomation-eval-dsl))
+  (require 'cmacs-libreclaw-cmacs-channel)
+  (when (cmacs-libreclaw-running-p) (cmacs-libreclaw-stop))
+  (when (cmacs-podomation-running-p) (cmacs-podomation-stop))
+  (cmacs-libreclaw-tests--cmacs-channel-reset)
+  (let* ((ws (make-temp-file "cmacs-libreclaw-rule-" t))
+         (cmacs-libreclaw-cmacs-channel-history-dir
+          (make-temp-file "cmacs-libreclaw-rule-hist-" t))
+         (cmacs-libreclaw-config-file nil))
+    (unwind-protect
+        (progn
+          (cmacs-libreclaw-generate-default-config ws 'claude t)
+          (cmacs-libreclaw-start)
+          (cmacs-libreclaw-tests--await-channel)
+          (let ((buf (cmacs-libreclaw-cmacs-channel--ensure-buffer
+                      "/projects/rule-test"))
+                (deadline (+ (float-time) 20)))
+            (cmacs-podomation-eval-dsl
+             (concat
+              "pod ed = cmacs->new();"
+              "ed->on_buffer_save => cmacs_libreclaw->send_message("
+              "\"cmacs\", \"/projects/rule-test\", \"by position\");"
+              "ed->on_buffer_save => cmacs_libreclaw->send_message("
+              "body: \"by name\", channel: \"cmacs\","
+              " room: \"/projects/rule-test\");"
+              ;; Not implemented, so it must not send anything either.
+              "ed->on_buffer_save => cmacs_libreclaw->join_room("
+              "\"cmacs\", \"/projects/rule-test\", \"not a message\");"))
+            (cmacs-podomation-emit-event "on_buffer_save" nil)
+            (with-current-buffer buf
+              (while (and (not (and (string-search "by position" (buffer-string))
+                                    (string-search "by name" (buffer-string))))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.05))
+              (accept-process-output nil 0.2)
+              (garbage-collect)
+              (should (string-search "by position" (buffer-string)))
+              (should (string-search "by name" (buffer-string)))
+              (should-not (string-search "not a message" (buffer-string)))))
+          ;; An app that is gone when the rule fires is no message, and the
+          ;; engine going first leaves nothing behind to touch.
+          (cmacs-libreclaw-stop)
+          (cmacs-podomation-emit-event "on_buffer_save" nil)
+          (accept-process-output nil 0.3)
+          (cmacs-libreclaw-start)
+          (cmacs-podomation-stop)
+          (cmacs-libreclaw-stop))
+      (when (cmacs-libreclaw-running-p) (cmacs-libreclaw-stop))
+      (when (cmacs-podomation-running-p) (cmacs-podomation-stop))
+      (cmacs-libreclaw-tests--cmacs-channel-reset)
+      (delete-directory ws t)
+      (delete-directory cmacs-libreclaw-cmacs-channel-history-dir t))))
+
+(ert-deftest cmacs-libreclaw-rules-wait-for-the-main-thread ()
+  "A handler does its work on the main thread, not where the engine is.
+The engine calls it on a worker thread, which went through the app's
+channels while the main thread was free to change or stop them.  Here the
+main thread is kept busy without letting anything in: what the handler
+says has to come after that.  In a child, for its standard error."
+  (skip-unless (fboundp 'cmacs-libreclaw--start-internal))
+  (skip-unless (fboundp 'cmacs-podomation-eval-dsl))
+  (let* ((home (make-temp-file "cmacs-libreclaw-thread-" t))
+         (process-environment
+          (append (list "DISPLAY" "WAYLAND_DISPLAY" (concat "HOME=" home)
+                        (concat "XDG_CONFIG_HOME=" home)
+                        (concat "XDG_STATE_HOME=" home)
+                        (concat "XDG_DATA_HOME=" home)
+                        (concat "XDG_CACHE_HOME=" home))
+                  process-environment)))
+    (unwind-protect
+        (with-temp-buffer
+          (should
+           (equal
+            0 (call-process
+               (expand-file-name invocation-name invocation-directory)
+               nil t nil "--batch" "-Q" "--eval"
+               (prin1-to-string
+                `(progn
+                   (require 'cmacs-libreclaw)
+                   (cmacs-libreclaw-generate-default-config ,home 'claude t)
+                   (cmacs-libreclaw-start)
+                   (cmacs-podomation-eval-dsl
+                    (concat "pod ed = cmacs->new();"
+                            "ed->on_buffer_save =>"
+                            " cmacs_libreclaw->leave_room(\"a\", \"b\");"))
+                   (accept-process-output nil 0.2)
+                   (cmacs-podomation-emit-event "on_buffer_save" nil)
+                   (let ((end (+ (float-time) 1)))
+                     (while (< (float-time) end)))
+                   (message "BUSY NO MORE")
+                   (accept-process-output nil 1))))))
+          (goto-char (point-min))
+          (should (re-search-forward "^BUSY NO MORE" nil t))
+          (should (search-forward "'leave_room' is not implemented" nil t)))
+      (delete-directory home t))))
+
 (ert-deftest cmacs-libreclaw-cmacs-channel-bang-help-round-trip ()
   "Sending `!help' through the cmacs channel must hit libreclaw's
 built-in command handler, get a response back through the channel
@@ -935,6 +1068,7 @@ the agent response SECOND — both under `* Messages'."
             (with-current-buffer buf
               (goto-char (point-max))
               (let ((inhibit-read-only t)) (insert "!help"))
+              (cmacs-libreclaw-tests--await-channel)
               (cmacs-libreclaw-cmacs-channel-send-compose)
               (let ((user-pos
                      (save-excursion
@@ -1014,6 +1148,7 @@ exactly once in the resulting buffer."
               (let ((inhibit-read-only t))
                 (insert "hello from the dup test"))
               ;; Send.
+              (cmacs-libreclaw-tests--await-channel)
               (cmacs-libreclaw-cmacs-channel-send-compose)
               ;; The body should appear EXACTLY once as a heading
               ;; body in the history section.  Count occurrences.

@@ -142,6 +142,8 @@ Any agent with the =schedule= tool group can do the same thing:
 
 =schedule_preview= is deliberately free and unconfirmed so the model is not discouraged from checking itself. The three that change things are =:destructive= and =:confirm 'ask=: creating a recurring job commits you to spend on a timer, which is precisely the kind of thing that should not happen because a model thought it sounded helpful.
 
+=schedule_create= cannot name tools its caller lacks. A schedule that names another agent and no tools runs with the tools of that agent's own definition, as with =agent_spawn=.
+
 * Seeing what is scheduled
 
 =M-x cmacs-brigade-schedules= lists everything with its next and last run. The same information is a dashboard panel, registered through the public =cmacs-brigade-register-panel=, so it sits alongside the live agents.

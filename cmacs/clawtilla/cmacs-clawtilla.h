@@ -62,7 +62,8 @@ extern uint64_t cmacs_clawt_connect_tcp (const char *host, int port,
                                          bool accept_unknown_certificate,
                                          uint64_t cookie);
 extern bool cmacs_clawt_request (uint64_t handle, const char *kind,
-                                 const char *payload_json, uint64_t cookie);
+                                 const char *payload_json,
+                                 unsigned int timeout, uint64_t cookie);
 extern bool cmacs_clawt_subscribe (uint64_t handle, uint64_t cursor,
                                    uint64_t cookie);
 extern bool cmacs_clawt_disconnect (uint64_t handle);

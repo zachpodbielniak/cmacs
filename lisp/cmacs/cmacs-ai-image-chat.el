@@ -33,6 +33,12 @@
                   (name description params callback))
 (declare-function cmacs-ai--register-tool "cmacs-ai-call" (executor spec))
 
+(declare-function cmacs-ai-chat--history-end "cmacs-ai-chat" ())
+(declare-function cmacs-ai-chat--seal-history "cmacs-ai-chat")
+(declare-function cmacs-ai-image-cancel "cmacs-ai-image.c" (handle))
+(defvar cmacs-ai-chat--allow-history-edit)
+(defvar cmacs-ai-chat--compose-marker)
+
 (defcustom cmacs-ai-chat-enable-image-tool t
   "Whether chat buffers offer the model a `generate_image' tool.
 When enabled the model can produce images itself mid-conversation;
@@ -61,51 +67,109 @@ parameter has to be flat."
                        (t (expand-file-name s)))))
                   (split-string raw "," t)))))
 
+(defconst cmacs-ai-image-chat--providers '("gemini" "openai" "grok")
+  "The providers a model may ask for by name.")
+
+(defun cmacs-ai-image-chat--request (input-json)
+  "Read INPUT-JSON, the arguments of a `generate_image' call.
+Returns (PROMPT PROVIDER MODEL . OPTIONS), or signals what is wrong."
+  (let* ((args (json-parse-string input-json :object-type 'alist))
+         (text (lambda (key)
+                 (let ((v (alist-get key args)))
+                   (and (stringp v) (not (string-blank-p v)) v))))
+         (prompt (funcall text 'prompt))
+         (provider (funcall text 'provider))
+         (refs (cmacs-ai-image-chat--parse-refs (funcall text 'references)))
+         (opts nil))
+    (unless prompt
+      (error "missing 'prompt'"))
+    ;; Checked against a list and not just interned: it is the model's
+    ;; word, and any provider at all can be named by a symbol.
+    (unless (or (null provider)
+                (member (downcase provider) cmacs-ai-image-chat--providers))
+      (error "no image provider '%s' (one of: %s)" provider
+             (string-join cmacs-ai-image-chat--providers ", ")))
+    (dolist (pair '((aspect . :aspect) (size . :custom-size)
+                    (quality . :quality)))
+      (when-let* ((v (funcall text (car pair))))
+        (setq opts (append opts (list (cdr pair) v)))))
+    (when refs
+      (setq opts (append opts (list :references refs))))
+    (cons prompt
+          (cons (and provider (intern (downcase provider)))
+                (cons (funcall text 'model) opts)))))
+
+(defun cmacs-ai-image-chat--place (images prompt buffer)
+  "Put IMAGES of PROMPT in BUFFER; return how many.
+In a chat that is the end of the conversation, not the compose area,
+where the next message may be half typed."
+  (with-current-buffer buffer
+    (if (bound-and-true-p cmacs-ai-chat--compose-marker)
+        (let ((inhibit-read-only t)
+              (cmacs-ai-chat--allow-history-edit t))
+          (prog1 (cmacs-ai-image--place
+                  images prompt buffer
+                  (copy-marker (cmacs-ai-chat--history-end)))
+            (cmacs-ai-chat--seal-history)))
+      (cmacs-ai-image--place images prompt buffer (copy-marker (point-max))))))
+
+(defun cmacs-ai-image-chat--start (input-json buffer done)
+  "Start the `generate_image' call with arguments INPUT-JSON for BUFFER.
+DONE is called once, later, with (OK . TEXT), TEXT being what to tell
+the model.  Returns a function that cancels it; signals when it cannot
+be started.  See `cmacs-ai-chat--start-async-tool'."
+  (pcase-let* ((`(,prompt ,provider ,model . ,opts)
+                (cmacs-ai-image-chat--request input-json))
+               (handle (cmacs-ai-image--client provider model)))
+    (condition-case err
+        (let ((job
+               (cmacs-ai-image-generate-async
+                handle prompt
+                (lambda (payload)
+                  (ignore-errors (cmacs-ai-client-free handle))
+                  (funcall
+                   done
+                   (condition-case place-err
+                       (let ((images (plist-get payload :images)))
+                         (cond
+                          ((plist-get payload :error)
+                           (cons nil (format "generate_image failed: %s"
+                                             (plist-get payload :error))))
+                          ((null images)
+                           (cons nil "generate_image: the provider returned no images"))
+                          ((not (buffer-live-p buffer))
+                           (cons nil "generate_image: the buffer is gone"))
+                          (t
+                           (let ((n (cmacs-ai-image-chat--place
+                                     images prompt buffer)))
+                             (cons (> n 0)
+                                   (format "Generated and inserted %d image%s into the buffer."
+                                           n (if (= n 1) "" "s")))))))
+                     (error (cons nil (format "generate_image failed: %s"
+                                              (error-message-string place-err)))))))
+                opts)))
+          (lambda () (ignore-errors (cmacs-ai-image-cancel job))))
+      (error
+       (ignore-errors (cmacs-ai-client-free handle))
+       (signal (car err) (cdr err))))))
+
 (defun cmacs-ai-image-chat--tool-callback (_name input-json _id)
   "Handle a `generate_image' call with arguments INPUT-JSON.
-Returns a string describing what happened, which goes back to the
-model as the tool result."
+Returns a string for the model.  Emacs would stand still for as long as
+the provider takes if this waited, so it does not: the image goes into
+the buffer when it comes.  A chat does better, and has the model wait:
+see the `cmacs-ai-chat-async' property below."
   (condition-case err
-      (let* ((args   (json-parse-string input-json :object-type 'alist))
-             (prompt (alist-get 'prompt args))
-             (refs   (cmacs-ai-image-chat--parse-refs
-                      (alist-get 'references args)))
-             (opts   '())
-             (buffer (current-buffer)))
-        (unless (and prompt (not (string-empty-p prompt)))
-          (error "generate_image: missing 'prompt'"))
-
-        (dolist (pair '((model . :model)
-                        (aspect . :aspect)
-                        (size . :custom-size)
-                        (quality . :quality)))
-          (let ((v (alist-get (car pair) args)))
-            (when (and v (stringp v) (not (string-empty-p v)))
-              (setq opts (append opts (list (cdr pair) v))))))
-
-        (when refs
-          (setq opts (append opts (list :references refs))))
-
-        ;; Synchronous: the tool loop is synchronous, and the model is
-        ;; waiting on this result before it can continue.
-        (let* ((handle (cmacs-ai-image--client
-                        (alist-get 'provider args)))
-               (payload (unwind-protect
-                            (cmacs-ai-image-generate-sync
-                             handle prompt opts cmacs-ai-image-timeout)
-                          (ignore-errors (cmacs-ai-client-free handle))))
-               (images (plist-get payload :images)))
-          (if (null images)
-              "generate_image: the provider returned no images"
-            (let ((placed (with-current-buffer buffer
-                            (save-excursion
-                              (goto-char (point-max))
-                              (cmacs-ai-image--place
-                               images prompt buffer (point))))))
-              (format "Generated and inserted %d image%s into the buffer."
-                      placed (if (= placed 1) "" "s"))))))
+      (progn
+        (cmacs-ai-image-chat--start
+         input-json (current-buffer)
+         (lambda (result) (message "%s" (cdr result))))
+        "Started; the image will be inserted into the buffer when it is ready.")
     (error
      (format "generate_image failed: %s" (error-message-string err)))))
+
+(put 'cmacs-ai-image-chat--tool-callback 'cmacs-ai-chat-async
+     #'cmacs-ai-image-chat--start)
 
 (defun cmacs-ai-image-chat-tool-spec ()
   "Return the `generate_image' tool spec.
@@ -118,9 +182,8 @@ objects, so the reference list is a comma-separated string."
            "diagram, illustration or logo.")
    '(("prompt" "string" "What the image should depict." t)
      ("references" "string"
-      (concat "Optional comma-separated reference images to condition on, "
-              "each PATH or PATH::ROLE, e.g. "
-              "\"logo.png::style,cat.jpg::subject\".")
+      "Optional comma-separated reference images to condition on, \
+each PATH or PATH::ROLE, e.g. \"logo.png::style,cat.jpg::subject\"."
       nil)
      ("provider" "string" "gemini, openai or grok. Omit for the default."
       nil)
@@ -154,7 +217,7 @@ Returns non-nil when LINE was consumed, so the caller knows not to
 send it to the model."
   (when (string-match "\\`[ \t]*/image[ \t]+\\(.+\\)\\'" line)
     (let ((prompt (string-trim (match-string 1 line))))
-      (cmacs-ai-image--run prompt nil (current-buffer) (point-max)
+      (cmacs-ai-image--run prompt nil (current-buffer) (point-max-marker)
                            (cmacs-ai-image--default-done prompt))
       t)))
 

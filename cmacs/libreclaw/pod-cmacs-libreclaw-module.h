@@ -35,20 +35,10 @@
 
 G_BEGIN_DECLS
 
-struct _LcApp;
 struct _PodModule;
 
 /* Constructor — returns a PodModule* (so callers don't need to
  * include the full GObject-type boilerplate for this internal type). */
 struct _PodModule *pod_cmacs_libreclaw_module_new (void);
-
-/* Point the module at a running LcApp so it can call
- * libreclaw APIs from handler actions and read channel/session
- * state when emitting events.  Must be called AFTER
- * pod_cmacs_libreclaw_module_new() and BEFORE the engine dispatches
- * any events at the module. */
-void
-pod_cmacs_libreclaw_module_set_app (struct _PodModule *self,
-                                    struct _LcApp     *app);
 
 G_END_DECLS

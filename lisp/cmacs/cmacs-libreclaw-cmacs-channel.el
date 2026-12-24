@@ -350,6 +350,9 @@ of user-message headings."
     (user-error "libreclaw is not running — call `cmacs-libreclaw-start' first"))
   (unless (cmacs-libreclaw-cmacs-channel-available-p)
     (user-error "cmacs channel not bound — is `channels.cmacs.enabled: true' in config.yaml?"))
+  ;; Before the compose area is emptied: a message injected now is lost.
+  (unless (cmacs-libreclaw-cmacs-channel-connected-p)
+    (user-error "libreclaw is still starting; send again in a moment"))
   (unless cmacs-libreclaw-room--compose-marker
     (user-error "No compose marker in this buffer"))
   (let ((body (string-trim

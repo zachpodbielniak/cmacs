@@ -91,17 +91,19 @@
 (defun cmacs-ai-voice-send (text &optional buffer)
   "Send TEXT as a turn of voice chat BUFFER (default: current) and speak the reply."
   (with-current-buffer (or buffer (current-buffer))
+    (cmacs-ai-chat--check-idle)
     (cmacs-ai-chat--insert-heading (current-buffer) "user" text)
-    (let ((session (cdr cmacs-ai-chat-session-pair))
-          (b (current-buffer)))
+    (cmacs-ai-chat--begin-turn)
+    (cmacs-ai-chat--starting
       (cmacs-ai-chat-stream
-       session text
-       (lambda (payload)
-         (cmacs-ai-voice--stream-callback-wrap b payload))))))
+       (cdr cmacs-ai-chat-session-pair) text
+       (cmacs-ai-chat--receiver (current-buffer)
+                                #'cmacs-ai-voice--stream-callback-wrap)))))
 
 (defun cmacs-ai-voice-send-compose ()
   "Send the compose region as a voice turn: the reply is spoken."
   (interactive)
+  (cmacs-ai-chat--check-idle)
   (let ((text (cmacs-ai-chat--read-compose)))
     (unless text (user-error "Compose is empty"))
     (cmacs-ai-voice-send text)))
@@ -129,7 +131,14 @@
             ((string-empty-p text) (message "Voice: heard nothing"))
             ((not (buffer-live-p buf)) (message "Voice: the chat is gone"))
             (t (message "%s" text)
-               (cmacs-ai-voice-send text buf))))) :feature 'ai-voice))))
+               (condition-case nil
+                   (cmacs-ai-voice-send text buf)
+                 ;; Still answering: what was said goes where it can be
+                 ;; sent from, not away.
+                 (user-error
+                  (with-current-buffer buf
+                    (save-excursion (goto-char (point-max)) (insert text)))
+                  (message "Voice: still answering; what you said is in the compose area"))))))) :feature 'ai-voice))))
 
 (defun cmacs-ai-voice-dictate ()
   "Record a voice prompt via whisper, then send it as a chat turn.

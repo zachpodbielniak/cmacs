@@ -73,10 +73,9 @@ Like the other cmacs subsystems, libreclaw supports:
   system-deps set at the same time so the bundled mcp-glib can be
   embedded into the main library)
 
-The bundled path pulls in libreclaw's vendored ai-glib, yaml-glib,
-and podomation submodules.  The dedup logic in =src/Makefile.in=
-strips yaml-glib and podomation duplicates from libreclaw's archive
-at link time so the canonical cmacs versions win.
+The bundled path builds libreclaw against cmacs's own ai-glib, yaml-glib,
+podomation and mcp-glib (=AI_GLIB_DIR= and its siblings on the make
+command line), so its archive carries no second copy of any of them.
 
 * GIR / typelib
 

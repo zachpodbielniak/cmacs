@@ -96,7 +96,7 @@ Irreversible variant (shape of shipped CAD/gnuseye tools):
 
 - A CLI agent is provisioned (`cmacs-brigade-host-provision`) with an MCP config naming `emacs --mcp-relay`; the server is named `cmacs-brigade`, not `cmacs`.
 - The relay talks to a per-agent socket from `(cmacs-brigade-scope-open ALLOWLIST &optional TASK)` (close: `cmacs-brigade-scope-close`, list: `cmacs-brigade-scope-list`). The C gate enforces the allowlist server-side; the relay (no Lisp VM) re-filters tools/resources/prompts as defence in depth. TASK is held server-side, never read from the client.
-- Gates: `cmacs-brigade-restrict-privileged-tools` and `cmacs-brigade-block-recursive-tools` (C `DEFVAR`s). Check with `cmacs-brigade-tool-allowed-p`, `cmacs-brigade-tool-privileged-p`, `cmacs-brigade-allowlist-expand`.
+- Gates: `cmacs-brigade-restrict-privileged-tools` and `cmacs-brigade-block-recursive-tools` (C `DEFVAR`s). Check with `cmacs-brigade-tool-allowed-p`, `cmacs-brigade-tool-privileged-p`, `cmacs-brigade-allowlist-expand`. The privileged set (never through a group) includes `eval`, shells, `send_keys`, `gsurf_eval_js`, `gowl_spawn`, `stage_spawn`, `desktop_launch`, `lql_query`, `lql_watch`, `lql_chart`, `cad_eval`, `cad_set_source`, `cad_patch_source`, `schedule_create`, `podomation_emit_event`.
 - Never widen an agent's allowlist to work around a refusal; ask the user.
 
 ## Driving agents (MCP)
@@ -114,6 +114,8 @@ Irreversible variant (shape of shipped CAD/gnuseye tools):
                "agent": "librarian", "title": "weekly cmacs digest"}}
 ```
 
+An agent can cancel, send to, drop from or close only what it spawned (and what that spawned); the user and external clients are not limited. `agent_spawn` records its caller as parent, so `cmacs-brigade-subagent-max-depth` applies. Naming another agent is delegation: the run gets that agent's own tools, so grant `agent_spawn` and `schedule_create` only to agents that may use every defined agent. `web_research`, `web_lql` and `lql_query` are asynchronous; `project_grep` stays inside the workspace.
+
 Spawn several, then poll `agent_status`; do not spawn one and sit waiting. `agent_spawn` is destructive, so it is not published on `emacsctl tool` (only `agent list/models/providers/result/status` are).
 
 ## Memory
@@ -125,14 +127,14 @@ Spawn several, then poll `agent_status`; do not spawn one and sit waiting. `agen
 
 ## Plans, dashboard, deliverables
 
-- A plan is an org file: a headline with `:AGENT:` or the `:brigade:` tag is a task; body = prompt; `:MODEL: :BUDGET: :TOOLS: :ISOLATION: :DEPENDS:` are intent (org-owned); `:BRIGADE-*:` are runtime (C-owned, never edit them). TODO keyword is a command: `NEXT` queues a draft.
+- A plan is an org file: a headline with `:AGENT:` or the `:brigade:` tag is a task; body = prompt; `:MODEL: :BUDGET: :TOOLS: :ISOLATION: :DEPENDS:` are intent (org-owned); `:BRIGADE-*:` are runtime (C-owned, never edit them). TODO keyword is a command: `NEXT` queues a draft. Text an agent supplies is stored as fixed-width lines under `:BRIGADE-BODY:`, verbatim: it cannot create headlines, properties or keywords.
 - `M-x cmacs-brigade-plan-create`, minor mode `cmacs-brigade-plan-mode`, `M-x cmacs-brigade-plan-lint`, `M-x cmacs-brigade-plan-restore`; Lisp `cmacs-brigade-plan-append-task`; dir `cmacs-brigade-plan-directory`.
 - `M-x cmacs-brigade` / `M-x cmacs-brigade-dashboard`: live view (a projection; add sections with `cmacs-brigade-register-panel`).
 - Deliverables: `deliverable_emit` MCP tool; `M-x cmacs-brigade-deliver-list`; `cmacs-brigade-register-deliverable`.
 
 ## Scheduling
 
-Schedules are org headlines tagged `:brigade_schedule:` in `cmacs-brigade-schedule-file` (default `schedules.org` in the plan dir) with `:CRON:` (5-field, `@daily`, `@every 30m`), `:AGENT: :MODEL: :TOOLS: :BUDGET:`. Commands: `M-x cmacs-brigade-schedules`, `M-x cmacs-brigade-schedule-run-now`, `M-x cmacs-brigade-schedule-from-prompt`. MCP: `schedule_preview` (always preview first — hour/minute swaps are the classic bug), `schedule_create` (`title cron prompt agent model tools budget`), `schedule_list`, `schedule_set_enabled`, `schedule_delete`. Missed runs: `cmacs-brigade-schedule-catchup`.
+Schedules are org headlines tagged `:brigade_schedule:` in `cmacs-brigade-schedule-file` (default `schedules.org` in the plan dir) with `:CRON:` (5-field, `@daily`, `@every 30m`), `:AGENT: :MODEL: :TOOLS: :BUDGET:`. Commands: `M-x cmacs-brigade-schedules`, `M-x cmacs-brigade-schedule-run-now`, `M-x cmacs-brigade-schedule-from-prompt`. MCP: `schedule_preview` (always preview first — hour/minute swaps are the classic bug), `schedule_create` (`title cron prompt agent model tools budget`; cannot name tools its caller lacks), `schedule_list`, `schedule_set_enabled`, `schedule_delete`. Missed runs: `cmacs-brigade-schedule-catchup`.
 
 ```json
 {"name": "schedule_preview", "arguments": {"cron": "0 8 * * 1-5", "count": 3}}

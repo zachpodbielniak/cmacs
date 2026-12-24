@@ -393,6 +393,17 @@ nothing, in the buffer.")
     (or (alist-get 'id (plist-get row :value))
         (user-error "That row has no id"))))
 
+(defun cmacs-clawtilla-section--read-answer ()
+  "Read an answer to the decision at point.
+A Matrix device verification takes one of its own options and nothing
+typed: saying the emoji match is what vouches for the device."
+  (let ((row (plist-get (cmacs-clawtilla-section-at-point) :value)))
+    (if (equal (alist-get 'kind row) "matrix_verification")
+        (completing-read (format "%s: " (or (alist-get 'question row)
+                                            "Answer"))
+                         (alist-get 'options row) nil t)
+      (read-string "Answer: "))))
+
 (defun cmacs-clawtilla-section--send (kind payload)
   "Send KIND with PAYLOAD and reload."
   (let ((buffer (current-buffer)))
@@ -457,7 +468,7 @@ instead: `a' is the only spare key, and the two cases never apply at
 once -- decisions are fleet-wide and memory is somebody's own."
   (interactive
    (list (when (equal cmacs-clawtilla-section--page "decisions")
-           (read-string "Answer: "))))
+           (cmacs-clawtilla-section--read-answer))))
   (cond
    ;; On Tasks the same key hands the task at point to somebody.
    ((equal cmacs-clawtilla-section--page "tasks")
@@ -1784,6 +1795,7 @@ Reads the conditions to test; nothing is delivered."
    [("i" "hand a bot some work" cmacs-clawtilla-section-new)
     ("R" "routine prompt" cmacs-clawtilla-grok-routine-prompt)
     ("Y" "mint MCP key" cmacs-clawtilla-grok-mint-key)
+    ("S" "set a bot up in one step" cmacs-clawtilla-grok-setup)
     ("D" "cancel or remove the job" cmacs-clawtilla-section-remove)]]
   ["Decisions"
    [("o" "show settled too" cmacs-clawtilla-section-open)

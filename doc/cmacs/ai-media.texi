@@ -62,7 +62,8 @@ Whoever asks -- you, an agent, an MCP client, D-Bus, @command{emacsctl}
 that submits refuses a service that charges without a one-time token,
 and the only primitive that makes one asks you, in words it makes from
 the request itself.  It refuses to ask in batch, in a tool call, in a
-keyboard macro, or outside @code{cmacs-ai-media-approve}.  The token is
+keyboard macro, or outside @code{cmacs-ai-media-approve}; and, whatever
+Lisp binds, from an RPC, a GLib callback, a timer or a Lisp thread.  The token is
 for exactly that request (a SHA-256 of the service, its address, the
 model, the prompt and every parameter), works once, and expires in two
 minutes.  A service that does not say what a job costs is treated as one

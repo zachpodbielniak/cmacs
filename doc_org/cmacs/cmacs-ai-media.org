@@ -118,7 +118,7 @@ The gate is in C (=cmacs/ai/cmacs-ai-media.c=), not in a setting. =:confirm= and
 
 1. The primitive that submits refuses a service that charges unless it is handed a one-time token.
 2. The only primitive that makes a token asks you first, in words it makes itself from the request: the price, the service, the model, the prompt and the parameters. What is shown is what is sent: a parameter that would replace the model or the prompt (=operation=, =prompt=, =description=) is refused, and so is a model that is not a plain name.
-3. It refuses to ask when nobody is there: in batch (and no Lisp binding of =noninteractive= changes its mind), in a tool call or anything else that binds =inhibit-interaction=, in a keyboard macro, or outside =M-x cmacs-ai-media-approve=.
+3. It refuses to ask when nobody is there: in batch (and no Lisp binding of =noninteractive= changes its mind), in a tool call or anything else that binds =inhibit-interaction=, in a keyboard macro, or outside =M-x cmacs-ai-media-approve=; and, whatever Lisp binds, from an RPC, a GLib callback, a timer or a Lisp thread.
 4. The token is for exactly that request. A SHA-256 covers the service, its address, the model, the prompt and every parameter; change any of them and it is refused, and gone.
 5. It works once, within two minutes.
 6. A job withdrawn while the question was up is not sent, and a job is sent once by any Emacs: the sending is claimed with a file made exclusively, so two that share the list cannot both send it.

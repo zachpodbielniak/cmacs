@@ -1473,6 +1473,303 @@ operator's own marked -- clicking that one takes it back."
     (should (member "full" nicks))))
 
 
+
+;;;; A daemon that does not answer, and messages that are not taken.
+
+(ert-deftest cmacs-clawtilla-requests-carry-a-timeout ()
+  "Every request says how long to wait, and the slow ones wait longer."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((sent nil) (cmacs-clawtilla-request-timeout 7))
+    (cl-letf (((symbol-function 'cmacs-clawtilla--connected-p) (lambda (_) t))
+              ((symbol-function 'cmacs-clawtilla--request)
+               (lambda (_h kind _p _cb &optional timeout)
+                 (push (cons kind timeout) sent))))
+      (let ((conn (cmacs-clawtilla--connection-create :handle 1)))
+        (cmacs-clawtilla-request conn "agent.list")
+        (cmacs-clawtilla-request-raw conn "agent.get")
+        (cmacs-clawtilla-request conn "integration.matrix_login_await")
+        (cmacs-clawtilla-request conn "computer.exec")))
+    (should (equal '(("computer.exec" . 0)
+                     ("integration.matrix_login_await" . 600)
+                     ("agent.get" . 7) ("agent.list" . 7))
+                   sent))
+    (let ((cmacs-clawtilla-request-timeout 0))
+      (should (= 0 (cmacs-clawtilla--timeout
+                    "integration.matrix_login_await"))))))
+
+(ert-deftest cmacs-clawtilla-refused-message-is-kept ()
+  "What the daemon did not take comes back to the draft or the buffer."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((draft "started since") (callback nil)
+        (parent (generate-new-buffer " *parent*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'cmacs-clawtilla-current) #'ignore)
+                  ((symbol-function 'cmacs-clawtilla-chat--load) #'ignore)
+                  ((symbol-function 'cmacs-clawtilla-chat--draft)
+                   (lambda (&optional text) (when text (setq draft text)) draft))
+                  ((symbol-function 'cmacs-clawtilla-request)
+                   (lambda (_c _k _p cb) (setq callback cb))))
+          (with-current-buffer parent
+            (cmacs-clawtilla-chat--send
+             "a long message"
+             (lambda () (cmacs-clawtilla-chat--keep-unsent
+                         parent "a long message"))))
+          (funcall callback nil "the daemon refused that")
+          (should (equal "a long message\n\nstarted since" draft))
+          (with-temp-buffer
+            (cmacs-clawtilla-chat-compose-mode)
+            (setq-local cmacs-clawtilla-chat--parent parent
+                        cmacs-clawtilla-chat--sent t)
+            (funcall callback nil "the daemon refused that")
+            (should (equal "a long message" (string-trim (buffer-string)))))
+          ;; Taken: nothing comes back.
+          (setq draft "")
+          (funcall callback '((ok . t)) nil)
+          (should (equal "" draft)))
+      (kill-buffer parent))))
+
+(ert-deftest cmacs-clawtilla-pairing-spares-an-unreadable-profile-file ()
+  "A connections file that does not parse stops pairing before the code
+is spent, and is left as it is.  In a child: the path is found once."
+  (skip-unless (fboundp 'cmacs-clawtilla--pair))
+  (let* ((home (make-temp-file "cmacs-clawtilla-pair" t))
+         (file (expand-file-name "clawtilla/connections.yaml" home))
+         (bad "connections: [\n  - name: \"mine\n")
+         (process-environment
+          (append (list (concat "HOME=" home) (concat "XDG_CONFIG_HOME=" home)
+                        (concat "XDG_STATE_HOME=" home))
+                  process-environment))
+         (form
+          '(let* ((dialled nil) (answer nil)
+                  (server (make-network-process
+                           :name "daemon" :server t :host "127.0.0.1"
+                           :service t :family 'ipv4 :noquery t
+                           :log (lambda (_s c _m) (setq dialled t)
+                                  (delete-process c))))
+                  (deadline (+ (float-time) 10)))
+             (cmacs-clawtilla--pair "127.0.0.1"
+                                    (process-contact server :service) "123456"
+                                    (lambda (json err)
+                                      (setq answer (list json err))))
+             (while (and (not answer) (< (float-time) deadline))
+               (accept-process-output nil 0.05))
+             (princ (format "\nRESULT %S\n"
+                            (list dialled (car answer)
+                                  (stringp (cadr answer))))))))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory file) t)
+          (write-region bad nil file nil 'quiet)
+          (with-temp-buffer
+            (call-process (expand-file-name invocation-name
+                                            invocation-directory)
+                          nil t nil "--batch" "-Q" "--eval"
+                          (prin1-to-string form))
+            (goto-char (point-min))
+            (unless (re-search-forward "^RESULT " nil t)
+              (ert-fail (buffer-string)))
+            (should (equal '(nil nil t) (read (current-buffer)))))
+          (should (equal bad (with-temp-buffer (insert-file-contents file)
+                                               (buffer-string)))))
+      (delete-directory home t))))
+
+
+;;;; Matrix sign-in and verification, and a Grok bot in one step.
+
+(defmacro cmacs-clawtilla-tests--answering (answers sent &rest body)
+  "Run BODY with each request answered from ANSWERS, by kind.
+Each answer is (DATA ERROR); a kind that is not there gets none.  SENT
+collects (KIND . PAYLOAD), copied: a secret is wiped once it is sent."
+  (declare (indent 2))
+  `(cl-letf (((symbol-function 'cmacs-clawtilla-request)
+              (lambda (_conn kind &optional payload callback)
+                (push (cons kind
+                            (if (stringp payload)
+                                (json-parse-string (copy-sequence payload)
+                                                   :object-type 'alist)
+                              payload))
+                      ,sent)
+                (when-let* ((answer (assoc kind ,answers)))
+                  (apply callback (cdr answer)))))
+             ((symbol-function 'cmacs-clawtilla-current) (lambda () 'conn))
+             ((symbol-function 'cmacs-clawtilla-display) #'ignore)
+             ((symbol-function 'cmacs-clawtilla-value-at-point)
+              (lambda (&rest _) '((name . "work"))))
+             ((symbol-function 'run-at-time)
+              (lambda (_time _repeat function &rest args)
+                (apply function args))))
+     ,@body))
+
+(ert-deftest cmacs-clawtilla-matrix-browser-sign-in ()
+  "Single sign-on opens the homeserver's page and waits for that flow."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-settings)
+  (let* ((sent nil) (opened nil)
+         (answers
+          `(("integration.matrix_flows"
+             ((flows . (((type . "password"))
+                        ((type . "sso") (id . "gh") (name . "GitHub"))))) nil)
+            ("integration.matrix_login"
+             ((authorize_url . "https://hs.example/sso") (flow . "f1")) nil))))
+    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "GitHub"))
+              ((symbol-function 'browse-url)
+               (lambda (url &rest _) (push url opened))))
+      (cmacs-clawtilla-tests--answering answers sent
+        (cmacs-clawtilla-settings-matrix-sign-in "https://hs.example")
+        (should (equal '("https://hs.example/sso") opened))
+        (let ((login (cdr (assoc "integration.matrix_login" sent))))
+          (should (equal "work" (alist-get 'integration login)))
+          (should (equal "sso" (alist-get 'flow login)))
+          (should (equal "gh" (alist-get 'idp login))))
+        (should (equal '((flow . "f1"))
+                       (cdr (assoc "integration.matrix_login_await" sent))))
+        ;; The server names the page; only a web page is opened.
+        (setq opened nil)
+        (setcdr (cadr answers)
+                '(((authorize_url . "file:///etc/passwd") (flow . "f2")) nil))
+        (cmacs-clawtilla-settings-matrix-sign-in "")
+        (should-not opened)))))
+
+(ert-deftest cmacs-clawtilla-matrix-password-is-sent-and-wiped ()
+  "A homeserver that says nothing still takes a password, kept nowhere."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-settings)
+  (let ((sent nil) (password (copy-sequence "hunter2")))
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "@me:hs"))
+              ((symbol-function 'read-passwd) (lambda (&rest _) password)))
+      (cmacs-clawtilla-tests--answering
+          '(("integration.matrix_flows" nil "no answer")) sent
+        (cmacs-clawtilla-settings-matrix-sign-in "")
+        (let ((login (cdr (assoc "integration.matrix_login" sent))))
+          (should (equal "work" (alist-get 'integration login)))
+          (should (equal "@me:hs" (alist-get 'user login)))
+          (should (equal "hunter2" (alist-get 'password login))))
+        (should-not (string-search "hunter2" password))))))
+
+(ert-deftest cmacs-clawtilla-matrix-verification-frames ()
+  "Starting and asking about verification name the agent as the daemon does."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-settings)
+  (let ((sent nil) (said nil)
+        (answers '(("matrix.verify.status"
+                    ((can_verify . t) (linked . t) (recovery_key_saved . t)
+                     (recovery_key_file . "/keys/scout")) nil))))
+    (cl-letf (((symbol-function 'message)
+               (lambda (format &rest args)
+                 (setq said (and format (apply #'format format args))))))
+      (cmacs-clawtilla-tests--answering answers sent
+        (cmacs-clawtilla-settings-matrix-verify "scout" "@me:hs" "")
+        (should (equal '((agent . "scout") (user . "@me:hs"))
+                       (cdr (assoc "matrix.verify.start" sent))))
+        (should-error (cmacs-clawtilla-settings-matrix-verify "scout" "")
+                      :type 'user-error)
+        (cmacs-clawtilla-settings-matrix-verify-status "scout")
+        (should (string-search "/keys/scout" said))))))
+
+(ert-deftest cmacs-clawtilla-verification-takes-only-its-options ()
+  "A device verification is answered from its options, never by typing."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-section)
+  (let ((kind "matrix_verification") (required 'unasked))
+    (cl-letf (((symbol-function 'cmacs-clawtilla-section-at-point)
+               (lambda ()
+                 (list :value (list (cons 'kind kind)
+                                    '(question . "Do they match?")
+                                    '(options "Match" "Does not match")))))
+              ((symbol-function 'read-string) (lambda (&rest _) "typed"))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt _options &optional _predicate require &rest _)
+                 (setq required require) "Match")))
+      (should (equal "Match" (cmacs-clawtilla-section--read-answer)))
+      (should (eq t required))
+      (setq kind "question")
+      (should (equal "typed" (cmacs-clawtilla-section--read-answer))))))
+
+(ert-deftest cmacs-clawtilla-recovery-key-is-shown-once ()
+  "The recovery key is in one buffer, which q kills, and nowhere else."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-settings)
+  (let ((sent nil) (said nil) (password (copy-sequence "hunter2"))
+        (answers (list (list "matrix.verify.bootstrap"
+                             (list (cons 'recovery_key
+                                         (copy-sequence "EsTc abcd"))
+                                   (cons 'recovery_key_file "/keys/scout"))
+                             nil))))
+    (cl-letf (((symbol-function 'yes-or-no-p) #'ignore)
+              ((symbol-function 'message)
+               (lambda (format &rest args)
+                 (push (and format (apply #'format format args)) said))))
+      (cmacs-clawtilla-tests--answering answers sent
+        ;; Resetting identities is asked about, and no is no.
+        (should-error (cmacs-clawtilla-settings-matrix-cross-sign
+                       "scout" (copy-sequence "x") t)
+                      :type 'user-error)
+        (should-not sent)
+        (cmacs-clawtilla-settings-matrix-cross-sign "scout" password)
+        (should-not (assq 'reset (cdar sent)))
+        (should-not (string-search "hunter2" password))
+        (let ((buffer (get-buffer "*clawtilla recovery key*")))
+          (should buffer)
+          (with-current-buffer buffer
+            (should (string-search "EsTc abcd" (buffer-string)))
+            (should (string-search "/keys/scout" (buffer-string)))
+            (should (eq t buffer-undo-list))
+            (should (eq 'cmacs-clawtilla-discard-text (key-binding "q"))))
+          (save-window-excursion
+            (switch-to-buffer buffer)
+            (cmacs-clawtilla-discard-text))
+          (should-not (buffer-live-p buffer)))
+        (should-not (cl-some (lambda (m) (and m (string-search "EsTc" m)))
+                             said))))))
+
+(ert-deftest cmacs-clawtilla-grok-setup-in-one-step ()
+  "Setting a bot up sends its routine and shows what to paste, once."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-grok)
+  (let ((sent nil) (key (copy-sequence "rk-secret"))
+        (answers '(("grok.setup" ((text . "INSTRUCTIONS and mcp-key")
+                                  (secret_shown_once . t) (rotated . t)
+                                  (notice . "The old key stopped working."))
+                    nil))))
+    (cmacs-clawtilla-tests--answering answers sent
+      (cl-letf (((symbol-function 'cmacs-clawtilla-section--load) #'ignore))
+        (should-error (cmacs-clawtilla-grok-setup "bot" "" "k")
+                      :type 'user-error)
+        (cmacs-clawtilla-grok-setup "bot" "https://grok.example/hook" key)
+        (should (equal '((bot . "bot")
+                         (routine_url . "https://grok.example/hook")
+                         (routine_key . "rk-secret"))
+                       (cdr (assoc "grok.setup" sent))))
+        (should-not (string-search "rk-secret" key))
+        (with-current-buffer "*clawtilla paste this into Grok*"
+          (should (string-search "INSTRUCTIONS" (buffer-string)))
+          (should (string-search "only time" (buffer-string)))
+          (should (string-search "The old key stopped" (buffer-string)))
+          (should-not (string-search "rk-secret" (buffer-string)))
+          (cmacs-clawtilla-discard-text))))))
+
+(ert-deftest cmacs-clawtilla-settings-name-what-the-daemon-reads ()
+  "Integrations and connectors go by `name', a team by `team'."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-settings)
+  (let ((sent nil) (key (copy-sequence "k")))
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+              ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+              ((symbol-function 'cmacs-clawtilla-settings--reload)
+               (lambda (&rest _) #'ignore)))
+      (cmacs-clawtilla-tests--answering nil sent
+        (cmacs-clawtilla-settings-integration-remove)
+        (cmacs-clawtilla-settings-connector-key key)
+        (cmacs-clawtilla-settings-revoke)
+        (cmacs-clawtilla-settings-health "scout")
+        (cmacs-clawtilla-settings-matrix-rooms)))
+    (dolist (kind '("integration.remove" "connector.key" "connector.revoke"))
+      (should (equal "work" (alist-get 'name (cdr (assoc kind sent))))))
+    (should (equal '((agent . "scout") (integration . "work"))
+                   (cdr (assoc "integration.health" sent))))
+    (should (equal '((integration . "work"))
+                   (cdr (assoc "integration.matrix_rooms" sent))))))
+
 (provide 'cmacs-clawtilla-tests)
 
 ;;; cmacs-clawtilla-tests.el ends here

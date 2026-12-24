@@ -29,6 +29,10 @@ Everything else is ordinary org — a plan file is still a file, and putting a
 runtime record behind every heading someone wrote would make the dashboard
 meaningless.
 
+Text an agent supplies for a task or a schedule is stored verbatim as
+fixed-width lines (each starts with a colon) under =:BRIGADE-BODY:=, and reads
+back unchanged. It cannot create headlines, properties or keywords.
+
 =M-x cmacs-brigade-plan-create= scaffolds one. =M-x cmacs-brigade-plan-mode=
 turns an existing org file into a plan.
 

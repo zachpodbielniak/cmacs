@@ -354,7 +354,8 @@ cmacs_clawt_on_request_done (GObject *source, GAsyncResult *result,
 
 bool
 cmacs_clawt_request (uint64_t handle, const char *kind,
-                     const char *payload_json, uint64_t cookie)
+                     const char *payload_json, unsigned int timeout,
+                     uint64_t cookie)
 {
   ClawtClient *client = cmacs_clawt_client (handle);
   CmacsClawtCall *call;
@@ -369,9 +370,11 @@ cmacs_clawt_request (uint64_t handle, const char *kind,
   call->handle = handle;
   call->cookie = cookie;
 
-  /* request_async takes the payload; there is nothing to free here.  */
-  clawt_client_request_async (client, kind, payload, NULL,
-                              cmacs_clawt_on_request_done, call);
+  /* The request takes the payload; there is nothing to free here.  The
+     library ends it once, with the reply or with the timeout, and drops
+     a reply that arrives after that.  */
+  clawt_client_request_async_full (client, kind, payload, timeout, NULL,
+                                   cmacs_clawt_on_request_done, call);
 
   return true;
 }
@@ -1429,6 +1432,15 @@ cmacs_clawt_pair_worker (GTask *task, gpointer source, gpointer data,
   (void) source;
   (void) cancellable;
 
+  /* Asked before the code is spent, because the code works once: a
+     connections file the token could not be written to is a reason not to
+     pair, not something to learn afterwards.  */
+  if (!clawt_connection_list_check (NULL, &error))
+    {
+      g_task_return_error (task, error);
+      return;
+    }
+
   connection = clawt_connection_new_paired (job->name, job->host, job->port,
                                             job->tls,
                                             job->accept_unknown_certificate,
@@ -1473,11 +1485,17 @@ cmacs_clawt_on_paired (GObject *source, GAsyncResult *result, gpointer data)
       return;
     }
 
-  list = clawt_connection_list_load (path, NULL);
+  /* No file is an empty list; NULL is a file that cannot be read, and a
+     list without what is in it would be saved over the other profiles.  */
+  list = clawt_connection_list_load (path, &error);
 
   if (list == NULL)
-    list = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) clawt_connection_free);
+    {
+      cmacs_clawt_deliver_reply (job->cookie, NULL,
+                                 error != NULL ? error->message
+                                               : "the profiles cannot be read");
+      return;
+    }
 
   /* Pairing again under a name that exists replaces that profile: its
      old token is the one being superseded.  */

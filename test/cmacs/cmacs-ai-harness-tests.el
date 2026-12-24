@@ -977,6 +977,51 @@ ai-glib refuses leaves the session working without one."
   (should (eq 'cmacs-ai-harness-fork-session
               (keymap-lookup cmacs-ai-harness-mode-map "C-c C-f"))))
 
+;;;; Credentials and sessions that are given back
+
+(ert-deftest cmacs-ai-harness-renamed-buffer-revokes-its-own-credential ()
+  "The MCP credential revoked is the one made, whatever the name is now."
+  (skip-unless (fboundp 'cmacs-ai-harness--wire-cli-tools))
+  (require 'cmacs-brigade-host nil t)
+  (skip-unless (fboundp 'cmacs-brigade-host-provision))
+  (let ((made nil) (revoked nil))
+    (cl-letf (((symbol-function 'cmacs-brigade-host-format-for-provider)
+               (lambda (&rest _) 'claude))
+              ((symbol-function 'cmacs-brigade-host-endpoint-kind)
+               (lambda (&rest _) "claude"))
+              ((symbol-function 'cmacs-brigade-host-provision)
+               (lambda (id &rest _) (push id made) (list :path "/x")))
+              ((symbol-function 'cmacs-brigade-host-revoke)
+               (lambda (id) (push id revoked)))
+              ((symbol-function 'cmacs-ai-harness-set-mcp-config)
+               (lambda (&rest _) t)))
+      (with-temp-buffer
+        (rename-buffer "harness-a" t)
+        (cmacs-ai-harness--wire-cli-tools)
+        (rename-buffer "harness-b" t)
+        (cmacs-ai-harness--revoke-cli-tools)
+        (should (equal made revoked))
+        ;; The old name, used again, is another credential.
+        (rename-buffer "harness-a" t)
+        (cmacs-ai-harness--wire-cli-tools)
+        (should-not (equal (car made) (cadr made)))))))
+
+(ert-deftest cmacs-ai-harness-generate-frees-its-session ()
+  "Writing a prompt gives its client and session back, however it ends."
+  (skip-unless (fboundp 'cmacs-ai-harness--generate))
+  (dolist (payload '((:end :text "a prompt") (:error "no")))
+    (let ((freed nil))
+      (cl-letf (((symbol-function 'cmacs-ai--ensure) #'ignore)
+                ((symbol-function 'cmacs-ai-make-session)
+                 (lambda (&rest _) '(1 . 2)))
+                ((symbol-function 'cmacs-ai-free-session)
+                 (lambda (pair) (push pair freed)))
+                ((symbol-function 'cmacs-ai-harness--install-generated) #'ignore)
+                ((symbol-function 'cmacs-ai-chat-stream)
+                 (lambda (_s _p callback &rest _) (funcall callback payload))))
+        (with-temp-buffer (cmacs-ai-harness--generate "s" "p")))
+      (should (equal '((1 . 2)) freed)))))
+
 (provide 'cmacs-ai-harness-tests)
 
 ;;; cmacs-ai-harness-tests.el ends here

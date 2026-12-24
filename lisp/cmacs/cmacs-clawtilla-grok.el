@@ -32,7 +32,8 @@
 ;;   - the bots, who may reach each, whether it has a routine key and an
 ;;     MCP key, and the two things done to a bot once: show its
 ;;     routine's standing prompt (`grok.routine_prompt') and mint its MCP
-;;     key (`grok.mcp_key', shown once);
+;;     key (`grok.mcp_key', shown once) -- or both, and the routine's own
+;;     address and key, in one step (`grok.setup');
 ;;   - every job, newest first (`grok.jobs'), its state drawn with the
 ;;     label and tone libclawt gives it -- the "grok-job-state" enum
 ;;     family, never a table written here -- and the bot's result or
@@ -237,15 +238,51 @@ it with clawtilla_grok_dispatch; you can send it from here (i).")
 
 (defun cmacs-clawtilla-grok--show-text (title lead text)
   "Show TEXT in a read-only buffer named after TITLE, under LEAD."
-  (with-current-buffer (get-buffer-create (format "*clawtilla %s*" title))
-    (let ((inhibit-read-only t))
-      (erase-buffer)
-      (insert (propertize lead 'face 'cmacs-clawtilla-dim) "\n\n" text)
-      (unless (bolp) (insert "\n"))
-      (goto-char (point-min))
-      (special-mode))
-    (cmacs-clawtilla-display (current-buffer))
-    (current-buffer)))
+  (cmacs-clawtilla-show-text title lead text))
+
+(defun cmacs-clawtilla-grok-setup (bot url key)
+  "Set BOT up in one step: its routine's address URL and that routine's KEY.
+
+Both are beside the Webhook trigger of the bot's routine in Grok.  The
+daemon keeps the key; what comes back is one block to paste into Grok,
+once, holding the routine's instructions and a new MCP key, which
+replaces any the bot has."
+  (interactive
+   (let ((bot (cmacs-clawtilla-grok--bot-at-point)))
+     (message "Setting up mints a new MCP key: one %s has now stops working at once"
+              bot)
+     (list bot
+           (string-trim (read-string (format "%s's routine address (POST to): "
+                                             bot)))
+           (read-passwd "Routine key: "))))
+  (when (or (string-empty-p url) (string-empty-p key))
+    (user-error "Give the routine's address and its key"))
+  (let ((buffer (current-buffer)))
+    (unwind-protect
+        (cmacs-clawtilla-request-secret
+         (cmacs-clawtilla-current) "grok.setup"
+         (list (cons 'bot bot) (cons 'routine_url url) (cons 'routine_key key))
+         (lambda (data err)
+           (if err
+               (message "clawtilla: %s" err)
+             (cmacs-clawtilla-show-text
+              "paste this into Grok"
+              ;; Shown once, and replaced, because the daemon said so.
+              (concat
+               "Paste all of this into Grok, once: the routine's \
+instructions and the MCP connection."
+               (if (eq t (cmacs-clawtilla-get data 'secret_shown_once))
+                   "  This is the only time the MCP key is shown; q discards it."
+                 "")
+               (if (eq t (cmacs-clawtilla-get data 'rotated))
+                   (concat "  " (or (cmacs-clawtilla-get data 'notice)
+                                    "This replaced the bot's MCP key."))
+                 ""))
+              (or (cmacs-clawtilla-get data 'text) "")
+              (eq t (cmacs-clawtilla-get data 'secret_shown_once)))
+             (when (buffer-live-p buffer)
+               (cmacs-clawtilla-section--load buffer)))))
+      (clear-string key))))
 
 (defun cmacs-clawtilla-grok-routine-prompt (bot)
   "Show the standing prompt to paste into BOT's routine in Grok."
@@ -274,7 +311,7 @@ existing key stops working at once. " bot))
        (lambda (data err)
          (if err
              (message "clawtilla: %s" err)
-           (cmacs-clawtilla-grok--show-text
+           (cmacs-clawtilla-show-text
             "copy this now"
             ;; Said as shown-once because the daemon said so.
             (if (eq t (cmacs-clawtilla-get data 'secret_shown_once))
@@ -286,7 +323,8 @@ URL and API key.")
             (format "URL:     %s\nAPI key: %s\n"
                     (or (cmacs-clawtilla-get data 'mcp_url)
                         "(not reachable yet -- see the top of the Grok page)")
-                    (or (cmacs-clawtilla-get data 'key) "?")))
+                    (or (cmacs-clawtilla-get data 'key) "?"))
+            (eq t (cmacs-clawtilla-get data 'secret_shown_once)))
            (when (buffer-live-p buffer)
              (cmacs-clawtilla-section--load buffer))))))))
 

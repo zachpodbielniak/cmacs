@@ -329,9 +329,21 @@ cmacs_ai_stream__callback_drop (guint stream_id)
 
 /* ── Per-stream context (C heap; no Lisp_Objects here) ─────────── */
 
+/* One request.  It has exactly one end for Lisp, the first of :end and
+ * :error, and is freed in exactly one place, the completion callback of
+ * the task it was started with (on_stream_finished, on_chat_finished).
+ *
+ * The two are not the same moment.  A provider emits `stream-end' and
+ * then finishes its task: some at once, Claude after reading on to the
+ * end of the body -- which can fail.  Freeing at `stream-end' left the
+ * completion a freed struct to report that failure through; and a task
+ * that succeeded without ever emitting `stream-end' reported nothing.  */
 typedef struct
 {
-  AiStreamable    *streamable;       /* (transfer none); ref held by session */
+  AiProvider      *provider;         /* owned ref */
+  AiStreamable    *streamable;       /* PROVIDER, or NULL: no signals */
+  GCancellable    *cancellable;      /* owned ref */
+  gboolean         done;             /* :end or :error was delivered */
   guint            session_handle;
   guint            stream_id;
   /* Signal IDs so we can disconnect on stream-end / cancel. */
@@ -344,19 +356,33 @@ typedef struct
 
 static guint cmacs_ai__next_stream_id = 1;
 
+/* Every CmacsAiStream not yet freed.  Main thread only.  */
+static GList *cmacs_ai__streams;
+
+/* Stop listening to the provider.  Its signals say nothing about which
+ * request they belong to, so a stream that is over must not hear the
+ * next one's.  */
+static void
+cmacs_ai_stream__detach (CmacsAiStream *s)
+{
+  if (s->streamable)
+    {
+      g_clear_signal_handler (&s->sig_start, s->streamable);
+      g_clear_signal_handler (&s->sig_delta, s->streamable);
+      g_clear_signal_handler (&s->sig_tool, s->streamable);
+      g_clear_signal_handler (&s->sig_end, s->streamable);
+    }
+}
+
 static void
 cmacs_ai_stream__free (CmacsAiStream *s)
 {
-  if (!s) return;
-  if (s->streamable)
-    {
-      if (s->sig_start) g_signal_handler_disconnect (s->streamable, s->sig_start);
-      if (s->sig_delta) g_signal_handler_disconnect (s->streamable, s->sig_delta);
-      if (s->sig_tool)  g_signal_handler_disconnect (s->streamable, s->sig_tool);
-      if (s->sig_end)   g_signal_handler_disconnect (s->streamable, s->sig_end);
-    }
+  cmacs_ai__streams = g_list_remove (cmacs_ai__streams, s);
+  cmacs_ai_stream__detach (s);
   cmacs_ai_stream__callback_drop (s->stream_id);
-  if (s->text) g_string_free (s->text, TRUE);
+  g_clear_object (&s->cancellable);
+  g_clear_object (&s->provider);
+  g_string_free (s->text, TRUE);
   g_free (s);
 }
 
@@ -366,6 +392,47 @@ cmacs_ai_stream__deliver (CmacsAiStream *s, Lisp_Object payload)
   Lisp_Object cb = cmacs_ai_stream__callback_lookup (s->stream_id);
   if (!NILP (cb))
     cmacs_dispatch_safe_call1 (cb, payload);
+}
+
+/* Deliver the one terminal PAYLOAD.  Everything that belongs to a request
+ * in flight is undone first: the callback may start the next one.  */
+static void
+cmacs_ai_stream__end (CmacsAiStream *s, Lisp_Object payload)
+{
+  Lisp_Object cb;
+
+  if (s->done)
+    return;
+  s->done = TRUE;
+  cmacs_ai_stream__detach (s);
+  cmacs_ai_session_clear_cancellable (
+    cmacs_ai_session_lookup (s->session_handle), s->cancellable);
+  cb = cmacs_ai_stream__callback_lookup (s->stream_id);
+  cmacs_ai_stream__callback_drop (s->stream_id);
+  if (!NILP (cb))
+    cmacs_dispatch_safe_call1 (cb, payload);
+}
+
+/* Refuse a second request on PROV while one is running.  Both would hear
+ * every delta of either, the second would leave without the first one's
+ * answer, and only one of them could be cancelled.  One that has been
+ * cancelled is over but for its completion callback, so it only stops
+ * listening.  */
+static void
+cmacs_ai_stream__require_idle (AiProvider *prov)
+{
+  for (GList *l = cmacs_ai__streams; l != NULL; l = l->next)
+    {
+      CmacsAiStream *s = l->data;
+
+      if (s->provider != prov || s->done)
+        continue;
+      if (!g_cancellable_is_cancelled (s->cancellable))
+        xsignal1 (intern ("cmacs-ai-error"),
+                  build_string ("a reply is still being received on this "
+                                "client; wait for it or cancel it"));
+      cmacs_ai_stream__detach (s);
+    }
 }
 
 /* ── Signal handlers ────────────────────────────────────────────── */
@@ -420,9 +487,12 @@ cmacs_ai__stop_reason_sym (AiStopReason r)
     }
 }
 
+/* Keep RESP in the session and deliver :end.  */
 static void
 cmacs_ai_stream__complete (CmacsAiStream *s, AiResponse *resp)
 {
+  if (s->done)
+    return;
   const gchar *text = s->text ? s->text->str : "";
   Lisp_Object stop  = cmacs_ai__stop_reason_sym (
     ai_response_get_stop_reason (resp));
@@ -449,7 +519,6 @@ cmacs_ai_stream__complete (CmacsAiStream *s, AiResponse *resp)
       if (has_block)
         cmacs_ai_session_append_message_obj (sess, m);
       g_object_unref (m);
-      cmacs_ai_session_clear_cancellable (sess);
     }
 
   /* Emit :tool-use payloads from the response's tool_uses BEFORE
@@ -472,11 +541,10 @@ cmacs_ai_stream__complete (CmacsAiStream *s, AiResponse *resp)
                                            build_string (id ? id : "")));
     }
 
-  cmacs_ai_stream__deliver (s, list5 (intern (":end"),
-                                       intern (":text"),
-                                       build_string (text),
-                                       intern (":stop"), stop));
-  cmacs_ai_stream__free (s);
+  cmacs_ai_stream__end (s, list5 (intern (":end"),
+                                   intern (":text"),
+                                   build_string (text),
+                                   intern (":stop"), stop));
 }
 
 static void
@@ -505,9 +573,8 @@ on_chat_finished (GObject *source, GAsyncResult *res, gpointer user)
                                                          res, &err);
   if (resp == NULL)
     {
-      cmacs_ai_stream__deliver (s, cmacs_ai_error_payload (err,
-                                                           "chat failed"));
-      if (err) g_error_free (err);
+      cmacs_ai_stream__end (s, cmacs_ai_error_payload (err, "chat failed"));
+      g_clear_error (&err);
       cmacs_ai_stream__free (s);
       return;
     }
@@ -522,6 +589,7 @@ on_chat_finished (GObject *source, GAsyncResult *res, gpointer user)
                                            build_string (text)));
     }
   cmacs_ai_stream__complete (s, resp);
+  cmacs_ai_stream__free (s);
 }
 
 static void
@@ -531,15 +599,14 @@ on_stream_finished (GObject *source, GAsyncResult *res, gpointer user)
   GError *err = NULL;
   g_autoptr (AiResponse) resp = ai_streamable_chat_stream_finish (
     AI_STREAMABLE (source), res, &err);
-  if (resp == NULL)
-    {
-      /* on_stream_end didn't fire; deliver :error and free. */
-      cmacs_ai_stream__deliver (s, cmacs_ai_error_payload (err,
-                                                           "stream failed"));
-      if (err) g_error_free (err);
-      cmacs_ai_stream__free (s);
-    }
-  /* else: on_stream_end already ran and freed s */
+  /* Both are no-ops after a `stream-end': the answer is with the caller
+   * already, and an error in what came after it changes nothing.  */
+  if (resp != NULL)
+    cmacs_ai_stream__complete (s, resp);
+  else
+    cmacs_ai_stream__end (s, cmacs_ai_error_payload (err, "stream failed"));
+  g_clear_error (&err);
+  cmacs_ai_stream__free (s);
 }
 
 /* ── DEFUNs ─────────────────────────────────────────────────────── */
@@ -555,7 +622,19 @@ cmacs_ai__start_stream (Lisp_Object session, Lisp_Object callback,
   if (sess == NULL) error ("cmacs-ai: bad session handle");
   AiProvider *prov = cmacs_ai_session_get_provider (sess);
   if (prov == NULL) error ("cmacs-ai: session has no live client");
+  cmacs_ai_stream__require_idle (prov);
 
+  /* Resolve tools from optional executor handle.  Before the turn goes
+   * into the history, like everything else that can signal. */
+  GList *tools = NULL;
+  if (!NILP (executor))
+    {
+      CHECK_FIXNAT (executor);
+      AiToolExecutor *exec = cmacs_ai_tools_lookup (XFIXNUM (executor));
+      if (exec == NULL)
+        error ("cmacs-ai: bad executor handle");
+      tools = ai_tool_executor_get_tools (exec);
+    }
 
   /* Optionally append a fresh user turn. */
   if (append_user_msg)
@@ -572,18 +651,9 @@ cmacs_ai__start_stream (Lisp_Object session, Lisp_Object callback,
       g_object_unref (m);
     }
 
-  /* Resolve tools from optional executor handle. */
-  GList *tools = NULL;
-  if (!NILP (executor))
-    {
-      CHECK_FIXNAT (executor);
-      AiToolExecutor *exec = cmacs_ai_tools_lookup (XFIXNUM (executor));
-      if (exec == NULL)
-        error ("cmacs-ai: bad executor handle");
-      tools = ai_tool_executor_get_tools (exec);
-    }
-
   CmacsAiStream *s = g_new0 (CmacsAiStream, 1);
+  s->provider       = g_object_ref (prov);
+  s->cancellable    = g_object_ref (cmacs_ai_session_install_cancellable (sess));
   /* NULL for a non-streaming provider: the field doubles as the handle
    * the signal disconnects run against, and connecting them to a
    * provider that never emits them would leave dangling ids. */
@@ -591,14 +661,15 @@ cmacs_ai__start_stream (Lisp_Object session, Lisp_Object callback,
   s->session_handle = XFIXNUM (session);
   s->stream_id      = cmacs_ai__next_stream_id++;
   s->text           = g_string_new (NULL);
+  cmacs_ai__streams = g_list_prepend (cmacs_ai__streams, s);
   cmacs_ai_stream__callback_set (s->stream_id, callback);
 
   if (s->streamable == NULL)
     {
-      GCancellable *c = cmacs_ai_session_install_cancellable (sess);
       cmacs_ai_stream__deliver (s, list1 (intern (":start")));
       ai_provider_chat_async (prov, cmacs_ai_session_get_messages (sess),
-                              NULL, 0, tools, c, on_chat_finished, s);
+                              NULL, 0, tools, s->cancellable,
+                              on_chat_finished, s);
       return Qt;
     }
 
@@ -610,8 +681,6 @@ cmacs_ai__start_stream (Lisp_Object session, Lisp_Object callback,
                                    G_CALLBACK (on_stream_tool_use), s);
   s->sig_end   = g_signal_connect (prov, "stream-end",
                                    G_CALLBACK (on_stream_end), s);
-
-  GCancellable *cancel = cmacs_ai_session_install_cancellable (sess);
 
   /* CMACS: an HTTP provider reads a NULL system prompt from its own
    * configuration, but the CLI base class hands whatever it is given
@@ -628,7 +697,7 @@ cmacs_ai__start_stream (Lisp_Object session, Lisp_Object callback,
                                    system_prompt,
                                    0,      /* max_tokens: take from client */
                                    tools,  /* (transfer none); ai-glib copies */
-                                   cancel,
+                                   s->cancellable,
                                    on_stream_finished,
                                    s);
   return Qt;
@@ -647,9 +716,12 @@ plist payloads:
   (:error MESSAGE)
 Optional EXECUTOR is a tool-executor handle (from `cmacs-ai-tools-new');
 when provided, the executor's tool list is advertised to the model so
-it can emit tool_use blocks.  The :end / :error payload always closes
+it can emit tool_use blocks.  Exactly one :end or :error payload closes
 the stream; subsequent calls will not fire.  Returns t.  Use
 `cmacs-ai-chat-cancel' to abort.
+
+Signals `cmacs-ai-error', with nothing added to the session, while an
+earlier request on the same client is still running.
 
 Optional IMAGES are pictures sent with PROMPT in the same user turn: a
 list of plists (:file PATH) or (:data UNIBYTE-STRING :mime TYPE), or one
@@ -781,17 +853,22 @@ history.  */)
    Lisp_Object model)
 {
   CHECK_STRING (prompt);
+  if (!NILP (system))
+    CHECK_STRING (system);
   g_autoptr (AiSimple) ai = cmacs_ai__simple_for (provider, model);
   if (!NILP (system))
-    {
-      CHECK_STRING (system);
-      ai_simple_set_system_prompt (ai, SSDATA (system));
-    }
+    ai_simple_set_system_prompt (ai, SSDATA (system));
   g_autoptr (GError) err = NULL;
   g_autofree gchar *out = ai_simple_prompt (ai, SSDATA (prompt), NULL, &err);
   if (out == NULL)
-    xsignal1 (intern ("cmacs-ai-error"),
-              cmacs_ai__error_message (err, "ai_simple_prompt failed"));
+    {
+      /* xsignal jumps past the g_autoptr cleanups -- free here. */
+      Lisp_Object msg = cmacs_ai__error_message (err,
+                                                 "ai_simple_prompt failed");
+      g_clear_error (&err);
+      g_clear_object (&ai);
+      xsignal1 (intern ("cmacs-ai-error"), msg);
+    }
   return build_string (out);
 }
 

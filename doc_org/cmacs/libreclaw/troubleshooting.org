@@ -83,19 +83,17 @@ rm -f native-lisp/*/cmacs-libreclaw-hatch-*.eln
 
 and restart Emacs.
 
-* Duplicate-symbol link errors after adding a channel type
+* Duplicate-symbol link errors
 
-libreclaw vendors yaml-glib and podomation inside =liblc-1.0.a=.
-cmacs's =src/Makefile.in= has dedup logic (=_libreclaw_strip=)
-that strips the duplicates before linking.  If you see new
-=multiple definition of 'yaml_*'= or =multiple definition of 'pod_*'=
-errors after updating libreclaw, check whether libreclaw's
-vendored copy introduced a new object; extend =_dup_yaml= /
-=_dup_podomation_objs= in =src/Makefile.in= accordingly.
+=liblc-1.0.a= holds only libreclaw's own objects: yaml-glib, crispy and
+podomation come from cmacs's one copy of each.  A =multiple definition of
+'yaml_*'= after updating libreclaw therefore means its archive started to
+embed one.  =nm --defined-only= on it shows which; give it a dedup rule in
+=src/Makefile.in= beside the four that are there
+(see [[file:../build.org::*Static Library Deduplication][Static Library Deduplication]]).
 
-Do NOT add =-Wl,-z,muldefs= to work around the problem — that
-leads to non-deterministic ABI mismatches.  See the cmacs
-=CLAUDE.md= for the full explanation.
+Do NOT add =-Wl,-z,muldefs= or =--allow-multiple-definition= to work
+around the problem — that leads to non-deterministic ABI mismatches.
 
 * Crash with "Fatal error 6: Aborted" in =signal_or_quit=
 

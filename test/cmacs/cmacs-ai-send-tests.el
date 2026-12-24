@@ -608,9 +608,9 @@ puts it back -- which is what makes this extensible from init.el."
                ((symbol-function 'cmacs-ai-client-effective-model)
                 (lambda (&rest _) "opus"))
                ((symbol-function 'cmacs-ai-session-append-message)
-                (lambda (_s role text) (push (cons role text) history)))
+                (lambda (_s role text &rest _) (push (cons role text) history)))
                ((symbol-function 'cmacs-ai-chat-stream)
-                (lambda (_session prompt callback &optional _executor)
+                (lambda (_session prompt callback &rest _)
                   (setq cmacs-ai-send-tests--sent
                         (cons (nreverse history) prompt))
                   (dolist (payload ,payloads) (funcall callback payload))
@@ -795,6 +795,37 @@ otherwise send everything typed since the last response."
       (should (= 1 (cl-count "--- /ai ---"
                              (split-string (buffer-string) "\n")
                              :test #'string-match-p))))))
+
+;;;; Text typed while the answer is on its way
+
+(ert-deftest cmacs-ai-send-failure-spares-what-was-typed-above ()
+  "Text typed right above the pending block is not part of the block."
+  (let ((callback nil))
+    (cmacs-ai-send-tests--with-model nil
+      (cl-letf (((symbol-function 'cmacs-ai-chat-stream)
+                 (lambda (_s _p cb &rest _) (setq callback cb) t)))
+        (cmacs-ai-send-tests--in #'c-mode "int x = 1;|\n"
+          (cmacs-ai-send)
+          (goto-char (point-min))
+          (insert "/* mine, above */\n")
+          (search-forward "/* ai:")
+          (beginning-of-line)
+          (insert "/* mine, beside */\n")
+          (funcall callback '(:error "no network"))
+          (should (string-search "/* mine, above */" (buffer-string)))
+          (should (string-search "/* mine, beside */" (buffer-string)))
+          (should (string-search "int x = 1;" (buffer-string)))
+          (should-not (string-search "/* ai:" (buffer-string))))))))
+
+(ert-deftest cmacs-ai-send-that-cannot-start-leaves-no-block ()
+  "When the request is refused outright the buffer is as it was."
+  (cmacs-ai-send-tests--with-model nil
+    (cl-letf (((symbol-function 'cmacs-ai-chat-stream)
+               (lambda (&rest _) (error "Refused"))))
+      (cmacs-ai-send-tests--in #'c-mode "int x = 1;|\n"
+        (should-error (cmacs-ai-send))
+        (should-not (string-search "ai:" (buffer-string)))
+        (should (string-search "int x = 1;" (buffer-string)))))))
 
 (provide 'cmacs-ai-send-tests)
 ;;; cmacs-ai-send-tests.el ends here

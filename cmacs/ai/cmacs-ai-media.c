@@ -561,8 +561,9 @@ is what is known of its price, as a string.
 The question is put in words made from the request itself.  Signals an
 error instead of asking when there is nobody to ask: in batch, in a tool
 call or anything else that binds `inhibit-interaction', in a keyboard
-macro, or outside `cmacs-ai-media-approve'.  The token submits exactly
-this request, once, within two minutes.  */)
+macro, or outside `cmacs-ai-media-approve'.  Code run by an RPC, a GLib
+callback, a timer or a Lisp thread is refused whatever it binds.  The
+token submits exactly this request, once, within two minutes.  */)
   (Lisp_Object handle, Lisp_Object model, Lisp_Object prompt,
    Lisp_Object params, Lisp_Object price)
 {
@@ -577,6 +578,9 @@ this request, once, within two minutes.  */)
   Approval *approval;
 
   CHECK_STRING (price);
+  if (cmacs_dispatch_asked_from_aside_p ())
+    error ("A paid job is never approved over RPC, for an agent, from a "
+           "timer or from a thread; use M-x cmacs-ai-media-approve");
   if (noninteractive || inhibit_interaction
       || !NILP (Vexecuting_kbd_macro)
       || !EQ (Vthis_command, Qcmacs_ai_media_approve))

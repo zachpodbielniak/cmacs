@@ -371,6 +371,12 @@ with `harness' where a chat has nothing."
 (defvar-local cmacs-ai-harness--tools nil
   "How this buffer got its tools: nil, `local' or `mcp'.")
 
+(defvar-local cmacs-ai-harness--cli-id nil
+  "What `cmacs-ai-harness--cli-endpoint' was provisioned as.")
+
+(defvar cmacs-ai-harness--cli-serial 0
+  "How many MCP endpoints harnesses have been given in this Emacs.")
+
 (defvar-local cmacs-ai-harness--cli-endpoint nil
   "Provisioned MCP endpoint for a CLI agent in this buffer.")
 
@@ -1475,8 +1481,13 @@ cmacs-brigade-host could not be loaded; built --without-cmacs-ai-brigade?"
    (t
     (let* ((fmt (cmacs-brigade-host-format-for-provider
                  cmacs-ai-harness--provider))
+           ;; Numbered: a buffer can be renamed, and its old name reused
+           ;; by another harness whose credential must not be the one
+           ;; revoked.
+           (id (format "harness-%s-%d" (buffer-name)
+                       (cl-incf cmacs-ai-harness--cli-serial)))
            (endpoint (cmacs-brigade-host-provision
-                      (format "harness-%s" (buffer-name))
+                      id
                       cmacs-ai-harness-cli-tool-allowlist
                       :format fmt)))
       (cond
@@ -1497,12 +1508,13 @@ cmacs-brigade-host could not be loaded; built --without-cmacs-ai-brigade?"
             (progn
               (cmacs-ai-harness-set-env cmacs-ai-harness--handle
                                         "CODEX_HOME" overlay)
+              (cmacs-ai-harness--revoke-cli-tools)
               (setq cmacs-ai-harness--cli-endpoint endpoint
+                    cmacs-ai-harness--cli-id id
                     cmacs-ai-harness--tools 'mcp))
           (message "cmacs-ai-harness: could not build a CODEX_HOME \
 overlay; this session has no cmacs tools")
-          (ignore-errors
-            (cmacs-brigade-host-revoke (format "harness-%s" (buffer-name))))))
+          (ignore-errors (cmacs-brigade-host-revoke id))))
        ((not (cmacs-ai-harness-set-mcp-config
               cmacs-ai-harness--handle
               (plist-get endpoint :path)
@@ -1512,10 +1524,11 @@ overlay; this session has no cmacs tools")
         (message "cmacs-ai-harness: %s did not accept an MCP config; \
 this session has no cmacs tools"
                  (or cmacs-ai-harness--provider "this agent"))
-        (ignore-errors
-          (cmacs-brigade-host-revoke (format "harness-%s" (buffer-name)))))
+        (ignore-errors (cmacs-brigade-host-revoke id)))
        (t
+        (cmacs-ai-harness--revoke-cli-tools)
         (setq cmacs-ai-harness--cli-endpoint endpoint
+              cmacs-ai-harness--cli-id id
               cmacs-ai-harness--tools 'mcp)))))))
 
 (defun cmacs-ai-harness--revoke-cli-tools ()
@@ -1523,8 +1536,9 @@ this session has no cmacs tools"
   (when (and cmacs-ai-harness--cli-endpoint
              (fboundp 'cmacs-brigade-host-revoke))
     (ignore-errors
-      (cmacs-brigade-host-revoke (format "harness-%s" (buffer-name))))
-    (setq cmacs-ai-harness--cli-endpoint nil)))
+      (cmacs-brigade-host-revoke cmacs-ai-harness--cli-id))
+    (setq cmacs-ai-harness--cli-endpoint nil
+          cmacs-ai-harness--cli-id nil)))
 
 (defun cmacs-ai-harness--wire-tools ()
   "Give this buffer's agent cmacs's tools.
@@ -1788,6 +1802,8 @@ typing the prompt by hand."
     (cmacs-ai-chat-stream
      (cdr pair) prompt
      (lambda (payload)
+       (when (memq (car-safe payload) '(:end :error))
+         (ignore-errors (cmacs-ai-free-session pair)))
        (pcase (car-safe payload)
          (:delta (setq acc (concat acc (or (cadr payload) ""))))
          (:end

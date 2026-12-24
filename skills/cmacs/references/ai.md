@@ -47,6 +47,7 @@ The keys are `:base-url`, `:model`, `:api-key`, `:api-key-env`, `:image-model` a
 - **Opening a chat:** `M-x cmacs-ai-chat`, `cmacs-ai-chat-with-provider`, `cmacs-ai-chat-with-provider-in-directory`, `cmacs-ai-chat-here`. A CLI agent's directory decides which `CLAUDE.md` and project it sees.
 - **Resuming and saving:** `cmacs-ai-resume-chat` reopens a chat and replays its visible turns into a new session. Chats autosave to `cmacs-ai-chat-dir` (`cmacs-ai-chat-autosave`, `cmacs-ai-chat-save-name-format`).
 - **Forking:** `M-x cmacs-ai-chat-fork` (no key; claude-code and opencode only) opens a new chat with this transcript, provider, model and directory, whose first turn resumes a COPY of this chat's CLI session (`--fork-session` / `--fork`); the original is untouched and the fork is archived to a new file. `user-error` on any other provider (claude-tmux and HTTP included), before the first answer, or mid-turn. Lisp: `cmacs-ai-client-supports-fork-p`, `cmacs-ai-client-session-id`, `(cmacs-ai-client-fork-from HANDLE SOURCE)`, `cmacs-ai-client-fork-pending-p` (one-shot flag: a successful turn clears it, a failed one keeps it so the next send retries the fork).
+- **One request at a time per chat:** a second send is refused until the first ends or is cancelled (the compose text stays). Cancelling also stops the tool loop.
 - **The transcript is sealed** with a `read-only` text property. Do not try to edit history above `* Compose`.
 
 | Key | Command |
@@ -81,7 +82,7 @@ Compose-line slash commands run through the hook `cmacs-ai-chat-slash-command-fu
 
 - **Region commands:** `cmacs-ai-rewrite-region` (one undo step), `cmacs-ai-explain-region`, `cmacs-ai-doc-region`, `cmacs-ai-test-region`, `cmacs-ai-suggest-commit-message`.
 - **`cmacs-ai-send`** answers into the current buffer under the instruction at point. Related commands: `cmacs-ai-send-regenerate`, `cmacs-ai-send-cancel`. `C-u` asks for a provider and model. The whole streamed answer is a single undo step.
-- **`cmacs-ai-completion-mode`** is buffer-local idle FIM ghost text, accepted with `TAB`. Settings: `cmacs-ai-completion-provider` (`claude-code`), `cmacs-ai-completion-idle-delay` (0.3 s).
+- **`cmacs-ai-completion-mode`** is buffer-local idle FIM ghost text, accepted with `TAB`; asynchronous, and an answer that comes after you moved or typed is dropped. Settings: `cmacs-ai-completion-provider` (`claude-code`), `cmacs-ai-completion-idle-delay` (0.3 s).
 
 ## AI right-click menu and the result window
 
@@ -162,7 +163,7 @@ src/emacsctl tool ai call --prompt 'What is in ./README.org?' --tools
 
 ## Tools inside chats
 
-- **Executors:** `cmacs-ai-tools-new` gives an executor with the built-ins. `cmacs-ai-tools-register` adds an Elisp tool.
+- **Executors:** `cmacs-ai-tools-new` gives an executor with the built-ins. `cmacs-ai-tools-register` adds an Elisp tool; `(cmacs-ai-tools-callback EXECUTOR NAME)` returns its function.
 - **Confirmation:** `cmacs-ai-tool-confirm` is nil (full trust) by default. Setting it to `'destructive` prompts before bash, write and edit.
 - **MCP bridge:** `cmacs-ai-mcp-bridge-allowlist` holds PCRE patterns, not Emacs regexps. `cmacs-ai-mcp-bridge-readonly-only` limits the bridge to read-only tools.
 - **History cap:** `cmacs-ai-history-limit` (200 messages) caps the quadratic cost of re-sending the session.

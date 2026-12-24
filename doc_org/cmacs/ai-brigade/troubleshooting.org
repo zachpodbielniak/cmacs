@@ -24,8 +24,8 @@ design: an empty allowlist grants nothing rather than everything.
 
 * An agent cannot call =eval= (or bash, or shell)
 
-Working as intended. Those are privileged and unreachable through =*= or a
-group; name them outright in the agent's =tools:= list if you genuinely want
+Working as intended. Those are privileged: never reachable through a group, and
+not through =*= either when =cmacs-brigade-restrict-privileged-tools= is set; name them outright in the agent's =tools:= list if you genuinely want
 that.
 
 Think about it first. An agent with =eval= can rewrite anything, including the
