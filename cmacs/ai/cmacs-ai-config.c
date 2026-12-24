@@ -134,34 +134,80 @@ cmacs_ai__provider_from_symbol (Lisp_Object sym)
   return cmacs_ai_provider_type_from_symbol (sym);
 }
 
+/* Give PROV, built by an AiSimple around a config of its own, what was
+ * set on the shared one: `ai_simple_new_with_provider' takes no config.
+ * CLI clients read none of this. */
+void
+cmacs_ai_config_apply_to (gpointer prov, AiProviderType type)
+{
+  AiConfig *shared = ai_config_get_default ();
+  AiConfig *own;
+
+  if (!AI_IS_CLIENT (prov))
+    return;
+  own = ai_client_get_config (AI_CLIENT (prov));
+  if (own == NULL || own == shared)
+    return;
+  ai_config_set_api_key (own, type, ai_config_get_api_key (shared, type));
+  ai_config_set_base_url (own, type, ai_config_get_base_url (shared, type));
+  ai_config_set_timeout (own, ai_config_get_timeout (shared));
+  ai_config_set_max_retries (own, ai_config_get_max_retries (shared));
+}
+
 DEFUN ("cmacs-ai-config-set-api-key",
        Fcmacs_ai_config_set_api_key,
        Scmacs_ai_config_set_api_key, 2, 2, 0,
-       doc: /* Set API KEY for PROVIDER on the default AiConfig.  */)
+       doc: /* Set API KEY for PROVIDER on the default AiConfig.
+Every client of PROVIDER uses it from its next request on, those already
+made included.  It wins over the environment and ai-glib's own file.
+KEY nil forgets it, and those count again.
+
+A server named in `cmacs-ai-openai-compatible-endpoints' never gets it.  */)
   (Lisp_Object provider, Lisp_Object key)
 {
   CHECK_SYMBOL (provider);
-  CHECK_STRING (key);
+  if (!NILP (key))
+    CHECK_STRING (key);
   AiConfig *cfg = ai_config_get_default ();
   ai_config_set_api_key (cfg,
                          cmacs_ai__provider_from_symbol (provider),
-                         SSDATA (key));
+                         NILP (key) ? NULL : SSDATA (key));
   return Qt;
 }
 
 DEFUN ("cmacs-ai-config-set-base-url",
        Fcmacs_ai_config_set_base_url,
        Scmacs_ai_config_set_base_url, 2, 2, 0,
-       doc: /* Set BASE-URL for PROVIDER on the default AiConfig.  */)
+       doc: /* Set BASE-URL for PROVIDER on the default AiConfig.
+It reaches clients the way a key does (`cmacs-ai-config-set-api-key').
+URL nil forgets it.  `cmacs-ai-config-base-url' says what is in force.  */)
   (Lisp_Object provider, Lisp_Object url)
 {
   CHECK_SYMBOL (provider);
-  CHECK_STRING (url);
+  if (!NILP (url))
+    CHECK_STRING (url);
   AiConfig *cfg = ai_config_get_default ();
   ai_config_set_base_url (cfg,
                           cmacs_ai__provider_from_symbol (provider),
-                          SSDATA (url));
+                          NILP (url) ? NULL : SSDATA (url));
   return Qt;
+}
+
+DEFUN ("cmacs-ai-config-base-url",
+       Fcmacs_ai_config_base_url,
+       Scmacs_ai_config_base_url, 1, 1, 0,
+       doc: /* Return the base URL requests to PROVIDER go to, a string.
+That is what `cmacs-ai-config-set-base-url' set, else the environment's,
+else the built-in one.  Nil when there is none, as for the providers that
+run a program instead.  */)
+  (Lisp_Object provider)
+{
+  const gchar *url;
+
+  CHECK_SYMBOL (provider);
+  url = ai_config_get_base_url (ai_config_get_default (),
+                                cmacs_ai__provider_from_symbol (provider));
+  return url != NULL ? build_string (url) : Qnil;
 }
 
 DEFUN ("cmacs-ai-config-set-timeout",
@@ -205,6 +251,7 @@ syms_of_cmacs_ai_config_defuns (void)
 {
   defsubr (&Scmacs_ai_config_set_api_key);
   defsubr (&Scmacs_ai_config_set_base_url);
+  defsubr (&Scmacs_ai_config_base_url);
   defsubr (&Scmacs_ai_config_set_timeout);
   defsubr (&Scmacs_ai_config_set_default_provider);
   defsubr (&Scmacs_ai_config_set_default_model);

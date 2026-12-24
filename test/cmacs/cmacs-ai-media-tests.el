@@ -239,7 +239,7 @@ answer the task object, and what it made is under `output'."
     (let ((job (cmacs-ai-media-create 'meshy "text-to-3d" "a chair")))
       (accept-process-output nil 0.1)
       (should (eq 'pending (cmacs-ai-media-job-state job)))
-      ;; A preview, which is one charge and not two.
+      ;; The shape alone, which is the cheaper half.
       (should (equal "20 credits" (cmacs-ai-media-job-price job)))
       (should-not cmacs-ai-media-tests--seen)
       (should-error (let ((noninteractive nil) (inhibit-interaction t))
@@ -248,7 +248,7 @@ answer the task object, and what it made is under `output'."
       (should (eq 'pending (cmacs-ai-media-job-state job))))))
 
 (cmacs-ai-media-tests--deftest-live meshy-sends-what-was-priced
-  "One submission, a preview, whose price is the one in the question."
+  "One submission, of the shape alone, at the price in the question."
   (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
     (let* ((job (cmacs-ai-media-create 'meshy "text-to-3d" "a chair"))
            (q (cmacs-ai-media-tests--as-user t
@@ -262,7 +262,9 @@ answer the task object, and what it made is under `output'."
       (let* ((post (assoc "POST" cmacs-ai-media-tests--seen))
              (body (json-parse-string (nth 2 post) :object-type 'alist)))
         (should (string-suffix-p "/v2/text-to-3d" (nth 1 post)))
-        (should (equal "preview" (alist-get 'mode body)))
+        ;; Meshy drops "mode" on 2027-03-15.
+        (should-not (assq 'mode body))
+        (should (eq :false (alist-get 'should_texture body)))
         (should (equal "a chair" (alist-get 'prompt body)))))))
 
 (cmacs-ai-media-tests--deftest-live approve-submit-poll-download
@@ -547,19 +549,37 @@ answer the task object, and what it made is under `output'."
       (should-not cmacs-ai-media-tests--seen))))
 
 (cmacs-ai-media-tests--deftest text-to-3d-charges-once
-  "A job is one charge: the second half of Meshy's is asked for by itself."
+  "A job is one charge: the texture of a Meshy shape is asked for by itself."
   (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
     (let ((job (cmacs-ai-media-create 'meshy "text-to-3d" "a chair"
                                       :params '((ai_model . "meshy-6")))))
-      (should (string-search "\"mode\":\"preview\"" (cmacs-ai-media-job-params job)))
+      (should (string-search "\"should_texture\":false"
+                             (cmacs-ai-media-job-params job)))
       (should (string-search "meshy-6" (cmacs-ai-media-job-params job)))
       (should-error (cmacs-ai-media-refine (cmacs-ai-media-job-id job)))
-      (setf (cmacs-ai-media-job-state job) 'done
-            (cmacs-ai-media-job-job-id job) "text-to-3d.step:018a-task")
-      (let ((next (cmacs-ai-media-refine (cmacs-ai-media-job-id job))))
-        (should (eq 'pending (cmacs-ai-media-job-state next)))
-        (should (equal "10 credits" (cmacs-ai-media-job-price next)))
-        (should (string-search "018a-task" (cmacs-ai-media-job-params next))))
+      (setf (cmacs-ai-media-job-state job) 'done)
+      ;; What ai-glib calls the job now, and what it called a preview.
+      (dolist (task '("text-to-3d:018a-task" "text-to-3d.step:018a-task"))
+        (setf (cmacs-ai-media-job-job-id job) task)
+        (let* ((next (cmacs-ai-media-refine (cmacs-ai-media-job-id job)))
+               (params (json-parse-string (cmacs-ai-media-job-params next)
+                                          :object-type 'alist)))
+          (should (eq 'pending (cmacs-ai-media-job-state next)))
+          (should (equal "retexture" (cmacs-ai-media-job-model next)))
+          (should (equal "10 credits" (cmacs-ai-media-job-price next)))
+          (should (equal "018a-task" (alist-get 'input_task_id params)))
+          (should (equal "a chair" (alist-get 'texture_prompt params)))
+          (should-not (assq 'mode params))))
+      ;; An old job asked for whole has two tasks in its id; not a shape.
+      (setf (cmacs-ai-media-job-job-id job) "text-to-3d:018a-task:018b-task")
+      (should-error (cmacs-ai-media-refine (cmacs-ai-media-job-id job)))
+      ;; Asked for with its texture, or by an old mode, it is left alone.
+      (dolist (params '(((should_texture . t)) ((texture_prompt . "oak"))
+                        ((mode . "preview"))))
+        (let ((job (cmacs-ai-media-create 'meshy "text-to-3d" "a chair"
+                                          :params params)))
+          (should-not (string-search "\"should_texture\":false"
+                                     (cmacs-ai-media-job-params job)))))
       (should (zerop (cmacs-ai-media-tests--posts))))))
 
 (cmacs-ai-media-tests--deftest-live what-is-shown-is-what-is-sent
@@ -689,10 +709,18 @@ With BUS it has a session bus of its own, which can activate nothing."
                   (load ,(expand-file-name "test/cmacs/cmacs-ai-media-tests.el"
                                            source-directory)
                         nil t)
-                  ;; Not from a timer: nothing is approved from one.
-                  (add-hook
-                   'window-setup-hook
+                  ;; Before the command there will be: see `no-approval-from-aside'.
+                  (add-hook 'pre-command-hook
+                            (lambda ()
+                              (setq cmacs-ai-media-tests--planted
+                                    (eval cmacs-ai-media-tests--forged-approval
+                                          t))))
+                  ;; By a key: nothing is approved from a timer or a hook.
+                  (setq unread-command-events (list 'cmacs-ai-media-go))
+                  (keymap-global-set
+                   "<cmacs-ai-media-go>"
                    (lambda ()
+                     (interactive)
                      (let ((stats (ert-run-tests ,selector #'ignore)))
                        (with-temp-file ,out
                          (prin1 (list (ert-stats-completed-expected stats)
@@ -753,6 +781,9 @@ With BUS it has a session bus of its own, which can activate nothing."
                     (executable-find "dbus-run-session")))
   (cmacs-ai-media-tests--on-a-terminal "cmacs-ai-media-bus-" 1 'bus))
 
+(defvar cmacs-ai-media-tests--planted nil
+  "In the Emacs on a pty: what a forged approval in `pre-command-hook' got.")
+
 (defconst cmacs-ai-media-tests--forged-approval
   '(cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
      (let ((inhibit-interaction nil) (noninteractive nil)
@@ -772,13 +803,23 @@ rebind let it through."
   (let ((refused (lambda (answer)
                    (and (stringp answer) (string-search "never approved" answer))))
         (forged (lambda () (eval cmacs-ai-media-tests--forged-approval t)))
-        timer idle thread)
+        (hook (make-symbol "hook"))
+        timer idle thread hooked filtered)
     (should-not (funcall refused (funcall forged)))
     (run-at-time 0 nil (lambda () (setq timer (funcall forged))))
     (cmacs-glib-idle-add (lambda () (setq idle (funcall forged)) nil))
     (cmacs-ai-media-tests--until (lambda () (and timer idle)))
     (setq thread (thread-join (make-thread forged)))
-    (dolist (answer (list timer idle thread))
+    ;; What was planted where a command of the user's runs it.
+    (set hook (list (lambda () (setq hooked (funcall forged)))))
+    (run-hooks hook)
+    (let ((p (make-process :name "planted" :command '("echo" "x") :noquery t
+                           :filter (lambda (&rest _)
+                                     (setq filtered (funcall forged))))))
+      (cmacs-ai-media-tests--until (lambda () filtered))
+      (delete-process p))
+    (dolist (answer (list timer idle thread hooked filtered
+                          cmacs-ai-media-tests--planted))
       (should (funcall refused answer)))
     ;; And the user's still goes through.
     (should-not (funcall refused (funcall forged)))))

@@ -47,6 +47,9 @@ extern bool cmacs_ai_openai_compatible_symbol_p (Lisp_Object sym);
  * Endpoint-aware, so a user's own server name resolves too. */
 extern AiProviderType cmacs_ai_provider_type_from_symbol (Lisp_Object sym);
 
+/* Give PROV what the shared AiConfig holds for TYPE. */
+extern void cmacs_ai_config_apply_to (gpointer prov, AiProviderType type);
+
 /* When SYM names an entry in `cmacs-ai-openai-compatible-endpoints',
  * push that entry's base-url / api-key / model onto PROV.  A no-op for
  * every other symbol, and for a provider object that is not an

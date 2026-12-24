@@ -103,27 +103,22 @@ Falls back to `curl' automatically when cmacs was built without
 
 (defun cmacs-brigade-memory--embed-sync-ai-glib (texts)
   "Embed TEXTS through ai-glib, blocking.  Returns a list of vectors."
-  (cmacs-brigade-memory--embed-apply-endpoint)
   (condition-case err
-      (cmacs-ai-embed texts 'ollama cmacs-brigade-embed-model)
+      (cmacs-ai-embed texts 'ollama cmacs-brigade-embed-model
+                      (cmacs-brigade-memory--embed-base-url))
     (error
      (signal 'cmacs-brigade-embed-error (list (error-message-string err))))))
 
-(defun cmacs-brigade-memory--embed-apply-endpoint ()
-  "Point ai-glib\='s ollama client at `cmacs-brigade-embed-endpoint'.
-
-ai-glib reads the base URL from its own AiConfig singleton, which knows
-nothing about this package\='s defcustom.  Without this the endpoint
-setting would silently stop working the moment the backend changed."
-  (when (fboundp 'cmacs-ai-config-set-base-url)
-    (cmacs-ai-config-set-base-url
-     'ollama (string-remove-suffix "/" cmacs-brigade-embed-endpoint))))
+(defun cmacs-brigade-memory--embed-base-url ()
+  "`cmacs-brigade-embed-endpoint' as ai-glib wants it.
+It goes with each request.  It used to be set on ai-glib\='s shared
+configuration, which is where chats with ollama look too."
+  (string-remove-suffix "/" cmacs-brigade-embed-endpoint))
 
 (defun cmacs-brigade-memory--embed-async-ai-glib (texts on-ok on-error)
   "Embed TEXTS through ai-glib, without blocking.
 Returns the integer request id, which `cmacs-brigade-memory-build-cancel'
 passes to `cmacs-ai-embed-cancel'."
-  (cmacs-brigade-memory--embed-apply-endpoint)
   (cmacs-ai-embed-async
    texts
    (lambda (reply)
@@ -139,7 +134,8 @@ passes to `cmacs-ai-embed-cancel'."
        (`(:error ,msg) (funcall on-error msg))
        (_ (funcall on-error (format "unexpected embed reply: %S" reply)))))
    'ollama
-   cmacs-brigade-embed-model))
+   cmacs-brigade-embed-model
+   (cmacs-brigade-memory--embed-base-url)))
 
 (defcustom cmacs-brigade-embed-model "nomic-embed-text:v1.5"
   "Model used to embed chunks and queries.

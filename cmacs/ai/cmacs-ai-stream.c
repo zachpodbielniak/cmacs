@@ -800,8 +800,12 @@ cmacs_ai__simple_for (Lisp_Object provider, Lisp_Object model)
 
   if (!NILP (provider))
     {
-      ai = ai_simple_new_with_provider (
-        cmacs_ai__provider_type (provider), model_str);
+      AiProviderType type = cmacs_ai__provider_type (provider);
+
+      ai = ai_simple_new_with_provider (type, model_str);
+      /* Not for a named endpoint: see cmacs_ai__openai_compatible_from_endpoint. */
+      if (ai != NULL && NILP (cmacs_ai_openai_compatible_endpoint (provider)))
+        cmacs_ai_config_apply_to (ai_simple_get_provider (ai), type);
       /* A named endpoint is the type plus its own URL and key, and the
        * type is all that reached the factory. */
       if (ai != NULL)
@@ -809,11 +813,16 @@ cmacs_ai__simple_for (Lisp_Object provider, Lisp_Object model)
                                           ai_simple_get_provider (ai));
     }
   else if (model_str != NULL)
-    ai = ai_simple_new_with_provider
-      (ai_config_get_default_provider (ai_config_get_default ()),
-       model_str);
+    {
+      AiProviderType type
+        = ai_config_get_default_provider (ai_config_get_default ());
+
+      ai = ai_simple_new_with_provider (type, model_str);
+      if (ai != NULL)
+        cmacs_ai_config_apply_to (ai_simple_get_provider (ai), type);
+    }
   else
-    ai = ai_simple_new ();
+    ai = ai_simple_new_with_config (ai_config_get_default ());
 
   /* The configured default provider (PROVIDER nil) can be a codex
    * client too, and `cmacs-ai-codex-transport' applies to it as it

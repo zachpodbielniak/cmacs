@@ -31,7 +31,8 @@
 ;; file and the provider API-key environment variables, plus the
 ;; endpoints above.  What it does NOT see is anything set at run time
 ;; through `cmacs-ai-config-set-api-key' or `cmacs-ai-config-set-base-url'
-;; -- there is no reader for those to copy them with.  A provider keyed
+;; -- a key has no reader, on purpose, and a base URL alone is no use
+;; without its key.  A provider keyed
 ;; only that way is reported as unavailable by this tool although a chat
 ;; with it works.  The fix that removes the child altogether is an
 ;; asynchronous primitive in cmacs/ai (`ai_provider_list_models_async'

@@ -128,6 +128,9 @@ cmacs_ai__apply_endpoint (Lisp_Object ep, gpointer c)
 static AiOpenAICompatibleClient *
 cmacs_ai__openai_compatible_from_endpoint (Lisp_Object ep)
 {
+  /* A config of its own, on purpose: the shared one holds the key and
+   * URL of `openai-compatible' itself, and an entry that names no key must
+   * not send that one to another server. */
   AiOpenAICompatibleClient *c = ai_openai_compatible_client_new ();
   cmacs_ai__apply_endpoint (ep, c);
   return c;
@@ -581,33 +584,39 @@ cmacs_ai__make_client (Lisp_Object provider_sym)
 static AiProvider *
 cmacs_ai__make_client_1 (Lisp_Object provider_sym)
 {
+  /* The shared config, not the private one a bare _new () makes: that is
+   * what `cmacs-ai-config-set-api-key' and its siblings set.  A client
+   * with a config of its own reads only the environment and the file, so
+   * a key set from Lisp was silently not sent. */
+  AiConfig *config = ai_config_get_default ();
+
   if (EQ (provider_sym, intern ("claude")))
-    return AI_PROVIDER (ai_claude_client_new ());
+    return AI_PROVIDER (ai_claude_client_new_with_config (config));
   if (EQ (provider_sym, intern ("openai")))
-    return AI_PROVIDER (ai_openai_client_new ());
+    return AI_PROVIDER (ai_openai_client_new_with_config (config));
   if (EQ (provider_sym, intern ("gemini")))
-    return AI_PROVIDER (ai_gemini_client_new ());
+    return AI_PROVIDER (ai_gemini_client_new_with_config (config));
   if (EQ (provider_sym, intern ("grok")))
-    return AI_PROVIDER (ai_grok_client_new ());
+    return AI_PROVIDER (ai_grok_client_new_with_config (config));
   if (EQ (provider_sym, intern ("ollama")))
-    return AI_PROVIDER (ai_ollama_client_new ());
+    return AI_PROVIDER (ai_ollama_client_new_with_config (config));
   if (EQ (provider_sym, intern ("claude-code")))
-    return AI_PROVIDER (ai_claude_code_client_new ());
+    return AI_PROVIDER (ai_claude_code_client_new_with_config (config));
   if (EQ (provider_sym, intern ("opencode")))
-    return AI_PROVIDER (ai_opencode_client_new ());
+    return AI_PROVIDER (ai_opencode_client_new_with_config (config));
   if (EQ (provider_sym, intern ("claude-tmux")))
-    return AI_PROVIDER (ai_claude_tmux_client_new ());
+    return AI_PROVIDER (ai_claude_tmux_client_new_with_config (config));
   if (EQ (provider_sym, intern ("grok-build")))
-    return AI_PROVIDER (ai_grok_build_client_new ());
+    return AI_PROVIDER (ai_grok_build_client_new_with_config (config));
   if (EQ (provider_sym, intern ("antigravity")))
-    return AI_PROVIDER (ai_antigravity_client_new ());
+    return AI_PROVIDER (ai_antigravity_client_new_with_config (config));
   if (EQ (provider_sym, intern ("cursor")))
-    return AI_PROVIDER (ai_cursor_client_new ());
+    return AI_PROVIDER (ai_cursor_client_new_with_config (config));
   if (EQ (provider_sym, intern ("codex-cli"))
       || EQ (provider_sym, intern ("codex")))
-    return AI_PROVIDER (ai_codex_cli_client_new ());
+    return AI_PROVIDER (ai_codex_cli_client_new_with_config (config));
   if (cmacs_ai_openai_compatible_symbol_p (provider_sym))
-    return AI_PROVIDER (ai_openai_compatible_client_new ());
+    return AI_PROVIDER (ai_openai_compatible_client_new_with_config (config));
   {
     /* A user-named endpoint: one AiOpenAICompatibleClient configured
      * from its entry, so `my-vllm' is a provider everywhere a built-in
@@ -623,7 +632,7 @@ cmacs_ai__make_client_1 (Lisp_Object provider_sym)
    * bare `acp' is left to $AI_ACP_COMMAND. */
   if (cmacs_ai_acp_symbol_p (provider_sym)
       || !NILP (cmacs_ai_acp_agent (provider_sym)))
-    return AI_PROVIDER (ai_acp_client_new ());
+    return AI_PROVIDER (ai_acp_client_new_with_config (config));
   return NULL;
 }
 

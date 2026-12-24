@@ -562,7 +562,8 @@ The question is put in words made from the request itself.  Signals an
 error instead of asking when there is nobody to ask: in batch, in a tool
 call or anything else that binds `inhibit-interaction', in a keyboard
 macro, or outside `cmacs-ai-media-approve'.  Code run by an RPC, a GLib
-callback, a timer or a Lisp thread is refused whatever it binds.  The
+callback, a timer, a Lisp thread,
+a process filter or a hook is refused whatever it binds.  The
 token submits exactly this request, once, within two minutes.  */)
   (Lisp_Object handle, Lisp_Object model, Lisp_Object prompt,
    Lisp_Object params, Lisp_Object price)

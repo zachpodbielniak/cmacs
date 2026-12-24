@@ -437,32 +437,41 @@ ACE-Step timeout."
 (defvar cmacs-journal--in-tool-call)
 
 (defun cmacs-ai-media--one-charge (service model json)
-  "The parameters JSON of a job of SERVICE and MODEL, made to charge once.
-Meshy's text-to-3d without a mode makes the shape and the texture at one
-price (before its API v2 it was two paid jobs under one id, the second
-submitted by a poll).  It is asked for as a preview, the cheaper half,
-and `cmacs-ai-media-refine' asks for the other, with its own approval."
+  "The parameters JSON of a job of SERVICE and MODEL, the cheaper half of it.
+Meshy's text-to-3d makes the shape and its texture at one price.  Unless
+JSON says something about the texture it is asked for the shape alone,
+and `cmacs-ai-media-refine' asks for the texture, with its own approval.
+\(Meshy's old way of saying so, a \"mode\", ends on 2027-03-15.  JSON may
+still hold one until then, and is then left as it is.)"
   (if (not (and (eq service 'meshy) (equal model "text-to-3d")))
       json
     (let ((params (if json (json-parse-string json)
                     (make-hash-table :test #'equal))))
-      (unless (gethash "mode" params)
-        (puthash "mode" "preview" params))
+      (unless (cl-some (lambda (key)
+                         (string-match-p
+                          "\\`\\(?:mode\\|should_texture\\|texture_.*\\|hd_texture\\|enable_pbr\\)\\'"
+                          key))
+                       (hash-table-keys params))
+        (puthash "should_texture" :false params))
       (json-serialize params))))
 
 (defun cmacs-ai-media-refine (id)
-  "Ask for the textured half of the finished Meshy preview ID.
-It is a job of its own, with its own price and its own approval."
+  "Ask for the texture of ID, a finished Meshy shape made from text.
+The words the shape was made from describe the texture too.  It is a job
+of its own, with its own price and its own approval."
   (interactive (list (cmacs-ai-media--id-at-point "Refine: " 'done)))
   (let* ((job (or (cmacs-ai-media-get id) (user-error "No job %s" id)))
          (task (and (equal "text-to-3d" (cmacs-ai-media-job-model job))
                     (eq 'done (cmacs-ai-media-job-state job))
-                    (string-match "\\`text-to-3d\\.step:\\(.+\\)\\'"
+                    ;; `.step' is what a job asked for as a "preview" is called.
+                    (string-match "\\`text-to-3d\\(?:\\.step\\)?:\\([^:]+\\)\\'"
                                   (or (cmacs-ai-media-job-job-id job) ""))
                     (match-string 1 (cmacs-ai-media-job-job-id job)))))
-    (unless task (user-error "%s is not a finished Meshy preview" id))
-    (cmacs-ai-media-create 'meshy "text-to-3d" nil
-                           :params `((mode . "refine") (preview_task_id . ,task)))))
+    (unless task (user-error "%s is not a finished Meshy shape made from text" id))
+    (cmacs-ai-media-create
+     'meshy "retexture" nil
+     :params `((input_task_id . ,task)
+               (texture_prompt . ,(or (cmacs-ai-media-job-prompt job) ""))))))
 
 (defun cmacs-ai-media--acestep-params (operation json)
   "JSON, an object of ACE-Step parameters, saying OPERATION.

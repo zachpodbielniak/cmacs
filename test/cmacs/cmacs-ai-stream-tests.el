@@ -15,9 +15,9 @@
 ;; process with it.
 ;;
 ;; NOTHING HERE MAY REACH A REAL SERVICE.  A client reads its address and
-;; key from the environment (`cmacs-ai-config-set-base-url' does not
-;; reach it), so the child is started with both set, to loopback and to
-;; no key at all, and does nothing unless it finds them so.
+;; key from the environment when nothing else was set, so the child is
+;; started with both set, to loopback and to no key at all, and does
+;; nothing unless it finds them so.
 
 ;;; Code:
 
@@ -51,6 +51,7 @@
 A string is sent as it is and the connection closed; `hold' never
 answers.")
 (defvar cmacs-ai-stream-tests--bodies nil "Request bodies, newest first.")
+(defvar cmacs-ai-stream-tests--heads nil "Request heads, newest first.")
 (defvar cmacs-ai-stream-tests--got nil "Payloads, newest first.")
 
 (defun cmacs-ai-stream-tests--filter (proc text)
@@ -67,6 +68,7 @@ answers.")
                        0))))
       (process-put proc 'answered t)
       (push body cmacs-ai-stream-tests--bodies)
+      (push (substring all 0 end) cmacs-ai-stream-tests--heads)
       (let ((answer (pop cmacs-ai-stream-tests--answers)))
         (when (stringp answer)
           (process-send-string proc answer)
@@ -152,6 +154,48 @@ MISSING is how many bytes of the promised length never come."
     (list (cmacs-ai-stream-tests--ends)
           (plist-get (cdr (assq :end cmacs-ai-stream-tests--got)) :text)
           (cmacs-ai-session-message-count session))))
+
+(defun cmacs-ai-stream-tests--case-config ()
+  "What Lisp sets is what is sent, by a client made before or after."
+  (let* ((env (getenv "ANTHROPIC_BASE_URL"))
+         (before (cmacs-ai-client-new 'claude))
+         (ask (lambda (client)
+                (setq cmacs-ai-stream-tests--got nil
+                      cmacs-ai-stream-tests--heads nil
+                      cmacs-ai-stream-tests--answers
+                      (list (cmacs-ai-stream-tests--sse
+                             (cmacs-ai-stream-tests--said "hello"))))
+                (cmacs-ai-chat-stream (cmacs-ai-session-new client) "hi"
+                                      #'cmacs-ai-stream-tests--hear)
+                (cmacs-ai-stream-tests--spin
+                 (lambda () (> (cmacs-ai-stream-tests--ends) 0)))
+                (let ((head (downcase (or (car cmacs-ai-stream-tests--heads) "")))
+                      (case-fold-search nil))
+                  (list (and (string-match "\\`post \\([^ ]*\\)" head)
+                             (string-prefix-p "/set-here/" (match-string 1 head)))
+                        (and (string-match "^x-api-key: *\\([^\r\n]*\\)" head)
+                             (match-string 1 head))))))
+         (first (funcall ask before))
+         (reader (equal env (cmacs-ai-config-base-url 'claude))))
+    (cmacs-ai-config-set-base-url 'claude (concat env "/set-here"))
+    (cmacs-ai-config-set-api-key 'claude "set-from-lisp")
+    (let ((old (funcall ask before))
+          (new (funcall ask (cmacs-ai-client-new 'claude)))
+          (said (equal (concat env "/set-here")
+                       (cmacs-ai-config-base-url 'claude)))
+          one-shot)
+      ;; A one-shot call blocks, so this Emacs cannot also answer it: it
+      ;; is sent where nobody listens, and has to say so at once.
+      (cmacs-ai-config-set-base-url 'claude "http://127.0.0.1:9")
+      (setq one-shot
+            (condition-case err
+                (progn (cmacs-ai-prompt-sync "hi" 'claude) 'answered)
+              (error (and (string-match-p "127\\.0\\.0\\.1\\|onnect"
+                                          (error-message-string err))
+                          'refused))))
+      (cmacs-ai-config-set-base-url 'claude nil)
+      (cmacs-ai-config-set-api-key 'claude nil)
+      (list first reader old new said one-shot (funcall ask before)))))
 
 (defun cmacs-ai-stream-tests--case-no-end ()
   "The body stops, politely, before the message does."
@@ -314,6 +358,15 @@ The request used to be freed at the first and used again at the second."
   (should (equal '(1 "hello" 2)
                  (cmacs-ai-stream-tests--run
                   'cmacs-ai-stream-tests--case-error-after-end))))
+
+(ert-deftest cmacs-ai-stream-uses-the-key-and-address-set-from-lisp ()
+  "`cmacs-ai-config-set-api-key' and its sibling reach every client.
+They set the shared configuration and each client had one of its own."
+  (skip-unless (fboundp 'cmacs-ai-config-base-url))
+  (should (equal '((nil "not-a-key") t (t "set-from-lisp") (t "set-from-lisp")
+                   t refused (nil "not-a-key"))
+                 (cmacs-ai-stream-tests--run
+                  'cmacs-ai-stream-tests--case-config))))
 
 (ert-deftest cmacs-ai-stream-that-just-stops-still-ends ()
   "A caller hears of a stream that closed without finishing, once."

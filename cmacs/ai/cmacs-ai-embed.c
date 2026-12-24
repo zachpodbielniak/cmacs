@@ -100,7 +100,8 @@ cmacs_ai_embed__callback_drop (guint id)
  *
  * cmacs_ai_embed__check_provider signals for a provider that does not
  * embed; cmacs_ai_embed__make builds an embedder for a checked
- * PROVIDER_SYM, or nil for the default.
+ * PROVIDER_SYM, or nil for the default, that talks to BASE_URL (NULL: the
+ * configured one).
  *
  * Deliberately a short list rather than a call into the generic client
  * factory: a caller who asks claude-code for a vector has made a
@@ -118,7 +119,7 @@ cmacs_ai_embed__check_provider (Lisp_Object provider_sym)
 }
 
 static AiEmbedder *
-cmacs_ai_embed__make (Lisp_Object provider_sym)
+cmacs_ai_embed__make (Lisp_Object provider_sym, const char *base_url)
 {
   /* Built against the *shared* AiConfig, not the private one a bare
    * _new() would create.  ai_ollama_client_embed_async resolves its
@@ -127,11 +128,25 @@ cmacs_ai_embed__make (Lisp_Object provider_sym)
    * with it `cmacs-brigade-embed-endpoint', which is layered on top.
    * The visible symptom is an endpoint setting that does nothing:
    * requests keep going to the default host and appear to succeed. */
-  AiConfig *config = ai_config_get_default ();
+  AiConfig *shared = ai_config_get_default ();
+  AiProviderType type = EQ (provider_sym, intern ("openai"))
+                        ? AI_PROVIDER_OPENAI : AI_PROVIDER_OLLAMA;
+  g_autoptr (AiConfig) own = NULL;
 
-  if (EQ (provider_sym, intern ("openai")))
-    return AI_EMBEDDER (ai_openai_client_new_with_config (config));
-  return AI_EMBEDDER (ai_ollama_client_new_with_config (config));
+  /* An address for this call only.  Setting it on the shared config would
+   * move every chat with that provider there too. */
+  if (base_url != NULL)
+    {
+      own = ai_config_new ();
+      ai_config_set_api_key (own, type, ai_config_get_api_key (shared, type));
+      ai_config_set_base_url (own, type, base_url);
+      ai_config_set_timeout (own, ai_config_get_timeout (shared));
+      shared = own;
+    }
+
+  if (type == AI_PROVIDER_OPENAI)
+    return AI_EMBEDDER (ai_openai_client_new_with_config (shared));
+  return AI_EMBEDDER (ai_ollama_client_new_with_config (shared));
 }
 
 /* ── Lisp <-> C conversions ─────────────────────────────────────── */
@@ -267,7 +282,7 @@ cmacs_ai_embed__model_info_to_lisp (const AiEmbeddingModelInfo *info)
 
 /* ── Synchronous embed ──────────────────────────────────────────── */
 
-DEFUN ("cmacs-ai-embed", Fcmacs_ai_embed, Scmacs_ai_embed, 1, 3, 0,
+DEFUN ("cmacs-ai-embed", Fcmacs_ai_embed, Scmacs_ai_embed, 1, 4, 0,
        doc: /* Embed TEXTS and return their vectors.
 
 TEXTS is a string or a list of strings.  A string returns one vector; a
@@ -276,12 +291,14 @@ vector of floats.
 
 Optional PROVIDER is `ollama' (the default) or `openai' -- the only two
 ai-glib serves embeddings from.  Optional MODEL overrides the provider's
-default embedding model; see `cmacs-ai-embed-models'.
+default embedding model; see `cmacs-ai-embed-models'.  Optional BASE-URL
+is the server to ask, for this call only.
 
 This BLOCKS until the vectors arrive, so it is meant for a single query.
 Use `cmacs-ai-embed-async' to embed a corpus.  Signals `cmacs-ai-error'
 on failure.  */)
-  (Lisp_Object texts, Lisp_Object provider, Lisp_Object model)
+  (Lisp_Object texts, Lisp_Object provider, Lisp_Object model,
+   Lisp_Object base_url)
 {
   g_autoptr (GError) error = NULL;
   g_autoptr (AiEmbedding) emb = NULL;
@@ -291,6 +308,7 @@ on failure.  */)
   bool single = STRINGP (texts);
 
   if (!NILP (model)) CHECK_STRING (model);
+  if (!NILP (base_url)) CHECK_STRING (base_url);
   cmacs_ai_embed__check_provider (provider);
   cmacs_ai_embed__check_texts (texts);
 
@@ -298,7 +316,8 @@ on failure.  */)
   if (n == 0)
     return Qnil;
 
-  embedder = cmacs_ai_embed__make (provider);
+  embedder = cmacs_ai_embed__make (provider, NILP (base_url) ? NULL
+                                             : SSDATA (base_url));
 
   emb = ai_embedder_embed (embedder, (const gchar *const *) argv,
                            NILP (model) ? NULL : SSDATA (model),
@@ -362,7 +381,7 @@ cmacs_ai_embed__on_done (GObject *source, GAsyncResult *result, gpointer user)
 }
 
 DEFUN ("cmacs-ai-embed-async", Fcmacs_ai_embed_async,
-       Scmacs_ai_embed_async, 2, 4, 0,
+       Scmacs_ai_embed_async, 2, 5, 0,
        doc: /* Embed TEXTS without blocking, then call CALLBACK.
 
 TEXTS is a string or a list of strings.  CALLBACK is called once with a
@@ -370,7 +389,7 @@ single argument: either (:ok VECTORS) or (:error MESSAGE).  VECTORS is
 one vector when TEXTS was a string, a list of vectors otherwise -- the
 same shape `cmacs-ai-embed' returns.
 
-Optional PROVIDER and MODEL are as in `cmacs-ai-embed'.  Returns an
+Optional PROVIDER, MODEL and BASE-URL are as in `cmacs-ai-embed'.  Returns an
 integer request id.
 
 This is the entry point for indexing a corpus.  Emacs stays responsive
@@ -378,7 +397,7 @@ because the reply is delivered from the GLib main loop cmacs already
 pumps; running the blocking call in an Emacs thread would not work,
 since such a thread keeps the global Lisp lock.  */)
   (Lisp_Object texts, Lisp_Object callback, Lisp_Object provider,
-   Lisp_Object model)
+   Lisp_Object model, Lisp_Object base_url)
 {
   g_autofree gchar **argv = NULL;
   CmacsAiEmbedRequest *req;
@@ -388,6 +407,7 @@ since such a thread keeps the global Lisp lock.  */)
   guint id;
 
   if (!NILP (model)) CHECK_STRING (model);
+  if (!NILP (base_url)) CHECK_STRING (base_url);
   cmacs_ai_embed__check_provider (provider);
   cmacs_ai_embed__check_texts (texts);
 
@@ -398,7 +418,8 @@ since such a thread keeps the global Lisp lock.  */)
       error ("cmacs-ai-embed-async: nothing to embed");
     }
 
-  embedder = cmacs_ai_embed__make (provider);
+  embedder = cmacs_ai_embed__make (provider, NILP (base_url) ? NULL
+                                             : SSDATA (base_url));
 
   id = cmacs_ai__next_embed_id++;
   cmacs_ai_embed__callback_set (id, callback);
@@ -457,7 +478,7 @@ PROVIDER is `ollama' (the default) or `openai'.  */)
 {
   cmacs_ai_embed__check_provider (provider);
 
-  AiEmbedder *embedder = cmacs_ai_embed__make (provider);
+  AiEmbedder *embedder = cmacs_ai_embed__make (provider, NULL);
   const gchar *name = ai_embedder_get_default_embedding_model (embedder);
   Lisp_Object out = name ? build_string (name) : Qnil;
 
@@ -479,7 +500,7 @@ Returns nil when the provider publishes no table.  */)
 {
   cmacs_ai_embed__check_provider (provider);
 
-  AiEmbedder *embedder = cmacs_ai_embed__make (provider);
+  AiEmbedder *embedder = cmacs_ai_embed__make (provider, NULL);
   GList *models = ai_embedder_list_embedding_models (embedder);
   Lisp_Object out = Qnil;
   GList *l;
