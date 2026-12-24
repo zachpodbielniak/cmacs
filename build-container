@@ -26,7 +26,7 @@
 #
 # Why several distros: the image is a scratch stage holding only /usr
 # and /etc, so a machine installs cmacs by unpacking it (see
-# ./install-container) instead of building it.  On a two- or four-core
+# ./install-from-container) instead of building it.  On a two- or four-core
 # box that is the difference between two hours and two minutes -- but
 # only if the binaries were linked against that machine's libraries,
 # hence one image per distro.

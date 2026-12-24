@@ -3033,7 +3033,10 @@ xwidget_init_view (struct xwidget *xww,
       if (EQ (xww->type, Qgowl))
 	{
 	  GtkWidget *existing = cmacs_gowl_xwidget_get_widget (xww);
-	  if (existing != NULL)
+	  /* CMACS: only one in this frame: a widget has one parent, and dies
+	     with the frame that holds it.  */
+	  if (existing != NULL
+	      && gtk_widget_get_parent (existing) == FRAME_GTK_WIDGET (s->f))
 	    {
 	      xv->widget = existing;
 	      gtk_widget_show_all (xv->widget);

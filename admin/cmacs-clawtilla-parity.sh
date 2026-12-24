@@ -288,6 +288,15 @@ declare -A AFFORDANCES=(
     ["rehearsal held calls"]="highlight_held|rehearsal-held"
     ["vnc viewer"]="clawt_vnc_viewer_launch|vnc-viewer-launch"
     ["routine notify result"]="notify_row|routine-notify"
+
+    # -- up to clawtilla 0.102: Matrix sign-in as the homeserver offers
+    #    it, device verification, a Grok bot set up in one step.
+    ["matrix sign-in flows"]="on_matrix_flows|settings--matrix-choices"
+    ["matrix browser sign-in"]="on_matrix_awaited|settings--matrix-browser"
+    ["matrix verification"]="clawt_gtk_matrix_verify_group|settings-matrix-verify"
+    ["matrix cross-signing"]="show_recovery_key|settings--show-recovery-key"
+    ["matrix recovery key file"]="recovery_key_saved|recovery_key_saved"
+    ["grok set up in one step"]="on_setup_bot|clawtilla-grok-setup"
 )
 
 #

@@ -977,6 +977,8 @@ install_stage () {
 	local manifest="/usr/share/cmacs/distrobox-manifest"
 	local new_manifest="${state}/manifest.new"
 	local path
+	local dir
+	local -A installed=()
 
 	( cd -- "${stage}" >/dev/null && find . \( -type f -o -type l \) -print0 \
 		| sed -z 's|^\.||' | sort -z ) > "${new_manifest}"
@@ -988,11 +990,29 @@ install_stage () {
 	tar -C "${stage}" -cf - . \
 		| sudo tar -C / -xf - --keep-directory-symlink --no-same-owner
 
+	# /usr/lib64/x and /usr/lib/x are one file on Arch.  A path that left
+	# the manifest under one name and joined it under the other names a
+	# file just copied, so what was installed is kept by resolved
+	# directory and checked before anything is removed.
 	if [[ -f "${manifest}" ]]
 	then
+		while IFS= read -r -d '' path
+		do
+			dir="${path%/*}"
+			if [[ -z "${installed[d:${dir}]+set}" ]]
+			then
+				installed["d:${dir}"]="$(realpath -m -- "${dir}/")"
+			fi
+			installed["f:${installed[d:${dir}]}/${path##*/}"]=1
+		done < "${new_manifest}"
 		comm -z -23 "${manifest}" "${new_manifest}" \
 			| while IFS= read -r -d '' path
 			do
+				dir="$(realpath -m -- "${path%/*}/")"
+				if [[ -n "${installed[f:${dir}/${path##*/}]+set}" ]]
+				then
+					continue
+				fi
 				if [[ "${path}" == /* && ( -f "${path}" || -L "${path}" ) ]]
 				then
 					echo "    pruning ${path}"

@@ -755,6 +755,19 @@ esac
 AC_SUBST([CMACS_LIBREGNUM_BUILDTYPE])
 AC_SUBST([CMACS_LIBREGNUM_MAKEFLAGS])
 
+# CMACS: $libdir, fully expanded, for the module directories compiled into
+# Emacs (BACON_MODULEDIR, PODOMATION_MODULEDIR).  $libdir is
+# `${exec_prefix}/lib64', and src/Makefile need not define exec_prefix --
+# spliced in unexpanded, BACON_MODULEDIR once compiled to
+# "/lib64/bacon/modules".  $prefix is NONE until AC_OUTPUT.  The top-level
+# `make install' puts the modules in the same $(libdir).
+cmacs_eff_prefix=$prefix
+test "$cmacs_eff_prefix" = NONE && cmacs_eff_prefix=$ac_default_prefix
+test -z "$cmacs_eff_prefix" && cmacs_eff_prefix=/usr/local
+cmacs_eff_exec_prefix=$exec_prefix
+test "$cmacs_eff_exec_prefix" = NONE && cmacs_eff_exec_prefix=$cmacs_eff_prefix
+cmacs_eff_libdir=`prefix=$cmacs_eff_prefix; exec_prefix=$cmacs_eff_exec_prefix; eval echo "$libdir"`
+
 # CMACS: pkg-config checks when enabled
 if test "$with_cmacs_glib" != "no"; then
   PKG_CHECK_MODULES([CMACS_GLIB], [glib-2.0 gobject-2.0 gio-2.0 gmodule-2.0])
@@ -798,21 +811,12 @@ if test "$with_cmacs_bacon" != "no"; then
     # second commit, compiled against an archive built from the first.
     PKG_CHECK_MODULES([CMACS_BACON_DEPS],
       [glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 json-glib-1.0 yaml-0.1 readline])
-    # $libdir is `${exec_prefix}/lib64', and src/Makefile defines no
-    # exec_prefix -- spliced in unexpanded, BACON_MODULEDIR compiled
-    # to "/lib64/bacon/modules", right on Fedora only by the /lib64
-    # symlink.  Expand it here; $prefix is NONE until AC_OUTPUT.
-    cmacs_bacon_prefix=$prefix
-    test "$cmacs_bacon_prefix" = NONE && cmacs_bacon_prefix=$ac_default_prefix
-    cmacs_bacon_exec_prefix=$exec_prefix
-    test "$cmacs_bacon_exec_prefix" = NONE && cmacs_bacon_exec_prefix=$cmacs_bacon_prefix
-    cmacs_bacon_libdir=`prefix=$cmacs_bacon_prefix; exec_prefix=$cmacs_bacon_exec_prefix; eval echo "$libdir"`
     CMACS_BACON_CFLAGS="-I\$(srcdir)/../deps/bacon -I\$(srcdir)/../deps/bacon/src \
       -I\$(srcdir)/../deps/crispy/src \
       -I\$(srcdir)/../deps/yaml-glib/src \
       -DBACON_COMPILATION \
       -DBACON_DEV_MODULE_DIR=\\\"\$(abs_top_srcdir)/deps/bacon/build/$cmacs_dep_buildtype/modules\\\" \
-      -DBACON_MODULEDIR=\\\"$cmacs_bacon_libdir/bacon/modules\\\" \
+      -DBACON_MODULEDIR=\\\"$cmacs_eff_libdir/bacon/modules\\\" \
       -DCMACS_BACON_MODULE_DIR=\\\"\$(abs_top_srcdir)/cmacs/bacon/modules\\\" \
       $CMACS_BACON_DEPS_CFLAGS"
     CMACS_BACON_LIBS="-Wl,--whole-archive \$(srcdir)/../deps/bacon/build/$cmacs_dep_buildtype/libbacon-1.0.a \
@@ -854,15 +858,15 @@ if test "$with_cmacs_gowl" != "no"; then
   # LIBDIR/gowl/modules).  gowl's config.mk auto-detects the lib suffix
   # (lib64 on 64-bit Fedora/RHEL/SUSE, lib elsewhere), so mirror that
   # here -- autoconf's $libdir defaults to ${exec_prefix}/lib and would
-  # otherwise miss /usr/lib64/gowl/modules on Fedora.  $prefix is the
-  # literal sentinel NONE until AC_OUTPUT canonicalizes it, so resolve
-  # the effective prefix first.  The system branch below overrides this
-  # from gowl.pc's `moduledir' when the .pc is present, which is the
-  # most authoritative source.
-  cmacs_eff_prefix=$prefix
-  if test "$cmacs_eff_prefix" = NONE; then cmacs_eff_prefix=$ac_default_prefix; fi
-  test -z "$cmacs_eff_prefix" && cmacs_eff_prefix=/usr/local
-  cmacs_lib64=`test -d /usr/lib64 && echo lib64 || echo lib`
+  # otherwise miss /usr/lib64/gowl/modules on Fedora.  The question is
+  # gowl's own (gcc's multi-os directory), NOT `test -d /usr/lib64': that
+  # directory exists on Ubuntu too, where gowl installs to lib.  The
+  # system branch below overrides this from gowl.pc's `moduledir' when
+  # the .pc is present, which is the most authoritative source.
+  case `${CC-cc} -print-multi-os-directory 2>/dev/null` in
+    ../lib64) cmacs_lib64=lib64 ;;
+    *) cmacs_lib64=lib ;;
+  esac
   cmacs_gowl_moduledir="$cmacs_eff_prefix/$cmacs_lib64/gowl/modules"
   if test "$with_cmacs_gowl" = "system"; then
     # Use system-installed gowl (for distro packaging)
@@ -927,7 +931,7 @@ if test "$with_cmacs_podomation" != "no"; then
       -I\$(srcdir)/../deps/yaml-glib/src \
       -DPOD_COMPILATION \
       -DCMACS_PODOMATION_MODULE_DIR=\\\"\$(abs_top_srcdir)/deps/podomation/build/$cmacs_dep_buildtype/modules\\\" \
-      -DPODOMATION_MODULEDIR=\\\"$libdir/podomation/modules\\\" \
+      -DPODOMATION_MODULEDIR=\\\"$cmacs_eff_libdir/podomation/modules\\\" \
       $CMACS_PODOMATION_DEPS_CFLAGS"
     CMACS_PODOMATION_LIBS="-Wl,--whole-archive \$(srcdir)/../deps/podomation/build/$cmacs_dep_buildtype/libpodomation-1.0.a \
       -Wl,--no-whole-archive $CMACS_PODOMATION_DEPS_LIBS"
@@ -991,8 +995,10 @@ if test "$with_cmacs_libreclaw" != "no"; then
     # its htmx-glib submodule with DEBUG=0 unconditionally, so the archive lives
     # under build/release/ regardless of $cmacs_dep_buildtype.  It exports only
     # htmx_* symbols and vendors no deps of its own, so no dedup rule is needed.
-    CMACS_LIBRECLAW_LIBS="-Wl,--whole-archive $cmacs_libreclaw_dir/build/$cmacs_dep_buildtype/liblc-1.0.a \
-      -Wl,--no-whole-archive \
+    # CMACS_LIBRECLAW_TAIL_LIBS is everything after liblc itself.  It is
+    # kept apart because clawtilla's line needs it a second time, and
+    # must not name the whole-archived liblc twice.
+    CMACS_LIBRECLAW_TAIL_LIBS="\
       \$(abs_top_srcdir)/deps/ai-glib/build/$cmacs_dep_buildtype/libai-glib-1.0.a \
       $cmacs_libreclaw_dir/deps/htmx-glib/build/release/libhtmx-glib-1.0.a \
       $CMACS_LIBRECLAW_DEPS_LIBS"
@@ -1003,9 +1009,14 @@ if test "$with_cmacs_libreclaw" != "no"; then
     # decided (libreclaw >= 0.30.5 asks it too, for its own .so).
     # Harmless when --with-cmacs-ai adds it a second time.
     PKG_CHECK_EXISTS([libonnxruntime],
-      [CMACS_LIBRECLAW_LIBS="$CMACS_LIBRECLAW_LIBS `$PKG_CONFIG --libs libonnxruntime`"])
+      [CMACS_LIBRECLAW_TAIL_LIBS="$CMACS_LIBRECLAW_TAIL_LIBS `$PKG_CONFIG --libs libonnxruntime`"])
+    CMACS_LIBRECLAW_LIBS="-Wl,--whole-archive $cmacs_libreclaw_dir/build/$cmacs_dep_buildtype/liblc-1.0.a \
+      -Wl,--no-whole-archive $CMACS_LIBRECLAW_TAIL_LIBS"
     CMACS_LIBRECLAW_BUNDLED=yes
   fi
+  # A system libreclaw is a shared library: naming it again is harmless.
+  test "$CMACS_LIBRECLAW_BUNDLED" = yes \
+    || CMACS_LIBRECLAW_TAIL_LIBS="$CMACS_LIBRECLAW_LIBS"
   AC_DEFINE([HAVE_CMACS_LIBRECLAW], 1, [CMacs libreclaw chat integration])
   CMACS_LIBRECLAW_OBJ="cmacs-libreclaw.o cmacs-libreclaw-config.o \
     cmacs-libreclaw-room.o cmacs-libreclaw-marshal.o \
@@ -1039,10 +1050,13 @@ if test "$with_cmacs_clawtilla" != "no"; then
     -I$cmacs_clawtilla_dir/build/$cmacs_dep_buildtype \
     -DCLAWT_COMPILATION \
     $CMACS_LIBRECLAW_CFLAGS"
-  # Ahead of liblc on the line, because libclawt calls into it and not
-  # the other way round.
+  # Only what follows liblc is repeated.  liblc is whole-archived earlier
+  # on the line (CMACS_LIBRECLAW_LIBS), so every lc_ symbol libclawt
+  # calls is already there; naming that --whole-archive again linked a
+  # second copy of all of libreclaw.  ai-glib and htmx-glib are ordinary
+  # archives, searched again for members only libclawt wants.
   CMACS_CLAWTILLA_LIBS="$cmacs_clawtilla_dir/build/$cmacs_dep_buildtype/libclawt-1.0.a \
-    $CMACS_LIBRECLAW_LIBS"
+    $CMACS_LIBRECLAW_TAIL_LIBS"
   # clawtilla >= 0.5x auto-probes two optional libraries in its config.mk
   # (QRENCODE ?=, POPPLER ?=) and libclawt-1.0.a then references them:
   # the pairing QR code and a PDF's first page as a thumbnail.  Same
@@ -1216,28 +1230,12 @@ if test "$with_cmacs_libregnum" != "no"; then
     -I\$(abs_top_srcdir)/deps/yaml-glib/src \
     -DLIBREGNUM_COMPILATION \
     $CMACS_LIBREGNUM_DEPS_CFLAGS"
-  # libregnum's static archive carries the raymath helpers in
-  # several .o files because raylib's headers compile them inline
-  # without `static', so each translation unit that includes
-  # raymath.h emits its own copy.  --allow-multiple-definition is
-  # safe here because:
-  #
-  #   1. The duplicates are confined to libregnum.a -- no other
-  #      archive in cmacs's link exposes raymath symbols, so the
-  #      flag's "silently pick first" behaviour only fires on these
-  #      byte-identical copies.  All other multi-def hazards (the
-  #      bacon/yaml-glib case CLAUDE.md warns about) are already
-  #      neutralised by the dedup machinery in src/Makefile.in.
-  #
-  #   2. Every copy of MatrixDecompose / QuaternionToMatrix /
-  #      Vector3{Length,LengthSqr,Normalize} / MatrixIdentity etc.
-  #      is built from the same source, with the same compiler and
-  #      flags, in a single archive.  Whichever copy the linker
-  #      picks is bit-for-bit equivalent to the others.
-  #
-  #   3. raymath's symbol names live in a unique namespace
-  #      (Vector*/Matrix*/Quaternion*) that doesn't collide with
-  #      anything in emacs core, glib, cmacs/, or any other dep.
+  # No --allow-multiple-definition.  It was here for raylib's raymath
+  # helpers, which used to be emitted once per translation unit; graylib
+  # emits each once now, and the flag went on hiding every other
+  # duplicate in the whole link -- crispy and yaml-glib from five
+  # archives, libreclaw twice.  liblibregnum.a embeds crispy and
+  # yaml-glib objects; src/Makefile.in strips them (the dedup rules).
   #
   # Linking statically means no liblibregnum.so install + ldconfig
   # dance for downstream image consumers (immutablue et al.) -- the
@@ -1248,8 +1246,7 @@ if test "$with_cmacs_libregnum" != "no"; then
   # (e.g. game templates cmacs itself never calls). Pull in the entire static
   # lib so every symbol is present and -- with --export-dynamic -- resolvable
   # by a loaded module at runtime.
-  CMACS_LIBREGNUM_LIBS="-Wl,--allow-multiple-definition \
-    -Wl,--whole-archive \
+  CMACS_LIBREGNUM_LIBS="-Wl,--whole-archive \
     \$(abs_top_srcdir)/deps/libregnum/build/$CMACS_LIBREGNUM_BUILDTYPE/lib/liblibregnum.a \
     -Wl,--no-whole-archive \
     -lGL -lm -lpthread -ldl -lrt -lX11 \
@@ -1470,13 +1467,17 @@ if test "$with_cmacs_dbexplorer" != "no"; then
     [cmacs_dbx_pg=1
      CMACS_DBEXPLORER_BACKEND_LIBS="$CMACS_DBEXPLORER_BACKEND_LIBS `$PKG_CONFIG --libs libpq`"],
     [AC_MSG_NOTICE([libpq not found -- cmacs-dbexplorer will not support postgresql:// URLs])])
-  PKG_CHECK_EXISTS([libmariadb],
+  # The same two names in the same order as orm-glib's config.mk, or the
+  # archive is built against one client library and linked with the other.
+  # mysqlclient.pc is what Debian and Ubuntu's default-libmysqlclient-dev
+  # ships (either flavour); libmariadb.pc is Fedora's and Arch's.
+  PKG_CHECK_EXISTS([mysqlclient],
     [cmacs_dbx_my=1
-     CMACS_DBEXPLORER_BACKEND_LIBS="$CMACS_DBEXPLORER_BACKEND_LIBS `$PKG_CONFIG --libs libmariadb`"],
-    [PKG_CHECK_EXISTS([mariadb],
+     CMACS_DBEXPLORER_BACKEND_LIBS="$CMACS_DBEXPLORER_BACKEND_LIBS `$PKG_CONFIG --libs mysqlclient`"],
+    [PKG_CHECK_EXISTS([libmariadb],
       [cmacs_dbx_my=1
-       CMACS_DBEXPLORER_BACKEND_LIBS="$CMACS_DBEXPLORER_BACKEND_LIBS `$PKG_CONFIG --libs mariadb`"],
-      [AC_MSG_NOTICE([MariaDB connector not found -- cmacs-dbexplorer will not support mysql:// URLs])])])
+       CMACS_DBEXPLORER_BACKEND_LIBS="$CMACS_DBEXPLORER_BACKEND_LIBS `$PKG_CONFIG --libs libmariadb`"],
+      [AC_MSG_NOTICE([no MySQL/MariaDB client library (mysqlclient.pc or libmariadb.pc) -- cmacs-dbexplorer will not support mysql:// URLs])])])
   CMACS_DBEXPLORER_ORM_FLAGS="ENABLE_SQLITE=1 ENABLE_POSTGRES=$cmacs_dbx_pg ENABLE_MYSQL=$cmacs_dbx_my BUILD_GIR=0"
   CMACS_DBEXPLORER_CFLAGS="-I\$(abs_top_srcdir)/deps/orm-glib/src \
     -I\$(abs_top_srcdir)/deps/orm-glib/build/$cmacs_dep_buildtype \

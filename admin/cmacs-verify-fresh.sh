@@ -13,7 +13,7 @@
 #   - lisp/cmacs/*.elc older than their .el -- Emacs loads the .elc
 #     anyway, and the .eln is only ever looked up THROUGH that .elc;
 #   - cmacs/api/libcmacs-api.so and the bacon modules, which
-#     src/Makefile.in builds only when they are ABSENT;
+#     src/Makefile.in once built only when they were ABSENT;
 #   - gowl module .so files and xdg-desktop-portal-gowl, which a test
 #     dlopened or executed from a previous build;
 #   - bundled dep libraries (libwhisper) linked against new headers;
@@ -290,17 +290,18 @@ vf_register_classes () {
 	# made its parse-time $(file > .cflags) rewrite the stamp.  A class
 	# whose directory cmacs's build never enters is skipped.
 
-	# Runtime shared objects src/Makefile.in builds only when ABSENT.
+	# Runtime shared objects no temacs link names, so only their own rules
+	# (FORCE in src/Makefile.in) keep them current.
 	# Their fixes are the exact commands its rules run.
 	vf_class api-so makedb cmacs/api \
 		'^cmacs/api/libcmacs-api\.so$' \
 		'{submake}' \
-		'libcmacs-api.so (src/Makefile.in builds it only when absent)' \
+		'libcmacs-api.so (loaded at run time, not linked)' \
 		vf:submake
 	vf_class bacon-modules makedb cmacs/bacon/modules \
 		'^cmacs/bacon/modules/[^/]+\.so$' \
 		'{submake}' \
-		'bacon cmacs_gi.so / cmacs_pod.so (built only when absent)' \
+		'bacon cmacs_gi.so / cmacs_pod.so (loaded at run time, not linked)' \
 		vf:submake
 	vf_class gsurf-modules makedb cmacs/gsurf/modules \
 		'^cmacs/gsurf/modules/[^/]+\.so$' \

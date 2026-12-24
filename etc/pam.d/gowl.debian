@@ -1,0 +1,17 @@
+#%PAM-1.0
+# PAM configuration for the cmacs "gowl" Wayland screen locker, for
+# distributions whose shared stack is common-auth and common-account:
+# Debian, Ubuntu and their derivatives, openSUSE.
+#
+# The counterpart of etc/pam.d/gowl, which includes system-auth and is
+# for Fedora, RHEL and Arch.  Which of the two becomes /etc/pam.d/gowl
+# is decided by admin/cmacs-install-pam.sh.  Including a file that does
+# not exist is an error in PAM, and an error refuses every password.
+#
+# Read by `gowl-lock' and by gowl's `screenlock' module, which call
+# pam_authenticate() and pam_acct_mgmt() with the service name "gowl".
+#
+# `include' and not Debian's `@include', which is a Debian patch to
+# Linux-PAM: openSUSE's libpam refuses the whole profile over it.
+auth     include common-auth
+account  include common-account

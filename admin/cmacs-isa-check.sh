@@ -82,7 +82,8 @@ Examples:
   # and prove it starts on a pre-AVX CPU
   admin/cmacs-isa-check.sh --qemu src/emacs src/emacs
 
-Exit status: 0 clean, 1 a violation or a failed qemu run, 2 usage.
+Exit status: 0 clean, 1 a violation or a failed qemu run, 2 usage,
+including a PATH that does not exist or holds no ELF file.
 EOF
 }
 
@@ -110,8 +111,11 @@ isa_list_elf () {
 		do
 			[[ ${f} == *.eln ]] && continue
 			magic="$(head -c 4 -- "${f}" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
-			[[ ${magic} == 7f454c46 ]] && printf '%s\n' "${f}"
-		done < <(find "${path}" -type f -print0)
+			if [[ ${magic} == 7f454c46 ]]
+			then
+				printf '%s\n' "${f}"
+			fi
+		done < <(find -H "${path}" -type f -print0)
 	done
 }
 
@@ -167,6 +171,7 @@ isa_static () {
 	local bad=0
 	local count=0
 	local report
+	local files
 
 	case "${arch}" in
 		x86_64|amd64)
@@ -187,6 +192,18 @@ isa_static () {
 		return 2
 	fi
 
+	# Listed first, not in a process substitution: its failure on a path
+	# that does not exist went nowhere, and nothing checked is not clean.
+	if ! files="$(isa_list_elf "$@")"
+	then
+		return 2
+	fi
+	if [[ -z ${files} ]]
+	then
+		echo "cmacs-isa-check: no ELF file under: $*" >&2
+		return 2
+	fi
+
 	while IFS= read -r f
 	do
 		count=$((count + 1))
@@ -202,7 +219,7 @@ isa_static () {
 			printf '%s\n' "${report}" | sort -t$'\t' -k3,3nr \
 			| awk -F'\t' '{ printf "  %s: %s (%d instructions)\n", $1, $2, $3 }'
 		fi
-	done < <(isa_list_elf "$@")
+	done <<<"${files}"
 
 	if [[ ${bad} -ne 0 ]]
 	then

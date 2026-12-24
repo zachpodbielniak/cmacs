@@ -7,12 +7,12 @@
 # back to "other" (usually deny-all), so unlocking would never succeed
 # and you could lock yourself out.
 #
-# This delegates to the system auth stack (Fedora / RHEL / Arch).  On
-# Debian / Ubuntu replace the two includes with:
-#     auth     include common-auth
-#     account  include common-account
+# This delegates to the system auth stack of Fedora, RHEL and Arch.
+# Debian, Ubuntu and openSUSE have no system-auth: there
+# etc/pam.d/gowl.debian is installed under this name instead.
 #
 # Installed to /etc/pam.d/gowl by `make install' (or, on its own,
-# `sudo make install-cmacs-pam').
+# `sudo make install-cmacs-pam'), which picks the right one of the two
+# through admin/cmacs-install-pam.sh.
 auth     include system-auth
 account  include system-auth

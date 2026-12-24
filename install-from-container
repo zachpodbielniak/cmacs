@@ -22,6 +22,18 @@
 # which is worse than a missing file, because everything appears to
 # work until it doesn't.  --no-prune opts out.
 #
+# It is safe to run from inside the session it updates.  Every file is
+# unlinked and written again, never written in place, so a running
+# emacs --gowl and the libraries it has mapped keep the old files until
+# they exit.  An existing symlink to a directory (Arch's /usr/lib64) is
+# followed; an existing symlink where the image has a file is replaced,
+# not written through.
+#
+# Files in /etc are the administrator's once they are installed.  One
+# is replaced only while it still is what the last install wrote (its
+# checksum is kept in /usr/share/cmacs/container-etc-sums); an edited
+# one stays, and the image's version goes beside it as NAME.cmacs-new.
+#
 # The image records what it was built from in
 # /usr/share/cmacs/container-release.  This refuses to install one
 # built for a different distro or architecture, because the binaries
@@ -46,6 +58,14 @@ PREFIX=""
 
 MANIFEST_REL="usr/share/cmacs/container-manifest"
 RELEASE_REL="usr/share/cmacs/container-release"
+ETC_SUMS_REL="usr/share/cmacs/container-etc-sums"
+
+# Checksums of /etc files that images shipped before container-etc-sums
+# existed: a file that matches one was never edited.
+#   etc/pam.d/gowl, the only version ever shipped until 2026-12
+KNOWN_STOCK_ETC=(
+	"a8651a80cdb2ccdc099205a0214192e1614c978a0bf7a757731591b647ae7ace  etc/pam.d/gowl"
+)
 
 # Kept because the rootless path below re-executes this script, and by
 # then the argument parser has consumed "$@".
@@ -190,6 +210,55 @@ release_field () {
 
 	[[ -r "${file}" ]] || return 0
 	sed -n "s/^${key}=//p" "${file}" | head -1
+}
+
+# sum_of <file>
+#
+# The sha256 of a file's content, and nothing else.
+sum_of () {
+	sha256sum < "${1}" | cut -d' ' -f1
+}
+
+# etc_is_ours <rel>
+#
+# True when DEST/<rel> is a regular file still holding exactly what an
+# earlier install of ours wrote there, so replacing it loses nothing.
+etc_is_ours () {
+	local rel="${1}"
+	local sum
+
+	[[ -f "${DEST}/${rel}" && ! -L "${DEST}/${rel}" ]] || return 1
+	sum="$(sum_of "${DEST}/${rel}")"
+	if [[ -r "${DEST}/${ETC_SUMS_REL}" ]] \
+		&& grep -qxF -- "${sum}  ${rel}" "${DEST}/${ETC_SUMS_REL}"
+	then
+		return 0
+	fi
+	printf '%s\n' "${KNOWN_STOCK_ETC[@]}" | grep -qxF -- "${sum}  ${rel}"
+}
+
+# resolve_dirs <list>
+#
+# Print each path of LIST (relative to DEST) with the symlinks in its
+# DIRECTORY part resolved, in the same order.  usr/lib64/x and usr/lib/x
+# are one file where /usr/lib64 is a symlink, and only their resolved
+# names say so.  The last component stays as it is: a symlink we
+# installed is itself the thing being named.
+resolve_dirs () {
+	local list="${1}"
+	local rel
+	local dir
+	local -A seen=()
+
+	while IFS= read -r rel
+	do
+		dir="${rel%/*}"
+		if [[ -z "${seen[${dir}]+set}" ]]
+		then
+			seen["${dir}"]="$(realpath -m -- "${DEST}/${dir}")"
+		fi
+		printf '%s/%s\n' "${seen[${dir}]}" "${rel##*/}"
+	done < "${list}"
 }
 
 while [[ $# -gt 0 ]]
@@ -368,15 +437,52 @@ fi
 
 # The file set this image will install, as paths relative to the root.
 # Symlinks count: the image is full of libfoo.so -> libfoo.so.1.2.3.
-NEW_LIST="$(mktemp)"
-STALE_LIST="$(mktemp)"
-trap 'cleanup; rm -f "${NEW_LIST}" "${STALE_LIST}"' EXIT
+WORK="$(mktemp -d)"
+NEW_LIST="${WORK}/new"
+STALE_LIST="${WORK}/stale"
+ETC_LIST="${WORK}/etc"
+KEPT_LIST="${WORK}/etc-kept"
+trap 'cleanup; rm -rf -- "${WORK:?}"' EXIT
 
-( cd "${MNT}" && find usr etc \( -type f -o -type l \) -print 2>/dev/null ) \
+IMAGE_DIRS=(usr)
+if [[ -d "${MNT}/etc" ]]
+then
+	IMAGE_DIRS+=(etc)
+fi
+( cd "${MNT}" && find "${IMAGE_DIRS[@]}" \( -type f -o -type l \) -print ) \
 	| LC_ALL=C sort > "${NEW_LIST}"
 
 new_count="$(wc -l < "${NEW_LIST}")"
 echo "==> Image contains ${new_count} files ($(du -sh "${MNT}/usr" 2>/dev/null | cut -f1))"
+
+# Decide what happens to each /etc file before anything is written, so
+# --dry-run can say it.  Kept: a file that differs from the image's and
+# is not one of ours unchanged.  Its new version lands beside it, and
+# that path joins the manifest, so the next update can remove it.
+grep '^etc/' "${NEW_LIST}" > "${ETC_LIST}" || true
+: > "${KEPT_LIST}"
+while IFS= read -r rel
+do
+	if [[ ! -e "${DEST}/${rel}" && ! -L "${DEST}/${rel}" ]]
+	then
+		continue
+	fi
+	if [[ ! -L "${DEST}/${rel}" ]] && cmp -s "${MNT}/${rel}" "${DEST}/${rel}"
+	then
+		continue
+	fi
+	if etc_is_ours "${rel}"
+	then
+		continue
+	fi
+	printf '%s\n' "${rel}" >> "${KEPT_LIST}"
+	echo "==> Keeping your /${rel}; the image's version goes to /${rel}.cmacs-new"
+done < "${ETC_LIST}"
+if [[ -s "${KEPT_LIST}" ]]
+then
+	sed 's/$/.cmacs-new/' "${KEPT_LIST}" >> "${NEW_LIST}"
+	LC_ALL=C sort -o "${NEW_LIST}" "${NEW_LIST}"
+fi
 
 # Files the previous install wrote that this image does not have.  Only
 # ever paths from OUR manifest, so nothing outside what we installed can
@@ -386,6 +492,33 @@ if [[ -r "${INSTALLED_MANIFEST}" && "${NO_PRUNE}" -eq 0 ]]
 then
 	LC_ALL=C sort "${INSTALLED_MANIFEST}" \
 		| LC_ALL=C comm -23 - "${NEW_LIST}" > "${STALE_LIST}"
+fi
+
+# Not stale: a path that names, through a symlinked directory, a file
+# this image does install.  An image that moved its modules from
+# usr/lib64 to usr/lib would otherwise have them deleted right after they
+# were copied, on a machine where the two are one directory.  Nor an
+# /etc file that was edited since we wrote it.
+if [[ -s "${STALE_LIST}" ]]
+then
+	resolve_dirs "${NEW_LIST}" | LC_ALL=C sort -u > "${WORK}/new-real"
+	resolve_dirs "${STALE_LIST}" > "${WORK}/stale-real"
+	paste -d '\n' "${STALE_LIST}" "${WORK}/stale-real" \
+		| while IFS= read -r rel && IFS= read -r real
+		do
+			if grep -qxF -- "${real}" "${WORK}/new-real"
+			then
+				continue
+			fi
+			if [[ "${rel}" == etc/* && "${rel}" != *.cmacs-new \
+			      && -e "${DEST}/${rel}" ]] && ! etc_is_ours "${rel}"
+			then
+				echo "==> Keeping your /${rel}, which this image no longer has" >&2
+				continue
+			fi
+			printf '%s\n' "${rel}"
+		done > "${WORK}/stale-kept"
+	mv "${WORK}/stale-kept" "${STALE_LIST}"
 fi
 stale_count="$(wc -l < "${STALE_LIST}")"
 
@@ -413,13 +546,28 @@ then
 	exit 1
 fi
 
+# tar rather than cp -a, twice over.  cp writes INTO an existing file:
+# a running emacs answers "Text file busy" half-way through the tree, and
+# a library somebody has mapped changes under them.  tar unlinks first,
+# so whoever holds the old file keeps it.  And cp refuses to merge the
+# image's usr/lib64 directory into Arch's /usr/lib64 symlink;
+# --keep-directory-symlink follows it.
+# Parent directories tar has to create get 0755, whatever root runs with.
+umask 022
 echo "==> Installing"
 mkdir -p "${DEST}/usr"
-cp -a "${MNT}/usr/." "${DEST}/usr/"
-if [[ -d "${MNT}/etc" ]]
+tar -C "${MNT}" -cf - usr \
+	| tar -C "${DEST:-/}" -xpf - --keep-directory-symlink
+if [[ -s "${ETC_LIST}" ]]
 then
-	mkdir -p "${DEST}/etc"
-	cp -a "${MNT}/etc/." "${DEST}/etc/"
+	LC_ALL=C comm -23 "${ETC_LIST}" "${KEPT_LIST}" > "${WORK}/etc-install"
+	tar -C "${MNT}" -cf - --verbatim-files-from -T "${WORK}/etc-install" \
+		| tar -C "${DEST:-/}" -xpf - --keep-directory-symlink
+	while IFS= read -r rel
+	do
+		rm -f -- "${DEST}/${rel}.cmacs-new"
+		cp -p -- "${MNT}/${rel}" "${DEST}/${rel}.cmacs-new"
+	done < "${KEPT_LIST}"
 fi
 
 # Prune after copying, never before: a crash between the two would
@@ -444,8 +592,18 @@ fi
 # last, so an interrupted install leaves the older manifest in place
 # and the next run re-prunes from a state we know we wrote.
 install -d -m 0755 "${DEST}/$(dirname "${MANIFEST_REL}")"
-cp "${NEW_LIST}" "${DEST}/${MANIFEST_REL}"
-chmod 0644 "${DEST}/${MANIFEST_REL}"
+install -m 0644 "${NEW_LIST}" "${DEST}/${MANIFEST_REL}"
+
+# What this image's /etc files hold, for etc_is_ours next time.  A kept
+# file is listed too: once you adopt the .cmacs-new, updates resume.
+while IFS= read -r rel
+do
+	if [[ -f "${MNT}/${rel}" ]]
+	then
+		printf '%s  %s\n' "$(sum_of "${MNT}/${rel}")" "${rel}"
+	fi
+done < "${ETC_LIST}" > "${WORK}/etc-sums"
+install -m 0644 "${WORK}/etc-sums" "${DEST}/${ETC_SUMS_REL}"
 
 if [[ "${DEST}" == "" ]]
 then

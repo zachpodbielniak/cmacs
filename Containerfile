@@ -13,7 +13,7 @@
 # consumer installs it by copying:
 #
 #   cp -a /mnt-cmacs/usr/. /usr/   (immutablue does exactly this)
-#   ./install-container            (does it for a running system)
+#   ./install-from-container       (does it for a running system)
 #
 # Which is the point of building for several distros centrally: a
 # two-core Arch box takes hours to build cmacs and seconds to unpack
@@ -205,6 +205,7 @@ RUN set -eux; \
             libacl-devel libattr-devel \
             libspnav-devel \
             libarchive-devel \
+            mariadb-connector-c-devel \
             pipewire-gstreamer onnxruntime-devel \
             curl \
         ; \
@@ -394,7 +395,7 @@ RUN set -eux; \
 #
 # The one standing caveat on Ubuntu 24.04 is that a later `apt upgrade'
 # of libwayland-server0 repoints the soname symlink back at the distro's
-# build; re-running install-container puts it right.  install-container
+# build; re-running install-from-container puts it right.  It
 # says so.
 # ---------------------------------------------------------------------
 ARG WAYLAND_VERSION=1.23.1
@@ -637,7 +638,7 @@ RUN ./autogen.sh \
 # is happy to cache a directory that does not exist, and the failure
 # only shows up much later as a bacon module that will not load.
 #
-# container-release is what install-container reads to refuse an image
+# container-release is what install-from-container reads to refuse an image
 # built for another distro.  It is also just useful: an unpacked /usr
 # otherwise says nothing about where it came from.
 # ---------------------------------------------------------------------

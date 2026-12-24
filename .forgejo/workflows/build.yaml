@@ -56,14 +56,15 @@ jobs:
         env:
           VERSION: ${{ vars.VERSION || '44' }}
         run: |
-          buildah build \
-              --no-cache \
-              -t quay.io/zachpodbielniak/cmacs:${VERSION} \
-              -f ./Containerfile \
-              --build-arg=FEDORA_VERSION=${VERSION}
+          # The script, not buildah directly: it turns VERSION into the
+          # BASE_IMAGE / CMACS_DISTRO / CMACS_RELEASE arguments the
+          # Containerfile declares.  Spelled out here they drifted, and
+          # an argument no ARG declares is only a warning -- the build
+          # went on with the default base image under the new tag.
+          ./build-container "${VERSION}"
 
       - name: Push container
         env:
           VERSION: ${{ vars.VERSION || '44' }}
         run: |
-          buildah push quay.io/zachpodbielniak/cmacs:${VERSION}
+          ./build-container "${VERSION}" --only-push

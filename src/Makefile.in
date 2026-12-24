@@ -1011,7 +1011,10 @@ endif
 ## Build bundled static libraries if needed
 ifeq ($(CMACS_BACON_BUNDLED),yes)
 CMACS_BACON_STATIC_LIB = $(srcdir)/../deps/bacon/build/$(CMACS_DEP_BUILDTYPE)/libbacon-1.0.a
-$(CMACS_BACON_STATIC_LIB): | cmacs-canonical-deps
+## FORCE, like every dep below: with no prerequisite but the order-only
+## one, make asked only whether the archive EXISTED, so an edited or
+## bumped bacon kept linking the old one.  bacon's own make decides.
+$(CMACS_BACON_STATIC_LIB): FORCE | cmacs-canonical-deps
 	$(MAKE) $(CMACS_DEP_MAKEFLAGS) -C $(srcdir)/../deps/bacon \
 	  CRISPY_DIR=$(CMACS_CANON_CRISPY) \
 	  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) lib-static
@@ -1564,7 +1567,9 @@ SCREENSAVER_MODULES_SO = $(srcdir)/../deps/screensavers/build/$(CMACS_DEP_BUILDT
 ## never makes, so it ran libregnum's make itself -- inheriting DEBUG=1 but
 ## not CAD=1 -- and could re-archive cmacs's build/debug liblibregnum.a
 ## without the CAD objects, failing the temacs link (lrg_cad_* undefined).
-$(SCREENSAVER_MODULES_SO): $(CMACS_LIBREGNUM_STATIC_LIB)
+## FORCE: the file named here is one module of many, and says nothing
+## about the sources of any of them.  screensavers' own make decides.
+$(SCREENSAVER_MODULES_SO): $(CMACS_LIBREGNUM_STATIC_LIB) FORCE
 	$(MAKE) $(CMACS_DEP_MAKEFLAGS) -C $(srcdir)/../deps/screensavers modules \
 	    LIBREGNUM_DIR=$(abspath $(srcdir)/../deps/libregnum) \
 	    LIBREGNUM_STATIC=$(abspath $(CMACS_LIBREGNUM_STATIC_LIB)) \
@@ -1616,7 +1621,7 @@ ifneq ($(CMACS_GSURF_OBJ),)
 ## graylib/raylib symbols at the temacs link; libgsurf.a does NOT embed them
 ## (they are link-only in gsurf), so no graylib dedup is needed here.
 ifeq ($(CMACS_GSURF_LRG),yes)
-$(CMACS_GSURF_STATIC_LIB): $(CMACS_LIBREGNUM_STATIC_LIB) | cmacs-canonical-deps
+$(CMACS_GSURF_STATIC_LIB): $(CMACS_LIBREGNUM_STATIC_LIB)
 endif
 ## Pin gsurf's LRG backend to cmacs's canonical libregnum (LIBREGNUM_DIR
 ## override) rather than gsurf's own bundled deps/libregnum, so only ONE
@@ -1625,7 +1630,9 @@ endif
 ## LRG_LIBREGNUM_LIB: gsurf >= 0.5.10 links its --lrg=3d scene against
 ## $(LIBREGNUM_DIR)/build/release/... by default; name cmacs's archive so a
 ## debug libregnum build type does not send gsurf off to build its own.
-$(CMACS_GSURF_STATIC_LIB):
+## FORCE: gsurf's own make decides, so an edit or a submodule bump
+## reaches the archive and the stock modules `all' builds beside it.
+$(CMACS_GSURF_STATIC_LIB): FORCE | cmacs-canonical-deps
 	$(MAKE) $(CMACS_DEP_MAKEFLAGS) -C $(srcdir)/../deps/gsurf STATIC=1 BUILD_GIR=1 GTK_BACKEND=gtk3 \
 	    CRISPY_DIR=$(CMACS_CANON_CRISPY) \
 	    YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) \
@@ -1649,8 +1656,10 @@ endif
 
 ## Build libcmacs-api.so (used at runtime by crispy and bacon).
 ## Must be built before temacs so it's available for make install.
+## FORCE: its own Makefile names the sources; a bare rule built it only
+## when it was absent.
 CMACS_API_SO = $(srcdir)/../cmacs/api/libcmacs-api.so
-$(CMACS_API_SO):
+$(CMACS_API_SO): FORCE
 	$(MAKE) -C $(srcdir)/../cmacs/api all
 
 ## Ensure the API .so is built when crispy or bacon objects are compiled.
@@ -1662,16 +1671,14 @@ $(CMACS_BACON_OBJ): $(CMACS_API_SO)
 
 ## Build cmacs bacon modules (cmacs_gi.so, cmacs_pod.so).
 ## These are runtime .so files loaded by bacon, not linked into temacs.
-CMACS_BACON_MODULES = $(srcdir)/../cmacs/bacon/modules/cmacs_gi.so \
-	$(srcdir)/../cmacs/bacon/modules/cmacs_pod.so
-$(CMACS_BACON_MODULES): $(CMACS_API_SO)
+## One phony builder for both files: a recipe on the pair would run
+## twice at once under -j, writing the same .so from two compilers.
+.PHONY: cmacs-bacon-modules
+cmacs-bacon-modules: $(CMACS_API_SO)
 	$(MAKE) -C $(srcdir)/../cmacs/bacon/modules \
 		BACON_DIR=$(abspath $(srcdir)/../deps/bacon) \
 		API_DIR=$(abspath $(srcdir)/../cmacs/api)
-## CMACS: here, not with the other `all:' lines -- a prerequisite list
-## is expanded when the rule is read, and up there this variable was
-## still empty, so a fresh tree never built the modules.
-all: $(CMACS_BACON_MODULES)
+all: cmacs-bacon-modules
 endif
 
 ## Build liborgex-1.0.a (statically linked into emacs).
@@ -1708,6 +1715,12 @@ emacsctl$(EXEEXT): FORCE
 	  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) all
 endif
 
+## CMACS: libregnum's link line as configure wrote it, for programs that
+## are not Emacs.  The dedup rules below rewrite CMACS_LIBREGNUM_LIBS to
+## an archive without crispy and yaml-glib, which only temacs gets from
+## elsewhere.
+CMACS_LIBREGNUM_FULL_LIBS := $(CMACS_LIBREGNUM_LIBS)
+
 ## CMACS: Build the out-of-process screensaver renderer
 ## (cmacs-screensaver-render).  A standalone GLib/GObject binary that hosts the
 ## libregnum screensaver modules in its OWN GL context and streams frames to
@@ -1721,7 +1734,7 @@ all: cmacs-screensaver-render$(EXEEXT)
 cmacs-screensaver-render$(EXEEXT): $(CMACS_LIBREGNUM_STATIC_LIB) FORCE
 	$(MAKE) -C $(srcdir)/../cmacs/screensaver/render OUTDIR=$(abspath .) \
 	    CMACS_LIBREGNUM_CFLAGS='$(CMACS_LIBREGNUM_CFLAGS)' \
-	    CMACS_LIBREGNUM_LIBS='$(CMACS_LIBREGNUM_LIBS)' \
+	    CMACS_LIBREGNUM_LIBS='$(CMACS_LIBREGNUM_FULL_LIBS)' \
 	    CMACS_CAD_LIBS='$(CMACS_CAD_LIBS)' all
 endif
 
@@ -1861,115 +1874,87 @@ endif
 ## -------------------------------------------------------------------
 ## De-duplicate shared objects between bundled static libraries.
 ##
-## crispy, bacon, and gowl each vendor copies of crispy and/or yaml-glib
-## as git submodules at different commits, producing differently-compiled
-## objects.  Linking all with --whole-archive and -Wl,-z,muldefs caused
-## the linker to arbitrarily pick between incompatible implementations,
-## leading to non-deterministic memory corruption and crashes.
+## libbacon, libgowl, libgsurf and liblibregnum each EMBED crispy and
+## yaml-glib objects, beside the standalone libcrispy.a.  All of them are
+## linked --whole-archive, so without this rule every crispy_* and yaml_*
+## symbol is defined up to five times.  Letting the linker choose
+## (-Wl,-z,muldefs, --allow-multiple-definition) caused non-deterministic
+## memory corruption when the copies came from different commits.
 ##
-## Fix: strip shared-dep objects from downstream archives before linking
-## so each symbol has exactly one definition.
-##   crispy objects -> canonical: libcrispy.a (standalone, most complete)
-##   yaml-glib objects -> canonical: libbacon-1.0.a
+## Fix: exactly one archive keeps each library -- its OWNER, the first one
+## in the build of the list below -- and every other archive is copied
+## without those objects.  Nothing on the link line permits a duplicate,
+## so a mistake here is a link error, not a silent choice.
+##
+## The object names come from the canonical sources, never a list written
+## here: a hand-written one went stale the first time crispy grew a file,
+## and --allow-multiple-definition hid it for months.
+##
+## libreclaw embeds neither (its archive is lc_* only), nor do podomation,
+## ai-glib, mcp-glib, orm-glib, cad-glib, clawtilla or LQL.
+## `nm --defined-only' over the archives is how to check a new one; the
+## link says so too.
 ## -------------------------------------------------------------------
 
-_dup_crispy = crispy-cache-provider.o crispy-compiler.o \
-  crispy-config-context.o crispy-config-loader.o crispy-file-cache.o \
-  crispy-gcc-compiler.o crispy-plugin-engine.o crispy-script.o \
-  crispy-source-utils-private.o
-_dup_yaml = yaml-builder.o yaml-document.o yaml-generator.o \
-  yaml-gobject.o yaml-mapping.o yaml-node.o yaml-parser.o yaml-schema.o \
-  yaml-sequence.o yaml-serializable.o
+_dup_crispy := $(patsubst %.c,%.o,$(notdir \
+  $(wildcard $(srcdir)/../deps/crispy/src/core/*.c \
+             $(srcdir)/../deps/crispy/src/interfaces/*.c)))
+_dup_yaml := $(patsubst %.c,%.o,$(notdir \
+  $(wildcard $(srcdir)/../deps/yaml-glib/src/*.c)))
 
-## libreclaw vendors both yaml-glib AND podomation inside liblc-1.0.a.
-## When cmacs is already pulling podomation as a bundled dep, those
-## objects appear twice at link time.  Strip them from libreclaw's
-## archive and rely on the canonical podomation (for pod_*) and
-## bacon/gowl-provided (for yaml_*) copies.  libreclaw's own
-## lc-podomation.o / lc-hatch.o / lc-app.o survive because they are
-## prefixed with lc_ not pod_ / yaml_.
-_dup_podomation_objs =
+_embedders := $(if $(filter yes,$(CMACS_BACON_BUNDLED)),bacon) \
+  $(if $(filter yes,$(CMACS_GOWL_BUNDLED)),gowl) \
+  $(if $(filter yes,$(CMACS_GSURF_BUNDLED)),gsurf) \
+  $(if $(CMACS_LIBREGNUM_OBJ),libregnum)
+_crispy_owner := $(firstword \
+  $(if $(filter yes,$(CMACS_CRISPY_BUNDLED)),crispy) $(_embedders))
+_yaml_owner := $(firstword $(_embedders))
 
-ifeq ($(CMACS_LIBRECLAW_BUNDLED),yes)
-ifeq ($(CMACS_PODOMATION_BUNDLED),yes)
-## Fetch the canonical podomation object list from its archive.  This
-## runs at parse time, so libpodomation-1.0.a must already exist — it
-## is built as a temacs dependency before this expansion is used
-## thanks to the dedup-lib rule's prerequisite ordering below.
-_dup_podomation_objs := $(shell ar t \
-  $(srcdir)/../deps/podomation/build/$(CMACS_DEP_BUILDTYPE)/libpodomation-1.0.a 2>/dev/null)
-endif
-endif
+## $(call _strip,NAME): the objects NAME's archive must give up.
+_strip = $(if $(filter-out $(1),$(_crispy_owner)),$(_dup_crispy)) \
+  $(if $(filter-out $(1),$(_yaml_owner)),$(_dup_yaml))
+_bacon_strip := $(strip $(if $(filter bacon,$(_embedders)),$(call _strip,bacon)))
+_gowl_strip := $(strip $(if $(filter gowl,$(_embedders)),$(call _strip,gowl)))
+_gsurf_strip := $(strip $(if $(filter gsurf,$(_embedders)),$(call _strip,gsurf)))
+_libregnum_strip := $(strip $(if $(filter libregnum,$(_embedders)),$(call _strip,libregnum)))
 
-_bacon_strip =
-_gowl_strip =
-_libreclaw_strip =
+## Copy beside and rename, so an interrupted `ar' leaves no half-stripped
+## archive that looks up to date.  Makefile is a prerequisite because the
+## strip rules live in it: a copy made by an older rule is newer than its
+## archive and would otherwise stay.
+cmacs_dedup = $(AM_V_GEN)cp $< $@.tmp && ar d $@.tmp $(1) && mv $@.tmp $@
 
-ifeq ($(CMACS_BACON_BUNDLED),yes)
-ifeq ($(CMACS_CRISPY_BUNDLED),yes)
-_bacon_strip += $(_dup_crispy)
-endif
-endif
-
-ifeq ($(CMACS_GOWL_BUNDLED),yes)
-ifneq ($(CMACS_CRISPY_BUNDLED)$(CMACS_BACON_BUNDLED),)
-_gowl_strip += $(_dup_crispy)
-endif
-ifeq ($(CMACS_BACON_BUNDLED),yes)
-_gowl_strip += $(_dup_yaml)
-endif
-endif
-
-ifeq ($(CMACS_LIBRECLAW_BUNDLED),yes)
-ifneq ($(CMACS_BACON_BUNDLED)$(CMACS_GOWL_BUNDLED),)
-_libreclaw_strip += $(_dup_yaml)
-endif
-ifeq ($(CMACS_PODOMATION_BUNDLED),yes)
-_libreclaw_strip += $(_dup_podomation_objs)
-endif
-endif
-
-## gsurf's libgsurf.a merges crispy + yaml-glib objects (ar -M), which
-## collide with cmacs's canonical copies.  Strip them so each symbol has
-## exactly one definition (same policy as gowl/libreclaw).
-_gsurf_strip =
-ifeq ($(CMACS_GSURF_BUNDLED),yes)
-ifneq ($(CMACS_CRISPY_BUNDLED)$(CMACS_BACON_BUNDLED),)
-_gsurf_strip += $(_dup_crispy)
-endif
-ifeq ($(CMACS_BACON_BUNDLED),yes)
-_gsurf_strip += $(_dup_yaml)
-endif
-endif
-
+## The archives are replaced on the link line by FILE NAME.  configure
+## spells some through $(srcdir) and some through $(abs_top_srcdir);
+## substituting the path as spelled in this file silently missed gsurf.
 ifneq ($(_bacon_strip),)
 CMACS_BACON_DEDUP_LIB = libbacon-dedup.a
-$(CMACS_BACON_DEDUP_LIB): $(CMACS_BACON_STATIC_LIB)
-	$(AM_V_GEN)cp $< $@ && ar d $@ $(_bacon_strip)
-CMACS_BACON_LIBS := $(subst $(CMACS_BACON_STATIC_LIB),$(CMACS_BACON_DEDUP_LIB),$(CMACS_BACON_LIBS))
+$(CMACS_BACON_DEDUP_LIB): $(CMACS_BACON_STATIC_LIB) Makefile
+	$(call cmacs_dedup,$(_bacon_strip))
+CMACS_BACON_LIBS := $(patsubst %/libbacon-1.0.a,$(CMACS_BACON_DEDUP_LIB),$(CMACS_BACON_LIBS))
 endif
 
 comma := ,
 ifneq ($(_gowl_strip),)
 CMACS_GOWL_DEDUP_LIB = libgowl-dedup.a
-$(CMACS_GOWL_DEDUP_LIB): $(CMACS_GOWL_STATIC_LIB)
-	$(AM_V_GEN)cp $< $@ && ar d $@ $(_gowl_strip)
-CMACS_GOWL_LIBS := $(subst $(CMACS_GOWL_STATIC_LIB),$(CMACS_GOWL_DEDUP_LIB),$(CMACS_GOWL_LIBS))
+$(CMACS_GOWL_DEDUP_LIB): $(CMACS_GOWL_STATIC_LIB) Makefile
+	$(call cmacs_dedup,$(_gowl_strip))
+CMACS_GOWL_LIBS := $(patsubst %/libgowl.a,$(CMACS_GOWL_DEDUP_LIB),$(CMACS_GOWL_LIBS))
 endif
 CMACS_GOWL_LIBS := $(subst -Wl$(comma)-z$(comma)muldefs,,$(CMACS_GOWL_LIBS))
 
-ifneq ($(_libreclaw_strip),)
-CMACS_LIBRECLAW_DEDUP_LIB = liblibreclaw-dedup.a
-$(CMACS_LIBRECLAW_DEDUP_LIB): $(CMACS_LIBRECLAW_STATIC_LIB) $(CMACS_PODOMATION_STATIC_LIB)
-	$(AM_V_GEN)cp $< $@ && ar d $@ $(_libreclaw_strip) 2>/dev/null || true
-CMACS_LIBRECLAW_LIBS := $(subst $(CMACS_LIBRECLAW_STATIC_LIB),$(CMACS_LIBRECLAW_DEDUP_LIB),$(CMACS_LIBRECLAW_LIBS))
-endif
-
 ifneq ($(_gsurf_strip),)
 CMACS_GSURF_DEDUP_LIB = libgsurf-dedup.a
-$(CMACS_GSURF_DEDUP_LIB): $(CMACS_GSURF_STATIC_LIB)
-	$(AM_V_GEN)cp $< $@ && ar d $@ $(_gsurf_strip)
-CMACS_GSURF_LIBS := $(subst $(CMACS_GSURF_STATIC_LIB),$(CMACS_GSURF_DEDUP_LIB),$(CMACS_GSURF_LIBS))
+$(CMACS_GSURF_DEDUP_LIB): $(CMACS_GSURF_STATIC_LIB) Makefile
+	$(call cmacs_dedup,$(_gsurf_strip))
+CMACS_GSURF_LIBS := $(patsubst %/libgsurf.a,$(CMACS_GSURF_DEDUP_LIB),$(CMACS_GSURF_LIBS))
+endif
+
+ifneq ($(_libregnum_strip),)
+CMACS_LIBREGNUM_DEDUP_LIB = liblibregnum-dedup.a
+$(CMACS_LIBREGNUM_DEDUP_LIB): $(CMACS_LIBREGNUM_STATIC_LIB) Makefile
+	$(call cmacs_dedup,$(_libregnum_strip))
+CMACS_LIBREGNUM_LIBS := $(patsubst %/liblibregnum.a,$(CMACS_LIBREGNUM_DEDUP_LIB),$(CMACS_LIBREGNUM_LIBS))
 endif
 
 ## We have to create $(etc) here because init_cmdargs tests its
@@ -1987,8 +1972,8 @@ temacs$(EXEEXT): $(LIBXMENU) $(ALLOBJS) $(LIBEGNU_ARCHIVE) $(EMACSRES) \
   $(if $(CMACS_CLAWTILLA_OBJ),$(CMACS_CLAWTILLA_STATIC_LIB)) \
   $(CMACS_LIBREGNUM_STATIC_LIB) \
   $(CMACS_GSURF_STATIC_LIB) \
-  $(CMACS_BACON_DEDUP_LIB) $(CMACS_GOWL_DEDUP_LIB) $(CMACS_LIBRECLAW_DEDUP_LIB) \
-  $(CMACS_GSURF_DEDUP_LIB)
+  $(CMACS_BACON_DEDUP_LIB) $(CMACS_GOWL_DEDUP_LIB) \
+  $(CMACS_LIBREGNUM_DEDUP_LIB) $(CMACS_GSURF_DEDUP_LIB)
 ifeq ($(HAVE_BE_APP),yes)
 	$(AM_V_CXXLD)$(CXX) -o $@.tmp \
 	  $(ALL_CFLAGS) $(TEMACS_LDFLAGS) $(LDFLAGS) \

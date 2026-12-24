@@ -668,6 +668,10 @@ ifeq (${ns_self_contained},no)
 	umask 022; ${MKDIR_P} "$(DESTDIR)${cmacsapidir}"
 	${INSTALL_PROGRAM} $(srcdir)/cmacs/api/libcmacs-api.so "$(DESTDIR)${cmacsapidir}/libcmacs-api.so"
 	${INSTALL_DATA} $(srcdir)/cmacs/api/cmacs-api.h "$(DESTDIR)${cmacsapidir}/cmacs-api.h"
+	## Every step below runs under `set -e'.  They are single shell
+	## commands made of `if' and `for', whose status is that of the last
+	## thing they ran: without it one module that failed to install was
+	## followed by one that did, and `make install' reported success.
 	## The bundled whisper.cpp and ggml, shared, beside libcmacs-api.so.
 	## ggml's CPU code is one libggml-cpu-<level>.so per instruction
 	## level, chosen at run time for the CPU in front of it
@@ -675,7 +679,7 @@ ifeq (${ns_self_contained},no)
 	## ships: leaving one out leaves that class of machine without
 	## speech-to-text.  Symlinks are recreated as symlinks so the
 	## sonames resolve.  A system whisper builds nothing here.
-	@bin=$(srcdir)/deps/whisper.cpp/build/bin; \
+	@set -e; bin=$(srcdir)/deps/whisper.cpp/build/bin; \
 	if test -f "$$bin/libwhisper.so"; then \
 	  umask 022; ${MKDIR_P} "$(DESTDIR)${cmacsapidir}"; \
 	  for f in "$$bin"/libwhisper.so* "$$bin"/libggml*.so*; do \
@@ -689,7 +693,7 @@ ifeq (${ns_self_contained},no)
 	  done; \
 	  echo "Installed whisper.cpp + ggml CPU backends in ${cmacsapidir}"; \
 	fi
-	@if test -f src/emacsctl${EXEEXT}; then \
+	@set -e; if test -f src/emacsctl${EXEEXT}; then \
 	  ctl_name=`echo emacsctl | sed '$(TRANSFORM)'`${EXEEXT}; \
 	  cctl_name=`echo cmacsctl | sed '$(TRANSFORM)'`${EXEEXT}; \
 	  umask 022; ${MKDIR_P} "$(DESTDIR)${bindir}"; \
@@ -707,7 +711,7 @@ ifeq (${ns_self_contained},no)
 	## what deskflow talks to in both directions, and without it the
 	## frontend routes InputCapture to a backend that needs Mutter.
 	## Byte-identical to gowl's copy, so installing both is harmless.
-	@if test -f $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/xdg-desktop-portal-gowl; then \
+	@set -e; if test -f $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/xdg-desktop-portal-gowl; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)${bindir}"; \
 		${INSTALL_PROGRAM} \
 			$(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/xdg-desktop-portal-gowl \
@@ -729,7 +733,7 @@ ifeq (${ns_self_contained},no)
 	## putting it on PATH would collide with an installed standalone gowl.
 	## Without it `emacs --gowl' falls back to the in-process screenlock
 	## module, which runs PAM inside the editor.
-	@if test -f $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/gowl-lock; then \
+	@set -e; if test -f $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/gowl-lock; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)${archlibdir}"; \
 		${INSTALL_PROGRAM} \
 			$(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/gowl-lock \
@@ -738,14 +742,14 @@ ifeq (${ns_self_contained},no)
 	fi
 	## gowl-hop, beside gowl-lock and for the same reason: cmacs's copy,
 	## found through exec-directory (cmacs-brigade-desktop-hop.el).
-	@if test -f $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/gowl-hop; then \
+	@set -e; if test -f $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/gowl-hop; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)${archlibdir}"; \
 		${INSTALL_PROGRAM} \
 			$(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/gowl-hop \
 			"$(DESTDIR)${archlibdir}/gowl-hop"; \
 		echo "Installed gowl-hop in ${archlibdir}"; \
 	fi
-	@if test -d $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/modules; then \
+	@set -e; if test -d $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/modules; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)${archlibdir}/gowl-modules"; \
 		for f in $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/modules/*.so; do \
 			if test -f "$$f"; then \
@@ -760,14 +764,14 @@ ifeq (${ns_self_contained},no)
 	## theming works under cmacs --gowl.  Users can also self-activate it:
 	## `systemctl --user start gowl-session.target`.  Lands under
 	## $(systemduserunitdir) (=/usr/lib/systemd/user with --prefix=/usr).
-	@if test -f $(srcdir)/deps/gowl/data/gowl-session.target \
+	@set -e; if test -f $(srcdir)/deps/gowl/data/gowl-session.target \
 		&& test -n "$(systemduserunitdir)"; then \
 		umask 022; $(MKDIR_P) "$(DESTDIR)$(systemduserunitdir)"; \
 		$(INSTALL_DATA) "$(srcdir)/deps/gowl/data/gowl-session.target" \
 			"$(DESTDIR)$(systemduserunitdir)/gowl-session.target"; \
 		echo "Installed gowl-session.target in $(systemduserunitdir)"; \
 	fi
-	@if test -d $(srcdir)/deps/screensavers/build/$(CMACS_DEP_BUILDTYPE); then \
+	@set -e; if test -d $(srcdir)/deps/screensavers/build/$(CMACS_DEP_BUILDTYPE); then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)${libdir}/cmacs/screensaver-modules"; \
 		for f in $(srcdir)/deps/screensavers/build/$(CMACS_DEP_BUILDTYPE)/*.so; do \
 			if test -f "$$f"; then \
@@ -777,13 +781,16 @@ ifeq (${ns_self_contained},no)
 		done; \
 		echo "Installed screensaver modules in ${libdir}/cmacs/screensaver-modules"; \
 	fi
-	@if test -f src/cmacs-screensaver-render${EXEEXT}; then \
+	@set -e; if test -f src/cmacs-screensaver-render${EXEEXT}; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)${libexecdir}/cmacs"; \
 		${INSTALL_PROGRAM} $(INSTALL_STRIP) src/cmacs-screensaver-render${EXEEXT} \
 			"$(DESTDIR)${libexecdir}/cmacs/cmacs-screensaver-render${EXEEXT}"; \
 		echo "Installed cmacs-screensaver-render in ${libexecdir}/cmacs"; \
 	fi
-	@baconmoddir="${exec_prefix}/$$(if [ -d /usr/lib64 ]; then echo lib64; else echo lib; fi)/bacon/modules"; \
+	## ${libdir}, the directory configure compiled in as BACON_MODULEDIR
+	## (and podomation's below).  A lib/lib64 guess of our own put them
+	## where the installed Emacs does not look.
+	@set -e; baconmoddir="${libdir}/bacon/modules"; \
 	if test -d $(srcdir)/deps/bacon/build/$(CMACS_DEP_BUILDTYPE)/modules; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)$$baconmoddir"; \
 		for f in $(srcdir)/deps/bacon/build/$(CMACS_DEP_BUILDTYPE)/modules/*.so; do \
@@ -806,24 +813,26 @@ ifeq (${ns_self_contained},no)
 	## which cmacs-lql.el runs for eglot, plus the upstream lql-mode and
 	## ob-lql into the standard site-lisp (on the default load-path).  The
 	## library itself is linked into emacs, so it is not installed.
-	@lqlbuild=$(srcdir)/deps/libre-query-language/build/$(CMACS_DEP_BUILDTYPE); \
+	@set -e; lqlbuild=$(srcdir)/deps/libre-query-language/build/$(CMACS_DEP_BUILDTYPE); \
 	if test -f "$$lqlbuild/lql-language-server"; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)${bindir}" "$(DESTDIR)${datadir}/emacs/site-lisp"; \
 		${INSTALL_PROGRAM} "$$lqlbuild/lql" "$(DESTDIR)${bindir}/lql"; \
 		${INSTALL_PROGRAM} "$$lqlbuild/lql-language-server" \
 			"$(DESTDIR)${bindir}/lql-language-server"; \
 		for f in $(srcdir)/deps/libre-query-language/editors/emacs/*.el; do \
-			test -f "$$f" && ${INSTALL_DATA} "$$f" \
-				"$(DESTDIR)${datadir}/emacs/site-lisp/$$(basename $$f)"; \
+			if test -f "$$f"; then \
+				${INSTALL_DATA} "$$f" \
+					"$(DESTDIR)${datadir}/emacs/site-lisp/$$(basename $$f)"; \
+			fi; \
 		done; \
-	fi; true
+	fi
 	## Tallow (--with-cmacs-tallow): the whole toolchain through tallow's
 	## own install -- an installed `tallow' needs its runtime, std and
 	## pkg-config files next to it, which is exactly what that installs.
 	## Same build type as the tree was built with, or it would rebuild.
 	## Only when configure enabled it: GLib < 2.86 switches it off, and a
 	## stale binary in the tree must not bring the toolchain back.
-	@if test "@HAVE_CMACS_TALLOW@" = yes \
+	@set -e; if test "@HAVE_CMACS_TALLOW@" = yes \
 	    && test -f $(srcdir)/deps/tallow/build/$(CMACS_DEP_BUILDTYPE)/tallow; then \
 		$(MAKE) -C $(srcdir)/deps/tallow install \
 			$(if $(filter debug,$(CMACS_DEP_BUILDTYPE)),DEBUG=1) \
@@ -831,11 +840,13 @@ ifeq (${ns_self_contained},no)
 			DATADIR="${datadir}" DESTDIR="$(DESTDIR)"; \
 		umask 022; ${MKDIR_P} "$(DESTDIR)${datadir}/emacs/site-lisp"; \
 		for f in $(srcdir)/deps/tallow/editors/emacs/*.el; do \
-			test -f "$$f" && ${INSTALL_DATA} "$$f" \
-				"$(DESTDIR)${datadir}/emacs/site-lisp/$$(basename $$f)"; \
+			if test -f "$$f"; then \
+				${INSTALL_DATA} "$$f" \
+					"$(DESTDIR)${datadir}/emacs/site-lisp/$$(basename $$f)"; \
+			fi; \
 		done; \
-	fi; true
-	@podmoddir="${exec_prefix}/$$(if [ -d /usr/lib64 ]; then echo lib64; else echo lib; fi)/podomation/modules"; \
+	fi
+	@set -e; podmoddir="${libdir}/podomation/modules"; \
 	if test -d $(srcdir)/deps/podomation/build/$(CMACS_DEP_BUILDTYPE)/modules; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)$$podmoddir"; \
 		for f in $(srcdir)/deps/podomation/build/$(CMACS_DEP_BUILDTYPE)/modules/*.so; do \
@@ -1718,22 +1729,24 @@ uninstall-cmacs-dbus-service:
 ## `make install' below via a prerequisite-only rule; the recipe
 ## self-guards: it skips when /etc/pam.d is not writable (a non-root
 ## prefix install) and never clobbers an existing profile.
+##
+## Two profiles, because distributions do not agree on the name of the
+## shared stack: system-auth on Fedora, RHEL and Arch, common-auth and
+## common-account on Debian, Ubuntu and openSUSE.  Including a file that
+## is not there is an error in PAM, so the wrong one refuses the right
+## password.  admin/cmacs-install-pam.sh picks the one this machine has,
+## and explains the one case in which it replaces an existing file.
 
 cmacs_pamdir = /etc/pam.d
 
 .PHONY: install-cmacs-pam uninstall-cmacs-pam
 
 install-cmacs-pam:
-	@src=${srcdir}/etc/pam.d/gowl; dst="$(DESTDIR)$(cmacs_pamdir)/gowl"; \
-	if [ ! -f "$$src" ]; then :; \
-	elif [ -e "$$dst" ]; then \
-	  echo "cmacs: PAM profile $$dst already present, leaving it"; \
-	elif [ -n "$(DESTDIR)" ] || [ "`id -u`" = 0 ] || [ -w "$(cmacs_pamdir)" ]; then \
-	  $(MKDIR_P) "$(DESTDIR)$(cmacs_pamdir)" && \
-	  $(INSTALL_DATA) "$$src" "$$dst" && \
-	  echo "cmacs: installed gowl PAM profile -> $$dst"; \
+	@if [ -n "$(DESTDIR)" ] || [ "`id -u`" = 0 ] || [ -w "$(cmacs_pamdir)" ]; then \
+	  ${srcdir}/admin/cmacs-install-pam.sh \
+	    "$(DESTDIR)$(cmacs_pamdir)/gowl"; \
 	else \
-	  echo "cmacs: skipped $$dst (need root); run: sudo make install-cmacs-pam"; \
+	  echo "cmacs: skipped $(cmacs_pamdir)/gowl (need root); run: sudo make install-cmacs-pam"; \
 	fi
 
 uninstall-cmacs-pam:
