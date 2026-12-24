@@ -79,7 +79,7 @@ Example: annotate a screenshot with a red arrow.
 This is a Reel-based editor. Each track is a transition series of clips. Durations and the playhead are in **frames**. Clips have stable integer ids.
 
 - Open with `M-x cmacs-vidstudio`.
-- Keys: `i` import, `C` colour clip, `T` title, `r` track, `t` transition, `e` effect, `s` split at the playhead, `p` play, `E` export MP4, `X` export GIF, `C-x C-s` save to `.vstudio` (shape, caption, gradient, rich-text, loop and freeze clips included).
+- Keys: `i` import, `C` colour clip, `T` title, `r` track, `t` transition, `e` effect, `s` split at the playhead, `p` play, `E` export MP4, `X` export GIF, `C-x C-s` save to `.vstudio` (shape, caption, gradient, rich-text, loop and freeze clips, anchors, and a video clip's fit/rate/loop included).
 - Menu hook: `cmacs-vidstudio-context-menu-functions`. Submenu ids: `effects`, `transition-in`, `export`, `audio`, `ai`, ...
 - Playback renders a low-resolution proxy (`cmacs-vidstudio-playback-scale` 0.4).
 
@@ -180,10 +180,10 @@ The single-file MCP tool is `transcribe` (`audio_path*`, `language backend model
 
 ## Video overlay (`cmacs/video`, GStreamer `playbin3`, pgtk)
 
-- Inline: `#+BEGIN_VIDEO :src URI :width :height :autoplay :loop :start :audio :volume :insecure :latency` in Org.
+- Inline: `#+BEGIN_VIDEO :src URI :width :height :autoplay :loop :start :audio :volume :insecure :ca-file :latency` in Org.
 - Standalone: `M-x cmacs-video-open-file` / `-open-url` open the buffer `*cmacs-video: NAME*` in `cmacs-video-mode`. Keys: `t` play/pause, `s` seek, `,`/`.` ±5 s, `m` mute, `p` snapshot, `q` close.
 - Lisp: `(cmacs-video-open URI &rest PLIST)`, which also takes `:on-state FN` with signature `(FN HANDLE STATE &optional DETAIL)`. Also `cmacs-video-list`, `cmacs-video-state`, `cmacs-video-snapshot-to-file HANDLE PATH`, `cmacs-video-close`.
-- An RTSPS certificate is checked in full: a self-signed camera or NVR needs `:insecure t`, which checks nothing. There is no pinning.
+- An RTSPS certificate is checked in full: a self-signed camera or NVR needs `:ca-file FILE` (a PEM copy of its certificate, trusted alone; the host name must still match) or `:insecure t`, which checks nothing.
 - Defaults: `cmacs-video-default-latency-ms` and `cmacs-video-rtsps-insecure-by-default`.
 - MCP: `video_list` (no arguments) and `video_snapshot` (`handle*`), which returns the current frame as a PNG image.
 

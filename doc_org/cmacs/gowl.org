@@ -5477,8 +5477,10 @@ machine without =system-auth=, where it can never have worked.
 =M-x gowl-unlock= opens the session with no password: the administrative
 override, reachable only from inside the already-running session.  It is
 the escape hatch for a lock program that is broken, not a second door.
-It signals in a timer, a GLib callback, a Lisp thread, and an RPC or
-agent context, which the calling form cannot rebind its way out of: D-Bus =Compositor.Unlock=, =emacsctl compositor unlock=,
+It is for a command of yours: it signals in a timer, a GLib callback, a
+Lisp thread, a process filter (so for =emacsclient --eval=), a hook, and an
+RPC or agent context, which the calling form cannot rebind its way out of.
+From another terminal use =loginctl unlock-session=. D-Bus =Compositor.Unlock=, =emacsctl compositor unlock=,
 =cmacsctl gowl unlock=, bacon's =GowlUnlock=, podomation's =unlock= and
 MCP all return an error, and gowl's own socket no longer has =unlock=.
 

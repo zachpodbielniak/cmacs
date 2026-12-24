@@ -1455,9 +1455,21 @@ instead of an exit status, and can be cancelled.  A build without
 @option{--with-cmacs-ai} falls back to @code{curl} automatically.
 
 @code{cmacs-brigade-embed-endpoint} keeps working under either: the
-ai-glib path pushes it into ai-glib's own config before each call, since
-ai-glib otherwise reads a base URL that knows nothing about this
-package's setting.
+ai-glib path sends it with each call (the @var{base-url} argument of
+@code{cmacs-ai-embed} and @code{cmacs-ai-embed-async}), so it does not
+move chats with ollama to the embedding server.
+
+@findex cmacs-ai-config-set-api-key
+@findex cmacs-ai-config-set-base-url
+@findex cmacs-ai-config-base-url
+@code{(cmacs-ai-config-set-api-key @var{provider} @var{key})} and
+@code{(cmacs-ai-config-set-base-url @var{provider} @var{url})} set what
+every client uses from then on, one made earlier included; @code{nil} goes
+back to the environment and ai-glib's configuration file.
+@code{(cmacs-ai-config-base-url @var{provider})} says where requests go.  A
+key cannot be read back.  The servers in
+@code{cmacs-ai-openai-compatible-endpoints} keep their own address and key:
+the ones set here are never sent to them.
 
 @node CMacs AI Org Blocks
 @section Org Babel Integration

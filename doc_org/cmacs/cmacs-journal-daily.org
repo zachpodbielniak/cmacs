@@ -151,7 +151,7 @@ What it sends back is treated as untrusted text. Reasoning printed inside =<thin
 
 Everything else is not local: the hosted APIs, and the CLI agents (=claude-code=, =codex-cli=, ...), which call hosted models. Local hosts are ~cmacs-journal-daily-local-hosts~ (=localhost=, =127.0.0.1=, =::1=, any =127.x=). Add a machine of your own there only if a day's facts going to it is the same to you as staying here. When in doubt the answer is "not local".
 
-One limit: a base URL for ollama set in ai-glib's own configuration file, or with ~cmacs-ai-config-set-base-url~, cannot be read back from Lisp today. If you point ollama at another machine that way and not with =OLLAMA_HOST=, this check does not see it.
+For ollama the address checked is the one requests really go to (~cmacs-ai-config-base-url~): what ~cmacs-ai-config-set-base-url~ or ai-glib's own configuration file says, else =OLLAMA_HOST=, else this machine.
 
 ** A provider that is not local
 

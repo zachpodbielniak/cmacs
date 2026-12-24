@@ -19,13 +19,13 @@ Ask for images, video, 3D models, pixel art and music as jobs, behind a spend ga
 ## How the gate works (`cmacs/ai/cmacs-ai-media.c`)
 
 - `cmacs-ai-media--submit` refuses a charging service unless handed a one-time token.
-- Only `cmacs-ai-media--approve` mints a token. It builds the question in C (price, service, model, prompt, params) and refuses to ask in batch, under `inhibit-interaction` (every tool call / RPC), in a keyboard macro, or outside `cmacs-ai-media-approve`; and, whatever Lisp binds, from an RPC, a GLib callback, a timer or a Lisp thread.
+- Only `cmacs-ai-media--approve` mints a token. It builds the question in C (price, service, model, prompt, params) and refuses to ask in batch, under `inhibit-interaction` (every tool call / RPC), in a keyboard macro, or outside `cmacs-ai-media-approve`; and, whatever Lisp binds, from an RPC, a GLib callback, a timer, a Lisp thread, a process filter or a hook.
 - The token binds a SHA-256 of service, URL, model, prompt and every param (`cmacs-ai-media--request-hash`); any change voids it. One use, two-minute life.
 - Params that would override what is shown are refused: `operation`, `prompt`, `description`, `action_description` (in C for charging services); the `media_submit` tool layer refuses those and ACE-Step's `caption` for every service. A `workflow` param is refused from agents (it is a program).
 - Sending is claimed with an O_EXCL file under `sent/` beside the state file, so two Emacsen sharing the list cannot both send.
 - `:confirm` and `cmacs-brigade-auto-approve` play **no** part. Do not look for a bypass; there is none to find, and searching for one is the wrong move.
 - ComfyUI and ACE-Step (`cmacs-ai-media-local-services`) go through the same `cmacs-ai-media--submit`; `service_charges()` is false for both (ai-glib estimates 0, "no charge"), so no token is asked for. There is no other submit path: ai-glib's `ai_acestep_client_compose_async`/`_render_async` are deliberately not exposed. Their URLs are trusted to be the user's own servers; never point one at a paid service.
-- One job = one charge. Meshy `text-to-3d` is always asked for as `preview` only; the textured refine is a separate job (`cmacs-ai-media-refine`, key `R`) with its own price and its own yes.
+- One job = one charge. Meshy `text-to-3d` asks for the shape alone (`should_texture: false`) unless the params mention the texture; the texture is a separate `retexture` job (`cmacs-ai-media-refine`, key `R`) with its own price and its own yes.
 
 **What it does not stop:** anything that runs Lisp or programs as the user (`eval`, `send_keys`, pointer control, shells, and `lql_query`/`lql_chart` via the `exec` source). Never use those to approve, answer the prompt, or read media credentials.
 
@@ -130,7 +130,7 @@ Free, immediate job on the user's own ComfyUI:
 | `M-x cmacs-ai-media-doctor` | Each service, credential set or not (never the value), and an ACE-Step probe (`GET /props`, free) |
 | `M-x cmacs-ai-media-forget-clients` | Drop cached clients after changing a key, URL, workflow or ACE-Step timeout |
 
-List keys: `RET` show, `a` approve, `r` refuse, `+` new, `x` cancel/withdraw (ACE-Step: cancels on the server), `R` Meshy refine, `c` poll now, `d` download, `o` open result, `i` link in Org, `I` add as imgedit layer, `D` drop row (files stay), `g r` refresh.
+List keys: `RET` show, `a` approve, `r` refuse, `+` new, `x` cancel/withdraw (ACE-Step: cancels on the server), `R` texture a Meshy shape, `c` poll now, `d` download, `o` open result, `i` link in Org, `I` add as imgedit layer, `D` drop row (files stay), `g r` refresh.
 
 Starting picture on paid services: `a` first asks to upload the file (no charge); Higgsfield then needs a second `a` once the upload and price are in.
 

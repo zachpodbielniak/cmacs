@@ -4,37 +4,51 @@
 The @code{pod-cmacs-libreclaw-module} (built into temacs and
 registered on cmacs's shared PodEngine at
 @code{cmacs-libreclaw-start} time) gives podomation DSL rules
-libreclaw's actions, and reserves its event names.
+libreclaw's events and actions.
 
-@subsection Reserved events
-
-These names are reserved and @emph{do not fire yet}: nothing in cmacs
-emits them, so a rule bound to one never runs.
+@subsection Events
 
 All of them use the @code{on_cm_lc_} prefix so they don't collide
-with @code{pod-cmacs-module} or @code{pod-gowl-module}.
+with @code{pod-cmacs-module} or @code{pod-gowl-module}.  Bind them on a
+pod of the module (@code{pod lc = cmacs_libreclaw->new();}); they fire
+while libreclaw and the podomation engine both run.
 
-@multitable @columnfractions .4 .55
-@headitem Event @tab Meant for
+@multitable @columnfractions .4 .3 .3
+@headitem Event @tab Fields of @code{event} @tab When
 @item @code{on_cm_lc_message}
-@tab inbound message received
+@tab @code{channel}, @code{room}, @code{thread}, @code{sender_id}, @code{sender}, @code{body}, @code{timestamp}
+@tab a message came in
 @item @code{on_cm_lc_response}
-@tab outbound message sent
-@item @code{on_cm_lc_room_joined}
-@tab channel joined a room
-@item @code{on_cm_lc_room_removed}
-@tab channel left a room
+@tab @code{channel}, @code{room}, @code{body}
+@tab a message was sent
+@item @code{on_cm_lc_response_failed}
+@tab @code{channel}, @code{room}, @code{body}, @code{error}
+@tab a message could not be sent
 @item @code{on_cm_lc_channel_connected}
-@tab channel connection opened
+@tab @code{channel}
+@tab a channel's connection opened
 @item @code{on_cm_lc_channel_disconnected}
-@tab channel connection closed
+@tab @code{channel}
+@tab a channel's connection closed
 @item @code{on_cm_lc_channel_error}
-@tab channel error reported
+@tab @code{channel}, @code{error}
+@tab a channel reported an error
 @item @code{on_cm_lc_session_created}
-@tab AI session spawned
+@tab @code{session}
+@tab an AI session started
 @item @code{on_cm_lc_session_destroyed}
-@tab AI session reaped
+@tab @code{session}
+@tab one ended, or was put away to disk
 @end multitable
+
+A field that is not known is the empty string.  What a rule itself sends
+with @code{send_message} fires neither @code{on_cm_lc_response} nor
+@code{on_cm_lc_response_failed}, so a rule cannot keep itself going.
+There is no event for joining or leaving a room: libreclaw does not say
+when that happens.
+
+A message is what somebody else wrote.  Do not put @code{event->body}
+into a shell command or an @code{eval}.
 
 @subsection Actions supported
 

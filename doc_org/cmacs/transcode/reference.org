@@ -26,7 +26,7 @@ override any of them per session (buffer edits never mutate the customs).
 | =cmacs-transcode-output-dir=       | =nil=                                 | =nil= ⇒ =output/= under the project root            |
 | =cmacs-transcode-parallel-jobs=    | =1=                                   | Concurrent ffmpeg processes (1 = sequential)        |
 | =cmacs-transcode-poll-interval=    | =2=                                   | Seconds between live redraws (=nil= disables)       |
-| =cmacs-transcode-overwrite=        | =t=                                   | Pass =-y= to overwrite outputs                      |
+| =cmacs-transcode-overwrite=        | =t=                                   | Write over outputs (=-y=); nil skips a job whose output exists (=-n=) |
 | =cmacs-transcode-max-retries=      | =3=                                   | Attempts per video job (audio is tried once)        |
 | =cmacs-transcode-process-filter=   | =nil=                                 | =nil=, =missing=, or =existing=                     |
 | =cmacs-transcode-hwaccel-device=   | =/dev/dri/renderD128=                 | VAAPI render node                                   |

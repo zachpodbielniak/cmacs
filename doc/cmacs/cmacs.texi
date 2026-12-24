@@ -248,9 +248,14 @@ effect once GLib has returned.
 What only a person may do (unlock the session, approve a paid job, fill a
 secret) asks @code{cmacs_dispatch_asked_from_aside_p ()}; never write a
 second copy of the test.  It is true while a dispatch is on the C stack,
-on a Lisp thread, in a timer, and in an RPC or agent context, so Lisp
-sent by a client cannot bind its way past it.  It does not see code left
-behind for your own next command, such as a hook.
+on a Lisp thread, in a timer, in a process filter or sentinel, under a
+hook or a D-Bus or file event, for anything the command loop did not
+start as a command, and in an RPC or agent context, so Lisp sent by a
+client cannot bind its way past it, nor leave itself on a hook for your
+next command.  It is not a sandbox: a client that may evaluate Lisp can
+still redefine or advise a command you will run, or a function on a hook
+C runs inside one.  Not giving it @code{eval} is what prevents that.
+Batch has no command loop and is let through.
 
 @section Elisp Primitives
 
@@ -6414,11 +6419,13 @@ working PAM service, and engages the lock so the password prompt is
 drawn.  Use @code{gowl-configure-screenlock} to set colors, font, PAM
 service, and auto-lock timeout; @code{gowl-locked-p} queries state and
 @code{gowl-unlock} force-unlocks (administrative override, no password).
-It is the user's own escape hatch only: it signals in a timer, a GLib
-callback, a Lisp thread, and an RPC or agent context (D-Bus @code{Compositor.Unlock}, @samp{emacsctl compositor
+It is the user's own escape hatch only, for a command: it signals in a
+timer, a GLib callback, a Lisp thread, a process filter (so for
+@code{emacsclient --eval}), a hook, and an RPC or agent context (D-Bus @code{Compositor.Unlock}, @samp{emacsctl compositor
 unlock}, @samp{cmacsctl gowl unlock}, bacon @code{GowlUnlock},
 podomation @code{unlock}, MCP), and gowl's own socket has no
-@code{unlock} command.
+@code{unlock} command.  From another terminal use
+@command{loginctl unlock-session}.
 
 @example
 (gowl-lock)     ; load screenlock if needed, then lock
@@ -8949,13 +8956,17 @@ Default @code{t}.
 @item :loop
 Restart on EOS (file URIs only).  Default @code{nil}.
 @item :start
-Initial seek in seconds.
+Initial seek in seconds.  Not for live streams.
 @item :audio
 Default @code{nil} (muted, no audio sink).
 @item :volume
 @code{0.0..1.0}, default @code{1.0}.
 @item :insecure
 RTSPS only: skip TLS validation.  See @code{cmacs-video-rtsps-insecure-by-default}.
+@item :ca-file
+RTSPS only: trust the certificates in this PEM file, and no others.  For a
+self-signed camera, a copy of its own certificate; the name in it still has
+to be the host in the URI.
 @item :latency
 RTSP jitterbuffer in milliseconds.  Default
 @code{cmacs-video-default-latency-ms} (200, appropriate for LAN).
@@ -9143,7 +9154,7 @@ Codec missing.  Install @code{libav} or the relevant decoder
 plugin and retry.
 @item @strong{TLS handshake failure}
 The certificate did not pass.  A self-signed one, as NVRs and cameras
-have, needs @code{:insecure t}.
+have, needs @code{:ca-file} with a copy of it, or @code{:insecure t}.
 @item @strong{No audio with @code{:audio t}}
 @code{autoaudiosink} silently falls back to @code{fakesink} when
 no session bus is reachable.  Verify @code{XDG_RUNTIME_DIR} /
@@ -14411,7 +14422,8 @@ overlapping clips, per-clip volume / trim / fades, and mux into the exported
 video or export a standalone track.
 @item @strong{Save/load}: a @file{.vstudio} S-expression
 (@code{auto-mode-alist}) that round-trips clips, transitions + easing,
-opacity/blend, transform, effect chains, keyframes, shape, caption,
+opacity/blend, transform and anchor, a video clip's fit, rate and looping,
+effect chains, keyframes, shape, caption,
 gradient, rich-text, loop and freeze clips, and both file and
 clip-extracted audio (the latter re-extracted from the source video path via
 @code{cmacs-vidstudio-add-audio-extract-file}).

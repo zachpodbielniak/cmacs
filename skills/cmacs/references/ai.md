@@ -40,7 +40,7 @@ Each entry becomes a provider symbol everywhere: chat, `cmacs-ai-call`, the harn
                   :api-key-env "TOGETHER_API_KEY")))            ; prefer env over a literal key
 ```
 
-The keys are `:base-url`, `:model`, `:api-key`, `:api-key-env`, `:image-model` and `:embedding-model`. Never put `/chat/completions` in `:base-url`.
+The keys are `:base-url`, `:model`, `:api-key`, `:api-key-env`, `:image-model` and `:embedding-model`. Never put `/chat/completions` in `:base-url`. `cmacs-ai-config-set-api-key` / `cmacs-ai-config-set-base-url PROVIDER VALUE` reach every client, existing ones too (nil clears); `cmacs-ai-config-base-url PROVIDER` reads the address back, a key never. Named endpoints keep their own.
 
 ## Chat buffers (Org)
 

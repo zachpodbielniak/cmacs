@@ -1572,9 +1572,19 @@ of an exit status, and can be cancelled.  A build without
 =--with-cmacs-ai= falls back to =curl= automatically.
 
 =cmacs-brigade-embed-endpoint= keeps working under either: the ai-glib
-path pushes it into ai-glib's own config before each call, since
-ai-glib otherwise reads a base URL that knows nothing about this
-package's setting.
+path sends it with each call (the BASE-URL argument of =cmacs-ai-embed=
+and =cmacs-ai-embed-async=), so it does not move chats with ollama to
+the embedding server.
+
+* Keys and addresses from Lisp
+
+~(cmacs-ai-config-set-api-key PROVIDER KEY)~ and
+~(cmacs-ai-config-set-base-url PROVIDER URL)~ set what every client uses
+from then on, one made earlier included; nil for KEY or URL goes back to
+the environment and ai-glib's configuration file.
+~(cmacs-ai-config-base-url PROVIDER)~ says where requests go.  A key cannot
+be read back.  The servers in ~cmacs-ai-openai-compatible-endpoints~ keep
+their own address and key: the ones set here are never sent to them.
 
 * Org-babel integration
 

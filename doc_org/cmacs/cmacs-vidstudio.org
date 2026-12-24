@@ -350,6 +350,7 @@ A flat *audio lane* mixes into the video export and can be exported on its own
 - Video-clip controls: ~(cmacs-vidstudio-set-video-rate HANDLE CLIP-ID RATE)~
   (speed; 2.0 fast, 0.5 slow-mo), ~-set-video-fit~ (0 fill, 1 contain, 2 cover,
   3 stretch, 4 none), ~-set-video-loop~.  These return nil on non-video clips.
+- All of them are saved in the =.vstudio= file.
 
 ** Editing
 - ~(cmacs-vidstudio-set-clip-duration HANDLE CLIP-ID FRAMES)~.

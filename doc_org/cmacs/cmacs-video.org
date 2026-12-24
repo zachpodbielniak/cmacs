@@ -134,10 +134,11 @@ caption / notes (free text reserved for human use)
 | =:height=   | int    | =cmacs-video-default-height=         | display height (px)                    |
 | =:autoplay= | bool   | =t=                                  |                                        |
 | =:loop=     | bool   | =nil=                                | restart on EOS (file URIs)             |
-| =:start=    | float  | 0                                    | initial seek (seconds)                 |
+| =:start=    | float  | 0                                    | initial seek (seconds); not live streams |
 | =:audio=    | bool   | =nil=                                | unmuted audio sink                     |
 | =:volume=   | float  | 1.0                                  | 0.0..1.0                               |
 | =:insecure= | bool   | =cmacs-video-rtsps-insecure-by-default= | RTSPS only: skip TLS validation      |
+| =:ca-file=  | string | =nil=                                | RTSPS only: trust the certificates in this PEM file, and no others |
 | =:latency=  | int    | =cmacs-video-default-latency-ms=     | RTSP jitterbuffer (ms)                 |
 
 ** Examples
@@ -261,7 +262,14 @@ The =rtspsrc= element exposes =tls-validation-flags=
 
 The flags name the problems that refuse the connection.  All are checked
 by default; =:insecure t= checks none.  A camera or NVR with a self-signed
-certificate, as most have, therefore needs =:insecure t=.
+certificate, as most have, needs one of two things:
+
+- =:ca-file "~/certs/nvr.pem"=, a copy of its certificate: that one is
+  trusted and no other, and the rest is still checked, so the name in it
+  has to be the host in the URI.  =openssl s_client -connect nvr.lan:7441
+  -showcerts= prints the certificate; compare it with what the device
+  itself shows before you trust it.
+- =:insecure t=, which accepts whatever answers.
 
 ** Latency tuning
 
@@ -403,7 +411,7 @@ fallback or check whether the upstream camera changed its codec.
 ** TLS handshake failure
 
 The certificate did not pass.  A self-signed one, as NVRs and cameras
-have, needs =:insecure t=.
+have, needs =:ca-file= with a copy of it, or =:insecure t=.
 
 ** No audio with =:audio t=
 

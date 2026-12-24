@@ -31,7 +31,7 @@ Consequences for agents: edit through the primitives/tools, never by unzipping a
 | Formulas | `cmacs-office-formula-eval` (FORMULA CELLS &optional SHEET; nil = unsupported, keep cached value), `cmacs-office-formula-normalise` |
 | Authoring | `cmacs-office-author` (OUTPUT &optional BUFFER): org → `.docx` (native, styles from `cmacs-office-author-template`) or `.odt` (ox-odt). No xlsx/pptx authoring by design. |
 
-Fidelity: a replaced paragraph keeps its style and first run's formatting; formatting that varied inside it is flattened. An OpenDocument cell covered by a merge is refused (set the cell the merge starts at). Overwriting the first cell of a shared `.xlsx` formula keeps the other cells' formulas. Tables, charts and pictures on a slide are read-only.
+Fidelity: a replaced paragraph keeps its style and first run's formatting; formatting that varied inside it is flattened. A cell covered by a merge is refused (OpenDocument and `.xlsx`) (set the cell the merge starts at). Overwriting the first cell of a shared `.xlsx` formula keeps the other cells' formulas. Tables, charts and pictures on a slide are read-only.
 
 ```elisp
 ;;; -*- lexical-binding: t; -*-
