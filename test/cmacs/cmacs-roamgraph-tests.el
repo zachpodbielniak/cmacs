@@ -32,6 +32,10 @@
   (require 'cmacs-roamgraph-db nil t)
   (require 'cmacs-roamgraph nil t))
 
+;; Bound by a test below.  Those files are not loaded when this one is
+;; compiled, and without this a compiled `let' of it binds nothing they see.
+(defvar cmacs-roamgraph-directory)
+
 (defmacro cmacs-roamgraph-tests--skip ()
   "Skip the enclosing test unless roamgraph is built and a display exists."
   '(skip-unless (and (fboundp 'cmacs-roamgraph-supported-p)
@@ -49,6 +53,23 @@ SPEC is (VAR NODES EDGES &optional DIMS); VAR is bound to the buffer."
            (progn
              (cmacs-roamgraph-attach ,var 320 240)
              (cmacs-roamgraph-set-graph ,var ,nodes ,edges ,dims)
+             ,@body)
+         (ignore-errors (cmacs-roamgraph-detach ,var))
+         (kill-buffer ,var)))))
+
+(defmacro cmacs-roamgraph-tests--with-view (spec &rest body)
+  "Set up a full roamgraph view buffer, run BODY, then tear it down.
+SPEC is (VAR GRAPH-PLIST); VAR is bound to the viewport buffer."
+  (declare (indent 1) (debug t))
+  (let ((var (nth 0 spec)) (graph (nth 1 spec)))
+    `(let ((,var (generate-new-buffer " *roamgraph-view*")))
+       (unwind-protect
+           (with-current-buffer ,var
+             (cmacs-roamgraph-mode)
+             (cmacs-roamgraph-attach ,var 320 240)
+             (setq cmacs-roamgraph--3d nil
+                   cmacs-roamgraph--full-graph ,graph)
+             (cmacs-roamgraph--apply-filter)
              ,@body)
          (ignore-errors (cmacs-roamgraph-detach ,var))
          (kill-buffer ,var)))))
@@ -910,23 +931,6 @@ Backlinks are as much a note's neighbourhood as its forward links."
                       (append (plist-get one :edges) nil)))))
 
 ;;;; Filtering, colours and panes ---------------------------------------
-
-(defmacro cmacs-roamgraph-tests--with-view (spec &rest body)
-  "Set up a full roamgraph view buffer, run BODY, then tear it down.
-SPEC is (VAR GRAPH-PLIST); VAR is bound to the viewport buffer."
-  (declare (indent 1) (debug t))
-  (let ((var (nth 0 spec)) (graph (nth 1 spec)))
-    `(let ((,var (generate-new-buffer " *roamgraph-view*")))
-       (unwind-protect
-           (with-current-buffer ,var
-             (cmacs-roamgraph-mode)
-             (cmacs-roamgraph-attach ,var 320 240)
-             (setq cmacs-roamgraph--3d nil
-                   cmacs-roamgraph--full-graph ,graph)
-             (cmacs-roamgraph--apply-filter)
-             ,@body)
-         (ignore-errors (cmacs-roamgraph-detach ,var))
-         (kill-buffer ,var)))))
 
 (defun cmacs-roamgraph-tests--graph ()
   "A small graph with tags and one deliberately unlinked note."

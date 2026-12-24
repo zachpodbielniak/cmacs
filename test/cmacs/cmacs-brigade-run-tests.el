@@ -940,7 +940,9 @@ to claude-code ended up asking for inproc's argv and failing with
                (lambda (&rest args)
                  (setq argv (plist-get args :command))
                  (apply orig (plist-put (copy-sequence args)
-                                        :command (list "true"))))))
+                                        ;; Not "true": it may be gone
+                                        ;; before the prompt is sent.
+                                        :command (list "cat"))))))
       (cmacs-brigade--start-process
        "argv-test" '(:name argv-agent :model "claude-code/opus") "prompt"
        nil nil nil))
