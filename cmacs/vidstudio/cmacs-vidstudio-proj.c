@@ -2349,7 +2349,7 @@ cmacs_vidstudio_proj_serialize (CmacsVidProject *p)
               int fit = (int) lrg_reel_video_clip_get_fit (vc);
               double rate = lrg_reel_video_clip_get_playback_rate (vc);
 
-              if (fit != (int) LRG_REEL_FIT_COVER)
+              if (fit != LRG_REEL_FIT_COVER)
                 g_string_append_printf (o, " (fit %d)", fit);
               if (rate != 1.0)
                 g_string_append_printf (o, " (rate %g)", rate);

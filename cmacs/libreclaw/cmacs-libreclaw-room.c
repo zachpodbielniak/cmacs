@@ -146,7 +146,7 @@ on_message_received_cb (LcChannelManager *mgr,
   if (msg == NULL)
     return;
 
-  tell_rules (MAX ((gint64) lc_inbound_message_get_timestamp (msg), 0),
+  tell_rules (MAX (lc_inbound_message_get_timestamp (msg), 0),
               "on_cm_lc_message",
               "channel",   lc_channel_get_id (channel),
               "room",      lc_inbound_message_get_room_id (msg),
