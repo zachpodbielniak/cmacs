@@ -84,6 +84,43 @@ in_timer_p (void)
   return found;
 }
 
+/* Whether the Lisp call stack says that this was planted where a command
+   would run it: a hook is running, or the "command" is a message that
+   came in as an event.  The frames come innermost first; the last is
+   what the command loop, or whatever else calls Lisp from C, called.  */
+static bool
+planted_p (void)
+{
+  static const char *const runners[] = {
+    "run-hooks", "run-hook-with-args", "run-hook-with-args-until-success",
+    "run-hook-with-args-until-failure", "run-hook-wrapped",
+    "run-mode-hooks", "dbus-handle-event", "file-notify-handle-event",
+    "thread-handle-event",
+  };
+  ptrdiff_t size = specpdl_ref_to_count (SPECPDL_INDEX ());
+  Lisp_Object names[G_N_ELEMENTS (runners)];
+  Lisp_Object *frames;
+  Lisp_Object outermost = Qnil;
+  bool found = false;
+  USE_SAFE_ALLOCA;
+
+  for (size_t i = 0; i < G_N_ELEMENTS (runners); i++)
+    names[i] = intern_c_string (runners[i]);
+  SAFE_ALLOCA_LISP (frames, size + 1);
+  /* It makes the ones it has no frame for nil.  */
+  get_backtrace (frames, size + 1);
+  for (ptrdiff_t i = 0; i <= size && !NILP (frames[i]); i++)
+    {
+      outermost = frames[i];
+      for (size_t j = 0; j < G_N_ELEMENTS (runners); j++)
+        found |= EQ (outermost, names[j]);
+    }
+  SAFE_FREE ();
+  /* A hook C runs from the command loop has no frame of its own, but then
+     the outermost one is the function on the hook.  */
+  return found || !EQ (outermost, Qcommand_execute);
+}
+
 bool
 cmacs_dispatch_asked_from_aside_p (void)
 {
@@ -109,7 +146,14 @@ cmacs_dispatch_asked_from_aside_p (void)
       if (!BASE_EQ (value, Qunbound) && !NILP (value))
         return true;
     }
-  return false;
+
+  /* Batch has no command loop, and nobody's next command to plant things
+     in.  This is C's variable; Lisp binds another.  */
+  if (noninteractive)
+    return false;
+  /* The first two: a process filter or sentinel, and what redisplay
+     calls, which also run in the middle of a command that waits.  */
+  return running_asynch_code || redisplaying_p || planted_p ();
 }
 
 /* Undo dispatch_enter.  A decrement, not a restore of the old value:

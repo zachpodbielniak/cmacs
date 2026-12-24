@@ -65,8 +65,10 @@ extern bool cmacs_dispatch_in_progress_p (void);
  * outlive it).  Then the variables an agent's or a model's callers bind:
  * `inhibit-interaction', and those of the brigade, the redaction and the
  * journal.  They are a client's own to rebind, so they only ever add a
- * refusal.  Like cmacs_dispatch_in_progress_p, it does not see code left
- * where the user's next command runs it.  Any thread may ask.  */
+ * refusal.  Last, whether a command of the user's is what runs: not a
+ * hook, a process filter, a function redisplay calls or an event that is a
+ * message.  In batch that is not asked.  It does not see a command that
+ * was redefined or advised.  Any thread may ask.  */
 extern bool cmacs_dispatch_asked_from_aside_p (void);
 
 /* ── One-shot callback registry (cookie-keyed, GC-rooted) ─────────────

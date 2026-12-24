@@ -1367,8 +1367,9 @@ fill_located (GObject *source, GAsyncResult *res, gpointer user)
 DEFUN ("cmacs-gsurf--asked-from-aside-p", Fcmacs_gsurf__asked_from_aside_p,
        Scmacs_gsurf__asked_from_aside_p, 0, 0, 0,
        doc: /* Return t if this does not run for a command of the user's.
-That is under an RPC, a GLib callback, a Lisp thread or a timer, which is
-decided in C: no binding in the calling form changes the answer.  It is
+That is under an RPC, a GLib callback, a Lisp thread, a timer, a process
+filter or a hook, which is decided in C: no binding in the calling form
+changes the answer.  It is
 also t while `inhibit-interaction' or a variable of an agent's tool call
 is non-nil.  */)
   (void)
@@ -1389,8 +1390,8 @@ under a secret hold before anything else happens.  SECRET is copied to
 memory that is wiped once typed; clear the caller's copy with
 `clear-string'.  Optional CALLBACK gets t, or (:error MESSAGE) -- never
 the secret.  Refused while `inhibit-interaction' is non-nil, and under an
-RPC, a GLib callback, a Lisp thread or a timer whatever is bound: an RPC
-or agent never fills a secret.  */)
+RPC, a GLib callback, a Lisp thread, a timer, a process filter or a hook
+whatever is bound: an RPC or agent never fills a secret.  */)
   (Lisp_Object buffer, Lisp_Object host, Lisp_Object selector,
    Lisp_Object secret, Lisp_Object submit, Lisp_Object callback)
 {

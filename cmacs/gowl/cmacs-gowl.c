@@ -6696,13 +6696,14 @@ otherwise open a locked screen without the password.  gowl's own IPC
 socket has no unlock command either.
 
 The refusal is decided in C and no binding in the calling form changes
-it.  It also covers what such a form starts on the side: a timer, a
-Lisp thread, a GLib callback.  Lisp run from any of those is refused,
-your own included.
+it.  It also covers what such a form starts on the side or leaves for
+later: a timer, a Lisp thread, a GLib callback, a process filter, a hook.
+Lisp run from any of those is refused, your own included, and so is
+"emacsclient --eval": this is for a command, such as \[execute-extended-command] gowl-unlock.
+From another terminal use "loginctl unlock-session".
 
 It does NOT make evaluating Lisp over an RPC safe.  A client that may
-do that can put code where your next command runs it -- a hook, advice,
-a process filter, a redefined command -- and it can call the
+do that can advise or redefine a command you will run, and it can call the
 compositor's own functions through GObject Introspection.  Nothing here
 prevents that; not giving a client `eval' does.
 
