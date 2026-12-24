@@ -1001,7 +1001,22 @@ cmacs_imgedit_doc_select_invert (CmacsImgeditDoc *d)
     d->sel[i] = 255 - d->sel[i];
 }
 
-/* Magic-wand: flood-select from (X,Y) on the flattened image within TOLERANCE. */
+/* TRUE when the RGBA pixel at P is within TOLERANCE of REF, per channel. */
+static inline gboolean
+wand_matches (const guint8 *p, const guint8 *ref, int tolerance)
+{
+  return (ABS ((int) p[0] - ref[0]) <= tolerance
+          && ABS ((int) p[1] - ref[1]) <= tolerance
+          && ABS ((int) p[2] - ref[2]) <= tolerance
+          && ABS ((int) p[3] - ref[3]) <= tolerance);
+}
+
+/* Magic-wand: flood-select from (X,Y) on the flattened image within TOLERANCE.
+
+   A pixel is marked selected when it is PUSHED, not when it is popped, so
+   it enters the stack at most once and w*h entries are always enough.
+   Marking on pop let each pixel be pushed by all four neighbours, which
+   ran off the end of the stack on any flat area.  */
 void
 cmacs_imgedit_doc_select_wand (CmacsImgeditDoc *d, int x, int y, int tolerance)
 {
@@ -1009,8 +1024,9 @@ cmacs_imgedit_doc_select_wand (CmacsImgeditDoc *d, int x, int y, int tolerance)
   const guint8 *px;
   gsize n = 0;
   int w, h;
-  guint8 tr, tg, tb, ta;
-  int *stack, sp = 0;
+  guint8 ref[4];
+  int *stack;
+  gsize sp = 0;
 
   if (!d) return;
   sel_ensure (d);
@@ -1020,27 +1036,26 @@ cmacs_imgedit_doc_select_wand (CmacsImgeditDoc *d, int x, int y, int tolerance)
   px = grl_image_get_pixels (flat, &n);
   w = grl_image_get_width (flat);
   h = grl_image_get_height (flat);
-  if (px == NULL || x < 0 || y < 0 || x >= w || y >= h)
+  if (px == NULL || x < 0 || y < 0 || x >= w || y >= h
+      || n < (gsize) w * h * 4)
     return;
-  { gsize s0 = ((gsize) y * w + x) * 4;
-    tr = px[s0]; tg = px[s0 + 1]; tb = px[s0 + 2]; ta = px[s0 + 3]; }
+  memcpy (ref, px + ((gsize) y * w + x) * 4, sizeof ref);
+  tolerance = MAX (0, tolerance);       /* the seed always matches itself */
   stack = g_new (int, (gsize) w * h);
+  d->sel[(gsize) y * w + x] = 255;
   stack[sp++] = y * w + x;
   while (sp > 0)
     {
       int idx = stack[--sp], cx = idx % w, cy = idx / w;
-      gsize pi = (gsize) idx * 4;
-      int dr, dg, db, da;
-      if (d->sel[idx]) continue;
-      dr = ABS ((int) px[pi] - tr); dg = ABS ((int) px[pi + 1] - tg);
-      db = ABS ((int) px[pi + 2] - tb); da = ABS ((int) px[pi + 3] - ta);
-      if (dr > tolerance || dg > tolerance || db > tolerance || da > tolerance)
-        continue;
-      d->sel[idx] = 255;
-      if (cx > 0)     stack[sp++] = idx - 1;
-      if (cx < w - 1) stack[sp++] = idx + 1;
-      if (cy > 0)     stack[sp++] = idx - w;
-      if (cy < h - 1) stack[sp++] = idx + w;
+      const int next[4] = { cx > 0 ? idx - 1 : -1, cx < w - 1 ? idx + 1 : -1,
+                            cy > 0 ? idx - w : -1, cy < h - 1 ? idx + w : -1 };
+      for (int i = 0; i < 4; i++)
+        if (next[i] >= 0 && !d->sel[next[i]]
+            && wand_matches (px + (gsize) next[i] * 4, ref, tolerance))
+          {
+            d->sel[next[i]] = 255;
+            stack[sp++] = next[i];
+          }
     }
   g_free (stack);
 }

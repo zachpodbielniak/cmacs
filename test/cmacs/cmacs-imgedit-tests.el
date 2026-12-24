@@ -675,5 +675,33 @@ itself instead of drawing a dot at the press position."
     (should-error (cmacs-imgedit-noise h 0.2 1.0 1 'perlin)
                   :type 'cmacs-imgedit-error)))
 
+(defun cmacs-imgedit-tests--child (form)
+  "Evaluate FORM in a child Emacs and return (EXIT . OUTPUT).
+For what used to crash: EXIT is a signal name when it still does."
+  (with-temp-buffer
+    (cons (call-process (expand-file-name invocation-name invocation-directory)
+                        nil t nil "-Q" "--batch" "--eval" (format "%S" form))
+          (buffer-string))))
+
+(ert-deftest cmacs-imgedit-tests-wand-flat-canvas ()
+  "The wand selects the whole of a flat canvas, however large.
+Its stack was smaller than such a fill needs, and it wrote past it."
+  (skip-unless (fboundp 'cmacs-imgedit-select-wand))
+  (dolist (size '((64 . 64) (2400 . 1800)))
+    (let ((r (cmacs-imgedit-tests--child
+              `(let ((h (cmacs-imgedit-new ,(car size) ,(cdr size))))
+                 (cmacs-imgedit-fill h 10 20 30 255)
+                 ;; A corner, an edge and the middle grow differently.
+                 (dolist (p '((0 . 0) (5 . 7)
+                              (,(/ (car size) 2) . ,(/ (cdr size) 2))))
+                   (cmacs-imgedit-select-wand h (car p) (cdr p) 10)
+                   (princ (cmacs-imgedit-selection-bbox h)))
+                 (cmacs-imgedit-free h)
+                 (garbage-collect)))))
+      (should (eql (car r) 0))
+      (should (equal (cdr r)
+                     (let ((box (format "(0 0 %d %d)" (car size) (cdr size))))
+                       (concat box box box)))))))
+
 (provide 'cmacs-imgedit-tests)
 ;;; cmacs-imgedit-tests.el ends here

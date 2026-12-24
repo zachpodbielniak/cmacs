@@ -125,6 +125,9 @@ extern gint64 cmacs_video_stream_position_ns (CmacsVideoStream *s);
 extern gint64 cmacs_video_stream_duration_ns (CmacsVideoStream *s);
 
 /* --- Audio --- */
+extern void  cmacs_video_stream_set_audio_enabled (CmacsVideoStream *s,
+                                                   gboolean enabled);
+extern char *cmacs_video_stream_audio_sink_name (CmacsVideoStream *s);
 extern void  cmacs_video_stream_set_volume (CmacsVideoStream *s, double v);
 extern void  cmacs_video_stream_set_mute   (CmacsVideoStream *s, gboolean mute);
 
@@ -140,6 +143,12 @@ extern void  cmacs_video_stream_attach_frame  (CmacsVideoStream *s,
                                                struct frame *f,
                                                int x, int y, int w, int h);
 extern void  cmacs_video_stream_detach        (CmacsVideoStream *s);
+
+/* Paint again wherever the stream is anchored. */
+extern void  cmacs_video_stream_queue_draw    (CmacsVideoStream *s);
+
+/* GTlsCertificateFlags that refuse an rtsps:// connection. */
+extern guint cmacs_video_stream_tls_flags     (CmacsVideoStream *s);
 
 /* --- Observers --- */
 extern void  cmacs_video_stream_add_state_handler    (CmacsVideoStream *s,

@@ -74,6 +74,47 @@ cmacs_piper_supported_p (void)
   return FALSE;
 }
 
+/* Set ERR and return FALSE when P, which has ended, did not succeed.
+   Piper exits non-zero after printing why -- a missing or broken voice --
+   and has written no audio, or only some.  STDERR_B may be NULL. */
+static gboolean
+cmacs_piper__check_exit (GSubprocess *p, GBytes *stderr_b, GError **err)
+{
+  g_autofree gchar *text = NULL;
+  gsize n = 0;
+  const gchar *raw;
+
+  if (g_subprocess_get_successful (p))
+    return TRUE;
+  raw = stderr_b ? g_bytes_get_data (stderr_b, &n) : NULL;
+  if (n > 500)                  /* the reason is at the end */
+    {
+      raw += n - 500;
+      n = 500;
+    }
+  text = g_utf8_make_valid (raw ? raw : "", n);
+  g_strstrip (text);
+  if (g_subprocess_get_if_signaled (p))
+    g_set_error (err, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED,
+                 "piper was killed by signal %d%s%s",
+                 g_subprocess_get_term_sig (p), *text ? ": " : "", text);
+  else
+    g_set_error (err, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED,
+                 "piper failed with status %d%s%s",
+                 g_subprocess_get_exit_status (p), *text ? ": " : "", text);
+  return FALSE;
+}
+
+/* The async callback's error value, ((:error . MSG)).  Frees ERR. */
+static Lisp_Object
+cmacs_piper__error_result (GError *err, const char *fallback)
+{
+  Lisp_Object msg = build_string (err ? err->message : fallback);
+
+  if (err) g_error_free (err);
+  return list1 (Fcons (intern (":error"), msg));
+}
+
 /* --- Synchronous synthesis: text -> PCM bytes. --- */
 
 gchar *
@@ -112,6 +153,7 @@ cmacs_piper_synth_sync (const char *binary, const char *model,
   gboolean ok = g_subprocess_communicate (p, stdin_b, NULL,
                                           &stdout_b, &stderr_b, err);
   g_bytes_unref (stdin_b);
+  ok = ok && cmacs_piper__check_exit (p, stderr_b, err);
   g_object_unref (p);
   if (!ok)
     {
@@ -149,14 +191,10 @@ cmacs_piper__on_done (GObject *src, GAsyncResult *res, gpointer user)
   GBytes *stdout_b = NULL, *stderr_b = NULL;
   gboolean ok = g_subprocess_communicate_finish (G_SUBPROCESS (src), res,
                                                  &stdout_b, &stderr_b, &err);
+  ok = ok && cmacs_piper__check_exit (p->proc, stderr_b, &err);
   if (!ok)
-    {
-      Lisp_Object e = Fcons (intern (":error"),
-                             build_string (err ? err->message
-                                               : "piper subprocess failed"));
-      if (err) g_error_free (err);
-      cmacs_dispatch_callback_invoke1 (p->cb_cookie, e);
-    }
+    cmacs_dispatch_callback_invoke1
+      (p->cb_cookie, cmacs_piper__error_result (err, "piper failed"));
   else
     {
       gsize sz = 0;
@@ -195,11 +233,8 @@ cmacs_piper_synth_async (const char *binary, const char *model,
   g_object_unref (l);
   if (!proc)
     {
-      Lisp_Object e = Fcons (intern (":error"),
-                             build_string (err ? err->message
-                                               : "spawn piper failed"));
-      if (err) g_error_free (err);
-      cmacs_dispatch_safe_call1 (callback, e);
+      cmacs_dispatch_safe_call1
+        (callback, cmacs_piper__error_result (err, "spawn piper failed"));
       return;
     }
   PiperAsync *p = g_new0 (PiperAsync, 1);

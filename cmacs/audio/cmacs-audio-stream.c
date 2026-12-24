@@ -188,22 +188,49 @@ cmacs_audio__fire_state_handlers (CmacsAudioStream *s)
     cmacs_dispatch_safe_call2 (XCAR (tail), handle, state);
 }
 
+void
+cmacs_audio_notify_activity (void)
+{
+  Lisp_Object fn = intern ("cmacs-audio--mode-line-update");
+
+  /* Autoloaded, so a capture opened by code that never loaded
+     cmacs-audio.el shows the indicator too. */
+  if (!NILP (Ffboundp (fn)))
+    cmacs_dispatch_safe_callN (fn, 0, NULL);
+}
+
+/* Runs on the main thread with a copy of the handle, never the stream: an
+   earlier callback may have closed it. */
 static gboolean
 cmacs_audio__state_idle (gpointer user)
 {
-  CmacsAudioStream *s = user;
-  cmacs_audio__fire_state_handlers (s);
+  CmacsAudioStream *s = cmacs_audio_registry_lookup (*(uint64_t *) user);
+
+  if (s)
+    {
+      if (s->state == CMACS_AUDIO_STATE_ERROR
+          || s->state == CMACS_AUDIO_STATE_EOS)
+        s->capturing = FALSE;
+      cmacs_audio__fire_state_handlers (s);
+      cmacs_audio_notify_activity ();
+    }
   return G_SOURCE_REMOVE;
 }
 
+/* Runs the state handlers, usually before returning.  A handler may close
+   the stream, so look S up again before touching it afterwards. */
 static void
 cmacs_audio__set_state (CmacsAudioStream *s, CmacsAudioState newst)
 {
+  uint64_t *handle;
+
   if (s->state == newst)
     return;
   s->state = newst;
-  g_main_context_invoke (cmacs_glib_get_context (),
-                         cmacs_audio__state_idle, s);
+  handle = g_new (uint64_t, 1);
+  *handle = s->handle;
+  g_main_context_invoke_full (cmacs_glib_get_context (), G_PRIORITY_DEFAULT,
+                              cmacs_audio__state_idle, handle, g_free);
 }
 
 /* --- Bus watch -------------------------------------------------------- */
@@ -235,8 +262,12 @@ cmacs_audio__on_bus_message (GstBus *bus, GstMessage *msg, gpointer user)
       break;
 
     case GST_MESSAGE_EOS:
-      cmacs_audio__set_state (s, CMACS_AUDIO_STATE_EOS);
-      if (s->loop_p)
+      {
+        uint64_t handle = s->handle;
+        cmacs_audio__set_state (s, CMACS_AUDIO_STATE_EOS);
+        s = cmacs_audio_registry_lookup (handle);
+      }
+      if (s && s->loop_p)
         {
           gst_element_seek_simple (s->pipeline, GST_FORMAT_TIME,
                                    GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
@@ -323,6 +354,52 @@ cmacs_audio__attach_bus_watch (CmacsAudioStream *s)
   return TRUE;
 }
 
+/* --- Captured PCM blocks ---------------------------------------------- */
+
+/* One stretch of captured PCM.  Frames [start, fill) are not drained yet. */
+typedef struct {
+  guint   start;
+  guint   fill;
+  int16_t pcm[];
+} CmacsAudioBlock;
+
+static void
+cmacs_audio__block_free (gpointer block)
+{
+  g_free (block);
+}
+
+/* Append N frames at PCM, adding blocks as they fill.  Call with frame_mtx
+   held.  On allocation failure the rest of PCM is lost, but what was
+   recorded before it is not. */
+static void
+cmacs_audio__append_pcm_locked (CmacsAudioStream *s, const int16_t *pcm,
+                                gsize n)
+{
+  while (n > 0)
+    {
+      CmacsAudioBlock *b = g_queue_peek_tail (&s->pcm_blocks);
+      gsize take;
+
+      if (!b || b->fill == s->block_frames)
+        {
+          b = g_try_malloc (sizeof *b + ((gsize) s->block_frames * s->channels
+                                         * sizeof (int16_t)));
+          if (!b) return;
+          b->start = b->fill = 0;
+          g_queue_push_tail (&s->pcm_blocks, b);
+        }
+      take = MIN (n, (gsize) (s->block_frames - b->fill));
+      memcpy (b->pcm + (gsize) b->fill * s->channels, pcm,
+              take * s->channels * sizeof (int16_t));
+      b->fill += take;
+      s->pcm_frames += take;
+      s->frames_processed += take;
+      pcm += take * s->channels;
+      n -= take;
+    }
+}
+
 /* --- Appsink new-sample (CAPTURE) ------------------------------------- */
 
 static GstFlowReturn
@@ -341,27 +418,9 @@ cmacs_audio__on_new_sample (GstAppSink *sink, gpointer user)
   guint n_frames = info.size / sample_bytes;
 
   g_mutex_lock (&s->frame_mtx);
-  guint avail = s->capacity_frames - s->back_fill;
-  if (n_frames > avail) n_frames = avail;
-  if (n_frames > 0)
-    {
-      memcpy (s->back_pcm + s->back_fill * s->channels,
-              info.data,
-              n_frames * sample_bytes);
-      s->back_fill += n_frames;
-      s->frames_processed += n_frames;
-      s->last_sample_us = g_get_monotonic_time ();
-      s->waveform_dirty = TRUE;
-    }
-  /* When back is full, swap. */
-  if (s->back_fill >= s->capacity_frames)
-    {
-      int16_t *tmp = s->front_pcm;
-      s->front_pcm = s->back_pcm;
-      s->front_fill = s->back_fill;
-      s->back_pcm = tmp;
-      s->back_fill = 0;
-    }
+  cmacs_audio__append_pcm_locked (s, (const int16_t *) info.data, n_frames);
+  s->last_sample_us = g_get_monotonic_time ();
+  s->waveform_dirty = TRUE;
   g_mutex_unlock (&s->frame_mtx);
 
   gst_buffer_unmap (buf, &info);
@@ -433,7 +492,11 @@ cmacs_audio__make_capture_source (CmacsAudioSourceKind requested,
   GstElement *e = gst_element_factory_make (fac, "cmacs-audio-src");
   if (!e) return NULL;
   *out_chosen = requested;
-  if (requested != CMACS_AUDIO_SOURCE_AUDIOTESTSRC)
+  if (requested == CMACS_AUDIO_SOURCE_AUDIOTESTSRC)
+    /* Real-time, like the microphone it stands in for.  Otherwise it runs
+       as fast as the CPU allows into a stream that keeps everything. */
+    g_object_set (e, "is-live", TRUE, NULL);
+  else
     cmacs_audio__set_device (e, device);
   return e;
 }
@@ -455,10 +518,8 @@ cmacs_audio_stream_new_capture (CmacsAudioSourceKind kind, const char *device,
   s->state = CMACS_AUDIO_STATE_INITIALIZING;
   g_mutex_init (&s->frame_mtx);
   g_mutex_init (&s->cb_mtx);
-  /* 5 seconds of front + back buffers. */
-  s->capacity_frames = s->sample_rate * 5;
-  s->front_pcm = g_malloc0_n (s->capacity_frames * s->channels, sizeof (int16_t));
-  s->back_pcm  = g_malloc0_n (s->capacity_frames * s->channels, sizeof (int16_t));
+  g_queue_init (&s->pcm_blocks);
+  s->block_frames = s->sample_rate * 5;
 
   CmacsAudioSourceKind chosen = kind;
   GstElement *src = cmacs_audio__make_capture_source (kind, device, &chosen);
@@ -630,9 +691,6 @@ cmacs_audio_stream_new_playback_pcm (int rate, int channels, GError **error)
   s->state = CMACS_AUDIO_STATE_INITIALIZING;
   g_mutex_init (&s->frame_mtx);
   g_mutex_init (&s->cb_mtx);
-  s->capacity_frames = s->sample_rate * 2;
-  s->front_pcm = g_malloc0_n (s->capacity_frames * s->channels, sizeof (int16_t));
-  s->back_pcm  = g_malloc0_n (s->capacity_frames * s->channels, sizeof (int16_t));
 
   GstElement *src      = gst_element_factory_make ("appsrc", "cmacs-audio-src");
   GstElement *convert  = gst_element_factory_make ("audioconvert", NULL);
@@ -723,8 +781,8 @@ cmacs_audio_stream_destroy (CmacsAudioStream *s)
       s->waveform_surface = NULL;
     }
 
-  g_free (s->front_pcm);
-  g_free (s->back_pcm);
+  /* The pipeline is NULL, so the streaming thread is gone. */
+  g_queue_clear_full (&s->pcm_blocks, cmacs_audio__block_free);
 
   if (s->bus)      { gst_object_unref (s->bus); s->bus = NULL; }
   if (s->pipeline) { gst_object_unref (s->pipeline); s->pipeline = NULL; }
@@ -743,15 +801,23 @@ cmacs_audio_stream_destroy (CmacsAudioStream *s)
 
 void cmacs_audio_stream_start (CmacsAudioStream *s)
 {
-  if (s && s->pipeline) gst_element_set_state (s->pipeline, GST_STATE_PLAYING);
+  if (!s || !s->pipeline) return;
+  s->capturing
+    = (gst_element_set_state (s->pipeline, GST_STATE_PLAYING)
+       != GST_STATE_CHANGE_FAILURE
+       && s->mode == CMACS_AUDIO_MODE_CAPTURE);
 }
 void cmacs_audio_stream_pause (CmacsAudioStream *s)
 {
-  if (s && s->pipeline) gst_element_set_state (s->pipeline, GST_STATE_PAUSED);
+  if (!s || !s->pipeline) return;
+  gst_element_set_state (s->pipeline, GST_STATE_PAUSED);
+  s->capturing = FALSE;
 }
 void cmacs_audio_stream_stop  (CmacsAudioStream *s)
 {
-  if (s && s->pipeline) gst_element_set_state (s->pipeline, GST_STATE_READY);
+  if (!s || !s->pipeline) return;
+  gst_element_set_state (s->pipeline, GST_STATE_READY);
+  s->capturing = FALSE;
 }
 
 void
@@ -806,44 +872,43 @@ cmacs_audio_stream_set_mute (CmacsAudioStream *s, gboolean m)
 
 /* --- PCM drain / push ------------------------------------------------- */
 
-guint
-cmacs_audio_stream_drain_pcm (CmacsAudioStream *s, int16_t *out, guint n_frames)
+gsize
+cmacs_audio_stream_available_frames (CmacsAudioStream *s)
 {
+  gsize n;
+
+  if (!s || s->mode != CMACS_AUDIO_MODE_CAPTURE) return 0;
+  g_mutex_lock (&s->frame_mtx);
+  n = s->pcm_frames;
+  g_mutex_unlock (&s->frame_mtx);
+  return n;
+}
+
+gsize
+cmacs_audio_stream_drain_pcm (CmacsAudioStream *s, int16_t *out, gsize n_frames)
+{
+  gsize got = 0;
+
   if (!s || s->mode != CMACS_AUDIO_MODE_CAPTURE || !out) return 0;
   g_mutex_lock (&s->frame_mtx);
-  guint chans = s->channels;
-  guint total_avail = s->front_fill + s->back_fill;
-  guint take = total_avail < n_frames ? total_avail : n_frames;
+  while (got < n_frames)
+    {
+      CmacsAudioBlock *b = g_queue_peek_head (&s->pcm_blocks);
+      gsize take;
 
-  /* Drain in order: front (full buffer, oldest) then back (partial, newest).
-   * The streaming thread fills back; when back is full, back<->front swap
-   * (back becomes the new full snapshot, front becomes empty back).  For
-   * sub-buffer-length recordings, front is empty and all samples live in
-   * back -- we must include both to recover any audio at all. */
-  guint take_front = take < s->front_fill ? take : s->front_fill;
-  guint take_back  = take - take_front;
-
-  if (take_front > 0)
-    memcpy (out, s->front_pcm, take_front * chans * sizeof (int16_t));
-  if (take_back > 0)
-    memcpy (out + take_front * chans,
-            s->back_pcm,
-            take_back * chans * sizeof (int16_t));
-
-  /* Slide whatever's left in front, then in back, toward the start so
-   * subsequent drains see the unread tail. */
-  if (take_front < s->front_fill)
-    memmove (s->front_pcm,
-             s->front_pcm + take_front * chans,
-             (s->front_fill - take_front) * chans * sizeof (int16_t));
-  s->front_fill -= take_front;
-  if (take_back < s->back_fill)
-    memmove (s->back_pcm,
-             s->back_pcm + take_back * chans,
-             (s->back_fill - take_back) * chans * sizeof (int16_t));
-  s->back_fill -= take_back;
+      if (!b) break;
+      take = MIN (n_frames - got, (gsize) (b->fill - b->start));
+      memcpy (out + got * s->channels,
+              b->pcm + (gsize) b->start * s->channels,
+              take * s->channels * sizeof (int16_t));
+      b->start += take;
+      got += take;
+      if (b->start == b->fill)
+        cmacs_audio__block_free (g_queue_pop_head (&s->pcm_blocks));
+    }
+  s->pcm_frames -= got;
   g_mutex_unlock (&s->frame_mtx);
-  return take;
+  return got;
 }
 
 gboolean
@@ -861,8 +926,14 @@ cmacs_audio_stream_push_pcm (CmacsAudioStream *s, const int16_t *in, guint n_fra
   return ret == GST_FLOW_OK;
 }
 
-/* --- WAV writer (minimal RIFF/PCM, captures front buffer + flushes
-       back into front beforehand) -------------------------------------- */
+/* --- WAV writer (minimal RIFF/PCM) ------------------------------------ */
+
+static void
+cmacs_audio__put_le (guint8 *p, guint32 v, int n)
+{
+  for (int i = 0; i < n; i++)
+    p[i] = (v >> (8 * i)) & 0xff;
+}
 
 gboolean
 cmacs_audio_stream_write_wav (CmacsAudioStream *s, const char *path, GError **err)
@@ -873,50 +944,73 @@ cmacs_audio_stream_write_wav (CmacsAudioStream *s, const char *path, GError **er
                    "cmacs-audio: write-wav only valid on capture streams");
       return FALSE;
     }
+
+  /* Copy under the lock, write without it: the streaming thread must not
+     wait for a disk.  */
+  gsize frame_bytes = (gsize) s->channels * sizeof (int16_t);
   g_mutex_lock (&s->frame_mtx);
-  guint chans       = s->channels;
-  int   rate        = s->sample_rate;
-  guint front_n     = s->front_fill;
-  guint back_n      = s->back_fill;
-  guint nframes     = front_n + back_n;
-  gsize sample_bytes = (gsize) chans * sizeof (int16_t);
-  gsize dsize       = (gsize) nframes * sample_bytes;
-  /* Always allocate at least 1 byte so g_malloc never returns NULL
-   * for zero-size requests (g_malloc(0) is well-defined but g_free
-   * of the result is too -- keep the API simple). */
-  guint8 *copy = g_malloc (dsize > 0 ? dsize : 1);
-  if (front_n)
-    memcpy (copy, s->front_pcm, front_n * sample_bytes);
-  if (back_n)
-    memcpy (copy + front_n * sample_bytes,
-            s->back_pcm, back_n * sample_bytes);
+  gsize dsize = s->pcm_frames * frame_bytes;
+  guint8 *copy = g_try_malloc (dsize > 0 ? dsize : 1);
+  if (copy)
+    {
+      gsize at = 0;
+      for (GList *l = s->pcm_blocks.head; l; l = l->next)
+        {
+          CmacsAudioBlock *b = l->data;
+          gsize n = (gsize) (b->fill - b->start) * frame_bytes;
+          memcpy (copy + at, b->pcm + (gsize) b->start * s->channels, n);
+          at += n;
+        }
+    }
   g_mutex_unlock (&s->frame_mtx);
+  if (!copy)
+    {
+      g_set_error (err, G_FILE_ERROR, G_FILE_ERROR_NOMEM,
+                   "cmacs-audio: no memory to write %s", path);
+      return FALSE;
+    }
+  /* RIFF sizes are 32-bit.  */
+  if (dsize > G_MAXUINT32 - 36)
+    {
+      g_free (copy);
+      g_set_error (err, G_FILE_ERROR, G_FILE_ERROR_FAILED,
+                   "cmacs-audio: the recording is too long for a WAV file");
+      return FALSE;
+    }
+
+  guint8 hdr[44];
+  memcpy (hdr, "RIFF", 4);
+  cmacs_audio__put_le (hdr + 4, 36 + (guint32) dsize, 4);
+  memcpy (hdr + 8, "WAVEfmt ", 8);
+  cmacs_audio__put_le (hdr + 16, 16, 4);
+  cmacs_audio__put_le (hdr + 20, 1, 2);                      /* PCM */
+  cmacs_audio__put_le (hdr + 22, s->channels, 2);
+  cmacs_audio__put_le (hdr + 24, s->sample_rate, 4);
+  cmacs_audio__put_le (hdr + 28, s->sample_rate * frame_bytes, 4);
+  cmacs_audio__put_le (hdr + 32, frame_bytes, 2);
+  cmacs_audio__put_le (hdr + 34, 16, 2);
+  memcpy (hdr + 36, "data", 4);
+  cmacs_audio__put_le (hdr + 40, (guint32) dsize, 4);
 
   FILE *f = fopen (path, "wb");
-  if (!f) { g_free (copy);
-            g_set_error (err, G_FILE_ERROR, g_file_error_from_errno (errno),
-                         "cmacs-audio: open %s: %s", path, g_strerror (errno));
-            return FALSE; }
-  guint32 byte_rate   = (guint32) rate * chans * 2;
-  guint16 block_align = chans * 2;
-  guint32 chunk_size  = 36 + dsize;
-  fwrite ("RIFF", 1, 4, f);
-  fwrite (&chunk_size, 4, 1, f);
-  fwrite ("WAVEfmt ", 1, 8, f);
-  guint32 fmt_chunk = 16;  fwrite (&fmt_chunk, 4, 1, f);
-  guint16 fmt = 1;         fwrite (&fmt, 2, 1, f);
-  guint16 c   = chans;     fwrite (&c, 2, 1, f);
-  guint32 r   = rate;      fwrite (&r, 4, 1, f);
-  fwrite (&byte_rate, 4, 1, f);
-  fwrite (&block_align, 2, 1, f);
-  guint16 bps = 16;        fwrite (&bps, 2, 1, f);
-  fwrite ("data", 1, 4, f);
-  guint32 dsize32 = (guint32) dsize;
-  fwrite (&dsize32, 4, 1, f);
-  if (dsize) fwrite (copy, 1, dsize, f);
-  fclose (f);
+  gboolean ok = f != NULL;
+  int e = errno;
+  if (f)
+    {
+      ok = (fwrite (hdr, 1, sizeof hdr, f) == sizeof hdr
+            && fwrite (copy, 1, dsize, f) == dsize);
+      e = errno;
+      if (fclose (f) != 0 && ok)
+        {
+          ok = FALSE;
+          e = errno;
+        }
+    }
   g_free (copy);
-  return TRUE;
+  if (!ok)
+    g_set_error (err, G_FILE_ERROR, g_file_error_from_errno (e),
+                 "cmacs-audio: write %s: %s", path, g_strerror (e));
+  return ok;
 }
 
 /* --- Anchoring -------------------------------------------------------- */

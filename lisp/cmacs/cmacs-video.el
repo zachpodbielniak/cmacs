@@ -192,23 +192,25 @@ primitive `cmacs-video--open-1':
 (defun cmacs-video-toggle-mute (handle)
   "Toggle audio mute of HANDLE."
   (interactive (list (cmacs-video--read-handle)))
-  (let ((muted (not (or (eq (cmacs-video--get-meta handle :muted) t)
-                        (eq (cmacs-video--get-meta handle :muted) nil)))))
-    (cmacs-video-set-mute handle (not muted))))
+  (cmacs-video-set-mute
+   handle (not (plist-get (cmacs-video--properties handle) :muted))))
+
+(defun cmacs-video--change-volume (handle delta)
+  "Add DELTA to the volume of HANDLE, within 0.0..1.0."
+  (let ((v (or (plist-get (cmacs-video--properties handle) :volume) 1.0)))
+    (cmacs-video-set-volume handle (min 1.0 (max 0.0 (+ v delta))))))
 
 ;;;###autoload
 (defun cmacs-video-volume-up (handle)
   "Increase volume of HANDLE by 0.05."
   (interactive (list (cmacs-video--read-handle)))
-  (let ((v (or (cmacs-video--get-meta handle :volume) 1.0)))
-    (cmacs-video-set-volume handle (min 1.0 (+ v 0.05)))))
+  (cmacs-video--change-volume handle 0.05))
 
 ;;;###autoload
 (defun cmacs-video-volume-down (handle)
   "Decrease volume of HANDLE by 0.05."
   (interactive (list (cmacs-video--read-handle)))
-  (let ((v (or (cmacs-video--get-meta handle :volume) 1.0)))
-    (cmacs-video-set-volume handle (max 0.0 (- v 0.05)))))
+  (cmacs-video--change-volume handle -0.05))
 
 ;;;###autoload
 (defun cmacs-video-show-info (handle)
@@ -237,17 +239,6 @@ primitive `cmacs-video--open-1':
   (if (cmacs-video-snapshot-to-file handle path)
       (message "Snapshot saved: %s" path)
     (message "Snapshot failed: no frame available yet.")))
-
-(defun cmacs-video--get-meta (handle key)
-  "Look up a memoised metadata value for HANDLE.
-Returns the value stored under KEY in the buffer-local meta table,
-or nil if absent.  Used for client-side volume/mute caching since
-GStreamer's `volume' property is read-only-after-set."
-  (let ((tbl (alist-get handle cmacs-video--meta-table)))
-    (and tbl (plist-get tbl key))))
-
-(defvar cmacs-video--meta-table nil
-  "Per-handle plist cache (volume, mute) maintained by Elisp wrappers.")
 
 ;;;; ────────────────────── Handle selection ──────────────────────
 
@@ -397,7 +388,7 @@ video frame at the geometry registered via
 Pushes an entry onto buffer-local `cmacs-video--streams' so the
 C paint hook draws HANDLE on every redisplay.  Caller is
 responsible for creating an overlay whose `display' property
-reserves the rectangle.
+reserves the rectangle.  Killing the buffer closes HANDLE.
 
 Returns the marker the stream is anchored on."
   (let* ((marker (copy-marker (point) t))
@@ -405,6 +396,7 @@ Returns the marker the stream is anchored on."
          (h (or pixel-height cmacs-video-default-height)))
     (cmacs-video-attach-buffer handle marker)
     (push (list handle :marker marker :w w :h h) cmacs-video--streams)
+    (add-hook 'kill-buffer-hook #'cmacs-video--cleanup-buffer nil t)
     marker))
 
 ;;;; ────────────────────── Process / frame shutdown ──────────────────────

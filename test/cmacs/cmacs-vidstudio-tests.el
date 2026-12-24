@@ -812,5 +812,136 @@ the mouth is open.")
               (should (string-match-p "264" enc))))
         (delete-file out)))))
 
+;;; Saving and reopening every kind of clip
+
+(defun cmacs-vidstudio-tests--clips (h)
+  "The (clip ...) forms of project H, without their :from and ids."
+  (let ((data (car (read-from-string (cmacs-vidstudio-serialize h)))) out)
+    (cl-labels ((walk (x)
+                  (when (consp x)
+                    (if (eq (car x) 'clip)
+                        (push x out)
+                      (while (consp x) (walk (pop x)))))))
+      (walk data))
+    (nreverse out)))
+
+(ert-deftest cmacs-vidstudio-generated-clips-survive-reopening ()
+  "Shapes, captions, gradients and rich text come back as they were saved.
+They used to be written as solids of zero opacity: a saved project
+reopened without them."
+  (cmacs-vidstudio-tests--skip-unless)
+  (let ((srt (make-temp-file "cmacs-vidstudio-" nil ".srt"
+                             "1\n00:00:00,000 --> 00:00:02,000\nHELLO\n")))
+    (unwind-protect
+        (cmacs-vidstudio-tests--with-proj p 160 90 30.0
+          (dolist (id (list
+                       (cmacs-vidstudio-add-shape-rect p 0 10 20 10 60 40
+                                                       '(255 0 0 255))
+                       (cmacs-vidstudio-add-shape-circle p 0 10 80 45 30
+                                                         '(0 255 0 255))
+                       (cmacs-vidstudio-add-caption p 0 srt 10
+                                                    '(24 255 255 0 255))
+                       (cmacs-vidstudio-add-gradient-clip
+                        p 0 10 '(255 0 0 255) '(0 0 255 255) nil)
+                       (cmacs-vidstudio-add-gradient-clip
+                        p 0 10 '(255 0 0 255) '(0 0 255 255) t)
+                       (cmacs-vidstudio-add-rich-text p 0 "RICH" 10 28 2
+                                                      '(0 255 255 255))))
+            (should (>= id 0)))
+          (let* ((text (cmacs-vidstudio-serialize p))
+                 (q (cmacs-vidstudio--build-from-sexp
+                     (car (read-from-string text)))))
+            (unwind-protect
+                (progn
+                  (should (= (cmacs-vidstudio-total-frames q) 60))
+                  (should (equal (cmacs-vidstudio-tests--clips q)
+                                 (cmacs-vidstudio-tests--clips p)))
+                  ;; The same pictures, clip by clip.
+                  (dolist (frame '(5 15 25 35 45 55))
+                    (should (equal (cmacs-vidstudio-render-ppm q frame)
+                                   (cmacs-vidstudio-render-ppm p frame))))
+                  (should (equal (cmacs-vidstudio-frame-pixel q 5 40 30)
+                                 '(255 0 0 255)))
+                  (should (equal (cmacs-vidstudio-frame-pixel q 15 80 45)
+                                 '(0 255 0 255)))
+                  ;; The caption draws something.
+                  (should (string-match-p
+                           "[^\0]"
+                           (substring (cmacs-vidstudio-render-ppm q 25) 20))))
+              (cmacs-vidstudio-free q))))
+      (delete-file srt))))
+
+(ert-deftest cmacs-vidstudio-old-project-still-loads ()
+  "A project file from before the new clip kinds opens unchanged."
+  (cmacs-vidstudio-tests--skip-unless)
+  (cmacs-vidstudio-tests--with-proj p 64 48 30.0
+    (cmacs-vidstudio-add-solid-clip p 0 10 255 0 0 255)
+    (cmacs-vidstudio-add-text-clip p 0 "HI" 10 0 255 0 255)
+    ;; Only what an old file could hold.
+    (let* ((text (cmacs-vidstudio-serialize p))
+           (old (replace-regexp-in-string
+                 " *(\\(?:params\\|color2\\)[^()]*)" "" text))
+           (q (cmacs-vidstudio--build-from-sexp (car (read-from-string old)))))
+      (unwind-protect
+          (progn
+            (should (= (cmacs-vidstudio-total-frames q) 20))
+            (dolist (frame '(5 15))
+              (should (equal (cmacs-vidstudio-render-ppm q frame)
+                             (cmacs-vidstudio-render-ppm p frame)))))
+        (cmacs-vidstudio-free q)))))
+
+(ert-deftest cmacs-vidstudio-audio-follows-the-timeline ()
+  "The mixed audio is as long as the timeline is now.
+The first mix used to be kept when clips were added after it."
+  (cmacs-vidstudio-tests--skip-unless)
+  (let ((in (make-temp-file "cmacs-vidstudio-" nil ".wav"))
+        (out (make-temp-file "cmacs-vidstudio-" nil ".wav"))
+        (coding-system-for-write 'binary)
+        (le (lambda (v n) (apply #'unibyte-string
+                                 (cl-loop for i below n collect
+                                          (logand (ash v (* -8 i)) 255))))))
+    (unwind-protect
+        (cmacs-vidstudio-tests--with-proj p 32 32 30.0
+          ;; Half a second of 8 kHz mono.
+          (write-region
+           (concat "RIFF" (funcall le (+ 36 8000) 4) "WAVEfmt "
+                   (funcall le 16 4) (funcall le 1 2) (funcall le 1 2)
+                   (funcall le 8000 4) (funcall le 16000 4)
+                   (funcall le 2 2) (funcall le 16 2)
+                   "data" (funcall le 8000 4)
+                   (apply #'concat (make-list 4000 (unibyte-string 0 32))))
+           nil in nil 'silent)
+          (let ((size (lambda ()
+                        (cmacs-vidstudio-export-audio p out 0)
+                        (- (file-attribute-size (file-attributes out)) 44.0)))
+                one two)
+            (cmacs-vidstudio-add-solid-clip p 0 30 255 0 0 255)
+            (should (>= (cmacs-vidstudio-add-audio-file p in 0 1.0) 0))
+            (setq one (funcall size))
+            (cmacs-vidstudio-add-solid-clip p 0 60 0 255 0 255)
+            (setq two (funcall size))
+            (should (> one 0))
+            (should (< 2.9 (/ two one) 3.1))))
+      (delete-file in)
+      (delete-file out))))
+
+(ert-deftest cmacs-vidstudio-keyframe-keeps-the-transform ()
+  "Keyframing one thing leaves the clip's own position alone."
+  (cmacs-vidstudio-tests--skip-unless)
+  (dolist (param '(0 2))                ; opacity, y
+    (cmacs-vidstudio-tests--with-proj p 100 100 30.0
+      (let ((c (cmacs-vidstudio-add-shape-rect p 0 30 0 0 20 20
+                                               '(255 0 0 255)))
+            (red (lambda (x y)
+                   (> (nth 0 (cmacs-vidstudio-frame-pixel p 10 x y)) 200))))
+        (cmacs-vidstudio-set-transform p c 50.0 0.0 1.0 1.0 0.0)
+        (let ((before (list (funcall red 60 10) (funcall red 10 10)))
+              (value (if (= param 0) 1.0 0.0)))
+          (should (member before '((t nil))))
+          (cmacs-vidstudio-add-keyframe p c param 0 value)
+          (cmacs-vidstudio-add-keyframe p c param 29 value)
+          (should (equal before (list (funcall red 60 10)
+                                      (funcall red 10 10)))))))))
+
 (provide 'cmacs-vidstudio-tests)
 ;;; cmacs-vidstudio-tests.el ends here

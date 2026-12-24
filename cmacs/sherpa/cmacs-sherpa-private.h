@@ -96,6 +96,7 @@ struct CmacsSherpaHandle
   gint64               opened_us;
   gint64               last_used_us;
   char                *model;     /* short description for listings */
+  GVariant            *facts;     /* what `info' last said; see refresh_facts */
 };
 
 struct CmacsSherpaJob

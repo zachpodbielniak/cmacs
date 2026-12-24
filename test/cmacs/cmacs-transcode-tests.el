@@ -521,5 +521,120 @@ mirrors it under the output directory (the album/season use case)."
   (should-not (cmacs-transcode--stage-in-p "/ssh:box:/a/f.mp4" 'auto))
   (should-not (cmacs-transcode--stage-in-p "/home/u/f.mp4" 'local)))
 
+;;; ---------------------------------------------------------------------
+;;; No output is written over another input's
+;;; ---------------------------------------------------------------------
+
+(defmacro cmacs-transcode-tests--with-queue (dir options &rest body)
+  "Run BODY in a queue buffer with OPTIONS and DIR bound to a temp directory."
+  (declare (indent 2))
+  `(let ((,dir (file-name-as-directory
+                (file-truename (make-temp-file "cmacs-transcode-" t))))
+         (cmacs-transcode--written (make-hash-table :test #'equal)))
+     (unwind-protect
+         (with-temp-buffer
+           (cmacs-transcode-mode)
+           (setq cmacs-transcode--options
+                 (append (list ,@options) cmacs-transcode--options))
+           ,@body)
+       (delete-directory ,dir t))))
+
+(defun cmacs-transcode-tests--touch (&rest files)
+  "Create FILES and return them."
+  (dolist (f files) (make-directory (file-name-directory f) t)
+          (write-region "x" nil f nil 'silent))
+  files)
+
+(defun cmacs-transcode-tests--outputs ()
+  "The base names of the queue's outputs, in order."
+  (mapcar (lambda (j) (file-name-nondirectory (cmacs-transcode-job-output j)))
+          cmacs-transcode--jobs))
+
+(ert-deftest cmacs-transcode-test-outputs-are-distinct ()
+  "Inputs that want one output each get their own, also when options change."
+  (cmacs-transcode-tests--skip-unless-loaded)
+  (cmacs-transcode-tests--with-queue
+      dir (:output-dir (concat dir "out") :format "mkv" :overwrite t
+                       :process-filter nil)
+    (let ((ins (list (concat dir "x/talk.mov") (concat dir "x/talk.mp4")
+                     (concat dir "y/talk.mp4") (concat dir "z/talk.mp4")))
+          (want '("talk.mkv" "talk.mp4.mkv" "talk.mp4-2.mkv" "talk.mp4-3.mkv")))
+      (mapc #'cmacs-transcode--enqueue-file ins)
+      (should (equal (cmacs-transcode-tests--outputs) want))
+      (cmacs-transcode--recompute-outputs)
+      (should (equal (cmacs-transcode-tests--outputs) want))
+      (setq cmacs-transcode--options
+            (append '(:format "mp4") cmacs-transcode--options))
+      ;; One that already runs keeps its name, and nobody else gets it.
+      (setf (cmacs-transcode-job-status (car (last cmacs-transcode--jobs)))
+            'running)
+      (setf (cmacs-transcode-job-output (car (last cmacs-transcode--jobs)))
+            (concat dir "out/talk.mp4"))
+      (cmacs-transcode--recompute-outputs)
+      (let ((outs (cmacs-transcode-tests--outputs)))
+        (should (equal (car (last outs)) "talk.mp4"))
+        (should (= 4 (length (delete-dups (copy-sequence outs)))))))))
+
+(ert-deftest cmacs-transcode-test-output-is-never-an-input ()
+  "No job writes over a queued input, whichever was queued first."
+  (cmacs-transcode-tests--skip-unless-loaded)
+  (dolist (order '(("a.mov" "a.mkv") ("a.mkv" "a.mov")))
+    (cmacs-transcode-tests--with-queue
+        dir (:output-dir nil :format "mkv" :overwrite t :process-filter nil)
+      (setq cmacs-transcode--options
+            (append (list :output-dir dir) cmacs-transcode--options))
+      (dolist (f order) (cmacs-transcode--enqueue-file (concat dir f)))
+      (let ((ins (mapcar #'cmacs-transcode-job-input cmacs-transcode--jobs))
+            (outs (mapcar #'cmacs-transcode-job-output cmacs-transcode--jobs)))
+        (should-not (cl-intersection ins outs :test #'equal))
+        (should-not (equal (car outs) (cadr outs)))))))
+
+(ert-deftest cmacs-transcode-test-existing-output-of-another-input ()
+  "A result made earlier from another input keeps its file."
+  (cmacs-transcode-tests--skip-unless-loaded)
+  (cmacs-transcode-tests--with-queue
+      dir (:output-dir (concat dir "out") :format "mkv" :overwrite t
+                       :process-filter nil)
+    (let ((a (concat dir "x/talk.mov")) (b (concat dir "y/talk.mov")))
+      (cmacs-transcode-tests--touch (concat dir "out/talk.mkv"))
+      (cmacs-transcode--record-output (concat dir "out/talk.mkv") a)
+      (cmacs-transcode--enqueue-file b)
+      (cmacs-transcode--enqueue-file a)
+      ;; Its own input may make it again.
+      (should (equal (cmacs-transcode-tests--outputs)
+                     '("talk.mov.mkv" "talk.mkv")))
+      (should-not (cmacs-transcode--unknown-outputs)))))
+
+(ert-deftest cmacs-transcode-test-start-asks-before-replacing ()
+  "Files this session did not make are replaced only after a yes."
+  (cmacs-transcode-tests--skip-unless-loaded)
+  (cmacs-transcode-tests--with-queue
+      dir (:output-dir (concat dir "out") :format "mkv" :overwrite t
+                       :process-filter nil)
+    (let (asked ran (answer nil))
+      (cmacs-transcode-tests--touch (concat dir "out/talk.mkv"))
+      (cmacs-transcode--enqueue-file (concat dir "talk.mov"))
+      (cl-letf (((symbol-function 'yes-or-no-p)
+                 (lambda (p) (push p asked) answer))
+                ((symbol-function 'cmacs-transcode--resolve) (lambda () 'host))
+                ((symbol-function 'cmacs-transcode--run)
+                 (lambda (_) (setq ran t))))
+        (should-error (call-interactively #'cmacs-transcode-start)
+                      :type 'user-error)
+        (should (string-search "talk.mkv" (car asked)))
+        (should-not ran)
+        (setq answer t)
+        (call-interactively #'cmacs-transcode-start)
+        (should ran)
+        ;; A program that starts the queue is never asked.
+        (setq asked nil ran nil)
+        (cmacs-transcode-start)
+        (should ran)
+        (should-not asked)
+        ;; Nothing to replace, nothing to ask.
+        (delete-file (concat dir "out/talk.mkv"))
+        (call-interactively #'cmacs-transcode-start)
+        (should-not asked)))))
+
 (provide 'cmacs-transcode-tests)
 ;;; cmacs-transcode-tests.el ends here

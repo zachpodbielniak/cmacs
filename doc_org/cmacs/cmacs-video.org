@@ -249,7 +249,7 @@ front frame to a PNG.  Returns =t= on success.
 ** TLS validation flags
 
 The =rtspsrc= element exposes =tls-validation-flags=
-(=GTlsCertificateFlags=).  Bits we toggle:
+(=GTlsCertificateFlags=):
 
 | Flag                       | Meaning                                    |
 |----------------------------+--------------------------------------------|
@@ -259,23 +259,9 @@ The =rtspsrc= element exposes =tls-validation-flags=
 | =EXPIRED=                  | Certificate has expired.                   |
 | =REVOKED=                  | Certificate revoked by issuer.             |
 
-The default for cmacs-video accepts =UNKNOWN_CA |
-BAD_IDENTITY | INSECURE= (lenient on identity, strict on expiry
-/ revocation --- the common NVR self-signed case).
-=:insecure t= disables all validation.
-
-** Certificate pinning
-
-Recommended for production:
-
-#+begin_src bash
-openssl s_client -connect NVR:7441 -showcerts </dev/null 2>/dev/null \
-  | openssl x509 -outform PEM > ~/.config/cmacs/unifi-ca.pem
-#+end_src
-
-Then pass =:tls-database= via the lower-level
-=cmacs-video--open-1= primitive (the elisp wrapper hides this
-for brevity; pin-cert plumbing is the user's responsibility).
+The flags name the problems that refuse the connection.  All are checked
+by default; =:insecure t= checks none.  A camera or NVR with a self-signed
+certificate, as most have, therefore needs =:insecure t=.
 
 ** Latency tuning
 
@@ -327,11 +313,13 @@ cmacs-video pipeline.
 For live URIs, a 1 Hz timer monitors the timestamp of the most
 recent appsink sample.  Two thresholds:
 
-| Threshold                          | Action                          |
-|------------------------------------+---------------------------------|
-| =cmacs-video-stall-threshold-ms=   | State → =stalled= (UI signal).   |
-| =cmacs-video-stall-grace-ms=       | Post a synthetic error +        |
-|                                    | exponential-backoff reconnect.  |
+| No sample for | Action                                                  |
+|---------------+---------------------------------------------------------|
+| 5 s           | State → =stalled= (UI signal).                          |
+| 3 s more      | Post a synthetic error + exponential-backoff reconnect. |
+
+Both are fixed in =cmacs/video/cmacs-video-stream.c=
+(=stall_threshold_us=, =stall_grace_us=); there is no option for them.
 
 This is mandatory: older =gst-plugins-good= (<1.22) reports only
 =WARNING= on UDP packet loss, so the pipeline silently freezes on
@@ -381,7 +369,7 @@ Each path key is the random suffix from Unifi Protect's RTSPS URL."
       (setq cmacs-video--standalone-handle
             (cmacs-video-open uri
                               :width 640 :height 360
-                              :insecure t   ; switch to :tls-database when pinned
+                              :insecure t   ; self-signed certificate
                               :on-state #'unifi-cam--state-cb)))
     (pop-to-buffer buf)
     (with-current-buffer buf
@@ -414,9 +402,8 @@ fallback or check whether the upstream camera changed its codec.
 
 ** TLS handshake failure
 
-For self-signed NVRs, first try =:insecure t= to confirm
-reachability.  Then pin the cert via =:tls-database= for
-production.
+The certificate did not pass.  A self-signed one, as NVRs and cameras
+have, needs =:insecure t=.
 
 ** No audio with =:audio t=
 

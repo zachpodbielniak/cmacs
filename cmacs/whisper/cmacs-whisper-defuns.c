@@ -353,22 +353,39 @@ for music.  Returns a new unibyte string.  */)
     return make_unibyte_string ((const char *) x,
                                 n_in * (ptrdiff_t) sizeof (int16_t));
 
-  ptrdiff_t n_out = (ptrdiff_t) (((double) n_in * (double) tr) / (double) fr);
-  int16_t *y = g_new (int16_t, n_out > 0 ? n_out : 1);
-  double step = (double) fr / (double) tr;
-  for (ptrdiff_t i = 0; i < n_out; i++)
-    {
-      double pos = (double) i * step;
-      ptrdiff_t k = (ptrdiff_t) pos;
-      double frac = pos - (double) k;
-      double a = x[k < n_in ? k : n_in - 1];
-      double b = x[k + 1 < n_in ? k + 1 : n_in - 1];
-      double v = a + (b - a) * frac;
-      y[i] = (int16_t) lrint (v);
-    }
+  if (fr > INT_MAX)
+    xsignal2 (Qargs_out_of_range, from_rate, make_fixnum (INT_MAX));
+  if (tr > INT_MAX)
+    xsignal2 (Qargs_out_of_range, to_rate, make_fixnum (INT_MAX));
+
+  size_t n_out = 0;
+  int16_t *y = cmacs_whisper_resample_s16 (x, n_in, (int) fr, (int) tr, &n_out);
   Lisp_Object out = make_unibyte_string ((const char *) y,
-                                         n_out * (ptrdiff_t) sizeof (int16_t));
+                                         n_out * sizeof (int16_t));
   g_free (y);
+  return out;
+}
+
+DEFUN ("cmacs-whisper--read-wav", Fcmacs_whisper__read_wav,
+       Scmacs_whisper__read_wav, 1, 1, 0,
+       doc: /* Internal: the samples a transcription of WAV file PATH is given.
+A unibyte string of mono S16LE at 16 kHz.  */)
+  (Lisp_Object path)
+{
+  CHECK_STRING (path);
+  Lisp_Object enc = ENCODE_FILE (Fexpand_file_name (path, Qnil));
+  size_t n = 0;
+  GError *err = NULL;
+  int16_t *pcm = cmacs_whisper_read_wav (SSDATA (enc), &n, &err);
+  if (!pcm)
+    {
+      Lisp_Object msg = build_string (err ? err->message : "WAV read failed");
+      if (err) g_error_free (err);
+      xsignal1 (Qerror, msg);
+    }
+  Lisp_Object out = make_unibyte_string ((const char *) pcm,
+                                         n * sizeof (int16_t));
+  g_free (pcm);
   return out;
 }
 
@@ -389,6 +406,7 @@ syms_of_cmacs_whisper_defuns (void)
   defsubr (&Scmacs_whisper_vad_list);
   defsubr (&Scmacs_whisper_pcm_levels);
   defsubr (&Scmacs_whisper_pcm_resample);
+  defsubr (&Scmacs_whisper__read_wav);
 
   DEFVAR_LISP ("cmacs-speech-threads", Vcmacs_speech_threads,
 	       doc: /* CPU threads one transcription uses when its caller names none.

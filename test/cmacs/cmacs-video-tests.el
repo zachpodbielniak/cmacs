@@ -193,6 +193,123 @@ is to prove that the assertion below is exercised on every CI run."
     (should-not (memq a (cmacs-video-list)))
     (should-not (memq b (cmacs-video-list)))))
 
+(defun cmacs-video-tests--child (form)
+  "Evaluate FORM in a child Emacs and return (EXIT . OUTPUT).
+For what used to crash: EXIT is a signal name when it still does."
+  (with-temp-buffer
+    (cons (call-process (expand-file-name invocation-name invocation-directory)
+                        nil t nil "-Q" "--batch" "--eval" (format "%S" form))
+          (buffer-string))))
+
+(ert-deftest cmacs-video-test-close-while-playing ()
+  "Closing a stream with frames on the way to the screen is safe.
+A redraw queued by the streaming thread used to outlive the stream.
+The old use after free seldom crashed: this guards the order of the
+teardown, it does not prove the race is gone."
+  (skip-unless (cmacs-feature-p 'video))
+  (let ((r (cmacs-video-tests--child
+            '(progn
+               (dotimes (_ 25)
+                 (let ((h (cmacs-video--open-test-pipeline 64 48)))
+                   (cmacs-video-attach-buffer h (point-min-marker))
+                   ;; Decode without running the main loop, so that what
+                   ;; the streaming thread queues is still queued.
+                   (call-process "sleep" nil nil nil "0.06")
+                   (cmacs-video-close h)
+                   (garbage-collect)
+                   (sleep-for 0.01)))
+               (princ (list 'alive (cmacs-video-list)))))))
+    (should (equal r '(0 . "(alive nil)")))))
+
+(defmacro cmacs-video-tests--with-file (var args &rest body)
+  "Run BODY with VAR bound to a stream opened with ARGS on a missing file."
+  (declare (indent 2))
+  `(let ((,var (cmacs-video--open-1 "file:///nonexistent.mkv" ,@args)))
+     (unwind-protect (progn ,@body)
+       (cmacs-video-close ,var))))
+
+(ert-deftest cmacs-video-test-audio-option ()
+  "`:audio t' plays the sound and its absence does not."
+  (skip-unless (cmacs-feature-p 'video))
+  (cmacs-video-tests--with-file h (:audio t :autoplay nil)
+    (let ((sink (plist-get (cmacs-video--properties h) :audio-sink)))
+      (should (stringp sink))
+      (should-not (string-match-p "fakesink" sink))))
+  (cmacs-video-tests--with-file h (:autoplay nil)
+    (let ((sink (plist-get (cmacs-video--properties h) :audio-sink)))
+      (should (or (null sink) (string-match-p "fakesink" sink))))))
+
+(ert-deftest cmacs-video-test-autoplay-option ()
+  "`:autoplay nil' opens the stream paused, on its first frame."
+  (skip-unless (and (cmacs-feature-p 'video)
+                    (executable-find "ffmpeg")))
+  (let ((clip (make-temp-file "cmacs-video-" nil ".mkv")))
+    (unwind-protect
+        (progn
+          (skip-unless
+           (eql 0 (call-process "ffmpeg" nil nil nil "-y" "-f" "lavfi" "-i"
+                                "testsrc=size=64x48:rate=25:duration=3"
+                                "-c:v" "ffv1" clip)))
+          (dolist (autoplay '(nil t))
+            (let ((h (cmacs-video--open-1 (concat "file://" clip)
+                                          :autoplay autoplay)))
+              (unwind-protect
+                  (if autoplay
+                      (should (cmacs-video-tests--wait-until
+                               (lambda ()
+                                 (> (cmacs-video-frames-decoded h) 5))
+                               5.0))
+                    (sleep-for 1.0)
+                    (should-not (memq (cmacs-video-state h) '(playing eos)))
+                    (should (<= (cmacs-video-frames-decoded h) 1))
+                    ;; And it still plays when asked.
+                    (cmacs-video-play h)
+                    (should (cmacs-video-tests--wait-until
+                             (lambda () (> (cmacs-video-frames-decoded h) 5))
+                             5.0)))
+                (cmacs-video-close h)))))
+      (delete-file clip))))
+
+(ert-deftest cmacs-video-test-mute-and-volume-keys ()
+  "Mute toggles both ways, and the volume keys move from where it is."
+  (skip-unless (cmacs-feature-p 'video))
+  (cmacs-video-tests--with-file h (:audio t :autoplay nil)
+    (let ((get (lambda (key) (plist-get (cmacs-video--properties h) key))))
+      (should-not (funcall get :muted))
+      (cmacs-video-toggle-mute h)
+      (should (funcall get :muted))
+      (cmacs-video-toggle-mute h)
+      (should-not (funcall get :muted))
+      (cmacs-video-set-volume h 0.5)
+      (dotimes (_ 3) (cmacs-video--change-volume h -0.05))
+      (should (< (abs (- (funcall get :volume) 0.35)) 0.01))
+      (dotimes (_ 40) (cmacs-video--change-volume h 0.05))
+      (should (< (abs (- (funcall get :volume) 1.0)) 0.01)))))
+
+(ert-deftest cmacs-video-test-tls-validation ()
+  "RTSPS refuses every certificate problem unless told `:insecure'."
+  (skip-unless (cmacs-feature-p 'video))
+  (cmacs-video-tests--with-file h (:autoplay nil)
+    ;; G_TLS_CERTIFICATE_VALIDATE_ALL: expired (8) and revoked (16) too.
+    (should (= (plist-get (cmacs-video--properties h) :tls-flags) #x7f)))
+  (cmacs-video-tests--with-file h (:autoplay nil :insecure t)
+    (should (= (plist-get (cmacs-video--properties h) :tls-flags) 0))))
+
+(ert-deftest cmacs-video-test-org-clear-keeps-other-streams ()
+  "Clearing the Org overlays leaves a stream anchored by hand registered."
+  (skip-unless (cmacs-feature-p 'video))
+  (with-temp-buffer
+    (insert "text\n")
+    (let ((h (cmacs-video--open-test-pipeline 64 48)))
+      (unwind-protect
+          (progn
+            (cmacs-video-attach-to-point h 64 48)
+            (cmacs-video-org--clear-overlays)
+            (should (assq h cmacs-video--streams))
+            (should (memql h (cmacs-video-list))))
+        (when (memql h (cmacs-video-list))
+          (cmacs-video-close h))))))
+
 (provide 'cmacs-video-tests)
 
 ;;; cmacs-video-tests.el ends here

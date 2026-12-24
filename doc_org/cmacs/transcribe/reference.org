@@ -63,6 +63,12 @@ the transcript, segments, and duration.  When the remote tools are missing from
 | =cmacs-transcribe-emit-vtt=           | =nil=    | Also write a WebVTT =.vtt= file.                     |
 | =cmacs-transcribe-emit-timestamped-txt= | =nil=  | Also write a =[HH:MM:SS] text= =.ts.txt= file.      |
 
+Two inputs never share an output: with =base= naming a second =talk.*=
+becomes =talk.mov.txt=, then =talk.mov-2.txt=.  Starting interactively asks
+before replacing files not made in this session; from Lisp it only logs.  A
+summary never replaces an Org file that lacks this input's =- Source file:=
+line.
+
 * Summarisation options (cmacs-ai)
 
 | Option                                | Default    | Meaning                                        |

@@ -39,9 +39,22 @@ typedef struct
 } VidKey;
 
 /* Clip kind, recorded for save/load (the LrgReelClip alone can't reproduce
-   its creation params portably). */
+   its creation params portably).  The numbers are the file format and
+   `cmacs-vidstudio--replay-clip' switches on them: append, never
+   renumber.  Every function that appends a clip must record its kind
+   (seg_meta, plus seg_params for the kinds from SHAPE_RECT on) -- a clip
+   without one is saved as kind 0, an invisible solid.  */
 enum { CMACS_VID_KIND_SOLID = 0, CMACS_VID_KIND_IMAGE, CMACS_VID_KIND_VIDEO,
-       CMACS_VID_KIND_TEXT, CMACS_VID_KIND_SKEL2D };
+       CMACS_VID_KIND_TEXT, CMACS_VID_KIND_SKEL2D,
+       CMACS_VID_KIND_SHAPE_RECT,       /* params X Y W H */
+       CMACS_VID_KIND_SHAPE_CIRCLE,     /* params CX CY RADIUS */
+       CMACS_VID_KIND_CAPTION,          /* asset SRT, params FONT-SIZE */
+       CMACS_VID_KIND_GRADIENT,         /* params RADIAL, col2 = end */
+       CMACS_VID_KIND_RICH_TEXT,        /* params FONT-SIZE EFFECT */
+       CMACS_VID_KIND_LOOP,             /* params LOOP-SECS */
+       CMACS_VID_KIND_FREEZE };         /* params FREEZE-SECS */
+
+#define CMACS_VID_MAX_PARAMS 4
 
 /* One blend-shape weight key on a skeleton2d clip (clip-relative seconds). */
 typedef struct
@@ -100,7 +113,10 @@ typedef struct
   /* Creation descriptor (for serialization). */
   int                 kind;
   char               *asset;    /* image/video path or text string */
-  guint8              col[4];   /* solid / text colour */
+  guint8              col[4];   /* solid / text / fill colour */
+  guint8              col2[4];  /* gradient end colour */
+  double              params[CMACS_VID_MAX_PARAMS]; /* see the kind enum */
+  int                 n_params;
   double              in_sec, out_sec;   /* video slice */
   VidSkel            *skel;     /* skeleton2d clips only; borrowed */
 } VidSeg;
@@ -150,6 +166,7 @@ struct CmacsVidProject
   int        export_threads;    /* encoder threads; 0 = exporter default */
   GArray      *audio;           /* of VidAudioSeg */
   LrgWaveData *mixed;           /* cached mix, or NULL (invalidated on edit) */
+  int          mixed_frames;    /* timeline length MIXED was made for */
   gboolean     audio_dirty;
   guint        audio_sample_rate;
   guint        audio_channels;
@@ -162,6 +179,8 @@ static gboolean find_seg (CmacsVidProject *p, gint id, VidTrack **out_track,
 static void seg_meta (CmacsVidProject *p, gint id, int kind, const char *asset,
                       guint8 r, guint8 g, guint8 b, guint8 a,
                       double in, double out);
+static void seg_params (CmacsVidProject *p, gint id, int n, double a, double b,
+                        double c, double d);
 static void proj_apply_animation (CmacsVidProject *p, int global_frame);
 static void skel_refresh_lip_offset (CmacsVidProject *p, VidSkel *k);
 static VidAudioSeg *find_audio (CmacsVidProject *p, gint id);
@@ -254,9 +273,9 @@ cmacs_vidstudio_proj_new (int w, int h, double fps)
 void
 cmacs_vidstudio_proj_free (CmacsVidProject *p)
 {
-  g_free (p->export_preset);
   if (p == NULL)
     return;
+  g_free (p->export_preset);
   g_clear_pointer (&p->tracks, g_ptr_array_unref);
   g_clear_pointer (&p->audio, g_array_unref);
   g_clear_object (&p->mixed);
@@ -385,6 +404,23 @@ seg_meta (CmacsVidProject *p, gint id, int kind, const char *asset,
   s->in_sec = in; s->out_sec = out;
 }
 
+/* Record the N kind-specific creation parameters of a seg (see the kind
+   enum for what they mean).  */
+static void
+seg_params (CmacsVidProject *p, gint id, int n, double a, double b, double c,
+            double d)
+{
+  VidTrack *t = NULL;
+  guint si = 0;
+  VidSeg *s;
+
+  if (id < 0 || !find_seg (p, id, &t, &si))
+    return;
+  s = &g_array_index (t->segs, VidSeg, si);
+  s->n_params = MIN (n, CMACS_VID_MAX_PARAMS);
+  s->params[0] = a; s->params[1] = b; s->params[2] = c; s->params[3] = d;
+}
+
 gint
 cmacs_vidstudio_proj_add_solid_clip (CmacsVidProject *p, guint track,
                                      int duration, guint8 r, guint8 g,
@@ -416,9 +452,17 @@ cmacs_vidstudio_proj_add_gradient_clip (CmacsVidProject *p, guint track,
                 : lrg_reel_gradient_clip_new_linear (&a, &b,
                                                      GRL_GRADIENT_AXIS_VERTICAL);
   id = append_clip (p, track, LRG_REEL_CLIP (clip), duration);
-  /* Gradient clips serialize their kind + start colour only (v1 gap: the end
-     colour + radial flag are not persisted). */
-  seg_meta (p, id, CMACS_VID_KIND_SOLID, NULL, ar, ag, ab, aa, 0, 0);
+  seg_meta (p, id, CMACS_VID_KIND_GRADIENT, NULL, ar, ag, ab, aa, 0, 0);
+  seg_params (p, id, 1, radial ? 1 : 0, 0, 0, 0);
+  {
+    VidTrack *t = NULL;
+    guint si = 0;
+    if (find_seg (p, id, &t, &si))
+      {
+        VidSeg *s = &g_array_index (t->segs, VidSeg, si);
+        s->col2[0] = br; s->col2[1] = bg; s->col2[2] = bb; s->col2[3] = ba;
+      }
+  }
   return id;
 }
 
@@ -429,9 +473,13 @@ cmacs_vidstudio_proj_add_shape_rect (CmacsVidProject *p, guint track,
 {
   LrgReelShapeClip *c = lrg_reel_shape_clip_new_rect (x, y, w, h);
   GrlColor col;
+  gint id;
   col.r = r; col.g = g; col.b = b; col.a = a;
   lrg_reel_shape_clip_set_fill_color (c, &col);
-  return append_clip (p, track, LRG_REEL_CLIP (c), duration);
+  id = append_clip (p, track, LRG_REEL_CLIP (c), duration);
+  seg_meta (p, id, CMACS_VID_KIND_SHAPE_RECT, NULL, r, g, b, a, 0, 0);
+  seg_params (p, id, 4, x, y, w, h);
+  return id;
 }
 
 gint
@@ -441,9 +489,13 @@ cmacs_vidstudio_proj_add_shape_circle (CmacsVidProject *p, guint track,
 {
   LrgReelShapeClip *c = lrg_reel_shape_clip_new_circle (cx, cy, radius);
   GrlColor col;
+  gint id;
   col.r = r; col.g = g; col.b = b; col.a = a;
   lrg_reel_shape_clip_set_fill_color (c, &col);
-  return append_clip (p, track, LRG_REEL_CLIP (c), duration);
+  id = append_clip (p, track, LRG_REEL_CLIP (c), duration);
+  seg_meta (p, id, CMACS_VID_KIND_SHAPE_CIRCLE, NULL, r, g, b, a, 0, 0);
+  seg_params (p, id, 3, cx, cy, radius, 0);
+  return id;
 }
 
 gint
@@ -454,6 +506,7 @@ cmacs_vidstudio_proj_add_caption (CmacsVidProject *p, guint track, int duration,
 {
   LrgReelCaptionClip *c;
   GrlColor col;
+  gint id;
   g_autoptr (GError) err = NULL;
 
   c = lrg_reel_caption_clip_new_from_srt (srt_path, &err);
@@ -465,7 +518,10 @@ cmacs_vidstudio_proj_add_caption (CmacsVidProject *p, guint track, int duration,
     lrg_reel_caption_clip_set_font_size (c, font_size);
   col.r = r; col.g = g; col.b = b; col.a = a;
   lrg_reel_caption_clip_set_color (c, &col);
-  return append_clip (p, track, LRG_REEL_CLIP (c), duration);
+  id = append_clip (p, track, LRG_REEL_CLIP (c), duration);
+  seg_meta (p, id, CMACS_VID_KIND_CAPTION, srt_path, r, g, b, a, 0, 0);
+  seg_params (p, id, 1, font_size, 0, 0, 0);
+  return id;
 }
 
 /* Animated text clip: a functional LrgReelClip whose per-frame render callback
@@ -565,7 +621,8 @@ cmacs_vidstudio_proj_add_rich_text_clip (CmacsVidProject *p, guint track,
     }
   clip = lrg_reel_clip_new_with_func (animtext_render, at, animtext_free);
   id = append_clip (p, track, clip, duration);
-  seg_meta (p, id, CMACS_VID_KIND_TEXT, text, r, g, b, a, 0, 0);
+  seg_meta (p, id, CMACS_VID_KIND_RICH_TEXT, text, r, g, b, a, 0, 0);
+  seg_params (p, id, 2, font_size, effect_type, 0, 0);
   return id;
 }
 
@@ -599,7 +656,9 @@ proj_add_sequence_video (CmacsVidProject *p, guint track, const char *path,
   lrg_reel_sequence_add_child (seq, LRG_REEL_CLIP (vclip));
   g_object_unref (vclip);                 /* the sequence holds a ref now */
   id = append_clip (p, track, LRG_REEL_CLIP (seq), duration);
-  seg_meta (p, id, CMACS_VID_KIND_VIDEO, path, 0, 0, 0, 0, 0, 0);
+  seg_meta (p, id, mode == 1 ? CMACS_VID_KIND_FREEZE : CMACS_VID_KIND_LOOP,
+            path, 0, 0, 0, 0, 0, 0);
+  seg_params (p, id, 1, param, 0, 0, 0);
   return id;
 }
 
@@ -1582,7 +1641,12 @@ proj_mix_audio (CmacsVidProject *p)
 
   if (p == NULL || p->audio == NULL || p->audio->len == 0)
     return NULL;
-  if (!p->audio_dirty && p->mixed != NULL)
+  /* The mix is exactly as long as the timeline, so an edit that only
+     moves the end of the picture makes it stale too.  Compare the length
+     here rather than ask every clip edit to mark the audio dirty.  */
+  total = cmacs_vidstudio_proj_total_frames (p);
+  if (total < 1) total = 1;
+  if (!p->audio_dirty && p->mixed != NULL && p->mixed_frames == total)
     return p->mixed;
 
   at = lrg_reel_audio_track_new (p->fps);
@@ -1606,11 +1670,10 @@ proj_mix_audio (CmacsVidProject *p)
                                               a->trim_end, NULL);
         }
     }
-  total = cmacs_vidstudio_proj_total_frames (p);
-  if (total < 1) total = 1;
   g_clear_object (&p->mixed);
   p->mixed = lrg_reel_audio_track_mix (at, p->audio_sample_rate,
                                        p->audio_channels, total, &err);
+  p->mixed_frames = total;
   p->audio_dirty = FALSE;
   g_object_unref (at);
   return p->mixed;
@@ -1920,7 +1983,7 @@ proj_apply_animation (CmacsVidProject *p, int global_frame)
       for (si = 0; si < t->segs->len; si++)
         {
           VidSeg *s = &g_array_index (t->segs, VidSeg, si);
-          double x = 0, y = 0, scale = 1, rot = 0;
+          double x, y, scale_x, scale_y, rot;
           gboolean has_tf = FALSE;
           int seg_start, local;
 
@@ -1931,6 +1994,12 @@ proj_apply_animation (CmacsVidProject *p, int global_frame)
           if (local < 0 || local >= s->duration)
             continue;              /* clip not on screen this frame */
           proj_seg_rebuild_curves (s);
+          /* A channel without keys keeps the clip's own placement.  */
+          x = lrg_reel_clip_get_x (s->clip);
+          y = lrg_reel_clip_get_y (s->clip);
+          scale_x = lrg_reel_clip_get_scale_x (s->clip);
+          scale_y = lrg_reel_clip_get_scale_y (s->clip);
+          rot = lrg_reel_clip_get_rotation (s->clip);
           for (ci = 0; ci < s->curves->len; ci++)
             {
               VidCurve *c = g_ptr_array_index (s->curves, ci);
@@ -1941,7 +2010,8 @@ proj_apply_animation (CmacsVidProject *p, int global_frame)
                   lrg_reel_clip_set_opacity (s->clip, v); break;
                 case CMACS_VID_KF_X:        x = v; has_tf = TRUE; break;
                 case CMACS_VID_KF_Y:        y = v; has_tf = TRUE; break;
-                case CMACS_VID_KF_SCALE:    scale = v; has_tf = TRUE; break;
+                case CMACS_VID_KF_SCALE:
+                  scale_x = scale_y = v; has_tf = TRUE; break;
                 case CMACS_VID_KF_ROTATION: rot = v; has_tf = TRUE; break;
                 case CMACS_VID_KF_EFFECT_PARAM:
                   proj_apply_effect_param (s->clip, c->effect_index, c->prop, v);
@@ -1950,7 +2020,7 @@ proj_apply_animation (CmacsVidProject *p, int global_frame)
                 }
             }
           if (has_tf)
-            lrg_reel_clip_set_transform (s->clip, x, y, scale, scale, rot);
+            lrg_reel_clip_set_transform (s->clip, x, y, scale_x, scale_y, rot);
         }
     }
 }
@@ -2233,6 +2303,18 @@ cmacs_vidstudio_proj_serialize (CmacsVidProject *p)
           if (s->kind == CMACS_VID_KIND_VIDEO)
             g_string_append_printf (o, " (in %g) (out %g)",
                                     s->in_sec, s->out_sec);
+          if (s->n_params > 0)
+            {
+              int pi;
+              g_string_append (o, " (params");
+              for (pi = 0; pi < s->n_params; pi++)
+                g_string_append_printf (o, " %g", s->params[pi]);
+              g_string_append_c (o, ')');
+            }
+          if (s->kind == CMACS_VID_KIND_GRADIENT)
+            g_string_append_printf (o, " (color2 %u %u %u %u)",
+                                    s->col2[0], s->col2[1], s->col2[2],
+                                    s->col2[3]);
           if (s->trans_type >= 0)
             g_string_append_printf (o,
                 " (transition %d %d %d)", s->trans_type, s->trans_overlap,
@@ -2534,6 +2616,9 @@ cmacs_vidstudio_proj_split_clip (CmacsVidProject *p, gint clip_id, int at_frame)
   tail.kind = s->kind;
   tail.asset = s->asset ? g_strdup (s->asset) : NULL;
   memcpy (tail.col, s->col, sizeof tail.col);
+  memcpy (tail.col2, s->col2, sizeof tail.col2);
+  memcpy (tail.params, s->params, sizeof tail.params);
+  tail.n_params = s->n_params;
   tail.in_sec = s->in_sec;
   tail.out_sec = s->out_sec;
   tail.skel = s->skel;        /* the shared clip owns it */
@@ -2618,6 +2703,7 @@ cmacs_vidstudio_proj_remove_clip (CmacsVidProject *p, gint clip_id,
       g_clear_pointer (&s->asset, g_free);
       s->kind = CMACS_VID_KIND_SOLID;
       memset (s->col, 0, sizeof s->col);
+      s->n_params = 0;
       s->in_sec = 0.0;
       s->out_sec = 0.0;
     }

@@ -66,6 +66,18 @@ cv_plist_get (ptrdiff_t nargs, Lisp_Object *args, Lisp_Object key,
   return Qnil;
 }
 
+/* Whether KEY is among the keyword arguments at all, for the ones whose
+ * default is not nil. */
+static bool
+cv_plist_member (ptrdiff_t nargs, Lisp_Object *args, Lisp_Object key,
+                 ptrdiff_t start)
+{
+  for (ptrdiff_t i = start; i + 1 < nargs; i += 2)
+    if (EQ (args[i], key))
+      return true;
+  return false;
+}
+
 /* ====================================================================
  * DEFUNs
  * ==================================================================== */
@@ -148,7 +160,7 @@ usage: (cmacs-video--open-1 URI &rest PLIST)  */)
       if (err) g_error_free (err);
       xsignal1 (Qcmacs_video_error, msg);
     }
-  s->audio_enabled = !NILP (aud_arg);
+  cmacs_video_stream_set_audio_enabled (s, !NILP (aud_arg));
   if (FLOATP (vol_arg) || INTEGERP (vol_arg))
     {
       double v = FLOATP (vol_arg) ? XFLOAT_DATA (vol_arg)
@@ -156,7 +168,8 @@ usage: (cmacs-video--open-1 URI &rest PLIST)  */)
       s->volume = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
     }
   s->loop_p       = !NILP (loop_a);
-  s->autoplay     = NILP (ap_arg) ? TRUE : !NILP (ap_arg);
+  s->autoplay     = (!cv_plist_member (nargs, args, Qcv_autoplay, 1)
+                     || !NILP (ap_arg));
   s->insecure_tls = !NILP (ins_arg);
   if (INTEGERP (lat_arg))
     s->latency_ms = (int) XFIXNUM (lat_arg);
@@ -206,6 +219,8 @@ streaming threads unwind.  */)
   cmacs_video_registry_remove (h);
   if (s->standalone_frame)
     cmacs_video_registry_detach_frame (s->standalone_frame, s);
+  /* The last picture stays on screen until something paints over it. */
+  cmacs_video_stream_queue_draw (s);
   cmacs_video_stream_destroy (s);
   return Qnil;
 }
@@ -346,6 +361,25 @@ is silenced without stopping the audio sink.  */)
   return Qnil;
 }
 
+DEFUN ("cmacs-video--properties", Fcmacs_video__properties,
+       Scmacs_video__properties, 1, 1, 0,
+       doc: /* Internal: what HANDLE was actually set up with, as a plist.
+:audio-sink is the GStreamer element that plays the sound, or nil;
+:volume and :muted are the current values; :tls-flags is the set of
+certificate errors that refuse an rtsps:// connection.  */)
+  (Lisp_Object handle)
+{
+  CmacsVideoStream *s = cv_lookup_or_error (handle);
+  char *sink = cmacs_video_stream_audio_sink_name (s);
+  Lisp_Object name = sink ? build_string (sink) : Qnil;
+  g_free (sink);
+  return CALLN (Flist, intern (":audio-sink"), name,
+                QCvolume, make_float (s->volume),
+                intern (":muted"), s->muted ? Qt : Qnil,
+                intern (":tls-flags"),
+                make_fixnum (cmacs_video_stream_tls_flags (s)));
+}
+
 DEFUN ("cmacs-video-set-size", Fcmacs_video_set_size,
        Scmacs_video_set_size, 3, 3, 0,
        doc: /* Update target display size of HANDLE to W x H (pixels).  */)
@@ -370,6 +404,7 @@ the paint hook will draw the stream.  */)
   if (!MARKERP (marker))
     xsignal1 (Qwrong_type_argument, marker);
   cmacs_video_stream_attach_buffer (s, marker);
+  cmacs_video_stream_queue_draw (s);
   return Qnil;
 }
 
@@ -395,6 +430,7 @@ Used by `cmacs-video-mode' for full-window playback.  */)
                                    (int) XFIXNUM (x), (int) XFIXNUM (y),
                                    (int) XFIXNUM (w), (int) XFIXNUM (h));
   cmacs_video_registry_attach_frame (f, s);
+  cmacs_video_stream_queue_draw (s);
   return Qnil;
 }
 
@@ -406,6 +442,7 @@ DEFUN ("cmacs-video-detach", Fcmacs_video_detach,
   CmacsVideoStream *s = cv_lookup_or_error (handle);
   if (s->standalone_frame)
     cmacs_video_registry_detach_frame (s->standalone_frame, s);
+  cmacs_video_stream_queue_draw (s);
   cmacs_video_stream_detach (s);
   return Qnil;
 }
@@ -574,6 +611,7 @@ syms_of_cmacs_video_defuns (void)
   defsubr (&Scmacs_video_frame_size);
   defsubr (&Scmacs_video_set_volume);
   defsubr (&Scmacs_video_set_mute);
+  defsubr (&Scmacs_video__properties);
   defsubr (&Scmacs_video_set_size);
   defsubr (&Scmacs_video_attach_buffer);
   defsubr (&Scmacs_video_attach_frame);

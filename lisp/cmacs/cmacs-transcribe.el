@@ -428,14 +428,16 @@ even when no AI command has run yet this session."
        t))
 
 (defun cmacs-transcribe--model ()
-  "Resolve the whisper model basename to an absolute path."
+  "Resolve this session's whisper model basename to an absolute path."
   (cmacs-whisper-model-path
-   (or cmacs-transcribe-model
+   (or (plist-get cmacs-transcribe--options :model)
+       cmacs-transcribe-model
        (and (boundp 'cmacs-whisper-default-model) cmacs-whisper-default-model))))
 
 (defun cmacs-transcribe--language ()
   "Resolve the transcription language code."
-  (or cmacs-transcribe-language
+  (or (plist-get cmacs-transcribe--options :language)
+      cmacs-transcribe-language
       (and (boundp 'cmacs-whisper-language) cmacs-whisper-language)
       "en"))
 
@@ -456,7 +458,8 @@ Delegates to `cmacs-transcode--exec-dir' with this session's MODE."
   "Return the whisper model path on the remote host (a local name there).
 Uses `cmacs-transcribe-remote-model-dir' + the model basename, or just the
 basename when the dir is unset."
-  (let ((basename (or cmacs-transcribe-model
+  (let ((basename (or (plist-get cmacs-transcribe--options :model)
+                      cmacs-transcribe-model
                       (and (boundp 'cmacs-whisper-default-model)
                            cmacs-whisper-default-model)
                       "ggml-base.en.bin"))
@@ -547,6 +550,37 @@ file next to IN-FILE (a sidecar)."
                           (plist-get cmacs-transcribe--options :subtitle-naming)
                           (plist-get cmacs-transcribe--options :output-dir)))
 
+(defun cmacs-transcribe--org-of-other-p (path in-file)
+  "Non-nil when the Org file PATH exists and is not IN-FILE's own summary.
+The summary directory may be a notes repository, so a note of the same
+name must survive.  Our documents name their source file."
+  (and (string-suffix-p ".org" path)
+       (file-exists-p path)
+       (not (equal (gethash (expand-file-name path) cmacs-transcode--written)
+                   (expand-file-name in-file)))
+       (with-temp-buffer
+         (insert-file-contents path)
+         (goto-char (point-min))
+         (not (re-search-forward
+               (concat "^- Source file: " (regexp-quote in-file) "$") nil t)))))
+
+(defun cmacs-transcribe--unique (in-file path suffix &optional taken-p)
+  "Return PATH, or a name of its own when PATH belongs to another input.
+PATH is where IN-FILE's output with SUFFIX would go.  TAKEN-P may name
+further paths that are not free."
+  (cmacs-transcode--free-path
+   path (file-name-nondirectory in-file) suffix
+   (lambda (p)
+     (or (and taken-p (funcall taken-p p))
+         (cmacs-transcode--other-output-p p in-file)
+         ;; A job that has not written its transcript yet.
+         (cl-some (lambda (j)
+                    (and (equal p (cmacs-transcribe-job-txt j))
+                         (memq (cmacs-transcribe-job-stage j)
+                               '(converting transcribing summarizing done))
+                         (not (string= in-file (cmacs-transcribe-job-input j)))))
+                  cmacs-transcribe--jobs)))))
+
 ;;; ---------------------------------------------------------------------
 ;;; Input expansion + enqueue
 ;;; ---------------------------------------------------------------------
@@ -588,7 +622,11 @@ with RECURSIVE)."
   (setq in-file (expand-file-name in-file))
   (unless (cl-find in-file cmacs-transcribe--jobs
                    :key #'cmacs-transcribe-job-input :test #'string=)
-    (let ((txt (cmacs-transcribe--txt-for in-file)))
+    (let ((txt (cmacs-transcribe--unique
+                in-file (cmacs-transcribe--txt-for in-file) ".txt"
+                (lambda (p) (cl-find p cmacs-transcribe--jobs
+                                     :key #'cmacs-transcribe-job-txt
+                                     :test #'equal)))))
       (setq cmacs-transcribe--jobs
             (append cmacs-transcribe--jobs
                     (list (cmacs-transcribe-job-create
@@ -598,12 +636,23 @@ with RECURSIVE)."
                            :stage (cmacs-transcribe--filter-status txt))))))))
 
 (defun cmacs-transcribe--recompute-outputs ()
-  "Recompute output paths + filter stage for all not-yet-started jobs."
-  (dolist (j cmacs-transcribe--jobs)
-    (when (memq (cmacs-transcribe-job-stage j) '(queued skipped))
-      (let ((txt (cmacs-transcribe--txt-for (cmacs-transcribe-job-input j))))
-        (setf (cmacs-transcribe-job-txt j) txt
-              (cmacs-transcribe-job-stage j) (cmacs-transcribe--filter-status txt))))))
+  "Recompute output paths + filter stage for all not-yet-started jobs.
+No two jobs end up with one transcript."
+  (let ((taken (make-hash-table :test #'equal))
+        (waiting '(queued skipped)))
+    (dolist (j cmacs-transcribe--jobs)
+      (unless (memq (cmacs-transcribe-job-stage j) waiting)
+        (puthash (cmacs-transcribe-job-txt j) t taken)))
+    (dolist (j cmacs-transcribe--jobs)
+      (when (memq (cmacs-transcribe-job-stage j) waiting)
+        (let* ((in (cmacs-transcribe-job-input j))
+               (txt (cmacs-transcribe--unique
+                     in (cmacs-transcribe--txt-for in) ".txt"
+                     (lambda (p) (gethash p taken)))))
+          (puthash txt t taken)
+          (setf (cmacs-transcribe-job-txt j) txt
+                (cmacs-transcribe-job-stage j)
+                (cmacs-transcribe--filter-status txt)))))))
 
 ;;; ---------------------------------------------------------------------
 ;;; Segment formatters (pure) + transcript writers
@@ -674,6 +723,17 @@ with RECURSIVE)."
   (make-directory (file-name-directory path) t)
   (let ((coding-system-for-write 'utf-8))
     (with-temp-file path (insert string))))
+
+(defun cmacs-transcribe--write-output (in-file path suffix string)
+  "Write STRING as IN-FILE's output with SUFFIX, at PATH if that is free.
+Returns the path written, which differs from PATH when PATH holds
+another input's result."
+  (let ((path (cmacs-transcribe--unique
+               in-file path suffix
+               (lambda (p) (cmacs-transcribe--org-of-other-p p in-file)))))
+    (cmacs-transcode--record-output path in-file)
+    (cmacs-transcribe--write-string path string)
+    path))
 
 (defun cmacs-transcribe--file-sha256 (file)
   "Return the hex SHA-256 of FILE, or nil.
@@ -1071,14 +1131,19 @@ Emits JSON, reads it back, and hands the parsed result to
                   (cmacs-transcribe-job-duration job)
                   (cmacs-transcribe--duration segments))
             ;; Primary transcript.
-            (cmacs-transcribe--write-string (cmacs-transcribe-job-txt job)
-                                            (concat text "\n"))
+            (setf (cmacs-transcribe-job-txt job)
+                  (cmacs-transcribe--write-output
+                   in (cmacs-transcribe-job-txt job) ".txt" (concat text "\n")))
             ;; Who spoke when: asynchronous, beside the transcript.
             (when (and cmacs-transcribe-diarize segments
                        (require 'cmacs-speech nil t)
                        (cmacs-speech-can-p 'diarize 'transcribe :run))
-              (let ((dest (cmacs-transcribe--dest in ".speakers.org" (plist-get opts :naming)
-                                                  (plist-get opts :output-dir))))
+              (let ((dest (cmacs-transcribe--unique
+                           in (cmacs-transcribe--dest in ".speakers.org" (plist-get opts :naming)
+                                                      (plist-get opts :output-dir))
+                           ".speakers.org")))
+                ;; Claimed now: the diarizer answers much later.
+                (cmacs-transcode--record-output dest in)
                 (cmacs-speech-diarize-file
                  in (lambda (d)
                       (if (assq :error d)
@@ -1093,19 +1158,21 @@ Emits JSON, reads it back, and hands the parsed result to
                  :feature 'transcribe)))
             ;; Optional extra outputs from the timestamped segments.
             (when (and (plist-get opts :emit-srt) segments)
-              (setf (cmacs-transcribe-job-srt job) (cmacs-transcribe--sub-for in ".srt"))
-              (cmacs-transcribe--write-string (cmacs-transcribe-job-srt job)
-                                              (cmacs-transcribe--segments->srt segments)))
+              (setf (cmacs-transcribe-job-srt job)
+                    (cmacs-transcribe--write-output
+                     in (cmacs-transcribe--sub-for in ".srt") ".srt"
+                     (cmacs-transcribe--segments->srt segments))))
             (when (and (plist-get opts :emit-vtt) segments)
-              (setf (cmacs-transcribe-job-vtt job) (cmacs-transcribe--sub-for in ".vtt"))
-              (cmacs-transcribe--write-string (cmacs-transcribe-job-vtt job)
-                                              (cmacs-transcribe--segments->vtt segments)))
+              (setf (cmacs-transcribe-job-vtt job)
+                    (cmacs-transcribe--write-output
+                     in (cmacs-transcribe--sub-for in ".vtt") ".vtt"
+                     (cmacs-transcribe--segments->vtt segments))))
             (when (and (plist-get opts :emit-timestamped) segments)
               (setf (cmacs-transcribe-job-ts job)
-                    (cmacs-transcribe--dest in ".ts.txt" (plist-get opts :naming)
-                                            (plist-get opts :output-dir)))
-              (cmacs-transcribe--write-string (cmacs-transcribe-job-ts job)
-                                              (cmacs-transcribe--segments->timestamped segments)))
+                    (cmacs-transcribe--write-output
+                     in (cmacs-transcribe--dest in ".ts.txt" (plist-get opts :naming)
+                                                (plist-get opts :output-dir))
+                     ".ts.txt" (cmacs-transcribe--segments->timestamped segments))))
             (cmacs-transcribe--log "wrote %s (%d chars)"
                                    (file-name-nondirectory (cmacs-transcribe-job-txt job))
                                    (length text))
@@ -1179,9 +1246,10 @@ stage), so the parallel pool is left untouched."
                                    (file-name-nondirectory (cmacs-transcribe-job-input job))
                                    error-msg))
         (setf (cmacs-transcribe-job-org job)
-              (cmacs-transcribe--org-for (cmacs-transcribe-job-input job)))
-        (cmacs-transcribe--write-string (cmacs-transcribe-job-org job)
-                                        (cmacs-transcribe--org-document job))
+              (cmacs-transcribe--write-output
+               (cmacs-transcribe-job-input job)
+               (cmacs-transcribe--org-for (cmacs-transcribe-job-input job))
+               ".org" (cmacs-transcribe--org-document job)))
         (cmacs-transcribe--log "wrote %s"
                                (file-name-nondirectory (cmacs-transcribe-job-org job)))
         (ignore-errors
@@ -1590,12 +1658,44 @@ lets an in-progress transcription finish but discards its result."
                                  (file-name-nondirectory (cmacs-transcribe-job-input job))))
       (user-error "No running job on this line"))))
 
-(defun cmacs-transcribe-start ()
+(defun cmacs-transcribe--unknown-outputs ()
+  "Existing files the queued jobs would replace, not made in this session.
+A file called after the whole input name, next to the input, can only be
+that input's own; any other may be somebody else's.  The summary is not
+here: `cmacs-transcribe--org-of-other-p' reads whose it is."
+  (let ((o cmacs-transcribe--options)
+        files)
+    (unless (eq (plist-get o :process-filter) 'existing)
+      (dolist (j cmacs-transcribe--jobs)
+        (when (eq (cmacs-transcribe-job-stage j) 'queued)
+          (let ((in (cmacs-transcribe-job-input j)))
+            (when (or (plist-get o :output-dir) (eq (plist-get o :naming) 'base))
+              (push (cmacs-transcribe-job-txt j) files)
+              (when (plist-get o :emit-timestamped)
+                (push (cmacs-transcribe--dest in ".ts.txt" (plist-get o :naming)
+                                              (plist-get o :output-dir))
+                      files)))
+            (when (or (plist-get o :output-dir)
+                      (eq (plist-get o :subtitle-naming) 'base))
+              (when (plist-get o :emit-srt)
+                (push (cmacs-transcribe--sub-for in ".srt") files))
+              (when (plist-get o :emit-vtt)
+                (push (cmacs-transcribe--sub-for in ".vtt") files)))))))
+    (cl-remove-if-not #'cmacs-transcode--unknown-file-p (nreverse files))))
+
+(defun cmacs-transcribe-start (&optional confirm)
   "Begin transcribing the queued jobs (with a preflight check).
 Local (and remote copy-back) STT needs the embedded whisper engine and a
-local model; a remote job's ffmpeg backend is resolved on its host."
-  (interactive)
+local model; a remote job's ffmpeg backend is resolved on its host.
+With CONFIRM, as when called interactively, ask first when that replaces
+files this session did not make; otherwise only log it."
+  (interactive (list t))
   (cmacs-transcribe--ensure-mode)
+  (let ((unknown (cmacs-transcribe--unknown-outputs)))
+    (if confirm
+        (cmacs-transcode--confirm-replace unknown)
+      (dolist (f unknown)
+        (cmacs-transcribe--log "replacing %s (not made in this session)" f))))
   (let ((queued (cl-find-if (lambda (j) (eq (cmacs-transcribe-job-stage j) 'queued))
                             cmacs-transcribe--jobs)))
     (unless queued (user-error "No queued jobs to transcribe"))

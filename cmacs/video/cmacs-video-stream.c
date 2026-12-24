@@ -10,7 +10,8 @@
  *     video-sink = bin( videoconvert ! videoscale
  *                       ! capsfilter(video/x-raw,format=BGRA)
  *                       ! appsink emit-signals=true max-buffers=2 drop=true )
- *     audio-sink = autoaudiosink  (if audio_enabled)
+ *     audio-sink = autoaudiosink  (if audio_enabled; chosen by
+ *                                  cmacs_video_stream_set_audio_enabled)
  *                  fakesink sync=false (if not)
  *
  * The appsink "new-sample" callback fires on a GStreamer streaming
@@ -29,6 +30,8 @@
 #ifdef HAVE_CMACS_VIDEO
 
 #include "cmacs-video-stream.h"
+#include "cmacs-video-registry.h"
+#include "cmacs-video-overlay.h"
 #include "cmacs-glib-loop.h"
 #include "cmacs-eval-dispatch.h"
 
@@ -119,9 +122,8 @@ static void            cmacs_video__on_source_setup    (GstElement *,
 static gboolean        cmacs_video__stall_tick         (gpointer);
 static gboolean        cmacs_video__reconnect_idle     (gpointer);
 static gboolean        cmacs_video__redraw_idle        (gpointer);
-static gboolean        cmacs_video__deliver_state_idle (gpointer);
 
-static void            cmacs_video__set_state          (CmacsVideoStream *,
+static gboolean        cmacs_video__set_state          (CmacsVideoStream *,
                                                         CmacsVideoState,
                                                         Lisp_Object detail);
 static void            cmacs_video__realloc_buffers    (CmacsVideoStream *,
@@ -396,9 +398,7 @@ cmacs_video_stream_new (const char *uri, int target_w, int target_h,
     }
   g_object_set (s->pipeline, "video-sink", vsink, NULL);
 
-  GstElement *asink = cmacs_video__build_audio_sink (s);
-  if (asink)
-    g_object_set (s->pipeline, "audio-sink", asink, NULL);
+  cmacs_video_stream_set_audio_enabled (s, FALSE);
 
   /* Hook source-setup so we can poke rtspsrc properties once the
    * source element materialises. */
@@ -621,12 +621,55 @@ cmacs_video_stream_duration_ns (CmacsVideoStream *s)
   return dur;
 }
 
+static gboolean
+cmacs_video__has_property (CmacsVideoStream *s, const char *name)
+{
+  return g_object_class_find_property (G_OBJECT_GET_CLASS (s->pipeline), name)
+         != NULL;
+}
+
+/* Choose the audio sink.  Call before the stream first starts: playbin
+ * takes a new sink only while it is stopped. */
+void
+cmacs_video_stream_set_audio_enabled (CmacsVideoStream *s, gboolean enabled)
+{
+  if (!s) return;
+  s->audio_enabled = enabled;
+  if (s->pipeline && cmacs_video__has_property (s, "audio-sink"))
+    {
+      GstElement *sink = cmacs_video__build_audio_sink (s);
+      if (sink)
+        g_object_set (s->pipeline, "audio-sink", sink, NULL);
+    }
+}
+
+/* Factory name of the audio sink in use, or NULL.  Free with g_free. */
+char *
+cmacs_video_stream_audio_sink_name (CmacsVideoStream *s)
+{
+  GstElement *sink = NULL;
+  char *name = NULL;
+
+  if (!s || !s->pipeline || !cmacs_video__has_property (s, "audio-sink"))
+    return NULL;
+  g_object_get (s->pipeline, "audio-sink", &sink, NULL);
+  if (sink)
+    {
+      GstElementFactory *f = gst_element_get_factory (sink);
+      if (f)
+        name = g_strdup (GST_OBJECT_NAME (f));
+      gst_object_unref (sink);
+    }
+  return name;
+}
+
 void
 cmacs_video_stream_set_volume (CmacsVideoStream *s, double v)
 {
   if (!s) return;
   s->volume = CLAMP (v, 0.0, 1.0);
-  if (s->pipeline)
+  /* The synthetic test pipeline has no audio side. */
+  if (s->pipeline && cmacs_video__has_property (s, "volume"))
     g_object_set (s->pipeline, "volume", s->volume, NULL);
 }
 
@@ -635,7 +678,7 @@ cmacs_video_stream_set_mute (CmacsVideoStream *s, gboolean mute)
 {
   if (!s) return;
   s->muted = mute;
-  if (s->pipeline)
+  if (s->pipeline && cmacs_video__has_property (s, "mute"))
     g_object_set (s->pipeline, "mute", mute, NULL);
 }
 
@@ -743,57 +786,35 @@ cmacs_video_stream_remove_state_handler (CmacsVideoStream *s, Lisp_Object fn)
  * State delivery (always on main thread via idle)
  * ==================================================================== */
 
-struct CmacsVideoStateEvent {
-  CmacsVideoStream *stream;
-  CmacsVideoState   state;
-  Lisp_Object       detail;
-};
-
+/* Enter state ST and run the state handlers.  Main thread only, like
+ * every caller: they are all sources on the cmacs GLib context.
+ *
+ * A handler may close the stream.  Return FALSE when it did; S is freed
+ * then and the caller must not touch it. */
 static gboolean
-cmacs_video__deliver_state_idle (gpointer ud)
-{
-  struct CmacsVideoStateEvent *ev = ud;
-  if (!ev || !ev->stream)
-    goto out;
-  CmacsVideoStream *s = ev->stream;
-  Lisp_Object handle  = make_int (s->handle);
-  Lisp_Object state   = cmacs_video_state_symbol (ev->state);
-
-  g_mutex_lock (&s->cb_mtx);
-  Lisp_Object callbacks = cmacs_video__lisp_get (s->handle, QCcv_callbacks);
-  g_mutex_unlock (&s->cb_mtx);
-
-  Lisp_Object tail;
-  for (tail = callbacks; CONSP (tail); tail = XCDR (tail))
-    {
-      Lisp_Object fn = XCAR (tail);
-      if (!NILP (fn))
-        cmacs_dispatch_safe_call3 (fn, handle, state, ev->detail);
-    }
-out:
-  if (ev)
-    {
-      /* detail is staticpro'd via cons cells; safe_calln will not free.
-       * No additional cleanup needed for Lisp_Object. */
-      g_free (ev);
-    }
-  return G_SOURCE_REMOVE;
-}
-
-static void
 cmacs_video__set_state (CmacsVideoStream *s, CmacsVideoState st,
                         Lisp_Object detail)
 {
-  if (!s || s->state == st)
-    return;
+  uint64_t h;
+  Lisp_Object handle, state, tail;
+
+  if (!s)
+    return FALSE;
+  if (s->state == st)
+    return TRUE;
   s->state = st;
 
-  struct CmacsVideoStateEvent *ev = g_new0 (struct CmacsVideoStateEvent, 1);
-  ev->stream = s;
-  ev->state  = st;
-  ev->detail = NILP (detail) ? Qnil : detail;
-  g_main_context_invoke (cmacs_glib_get_context (),
-                         cmacs_video__deliver_state_idle, ev);
+  h = s->handle;
+  handle = make_int (h);
+  state = cmacs_video_state_symbol (st);
+  g_mutex_lock (&s->cb_mtx);
+  tail = cmacs_video__lisp_get (h, QCcv_callbacks);
+  g_mutex_unlock (&s->cb_mtx);
+
+  for (; CONSP (tail); tail = XCDR (tail))
+    if (!NILP (XCAR (tail)))
+      cmacs_dispatch_safe_call3 (XCAR (tail), handle, state, detail);
+  return cmacs_video_registry_lookup (h) != NULL;
 }
 
 /* ====================================================================
@@ -826,38 +847,31 @@ cmacs_video__realloc_buffers (CmacsVideoStream *s, int w, int h)
  * Streaming-thread frame callback
  * ==================================================================== */
 
+/* UD is a copy of the handle, never the stream.  This is queued from the
+ * streaming thread, and nothing removes it when the stream is closed
+ * before it runs. */
 static gboolean
 cmacs_video__redraw_idle (gpointer ud)
 {
-  CmacsVideoStream *s = ud;
+  CmacsVideoStream *s = cmacs_video_registry_lookup (*(uint64_t *) ud);
+
   if (!s || s->state == CMACS_VIDEO_STATE_CLOSED)
     return G_SOURCE_REMOVE;
   g_atomic_int_set (&s->redraw_pending, 0);
-
-  /* For buffer anchors, force window update on the marker's window;
-   * for standalone, force the frame.  Cheapest portable mechanism:
-   * call out via Lisp force-window-update on the buffer, which marks
-   * windows dirty and triggers a redisplay -- pgtk_handle_draw fires
-   * and our paint hook runs. */
-  Lisp_Object anchor_buf =
-    cmacs_video__lisp_get (s->handle, QCcv_anchor_buffer);
-  if (BUFFERP (anchor_buf))
-    {
-      cmacs_dispatch_safe_call1 (intern ("force-window-update"), anchor_buf);
-    }
-  else
-    {
-      /* Read the frame from the GC-rooted table rather than
-       * XSETFRAME-ing the raw pointer: this callback is queued from the
-       * streaming thread and can be dispatched after the frame has been
-       * deleted, at which point the raw pointer names freed heap.  A
-       * frame object that is merely dead is still valid memory, so
-       * FRAME_LIVE_P is answerable; a dangling pointer is not. */
-      Lisp_Object frame = cmacs_video__lisp_get (s->handle, QCcv_anchor_frame);
-      if (FRAMEP (frame) && FRAME_LIVE_P (XFRAME (frame)))
-        cmacs_dispatch_safe_call1 (intern ("force-window-update"), frame);
-    }
+  cmacs_video_stream_queue_draw (s);
   return G_SOURCE_REMOVE;
+}
+
+void
+cmacs_video_stream_queue_draw (CmacsVideoStream *s)
+{
+  if (!s) return;
+  /* The frame comes from the GC-rooted table, not the raw pointer: the
+   * frame can have been deleted since, and a dead frame object is still
+   * valid memory where a freed struct is not. */
+  cmacs_video_overlay_queue_draw
+    (cmacs_video__lisp_get (s->handle, QCcv_anchor_buffer),
+     cmacs_video__lisp_get (s->handle, QCcv_anchor_frame));
 }
 
 static GstFlowReturn
@@ -919,8 +933,13 @@ cmacs_video__on_new_sample (GstAppSink *sink, gpointer ud)
 
   /* Coalesce redraw idles. */
   if (g_atomic_int_compare_and_exchange (&s->redraw_pending, 0, 1))
-    g_main_context_invoke (cmacs_glib_get_context (),
-                           cmacs_video__redraw_idle, s);
+    {
+      uint64_t *handle = g_new (uint64_t, 1);
+      *handle = s->handle;
+      g_main_context_invoke_full (cmacs_glib_get_context (),
+                                  G_PRIORITY_DEFAULT,
+                                  cmacs_video__redraw_idle, handle, g_free);
+    }
 
   return GST_FLOW_OK;
 }
@@ -928,6 +947,15 @@ cmacs_video__on_new_sample (GstAppSink *sink, gpointer ud)
 /* ====================================================================
  * source-setup: poke rtspsrc properties
  * ==================================================================== */
+
+/* "tls-validation-flags" names the certificate problems that REFUSE the
+ * connection, not the ones to ignore: 0 accepts any certificate.  A
+ * private CA or a self-signed camera needs a database or `:insecure'. */
+guint
+cmacs_video_stream_tls_flags (CmacsVideoStream *s)
+{
+  return s->insecure_tls ? 0 : G_TLS_CERTIFICATE_VALIDATE_ALL;
+}
 
 static void
 cmacs_video__on_source_setup (GstElement *playbin, GstElement *src, gpointer ud)
@@ -941,25 +969,11 @@ cmacs_video__on_source_setup (GstElement *playbin, GstElement *src, gpointer ud)
                         && strstr (factory_name, "RTSPSrc")  == NULL))
     return;
 
-  guint tls_flags;
-  if (s->insecure_tls)
-    tls_flags = 0;
-  else if (s->tls_database)
-    {
-      g_object_set (src, "tls-database", s->tls_database, NULL);
-      tls_flags = 0;
-    }
-  else
-    {
-      /* Lenient on identity, strict on expiry/revoke -- the common
-       * NVR self-signed-cert case. */
-      tls_flags = G_TLS_CERTIFICATE_UNKNOWN_CA
-                | G_TLS_CERTIFICATE_BAD_IDENTITY
-                | G_TLS_CERTIFICATE_INSECURE;
-    }
+  if (s->tls_database)
+    g_object_set (src, "tls-database", s->tls_database, NULL);
 
   g_object_set (src,
-                "tls-validation-flags", tls_flags,
+                "tls-validation-flags", cmacs_video_stream_tls_flags (s),
                 "latency",              (guint)s->latency_ms,
                 "drop-on-latency",      TRUE,
                 "do-retransmission",    FALSE,
@@ -1051,8 +1065,8 @@ cmacs_video__on_bus_message (GstBus *bus, GstMessage *msg, gpointer ud)
           list4 (QCmessage, err ? build_string (err->message) : Qnil,
                  QCdomain,  err ? make_fixnum (err->domain)   : Qnil);
         (void)dbg;
-        cmacs_video__set_state (s, CMACS_VIDEO_STATE_ERROR, detail);
-        if (s->is_live)
+        if (cmacs_video__set_state (s, CMACS_VIDEO_STATE_ERROR, detail)
+            && s->is_live)
           cmacs_video__schedule_reconnect (s);
         if (err) g_error_free (err);
         g_free (dbg);
@@ -1094,8 +1108,8 @@ cmacs_video__stall_tick (gpointer ud)
 
   if (idle > s->stall_threshold_us + s->stall_grace_us)
     {
-      cmacs_video__set_state (s, CMACS_VIDEO_STATE_RECONNECTING, Qnil);
-      cmacs_video__schedule_reconnect (s);
+      if (cmacs_video__set_state (s, CMACS_VIDEO_STATE_RECONNECTING, Qnil))
+        cmacs_video__schedule_reconnect (s);
     }
   else if (idle > s->stall_threshold_us && s->state != CMACS_VIDEO_STATE_STALLED)
     {

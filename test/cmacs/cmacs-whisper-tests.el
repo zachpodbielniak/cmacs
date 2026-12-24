@@ -10,6 +10,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'cmacs)
 (when (cmacs-feature-p 'whisper)
   (require 'cmacs-whisper))
@@ -139,6 +140,48 @@ over the staged image."
         (should (equal (list rc (buffer-string))
                        (list 0 (buffer-string))))
         (should (string-match-p "clean for the" (buffer-string)))))))
+
+(defun cmacs-whisper-tests--wav (file rate channels seconds)
+  "Write FILE: a 400 Hz square wave at RATE with CHANNELS, SECONDS long."
+  (let* ((n (round (* rate seconds)))
+         (le (lambda (v n) (apply #'unibyte-string
+                                  (cl-loop for i below n collect
+                                           (logand (ash v (* -8 i)) 255)))))
+         (hi (apply #'concat (make-list channels (funcall le 8000 2))))
+         (lo (apply #'concat (make-list channels (funcall le -8000 2))))
+         (bytes (* n channels 2))
+         (coding-system-for-write 'binary))
+    (write-region
+     (concat "RIFF" (funcall le (+ 36 bytes) 4) "WAVEfmt "
+             (funcall le 16 4) (funcall le 1 2) (funcall le channels 2)
+             (funcall le rate 4) (funcall le (* rate channels 2) 4)
+             (funcall le (* channels 2) 2) (funcall le 16 2)
+             "data" (funcall le bytes 4)
+             (mapconcat (lambda (i)
+                          (if (cl-evenp (floor (* i 800) rate)) hi lo))
+                        (number-sequence 0 (1- n)) ""))
+     nil file nil 'silent)))
+
+(ert-deftest cmacs-whisper--wav-is-resampled ()
+  "A WAV file reaches whisper at 16 kHz mono whatever it was recorded at.
+The rate in the header used to be ignored, so 48 kHz speech was heard at
+a third of its speed."
+  (skip-unless (cmacs-feature-p 'whisper))
+  (let ((file (make-temp-file "cmacs-whisper-" nil ".wav")))
+    (unwind-protect
+        (dolist (case '((16000 1) (48000 1) (44100 2) (8000 1)))
+          (cmacs-whisper-tests--wav file (car case) (cadr case) 0.5)
+          (let* ((pcm (cmacs-whisper--read-wav file))
+                 (n (/ (length pcm) 2))
+                 (flips 0) (prev nil))
+            (should (<= (abs (- n 8000)) 2))
+            ;; 400 Hz still: 800 sign changes a second.
+            (dotimes (i n)
+              (let ((neg (> (aref pcm (1+ (* 2 i))) 127)))
+                (when (and prev (not (eq neg (cdr prev)))) (cl-incf flips))
+                (setq prev (cons t neg))))
+            (should (<= (abs (- flips 399)) 2))))
+      (delete-file file))))
 
 (provide 'cmacs-whisper-tests)
 

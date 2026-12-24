@@ -28,6 +28,8 @@
 #include "cmacs-whisper.h"
 
 #include <glib.h>
+#include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -74,10 +76,33 @@ s16_to_f32 (const int16_t *in, size_t n)
 /* --- Read WAV file into S16LE mono samples. ---
  * Minimal RIFF parser: assumes the standard 44-byte header laid
  * down by cmacs-audio-stream-write-wav.  For arbitrary WAV files
- * with extra chunks, we walk chunks until "data". */
+ * with extra chunks, we walk chunks until "data".
+ *
+ * The result is always at 16 kHz, the only rate whisper takes: given
+ * anything else it hears speech at the wrong speed and answers nonsense. */
 
-static int16_t *
-read_wav_s16_mono (const char *path, size_t *out_n, GError **err)
+int16_t *
+cmacs_whisper_resample_s16 (const int16_t *x, size_t n_in, int from, int to,
+                            size_t *n_out)
+{
+  size_t n = (size_t) (((double) n_in * (double) to) / (double) from);
+  int16_t *y = g_new (int16_t, n > 0 ? n : 1);
+  double step = (double) from / (double) to;
+
+  for (size_t i = 0; i < n; i++)
+    {
+      double pos = (double) i * step;
+      size_t k = (size_t) pos;
+      double a = x[k < n_in ? k : n_in - 1];
+      double b = x[k + 1 < n_in ? k + 1 : n_in - 1];
+      y[i] = (int16_t) lrint (a + (b - a) * (pos - (double) k));
+    }
+  *n_out = n;
+  return y;
+}
+
+int16_t *
+cmacs_whisper_read_wav (const char *path, size_t *out_n, GError **err)
 {
   FILE *f = fopen (path, "rb");
   if (!f) { g_set_error (err, G_FILE_ERROR, g_file_error_from_errno (errno),
@@ -115,7 +140,13 @@ read_wav_s16_mono (const char *path, size_t *out_n, GError **err)
         }
       else if (memcmp (cid, "data", 4) == 0)
         {
-          data = g_malloc (csz);
+          /* A writer that could not seek back leaves a size of 4 GiB. */
+          long at = ftell (f), end = -1;
+          if (at >= 0 && fseek (f, 0, SEEK_END) == 0)
+            end = ftell (f);
+          if (end >= at && fseek (f, at, SEEK_SET) == 0)
+            csz = MIN (csz, (uint64_t) (end - at));
+          data = g_malloc (csz > 0 ? csz : 1);
           nbytes = fread (data, 1, csz, f);
           break;
         }
@@ -123,7 +154,8 @@ read_wav_s16_mono (const char *path, size_t *out_n, GError **err)
         fseek (f, csz, SEEK_CUR);
     }
   fclose (f);
-  if (!data || fmt_tag != 1 || bps != 16 || channels == 0)
+  if (!data || fmt_tag != 1 || bps != 16 || channels == 0
+      || rate == 0 || rate > INT_MAX)
     { g_free (data);
       g_set_error_literal (err, G_FILE_ERROR, G_FILE_ERROR_FAILED,
                            "unsupported WAV format (need PCM S16LE)");
@@ -142,6 +174,14 @@ read_wav_s16_mono (const char *path, size_t *out_n, GError **err)
         }
       g_free (data);
       data = mono;
+    }
+  if (rate != WHISPER_SAMPLE_RATE && n_frames > 0)
+    {
+      int16_t *res = cmacs_whisper_resample_s16 (data, n_frames, (int) rate,
+                                                 WHISPER_SAMPLE_RATE,
+                                                 &n_frames);
+      g_free (data);
+      data = res;
     }
   *out_n = n_frames;
   return data;
@@ -348,7 +388,7 @@ cmacs_whisper_transcribe_file_async (const char *model_path,
 {
   GError *err = NULL;
   size_t n = 0;
-  int16_t *pcm = read_wav_s16_mono (wav_path, &n, &err);
+  int16_t *pcm = cmacs_whisper_read_wav (wav_path, &n, &err);
   if (!pcm)
     {
       /* Fire callback immediately with :error. */
@@ -418,7 +458,7 @@ cmacs_whisper_transcribe_file_sync (const char *model_path,
                                     GError **err)
 {
   size_t n = 0;
-  int16_t *pcm = read_wav_s16_mono (wav_path, &n, err);
+  int16_t *pcm = cmacs_whisper_read_wav (wav_path, &n, err);
   if (!pcm) return Qnil;
   Lisp_Object out = cmacs_whisper_transcribe_pcm_sync (model_path, language,
                                                        pcm, n, n_threads);

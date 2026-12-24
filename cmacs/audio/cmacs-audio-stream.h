@@ -70,19 +70,19 @@ struct _CmacsAudioStream {
   GstBus             *bus;             /* strong ref */
   GSource            *bus_watch;       /* attached to cmacs_glib_get_context() */
 
-  /* --- PCM double buffer ---
+  /* --- Captured PCM (CAPTURE only) ---
    *
-   * Ring buffer of S16LE samples, capacity ~5 s by default.  The
-   * streaming-thread appsink callback (CAPTURE) or appsrc need-data
-   * handler (PLAYBACK) holds frame_mtx briefly, copies samples into
-   * back, swaps back<->front, unlocks.  All Lisp-visible drains read
-   * front under frame_mtx. */
+   * Every S16LE sample captured and not yet drained, oldest first: a
+   * queue of `CmacsAudioBlock's of about 5 s each.  The streaming-thread
+   * appsink callback appends to the tail under frame_mtx and adds a
+   * block when the tail is full; drains take from the head and free the
+   * blocks they empty.  Nothing is overwritten, so a stream nobody
+   * drains (a recording) keeps its whole history, and one that is
+   * drained (the voice engine) stays one block long. */
   GMutex              frame_mtx;
-  int16_t            *front_pcm;       /* owned (g_malloc0) */
-  int16_t            *back_pcm;        /* owned */
-  guint               capacity_frames; /* per-buffer capacity (in mono frames) */
-  guint               front_fill;      /* valid samples in front */
-  guint               back_fill;       /* fill cursor for back */
+  GQueue              pcm_blocks;      /* CmacsAudioBlock*, owned */
+  guint               block_frames;    /* frames per block */
+  gsize               pcm_frames;      /* undrained frames in all blocks */
   gint64              last_sample_us;
   gint64              frames_processed;
 
@@ -108,6 +108,11 @@ struct _CmacsAudioStream {
 
   /* --- Lifecycle + observation --- */
   CmacsAudioState     state;
+  /* CAPTURE: the device is open for recording.  Set when the pipeline is
+   * told to start, not when it reports PLAYING, so nothing records before
+   * the indicator can say so; cleared by pause/stop/error/EOS.  Main
+   * thread only. */
+  gboolean            capturing;
   GMutex              cb_mtx;
   GArray             *error_log;       /* capped GArray */
   /* Level meter latest reading; updated from bus message callback. */
@@ -137,19 +142,26 @@ extern void cmacs_audio_stream_seek_ns (CmacsAudioStream *s, gint64 pos_ns);
 extern gint64 cmacs_audio_stream_position_ns (CmacsAudioStream *s);
 extern gint64 cmacs_audio_stream_duration_ns (CmacsAudioStream *s);
 
+/* Tell the mode-line indicator (Lisp) that some stream started, stopped or
+ * closed.  Main thread only.  Runs Lisp, so any stream may be gone after. */
+extern void cmacs_audio_notify_activity (void);
+
 /* --- Volume --- */
 extern void cmacs_audio_stream_set_volume (CmacsAudioStream *s, double v);
 extern void cmacs_audio_stream_set_mute   (CmacsAudioStream *s, gboolean m);
 
 /* --- PCM I/O --- */
-/* Drain up to `n_frames' from front-buffer into `out' (S16LE bytes).
- * Returns number of frames actually drained.  Resets front_fill. */
-extern guint cmacs_audio_stream_drain_pcm (CmacsAudioStream *s,
-                                           int16_t *out, guint n_frames);
+/* Captured frames not drained yet. */
+extern gsize cmacs_audio_stream_available_frames (CmacsAudioStream *s);
+/* Move up to `n_frames' of the oldest captured frames into `out' (S16LE).
+ * Returns the number of frames moved. */
+extern gsize cmacs_audio_stream_drain_pcm (CmacsAudioStream *s,
+                                           int16_t *out, gsize n_frames);
 /* For PLAYBACK-PCM streams: push `n_frames' of PCM samples for output. */
 extern gboolean cmacs_audio_stream_push_pcm (CmacsAudioStream *s,
                                              const int16_t *in, guint n_frames);
-/* Write a WAV file containing the entire capture history so far. */
+/* Write a WAV file containing everything captured and not drained.
+ * Does not drain. */
 extern gboolean cmacs_audio_stream_write_wav (CmacsAudioStream *s,
                                               const char *path, GError **err);
 

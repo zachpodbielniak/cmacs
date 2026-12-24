@@ -10,10 +10,10 @@
  *     buffers where the whole window body is the video surface.
  *
  *  2. Per-window walk: for each leaf window of FRAME, read the
- *     buffer-local `cmacs-video--streams' list.  Each entry is a
- *     plist (:handle N :marker M :w W :h H).  Look up the stream
- *     handle, ask `pos_visible_p' for the marker's pixel coords,
- *     translate to frame-absolute, then blit the front buffer.
+ *     buffer-local `cmacs-video--streams' list.  Each entry is
+ *     (HANDLE :marker M :w W :h H).  Look up the stream handle, ask
+ *     `pos_visible_p' for the marker's pixel coords, translate to
+ *     frame-absolute, then blit the front buffer.
  *
  * pgtk-only: bails out cleanly on non-pgtk frames so cmacs builds
  * without --with-pgtk still link.
@@ -26,6 +26,7 @@
 #include "cmacs-video-overlay.h"
 #include "cmacs-video-registry.h"
 #include "cmacs-video-stream.h"
+#include "cmacs-eval-dispatch.h"
 
 #include "lisp.h"
 #include "frame.h"
@@ -39,18 +40,16 @@
 /* ---------------- Symbol cache ---------------- */
 
 static Lisp_Object Qcmacs_video__streams;
-static Lisp_Object QChandle, QCmarker, QCw, QCh;
+static Lisp_Object QCmarker, QCw, QCh;
 
 void
 cmacs_video_overlay_init_symbols (void)
 {
   Qcmacs_video__streams = intern_c_string ("cmacs-video--streams");
-  QChandle              = intern_c_string (":handle");
   QCmarker              = intern_c_string (":marker");
   QCw                   = intern_c_string (":w");
   QCh                   = intern_c_string (":h");
   staticpro (&Qcmacs_video__streams);
-  staticpro (&QChandle);
   staticpro (&QCmarker);
   staticpro (&QCw);
   staticpro (&QCh);
@@ -129,15 +128,15 @@ cmacs_video__paint_window (struct frame *f, struct window *w, cairo_t *cr)
 
   int text_area_left = window_box_left (w, TEXT_AREA);
   int text_area_top  = WINDOW_TOP_EDGE_Y (w);
+  int box_x, box_y, box_w, box_h;
 
-  /* Clip to the window box.  Wraps the entire iteration so each
-   * stream's blit cannot bleed past window borders. */
+  /* Clip to the text area: a stream scrolled partly out of the window
+   * must not cover the mode line, the header line or the fringes. */
+  window_box (w, TEXT_AREA, &box_x, &box_y, &box_w, &box_h);
+  if (box_w <= 0 || box_h <= 0)
+    return;
   cairo_save (cr);
-  cairo_rectangle (cr,
-                   WINDOW_BOX_LEFT_PIXEL_EDGE (w),
-                   WINDOW_TOP_PIXEL_EDGE (w),
-                   WINDOW_PIXEL_WIDTH (w),
-                   WINDOW_PIXEL_HEIGHT (w));
+  cairo_rectangle (cr, box_x, box_y, box_w, box_h);
   cairo_clip (cr);
 
   Lisp_Object tail;
@@ -146,12 +145,14 @@ cmacs_video__paint_window (struct frame *f, struct window *w, cairo_t *cr)
       Lisp_Object entry = XCAR (tail);
       if (!CONSP (entry))
         continue;
-      Lisp_Object hval = Fplist_get (entry, QChandle, Qnil);
-      Lisp_Object mval = Fplist_get (entry, QCmarker, Qnil);
-      Lisp_Object wval = Fplist_get (entry, QCw,      Qnil);
-      Lisp_Object hpx  = Fplist_get (entry, QCh,      Qnil);
+      Lisp_Object hval  = XCAR (entry);
+      Lisp_Object props = XCDR (entry);
+      Lisp_Object mval = plist_get (props, QCmarker);
+      Lisp_Object wval = plist_get (props, QCw);
+      Lisp_Object hpx  = plist_get (props, QCh);
 
-      if (!INTEGERP (hval) || !MARKERP (mval))
+      if (!FIXNUMP (hval) || !MARKERP (mval)
+          || XMARKER (mval)->buffer != XBUFFER (buffer))
         continue;
       EMACS_INT handle = XFIXNUM (hval);
       CmacsVideoStream *s = cmacs_video_registry_lookup ((uint64_t) handle);
@@ -166,6 +167,9 @@ cmacs_video__paint_window (struct frame *f, struct window *w, cairo_t *cr)
       }
 
       ptrdiff_t marker_pos = marker_position (mval);
+      if (marker_pos < BUF_BEGV (XBUFFER (buffer))
+          || marker_pos > BUF_ZV (XBUFFER (buffer)))
+        continue;
 
       int x = 0, y = 0, rtop = 0, rbot = 0, rowh = 0, vpos = 0;
       bool visible = pos_visible_p (w, marker_pos,
@@ -176,8 +180,12 @@ cmacs_video__paint_window (struct frame *f, struct window *w, cairo_t *cr)
       int pw = INTEGERP (wval) ? (int) XFIXNUM (wval) : s->target_w;
       int ph = INTEGERP (hpx)  ? (int) XFIXNUM (hpx)  : s->target_h;
 
+      /* pos_visible_p stops Y at the top of the text area and reports in
+       * RTOP how much of the row is above it.  (When it reports a
+       * negative Y instead, that already is the top of the row.)  Without
+       * RTOP a partly scrolled video would sit still while its row moves. */
       int px = text_area_left + x;
-      int py = text_area_top  + y;
+      int py = text_area_top  + (y < 0 ? y : y - rtop);
 
       cmacs_video__paint_one (cr, s, px, py, pw, ph);
     }
@@ -188,17 +196,54 @@ cmacs_video__paint_window (struct frame *f, struct window *w, cairo_t *cr)
 static void
 cmacs_video__walk (struct frame *f, struct window *w, cairo_t *cr)
 {
-  if (!w)
-    return;
-  if (WINDOW_LEAF_P (w))
-    cmacs_video__paint_window (f, w, cr);
-  else
+  /* Leaf windows have siblings too: every window of a split does. */
+  while (w)
     {
-      if (!NILP (w->contents) && WINDOWP (w->contents))
+      if (WINDOW_LEAF_P (w))
+        cmacs_video__paint_window (f, w, cr);
+      else if (WINDOWP (w->contents))
         cmacs_video__walk (f, XWINDOW (w->contents), cr);
-      if (!NILP (w->next) && WINDOWP (w->next))
-        cmacs_video__walk (f, XWINDOW (w->next), cr);
+      w = NILP (w->next) ? NULL : XWINDOW (w->next);
     }
+}
+
+/* Whether some window of the tree at WINDOW shows BUFFER. */
+static bool
+cmacs_video__tree_shows (Lisp_Object window, Lisp_Object buffer)
+{
+  for (; WINDOWP (window); window = XWINDOW (window)->next)
+    {
+      Lisp_Object contents = XWINDOW (window)->contents;
+      if (EQ (contents, buffer)
+          || (WINDOWP (contents) && cmacs_video__tree_shows (contents, buffer)))
+        return true;
+    }
+  return false;
+}
+
+/* Ask GTK for a draw event.  A new video frame changes no text, so
+ * redisplay (force-window-update) would find nothing to do and never
+ * reach the paint hook. */
+static void
+cmacs_video__queue_frame (struct frame *f)
+{
+  if (FRAME_LIVE_P (f) && FRAME_PGTK_P (f) && FRAME_GTK_WIDGET (f))
+    gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
+}
+
+void
+cmacs_video_overlay_queue_draw (Lisp_Object buffer, Lisp_Object frame)
+{
+  if (BUFFERP (buffer))
+    {
+      Lisp_Object tail, f;
+      FOR_EACH_FRAME (tail, f)
+        if (FRAME_LIVE_P (XFRAME (f))
+            && cmacs_video__tree_shows (FRAME_ROOT_WINDOW (XFRAME (f)), buffer))
+          cmacs_video__queue_frame (XFRAME (f));
+    }
+  if (FRAMEP (frame))
+    cmacs_video__queue_frame (XFRAME (frame));
 }
 
 void
@@ -224,6 +269,14 @@ cmacs_video_overlay_paint (struct frame *f, cairo_t *cr)
 {
   (void) f;
   (void) cr;
+}
+
+void
+cmacs_video_overlay_queue_draw (Lisp_Object buffer, Lisp_Object frame)
+{
+  (void) frame;
+  if (BUFFERP (buffer))
+    cmacs_dispatch_safe_call1 (intern ("force-window-update"), buffer);
 }
 
 #endif /* HAVE_PGTK */

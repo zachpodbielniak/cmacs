@@ -836,6 +836,68 @@ OPTS is the session options plist and IO a `cmacs-transcode--io' plist."
                           (expand-file-name subdir dir)
                         dir))))
 
+;; Two inputs can want one output: a.mov and a.mp4 both become a.mkv, and
+;; so do /x/talk.mp4 and /y/talk.mp4 under one output directory.  Nothing
+;; may be written over another input's result, so the second one gets a
+;; name of its own.  cmacs-transcribe.el uses the same helpers.
+
+(defvar cmacs-transcode--written (make-hash-table :test #'equal)
+  "Output file -> the input it was made from, for this Emacs session.
+An existing file with no entry here is of unknown origin; the start
+commands ask before replacing one.")
+
+(defun cmacs-transcode--record-output (output input)
+  "Remember that OUTPUT is made from INPUT."
+  (puthash (expand-file-name output) (expand-file-name input)
+           cmacs-transcode--written))
+
+(defun cmacs-transcode--other-output-p (path input)
+  "Non-nil when PATH was made from an input other than INPUT."
+  (let ((from (gethash (expand-file-name path) cmacs-transcode--written)))
+    (and from (not (equal from (expand-file-name input))))))
+
+(defun cmacs-transcode--unknown-file-p (path)
+  "Non-nil when PATH exists and this session did not write it."
+  (and (not (gethash (expand-file-name path) cmacs-transcode--written))
+       (file-exists-p path)))
+
+(defun cmacs-transcode--free-path (preferred stem suffix taken-p)
+  "Return PREFERRED, or the first free alternative beside it.
+The alternatives are STEM followed by SUFFIX, then STEM-2, STEM-3 and so
+on; TAKEN-P is called with a path and says whether it is not free."
+  (if (not (funcall taken-p preferred))
+      preferred
+    (let* ((dir (file-name-directory preferred))
+           (path (expand-file-name (concat stem suffix) dir))
+           (n 1))
+      (while (funcall taken-p path)
+        (setq n (1+ n)
+              path (expand-file-name (format "%s-%d%s" stem n suffix) dir)))
+      path)))
+
+(defun cmacs-transcode--confirm-replace (files)
+  "Ask before FILES, which this session did not write, are replaced.
+Signals a `user-error' when the answer is no."
+  (when (and files
+             (not (yes-or-no-p
+                   (format "Replace %d existing file(s) not made in this session (%s%s)? "
+                           (length files) (file-name-nondirectory (car files))
+                           (if (cdr files) ", …" "")))))
+    (user-error "Nothing started; `m' processes only files without an output")))
+
+(defun cmacs-transcode--unique-output (in-file subdir taken-p)
+  "Return an output path for IN-FILE (under SUBDIR) nothing else uses.
+TAKEN-P says whether a path belongs to another job."
+  (let ((out (cmacs-transcode--output-for in-file subdir)))
+    (cmacs-transcode--free-path
+     out (file-name-nondirectory in-file)
+     (concat "." (file-name-extension out))
+     (lambda (path)
+       (or (funcall taken-p path)
+           ;; Encoding a file onto itself destroys it.
+           (string= path in-file)
+           (cmacs-transcode--other-output-p path in-file))))))
+
 ;;; ---------------------------------------------------------------------
 ;;; Input expansion + enqueue
 ;;; ---------------------------------------------------------------------
@@ -900,21 +962,41 @@ with RECURSIVE, preserving the relative subdir)."
   (setq in-file (expand-file-name in-file))
   (unless (cl-find in-file cmacs-transcode--jobs
                    :key #'cmacs-transcode-job-input :test #'string=)
-    (let ((out (cmacs-transcode--output-for in-file subdir)))
+    (let ((out (cmacs-transcode--unique-output
+                in-file subdir
+                (lambda (path)
+                  (cl-some (lambda (j)
+                             (or (string= path (cmacs-transcode-job-output j))
+                                 (string= path (cmacs-transcode-job-input j))))
+                           cmacs-transcode--jobs)))))
       (setq cmacs-transcode--jobs
             (append cmacs-transcode--jobs
                     (list (cmacs-transcode-job-create
                            :input in-file :output out :subdir subdir
-                           :status (cmacs-transcode--filter-status out))))))))
+                           :status (cmacs-transcode--filter-status out))))))
+    ;; A job queued earlier may have been going to write over this file.
+    (when (cl-find in-file cmacs-transcode--jobs
+                   :key #'cmacs-transcode-job-output :test #'string=)
+      (cmacs-transcode--recompute-outputs))))
 
 (defun cmacs-transcode--recompute-outputs ()
-  "Recompute outputs + filter status for all not-yet-running jobs."
-  (dolist (j cmacs-transcode--jobs)
-    (unless (memq (cmacs-transcode-job-status j) '(running done))
-      (let ((out (cmacs-transcode--output-for
-                  (cmacs-transcode-job-input j) (cmacs-transcode-job-subdir j))))
-        (setf (cmacs-transcode-job-output j) out
-              (cmacs-transcode-job-status j) (cmacs-transcode--filter-status out))))))
+  "Recompute outputs + filter status for all not-yet-running jobs.
+No two jobs end up with one output, and none with another job's input."
+  (let ((taken (make-hash-table :test #'equal))
+        (started '(running done)))
+    (dolist (j cmacs-transcode--jobs)
+      (puthash (cmacs-transcode-job-input j) t taken)
+      (when (memq (cmacs-transcode-job-status j) started)
+        (puthash (cmacs-transcode-job-output j) t taken)))
+    (dolist (j cmacs-transcode--jobs)
+      (unless (memq (cmacs-transcode-job-status j) started)
+        (let ((out (cmacs-transcode--unique-output
+                    (cmacs-transcode-job-input j) (cmacs-transcode-job-subdir j)
+                    (lambda (path) (gethash path taken)))))
+          (puthash out t taken)
+          (setf (cmacs-transcode-job-output j) out
+                (cmacs-transcode-job-status j)
+                (cmacs-transcode--filter-status out)))))))
 
 ;;; ---------------------------------------------------------------------
 ;;; Logging + poll timer
@@ -1002,7 +1084,8 @@ with RECURSIVE, preserving the relative subdir)."
                     ;; final (possibly remote) destination.
                     (when staged-out
                       (make-directory (file-name-directory out) t)
-                      (copy-file staged-out out t))
+                      (copy-file staged-out out
+                                 (plist-get cmacs-transcode--options :overwrite)))
                     (cmacs-transcode--cleanup-staged job)
                     (setf (cmacs-transcode-job-status job) 'done
                           (cmacs-transcode-job-progress job) "done")
@@ -1098,6 +1181,7 @@ copied back on success.  Remote settings honour connection-local profiles."
                      (append (cmacs-transcode--hw-host-env (cdr hw)) process-environment)
                    process-environment)))
            (make-directory (file-name-directory out) t)
+           (cmacs-transcode--record-output real-out real-in)
            (setf (cmacs-transcode-job-status job) 'running
                  (cmacs-transcode-job-progress job) "starting"
                  (cmacs-transcode-job-container job) cname)
@@ -1494,10 +1578,30 @@ running inside it is actually stopped."
                 (file-name-nondirectory (cmacs-transcode-job-input job))))
       (user-error "No running job on this line"))))
 
-(defun cmacs-transcode-start ()
-  "Begin transcoding the queued jobs."
-  (interactive)
+(defun cmacs-transcode--unknown-outputs ()
+  "Existing files the queued jobs would replace, not made in this session.
+None when overwriting is off, or when the process filter asks for
+exactly the files that exist."
+  (when (and (plist-get cmacs-transcode--options :overwrite)
+             (not (eq (plist-get cmacs-transcode--options :process-filter)
+                      'existing)))
+    (cl-loop for j in cmacs-transcode--jobs
+             when (and (eq (cmacs-transcode-job-status j) 'queued)
+                       (cmacs-transcode--unknown-file-p
+                        (cmacs-transcode-job-output j)))
+             collect (cmacs-transcode-job-output j))))
+
+(defun cmacs-transcode-start (&optional confirm)
+  "Begin transcoding the queued jobs.
+With CONFIRM, as when called interactively, ask first when that replaces
+files this session did not make; otherwise only log it."
+  (interactive (list t))
   (cmacs-transcode--ensure-mode)
+  (let ((unknown (cmacs-transcode--unknown-outputs)))
+    (if confirm
+        (cmacs-transcode--confirm-replace unknown)
+      (dolist (f unknown)
+        (cmacs-transcode--log "replacing %s (not made in this session)" f))))
   (let ((queued (cl-find-if (lambda (j) (eq (cmacs-transcode-job-status j) 'queued))
                             cmacs-transcode--jobs)))
     (unless queued (user-error "No queued jobs to transcode"))

@@ -152,8 +152,10 @@ and bare integers / floats / bools / strings."
         (goto-char (cmacs-video-org--block-end-bol blk))))))
 
 (defun cmacs-video-org--placeholder (w h)
-  "Return a `space' display spec reserving W×H pixels."
-  (propertize " " 'display `(space :width (,w) :height (,h))))
+  "Return a `space' display spec reserving W×H pixels.
+The spec itself, not a string carrying it: Emacs ignores the `display'
+property of a string that is itself shown through one."
+  `(space :width (,w) :height (,h)))
 
 (defun cmacs-video-org--make-overlay (blk)
   "Construct a video overlay for `cmacs-video-org--block' BLK.
@@ -173,8 +175,17 @@ Opens the stream, registers it in buffer-local
                         :latency  (cmacs-video-org--block-latency blk)))
            (handle (apply #'cmacs-video-open src plist))
            (marker (copy-marker (cmacs-video-org--block-body-begin blk) t))
-           (ov (make-overlay (cmacs-video-org--block-body-begin blk)
-                             (cmacs-video-org--block-body-end blk)
+           (begin (cmacs-video-org--block-body-begin blk))
+           ;; Not the last newline: #+END_VIDEO stays on its own line.
+           (end (1- (cmacs-video-org--block-body-end blk)))
+           ;; A block without a caption has no text to put the video over,
+           ;; and an empty overlay evaporates: take its #+END_VIDEO.
+           (ov (make-overlay begin
+                             (if (< begin end)
+                                 end
+                               (save-excursion
+                                 (goto-char (cmacs-video-org--block-end-bol blk))
+                                 (line-end-position)))
                              nil t nil)))
       (overlay-put ov 'cmacs-video t)
       (overlay-put ov 'cmacs-video-handle handle)
@@ -191,16 +202,21 @@ Opens the stream, registers it in buffer-local
                              (delete-overlay o)))))
       (cmacs-video-attach-buffer handle marker)
       (push (list handle :marker marker :w w :h h) cmacs-video--streams)
+      (add-hook 'kill-buffer-hook #'cmacs-video--cleanup-buffer nil t)
       ov)))
 
 (defun cmacs-video-org--clear-overlays ()
-  "Remove all cmacs-video overlays from the current buffer."
+  "Remove the `#+BEGIN_VIDEO' overlays from the current buffer.
+Streams something else anchored here (`cmacs-video-attach-to-point')
+stay registered."
   (dolist (ov (overlays-in (point-min) (point-max)))
     (when (overlay-get ov 'cmacs-video)
       (let ((h (overlay-get ov 'cmacs-video-handle)))
-        (when h (ignore-errors (cmacs-video-close h))))
-      (delete-overlay ov)))
-  (setq cmacs-video--streams nil))
+        (when h
+          (ignore-errors (cmacs-video-close h))
+          (setq cmacs-video--streams
+                (cl-delete h cmacs-video--streams :key #'car))))
+      (delete-overlay ov))))
 
 ;;;###autoload
 (defun cmacs-video-org-render-buffer ()

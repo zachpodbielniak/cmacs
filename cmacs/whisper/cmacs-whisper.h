@@ -40,6 +40,15 @@ extern void     cmacs_whisper_context_free_all (void);
 extern gboolean cmacs_whisper_context_claim_default (struct whisper_context *ctx);
 extern void     cmacs_whisper_context_release_default (struct whisper_context *ctx);
 
+/* --- cmacs-whisper-job.c: PCM input --- */
+/* Linear interpolation; N_IN must not be 0.  Free with g_free. */
+extern int16_t *cmacs_whisper_resample_s16 (const int16_t *x, size_t n_in,
+                                            int from, int to, size_t *n_out);
+/* PATH as 16 kHz mono samples, whatever its rate and channel count.  Free
+   with g_free. */
+extern int16_t *cmacs_whisper_read_wav (const char *path, size_t *out_n,
+                                        GError **err);
+
 /* --- cmacs-whisper-job.c: streaming VAD --- */
 extern uint64_t cmacs_whisper_vad_open (const char *model_path, int n_threads);
 extern gboolean cmacs_whisper_vad_feed (uint64_t handle, const int16_t *pcm,

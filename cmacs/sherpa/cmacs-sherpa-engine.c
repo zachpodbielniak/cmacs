@@ -196,6 +196,7 @@ handle_unref (CmacsSherpaHandle *h)
   if (h->config)
     g_hash_table_unref (h->config);
   g_mutex_clear (&h->lock);
+  g_clear_pointer (&h->facts, g_variant_unref);
   g_free (h->model);
   g_free (h);
 }
@@ -241,6 +242,27 @@ copy_config (GHashTable *config)
   return c;
 }
 
+/* Ask H's kind for its facts and keep the answer.  Call where the object
+   cannot be in use elsewhere: before H is registered, or with the root
+   lock held.  A job holds that lock for as long as it runs, which can be
+   minutes, so `cmacs_sherpa_info' -- the main thread -- must never wait
+   for it; it reads the copy kept here instead.  */
+static void
+refresh_facts (CmacsSherpaHandle *h)
+{
+  GVariant *old, *v;
+
+  if (!kind_classes[h->kind]->info)
+    return;
+  v = g_variant_ref_sink (kind_classes[h->kind]->info (h));
+  g_mutex_lock (&registry_lock);
+  old = h->facts;
+  h->facts = v;
+  g_mutex_unlock (&registry_lock);
+  if (old)
+    g_variant_unref (old);
+}
+
 /* Build and load a handle.  Takes ownership of CONFIG.  Not yet
    registered.  Thread-agnostic.  */
 static CmacsSherpaHandle *
@@ -279,6 +301,7 @@ handle_create (CmacsSherpaKind kind, GHashTable *config,
   h->pool = g_thread_pool_new (job_worker, NULL, 1, FALSE, error);
   if (!h->pool)
     goto fail;
+  refresh_facts (h);
   return h;
 
  fail:
@@ -527,6 +550,7 @@ job_worker (gpointer data, gpointer unused)
       g_mutex_lock (&root->lock);
       job->handle->last_used_us = g_get_real_time ();
       r = kind_classes[job->handle->kind]->run (job, &err);
+      refresh_facts (job->handle);
       g_mutex_unlock (&root->lock);
       if (!r)
         r = cmacs_sherpa_variant_error (err ? err->message
@@ -643,6 +667,7 @@ cmacs_sherpa_run_sync (guint64 id, CmacsSherpaOp op, GBytes *pcm,
   h->last_used_us = g_get_real_time ();
   h->n_jobs++;
   r = kind_classes[h->kind]->run (job, error);
+  refresh_facts (h);
   g_mutex_unlock (&root->lock);
   if (r)
     g_variant_ref_sink (r);
@@ -726,35 +751,27 @@ cmacs_sherpa_cancel (guint64 id)
 
 /* --- introspection --- */
 
+/* Never waits for a running job.  */
 GVariant *
 cmacs_sherpa_info (guint64 id)
 {
   CmacsSherpaHandle *h;
   GVariant *v = NULL;
+  gboolean found;
 
   g_mutex_lock (&registry_lock);
   h = handles ? g_hash_table_lookup (handles, &id) : NULL;
-  if (h)
-    handle_ref (h);
+  found = h != NULL;
+  if (h && h->facts)
+    v = g_variant_ref (h->facts);
   g_mutex_unlock (&registry_lock);
-  if (!h)
-    return NULL;
-
-  if (kind_classes[h->kind]->info)
-    {
-      CmacsSherpaHandle *root = cmacs_sherpa_handle_root (h);
-      g_mutex_lock (&root->lock);
-      v = kind_classes[h->kind]->info (h);
-      g_mutex_unlock (&root->lock);
-    }
-  if (!v)
+  if (found && !v)
     {
       GVariantDict d;
       g_variant_dict_init (&d, NULL);
-      v = g_variant_dict_end (&d);
+      v = g_variant_ref_sink (g_variant_dict_end (&d));
     }
-  handle_unref (h);
-  return g_variant_ref_sink (v);
+  return v;
 }
 
 GVariant *

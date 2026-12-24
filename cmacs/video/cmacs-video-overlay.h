@@ -22,6 +22,11 @@ typedef struct _cairo cairo_t;
  * No-op when FRAME is not a pgtk frame. */
 extern void cmacs_video_overlay_paint (struct frame *f, cairo_t *cr);
 
+/* Have every frame that shows BUFFER (or FRAME itself) paint again.  Either
+ * may be nil.  Main thread only. */
+extern void cmacs_video_overlay_queue_draw (Lisp_Object buffer,
+                                            Lisp_Object frame);
+
 /* Cached symbol setup; called once from syms_of_cmacs_video. */
 extern void cmacs_video_overlay_init_symbols (void);
 

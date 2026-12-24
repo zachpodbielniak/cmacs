@@ -300,6 +300,9 @@ format degrades gracefully: unknown keys are ignored (forward-compat).  It
 records tracks + clips (kind/params/duration, in/out slice, transition,
 opacity, blend, keyframes) and file-based audio segs.
 
+Shape, caption, gradient, rich-text, loop and freeze clips save as kinds
+5-11 with =(params ...)= and, for gradients, =(color2 R G B A)=.
+
 - Key ~C-x C-s~ = ~cmacs-vidstudio-save~ (Save / Save as… / Open… are in the
   right-click *Project* submenu).  ~.vstudio~ files auto-open in the editor
   (=auto-mode-alist=); a named project is autosaved to ~FILE~~ on buffer kill.

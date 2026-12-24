@@ -695,6 +695,8 @@ clip the user right-clicked on the timeline strip.")
          (dur (cmacs-vidstudio--sx 'dur clip))
          (asset (cmacs-vidstudio--sx 'asset clip))
          (color (cdr (assq 'color (cdr clip))))
+         (params (cdr (assq 'params (cdr clip))))
+         ;; The numbers are the C enum in cmacs-vidstudio-proj.c.
          (id (pcase kind
                (0 (apply #'cmacs-vidstudio-add-solid-clip handle track dur
                          color))
@@ -708,6 +710,23 @@ clip the user right-clicked on the timeline strip.")
                (4 (cmacs-vidstudio-add-skeleton2d-clip
                    handle track asset
                    (nth 1 (assq 'skel2d (cdr clip))) dur))
+               (5 (pcase-let ((`(,x ,y ,w ,h) params))
+                    (cmacs-vidstudio-add-shape-rect handle track dur x y w h
+                                                    color)))
+               (6 (pcase-let ((`(,cx ,cy ,radius) params))
+                    (cmacs-vidstudio-add-shape-circle handle track dur cx cy
+                                                      radius color)))
+               (7 (cmacs-vidstudio-add-caption handle track asset dur
+                                               (cons (car params) color)))
+               (8 (cmacs-vidstudio-add-gradient-clip
+                   handle track dur color (cdr (assq 'color2 (cdr clip)))
+                   (eql (car params) 1)))
+               (9 (cmacs-vidstudio-add-rich-text
+                   handle track asset dur (nth 0 params) (nth 1 params) color))
+               (10 (cmacs-vidstudio-add-loop-clip handle track asset dur
+                                                  (car params)))
+               (11 (cmacs-vidstudio-add-freeze-clip handle track asset dur
+                                                    (car params)))
                (_ nil))))
     (when (and id (>= id 0))
       ;; Re-apply a video clip's on-timeline duration when it diverges from the
@@ -830,7 +849,13 @@ read the lane as it is now, for paste and duplicate)."
                  (or (cmacs-vidstudio--sx 'volume seg) 1.0)
                  (or (cmacs-vidstudio--sx 'trim-start seg) 0.0)
                  (or (cmacs-vidstudio--sx 'trim-end seg) 0.0))))
-             audio-ids)))))
+             audio-ids)
+            (let ((in (cmacs-vidstudio--sx 'fade-in seg))
+                  (out (cmacs-vidstudio--sx 'fade-out seg)))
+              (when (and (car audio-ids)
+                         (or (> (or in 0) 0) (> (or out 0) 0)))
+                (cmacs-vidstudio-set-audio-fade handle (car audio-ids)
+                                                (cons (or in 0) (or out 0)))))))))
     ;; Lip syncs timed by an audio clip, now that the lane exists.  An
     ;; index whose audio failed to load maps to nil (loudness is lost,
     ;; a phoneme file still applies).
@@ -1619,8 +1644,8 @@ default `veryfast' is much quicker than ffmpeg's slow `medium' default."
                      (read-number "Seconds: " 5.0)))
   (cmacs-vidstudio-add-caption cmacs-vidstudio--handle
                                cmacs-vidstudio--active-track
-                               (cmacs-vidstudio--secs-to-frames seconds)
-                               (expand-file-name srt))
+                               (expand-file-name srt)
+                               (cmacs-vidstudio--secs-to-frames seconds))
   (cmacs-vidstudio--render))
 
 (defun cmacs-vidstudio-add-loop (path seconds loop-secs)
@@ -2043,6 +2068,9 @@ that was clicked."
              (ntracks (cmacs-vidstudio-n-tracks h))
              (kind (pcase (cmacs-vidstudio--sx 'kind data)
                      (0 "solid") (1 "image") (2 "video") (3 "text")
+                     (4 "skeleton") (5 "rectangle") (6 "circle")
+                     (7 "captions") (8 "gradient") (9 "animated text")
+                     (10 "loop") (11 "freeze frame")
                      (_ "clip"))))
         `((:label ,(format "Clip #%d · %s · frames %d–%d" clip kind
                            start (+ start dur))

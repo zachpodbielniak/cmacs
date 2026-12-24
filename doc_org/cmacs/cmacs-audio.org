@@ -138,6 +138,7 @@ Voice note 2026-05-23
 | ~cmacs-audio-add-state-handler~ / ~-remove-state-handler~ | State callbacks |
 | ~cmacs-audio-add-level-handler~ / ~-remove-level-handler~ | Level meter callbacks |
 | ~cmacs-audio-list~ | All live handles |
+| ~cmacs-audio-capturing-p~ | t if HANDLE is a capture stream that is recording |
 
 * ~#+BEGIN_AUDIO~ block reference
 
@@ -160,6 +161,11 @@ Voice note 2026-05-23
    ~cmacs-audio-output-dir~.
 4. If ~cmacs-whisper~ is built, a folded ~#+BEGIN_AUDIO_TRANSCRIPT~
    child block is inserted with the transcribed text.
+
+The mode line shows an indicator while anything captures
+(~cmacs-audio-mode-line-indicator~).  Recordings are kept whole, whatever
+their length.  If writing fails the microphone is released and the
+recording can be saved again with ~M-x cmacs-audio-finish-recording~.
 
 * Voice keymap
 

@@ -14,6 +14,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'cmacs-transcribe nil t)
 
 ;; Evil is an external package; the keymap test skips without it.
@@ -354,6 +355,119 @@ summarise, summary-type, formats and tags did nothing under Doom."
   (cmacs-transcribe-tests--with-options '()
     (let ((cmacs-transcribe-execution 'local))
       (should (eq (cmacs-transcribe--session-execution) 'local)))))
+
+;;; ---------------------------------------------------------------------
+;;; Session options, and no output over another input's
+;;; ---------------------------------------------------------------------
+
+(ert-deftest cmacs-transcribe-test-session-model-and-language ()
+  "The model and language set in the queue buffer are the ones used.
+The `c' and `n' keys set them there; only the defcustoms were read."
+  (cmacs-transcribe-tests--skip-unless-loaded)
+  (let ((cmacs-transcribe-model "ggml-default.bin")
+        (cmacs-transcribe-language "en"))
+    (cmacs-transcribe-tests--with-options
+        '(:model "ggml-session.bin" :language "de")
+      (should (equal (file-name-nondirectory (cmacs-transcribe--model))
+                     "ggml-session.bin"))
+      (should (equal (cmacs-transcribe--language) "de"))
+      (should (string-suffix-p "ggml-session.bin"
+                               (cmacs-transcribe--remote-model))))
+    ;; Cleared, or no session: the defaults.
+    (cmacs-transcribe-tests--with-options '(:model nil :language nil)
+      (should (equal (file-name-nondirectory (cmacs-transcribe--model))
+                     "ggml-default.bin"))
+      (should (equal (cmacs-transcribe--language) "en")))))
+
+(ert-deftest cmacs-transcribe-test-outputs-are-distinct ()
+  "Two inputs of one name in one output directory both keep their results."
+  (cmacs-transcribe-tests--skip-unless-loaded)
+  (let ((dir (file-name-as-directory
+              (file-truename (make-temp-file "cmacs-transcribe-" t))))
+        (cmacs-transcode--written (make-hash-table :test #'equal))
+        (cmacs-transcribe-diarize nil)
+        (cmacs-transcribe-after-transcription-functions nil))
+    (unwind-protect
+        (with-temp-buffer
+          (cmacs-transcribe-mode)
+          (setq cmacs-transcribe--options
+                (append (list :output-dir (concat dir "out") :naming 'base
+                              :subtitle-naming 'base :summarize nil
+                              :process-filter nil
+                              :emit-srt t :emit-vtt t :emit-timestamped t)
+                        cmacs-transcribe--options))
+          (dolist (f '("x/talk.mp4" "y/talk.mp4" "y/talk.wav"))
+            (cmacs-transcribe--enqueue-file (concat dir f)))
+          (cmacs-transcribe--recompute-outputs)
+          (cl-letf (((symbol-function 'cmacs-transcribe--advance) #'ignore)
+                    ((symbol-function 'cmacs-transcribe--render) #'ignore))
+            (dolist (j cmacs-transcribe--jobs)
+              (let ((said (concat "said in " (cmacs-transcribe-job-input j))))
+                (cmacs-transcribe--on-transcribed
+                 (current-buffer) j
+                 `((:text . ,said)
+                   (:segments ((:t0-ms . 0) (:t1-ms . 900)
+                               (:text . ,said))))))))
+          ;; Three results of each kind, each with its own input's words.
+          (let (files)
+            (dolist (j cmacs-transcribe--jobs)
+              (dolist (f (list (cmacs-transcribe-job-txt j)
+                               (cmacs-transcribe-job-srt j)
+                               (cmacs-transcribe-job-vtt j)
+                               (cmacs-transcribe-job-ts j)))
+                (push f files)
+                (with-temp-buffer
+                  (insert-file-contents f)
+                  (should (search-forward
+                           (concat "said in " (cmacs-transcribe-job-input j))
+                           nil t)))))
+            (should (= 12 (length (delete-dups files))))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-transcribe-test-summary-spares-other-notes ()
+  "A summary never replaces a note that is not this input's own summary."
+  (cmacs-transcribe-tests--skip-unless-loaded)
+  (let* ((dir (file-name-as-directory
+               (file-truename (make-temp-file "cmacs-transcribe-" t))))
+         (note (concat dir "talk.org"))
+         (in "/in/talk.mp4")
+         (cmacs-transcode--written (make-hash-table :test #'equal)))
+    (unwind-protect
+        (with-temp-buffer
+          (write-region "* My own note\n" nil note nil 'silent)
+          (let ((got (cmacs-transcribe--write-output in note ".org" "new\n")))
+            (should-not (equal got note))
+            (should (equal (with-temp-buffer (insert-file-contents note)
+                                             (buffer-string))
+                           "* My own note\n"))
+            (should (file-exists-p got)))
+          ;; One an earlier session wrote for this input is replaced.
+          (write-region (format "- Source file: %s\n" in) nil note nil 'silent)
+          (should (equal note (cmacs-transcribe--write-output
+                               in note ".org" "new\n"))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-transcribe-test-unknown-outputs ()
+  "Only a file that may be another input's is asked about."
+  (cmacs-transcribe-tests--skip-unless-loaded)
+  (let ((dir (file-name-as-directory
+              (file-truename (make-temp-file "cmacs-transcribe-" t))))
+        (cmacs-transcode--written (make-hash-table :test #'equal)))
+    (unwind-protect
+        (dolist (case '((append "talk.mp4.txt" nil) (base "talk.txt" t)))
+          (with-temp-buffer
+            (cmacs-transcribe-mode)
+            (setq cmacs-transcribe--options
+                  (append (list :output-dir nil :naming (car case)
+                                :process-filter nil :emit-srt nil :emit-vtt nil
+                                :emit-timestamped nil)
+                          cmacs-transcribe--options))
+            (write-region "x" nil (concat dir (nth 1 case)) nil 'silent)
+            (cmacs-transcribe--enqueue-file (concat dir "talk.mp4"))
+            (should (equal (cmacs-transcribe--unknown-outputs)
+                           (and (nth 2 case)
+                                (list (concat dir (nth 1 case))))))))
+      (delete-directory dir t))))
 
 (provide 'cmacs-transcribe-tests)
 ;;; cmacs-transcribe-tests.el ends here

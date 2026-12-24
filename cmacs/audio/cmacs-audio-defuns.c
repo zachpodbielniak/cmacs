@@ -170,6 +170,7 @@ DEFUN ("cmacs-audio-close", Fcmacs_audio_close,
   if (!s) return Qnil;
   cmacs_audio_registry_remove (h);
   cmacs_audio_stream_destroy (s);
+  cmacs_audio_notify_activity ();
   return Qt;
 }
 
@@ -177,19 +178,31 @@ DEFUN ("cmacs-audio-start", Fcmacs_audio_start,
        Scmacs_audio_start, 1, 1, 0,
        doc: /* Set the stream to PLAYING.  */)
   (Lisp_Object handle)
-{ cmacs_audio_stream_start (ca_lookup_or_error (handle)); return Qt; }
+{
+  cmacs_audio_stream_start (ca_lookup_or_error (handle));
+  cmacs_audio_notify_activity ();
+  return Qt;
+}
 
 DEFUN ("cmacs-audio-stop", Fcmacs_audio_stop,
        Scmacs_audio_stop, 1, 1, 0,
        doc: /* Set the stream to READY (stops capture/playback).  */)
   (Lisp_Object handle)
-{ cmacs_audio_stream_stop (ca_lookup_or_error (handle)); return Qt; }
+{
+  cmacs_audio_stream_stop (ca_lookup_or_error (handle));
+  cmacs_audio_notify_activity ();
+  return Qt;
+}
 
 DEFUN ("cmacs-audio-pause", Fcmacs_audio_pause,
        Scmacs_audio_pause, 1, 1, 0,
        doc: /* Set the stream to PAUSED.  */)
   (Lisp_Object handle)
-{ cmacs_audio_stream_pause (ca_lookup_or_error (handle)); return Qt; }
+{
+  cmacs_audio_stream_pause (ca_lookup_or_error (handle));
+  cmacs_audio_notify_activity ();
+  return Qt;
+}
 
 DEFUN ("cmacs-audio-seek", Fcmacs_audio_seek,
        Scmacs_audio_seek, 2, 2, 0,
@@ -224,32 +237,50 @@ DEFUN ("cmacs-audio-state", Fcmacs_audio_state,
   return cmacs_audio_state_symbol (s->state);
 }
 
+DEFUN ("cmacs-audio-capturing-p", Fcmacs_audio_capturing_p,
+       Scmacs_audio_capturing_p, 1, 1, 0,
+       doc: /* Return t if HANDLE is a capture stream that is recording.
+That is from `cmacs-audio-start' until it is paused, stopped or closed, or
+fails.  Playback streams are never capturing.  */)
+  (Lisp_Object handle)
+{
+  return ca_lookup_or_error (handle)->capturing ? Qt : Qnil;
+}
+
 DEFUN ("cmacs-audio-read-pcm", Fcmacs_audio_read_pcm,
        Scmacs_audio_read_pcm, 2, 2, 0,
-       doc: /* Drain up to N-FRAMES samples from the capture front buffer.
+       doc: /* Drain up to N-FRAMES of the oldest frames HANDLE captured.
 Returns a unibyte string of S16LE bytes (length = nframes * 2 * channels),
-or an empty string if no samples are available.  */)
+or an empty string if no samples are available.  Everything captured is
+kept until it is drained here or the stream is closed.  */)
   (Lisp_Object handle, Lisp_Object n_frames)
 {
   CmacsAudioStream *s = ca_lookup_or_error (handle);
-  CHECK_INTEGER (n_frames);
-  guint req = (guint) XFIXNUM (n_frames);
-  int16_t *buf = g_malloc0 (req * s->channels * sizeof (int16_t));
-  guint got = cmacs_audio_stream_drain_pcm (s, buf, req);
-  Lisp_Object out = make_unibyte_string ((const char *) buf,
-                                         got * s->channels * sizeof (int16_t));
-  g_free (buf);
+  CHECK_FIXNAT (n_frames);
+  /* Allocate for what there is, not for what was asked: N-FRAMES is often
+     "everything".  Nothing else drains, so it cannot shrink meanwhile. */
+  gsize req = MIN ((gsize) XFIXNAT (n_frames),
+                   cmacs_audio_stream_available_frames (s));
+  gsize frame_bytes = s->channels * sizeof (int16_t);
+  Lisp_Object out = make_uninit_string (req * frame_bytes);
+  if (req > 0)
+    cmacs_audio_stream_drain_pcm (s, (int16_t *) SDATA (out), req);
   return out;
 }
 
 DEFUN ("cmacs-audio-push-pcm", Fcmacs_audio_push_pcm,
        Scmacs_audio_push_pcm, 2, 2, 0,
        doc: /* Push PCM (unibyte string of S16LE) into a playback-pcm
-stream HANDLE.  Returns t on success.  */)
+stream HANDLE, one opened with `cmacs-audio--playback-open-pcm-1'.
+Returns t on success.  */)
   (Lisp_Object handle, Lisp_Object pcm)
 {
   CmacsAudioStream *s = ca_lookup_or_error (handle);
   CHECK_STRING (pcm);
+  /* A file stream has no channel count, and nowhere to put samples. */
+  if (!s->appsrc)
+    xsignal2 (Qcmacs_audio_error,
+              build_string ("not a PCM playback stream"), handle);
   gsize bytes = SBYTES (pcm);
   guint nframes = bytes / (sizeof (int16_t) * s->channels);
   if (nframes == 0) return Qnil;
@@ -455,6 +486,7 @@ syms_of_cmacs_audio_defuns (void)
   defsubr (&Scmacs_audio_seek);
   defsubr (&Scmacs_audio_position);
   defsubr (&Scmacs_audio_state);
+  defsubr (&Scmacs_audio_capturing_p);
   defsubr (&Scmacs_audio_read_pcm);
   defsubr (&Scmacs_audio_push_pcm);
   defsubr (&Scmacs_audio_write_file);

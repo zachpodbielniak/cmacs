@@ -133,9 +133,10 @@ The block must contain `:record t' or have no :src yet."
                  (sidecar (expand-file-name
                            (format-time-string "audio-%Y%m%d-%H%M%S.wav")
                            cmacs-audio-output-dir))
-                 (h (cmacs-audio-open-recorder)))
-      (unless (file-directory-p cmacs-audio-output-dir)
-        (make-directory cmacs-audio-output-dir t))
+                 (h (progn
+                      ;; Before the microphone opens: this can signal.
+                      (make-directory cmacs-audio-output-dir t)
+                      (cmacs-audio-open-recorder))))
       (setq cmacs-audio-org--recording (list h sidecar beg end))
       (message "cmacs-audio: recording; M-x cmacs-audio-org-finish to stop"))))
 
@@ -144,8 +145,7 @@ The block must contain `:record t' or have no :src yet."
   (interactive)
   (pcase cmacs-audio-org--recording
     (`(,h ,path ,beg ,_end)
-     (cmacs-audio-write-file h path)
-     (cmacs-audio-close-recorder h)
+     (cmacs-audio--finish-recorder h path)
      (setq cmacs-audio-org--recording nil)
      ;; Rewrite the BEGIN_AUDIO line to include :src.
      (save-excursion
