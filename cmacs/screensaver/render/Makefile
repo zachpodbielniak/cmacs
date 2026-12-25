@@ -96,6 +96,7 @@ $(OBJDIR)/cmacs-screensaver-proto.o: ../cmacs-screensaver-proto.c \
 
 $(OBJDIR)/cmacs-libregnum-render.o: ../../libregnum/cmacs-libregnum-render.c \
                                     ../../libregnum/cmacs-libregnum-render.h \
+                                    ../../libregnum/cmacs-libregnum-gfx.h \
                                     config.h | $(OBJDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 

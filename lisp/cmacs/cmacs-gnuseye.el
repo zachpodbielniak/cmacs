@@ -48,9 +48,16 @@
   :prefix "cmacs-gnuseye-")
 
 (defcustom cmacs-gnuseye-base-texture nil
-  "Path to an equirectangular Earth texture (e.g. NASA Blue Marble).
-When nil or missing, a procedural ocean+graticule globe is used."
-  :type '(choice (const :tag "Procedural" nil) (file :must-match t))
+  "Equirectangular image to use for the Earth by day, or nil.
+Nil means the fetched Solar System Scope map (see cmacs-gnuseye-maps.el),
+and an ocean with a graticule until that is there.
+
+NASA's Blue Marble Next Generation is a good alternative: no clouds, a
+picture for each month, public domain.  Get one of the 5400x2700 files
+from https://visibleearth.nasa.gov/collection/1484/blue-marble and name
+it here.  Any size and any format gdk-pixbuf reads will do; it is scaled
+to `cmacs-gnuseye-texture-size'."
+  :type '(choice (const :tag "Fetched map" nil) (file :must-match t))
   :group 'cmacs-gnuseye)
 
 (defcustom cmacs-gnuseye-default-layers '(satellites aircraft quakes)
@@ -111,6 +118,8 @@ Ensures the directory exists."
   "Load the interaction/intelligence feature files (soft require)."
   (dolist (f cmacs-gnuseye-feature-files)
     (require f nil t)))
+
+(require 'cmacs-gnuseye-maps)
 
 (defvar cmacs-gnuseye-buffer nil
   "The active GNU's Eye globe buffer that layer timers push entities to.")
@@ -858,12 +867,24 @@ own heavier work; the tick fires every `cmacs-gnuseye-smooth-interval'.")
                  (let ((ents (gethash name cmacs-gnuseye--layer-entities)))
                    (when ents
                      (ignore-errors (funcall adv ents dt now))
-                     (cmacs-gnuseye--render-layer buf name))))))
+                     ;; Nobody to see them move: `cmacs-gnuseye--shown'
+                     ;; catches the picture up.
+                     (when (get-buffer-window buf 0)
+                       (cmacs-gnuseye--render-layer buf name)))))))
            cmacs-gnuseye--layers))
         ;; Feature hooks (geofence, follow-camera) run every tick regardless of
         ;; the smooth setting, but should throttle their own heavier work.
         (when (and (> dt 0.0) (< dt 5.0))
           (run-hook-with-args 'cmacs-gnuseye--tick-functions buf now dt)))))))
+
+(defun cmacs-gnuseye--shown (window)
+  "Bring the globe up to date when WINDOW starts to show it.
+It is not drawn while no window shows it."
+  (when (and (window-live-p window)
+             (eq (window-buffer window) cmacs-gnuseye-buffer)
+             (cmacs-gnuseye-globe-open-p))
+    (cmacs-gnuseye--render-all)
+    (cmacs-gnuseye-redraw cmacs-gnuseye-buffer)))
 
 (defun cmacs-gnuseye--smooth-start ()
   "Start the shared smooth-motion tick if not already running."
@@ -1804,7 +1825,9 @@ it).  Layers needing an API key that is unset cannot be enabled."
             (insert (propertize "  ███  " 'face (list :foreground color)))
             (insert (format "%-10s %s\n" (car row) (cadr row)))))
         (insert "\nInteract: drag = orbit, scroll = zoom, right-drag = pan,\n")
-        (insert "hover = identify, click = recentre + details.\n"))
+        (insert "hover = identify, click = recentre + details.\n\n")
+        (insert cmacs-gnuseye-maps-credit "\n"
+                "Coastlines, borders and names: Natural Earth, public domain\n"))
       (goto-char (point-min))
       (special-mode))
     (display-buffer
@@ -1852,6 +1875,7 @@ and clicking one selects it (inspector + recentre)."
   (setq-local cursor-type nil)
   (buffer-disable-undo)
   (add-hook 'kill-buffer-hook #'cmacs-gnuseye--on-kill nil t)
+  (add-hook 'window-buffer-change-functions #'cmacs-gnuseye--shown nil t)
   (setq-local mode-line-format
               '(" GNU's Eye  drag=orbit scroll=zoom hover=id click=select \
  [e]ntities [i]nspect [l]ayers [s]earch [u]nselect [0]home [?]legend [q]uit")))
@@ -1940,16 +1964,26 @@ size; this is that size as a fraction of the camera's near distance."
 (defcustom cmacs-gnuseye-lakes t
   "Draw major lakes (incl. the Great Lakes) on the globe." :type 'boolean
   :group 'cmacs-gnuseye)
-(defcustom cmacs-gnuseye-coastline-color "#c8a96f"
-  "Coastline colour." :type 'string :group 'cmacs-gnuseye)
-(defcustom cmacs-gnuseye-lake-color "#5b86b0"
+(defcustom cmacs-gnuseye-map-detail "50m"
+  "Scale of the coastlines and country borders: \"50m\" or \"110m\".
+Natural Earth's names: 1:50 million follows the imagery at any zoom,
+1:110 million is a tenth of the data and visibly simplified."
+  :type '(choice (const "50m") (const "110m")) :group 'cmacs-gnuseye)
+;; Thin and see-through: the imagery shows the land, the lines only say
+;; where exactly it ends and whose it is.
+(defcustom cmacs-gnuseye-coastline-color "#fff0cc88"
+  "Coastline colour, #rrggbb or #rrggbbaa." :type 'string
+  :group 'cmacs-gnuseye)
+(defcustom cmacs-gnuseye-lake-color "#9fd0f078"
   "Lake-shore colour (a muted water blue)." :type 'string
   :group 'cmacs-gnuseye)
-(defcustom cmacs-gnuseye-border-color "#6f93ba"
+(defcustom cmacs-gnuseye-border-color "#ffffff8c"
   "Country border colour." :type 'string :group 'cmacs-gnuseye)
-(defcustom cmacs-gnuseye-admin1-color "#48627f"
+(defcustom cmacs-gnuseye-admin1-color "#dfe8ff50"
   "Admin-1 (state/province) border colour." :type 'string
   :group 'cmacs-gnuseye)
+(defconst cmacs-gnuseye--detail-distance 17.0
+  "Camera distance from which lakes and admin-1 borders are gone.")
 (defcustom cmacs-gnuseye-label-color "#e8eff6"
   "Country label colour." :type 'string :group 'cmacs-gnuseye)
 
@@ -1982,8 +2016,9 @@ size; this is that size as a fraction of the camera's near distance."
         (setq i (1+ i)))
       (nreverse out))))
 
-(defun cmacs-gnuseye--draw-line (buffer coords rgba &optional step)
-  "Draw one COORDS polyline (list of (LON LAT)) on BUFFER's globe."
+(defun cmacs-gnuseye--draw-line (buffer coords rgba &optional step width fade)
+  "Draw one COORDS polyline (list of (LON LAT)) on BUFFER's globe.
+STEP decimates it; WIDTH and FADE are for `cmacs-gnuseye-add-coastline'."
   (let* ((pts (cmacs-gnuseye--decimate coords (or step 1)))
          (n (length pts)))
     (when (>= n 2)
@@ -1992,9 +2027,10 @@ size; this is that size as a fraction of the camera's near distance."
           (aset lons i (float (or (nth 0 p) 0.0)))
           (aset lats i (float (or (nth 1 p) 0.0)))
           (setq i (1+ i)))
-        (ignore-errors (cmacs-gnuseye-add-coastline buffer lats lons rgba))))))
+        (ignore-errors (cmacs-gnuseye-add-coastline buffer lats lons rgba
+                                                    width fade))))))
 
-(defun cmacs-gnuseye--draw-lines (buffer data rgba &optional step)
+(defun cmacs-gnuseye--draw-lines (buffer data rgba &optional step width fade)
   "Draw all LineString/MultiLineString features of DATA."
   (dolist (f (alist-get 'features data))
     (let* ((geom (alist-get 'geometry f))
@@ -2002,11 +2038,13 @@ size; this is that size as a fraction of the camera's near distance."
            (coords (alist-get 'coordinates geom)))
       (cond
        ((equal gt "LineString")
-        (cmacs-gnuseye--draw-line buffer coords rgba step))
+        (cmacs-gnuseye--draw-line buffer coords rgba step width fade))
        ((equal gt "MultiLineString")
-        (dolist (l coords) (cmacs-gnuseye--draw-line buffer l rgba step)))))))
+        (dolist (l coords)
+          (cmacs-gnuseye--draw-line buffer l rgba step width fade)))))))
 
-(defun cmacs-gnuseye--draw-polygons (buffer data rgba filter &optional step)
+(defun cmacs-gnuseye--draw-polygons (buffer data rgba filter
+                                            &optional step width fade)
   "Draw the rings of Polygon/MultiPolygon features passing FILTER."
   (dolist (f (alist-get 'features data))
     (when (or (null filter) (funcall filter f))
@@ -2016,23 +2054,48 @@ size; this is that size as a fraction of the camera's near distance."
         (cond
          ((equal gt "Polygon")
           (dolist (ring coords)
-            (cmacs-gnuseye--draw-line buffer ring rgba step)))
+            (cmacs-gnuseye--draw-line buffer ring rgba step width fade)))
          ((equal gt "MultiPolygon")
           (dolist (poly coords)
             (dolist (ring poly)
-              (cmacs-gnuseye--draw-line buffer ring rgba step)))))))))
+              (cmacs-gnuseye--draw-line buffer ring rgba step width fade)))))))))
+
+(defun cmacs-gnuseye--by-importance (features)
+  "Natural Earth country FEATURES by LABELRANK, then by population."
+  (cl-flet ((key (f prop default)
+              (let ((v (alist-get prop (alist-get 'properties f))))
+                (if (numberp v) v default))))
+    (sort (copy-sequence features)
+          (lambda (a b)
+            (let ((ra (key a 'LABELRANK 9)) (rb (key b 'LABELRANK 9)))
+              (if (= ra rb)
+                  (> (key a 'POP_EST 0) (key b 'POP_EST 0))
+                (< ra rb)))))))
+
+(defun cmacs-gnuseye--label-reach (props)
+  "Camera distance from which the country with PROPS is named.
+By Natural Earth's LABELRANK, 2 for the largest to 7 and more; the
+surface is at 6.4 and no name shows from beyond 13."
+  (let ((rank (alist-get 'LABELRANK props)))
+    (or (nth (if (numberp rank) (truncate rank) 7)
+             '(13.0 13.0 13.0 13.0 11.5 10.0 9.0))
+        8.0)))
 
 (defun cmacs-gnuseye--draw-country-labels (buffer data)
-  "Add a label at each country's anchor point (NAME + LABEL_X/LABEL_Y)."
+  "Add a label at each country's anchor point (NAME + LABEL_X/LABEL_Y).
+The most important first: where two names would touch, the globe shows
+the one it was given first."
   (let ((rgba (cmacs-gnuseye--color->rgba cmacs-gnuseye-label-color)))
-    (dolist (f (alist-get 'features data))
+    (dolist (f (cmacs-gnuseye--by-importance (alist-get 'features data)))
       (let* ((props (alist-get 'properties f))
              (name (or (alist-get 'NAME props) (alist-get 'name props)))
              (lx (alist-get 'LABEL_X props))
              (ly (alist-get 'LABEL_Y props)))
         (when (and (stringp name) (numberp lx) (numberp ly))
           (ignore-errors
-            (cmacs-gnuseye-add-label buffer (float ly) (float lx) name rgba)))))))
+            (cmacs-gnuseye-add-label
+             buffer (float ly) (float lx) name rgba
+             (cmacs-gnuseye--label-reach props))))))))
 
 ;;;; Choropleth (country fill by a scalar; driven by the CII intel layer) -----
 
@@ -2181,11 +2244,12 @@ Each layer's data is downloaded + cached once.  Honours the
         (cmacs-gnuseye-clear-flags buffer))
       (when cmacs-gnuseye-coastlines
         (cmacs-gnuseye--geojson
-         "ne_110m_coastline.geojson"
+         (format "ne_%s_coastline.geojson" cmacs-gnuseye-map-detail)
          (lambda (d)
            (when (buffer-live-p buffer)
              (cmacs-gnuseye--draw-lines
-              buffer d (cmacs-gnuseye--color->rgba cmacs-gnuseye-coastline-color))
+              buffer d (cmacs-gnuseye--color->rgba cmacs-gnuseye-coastline-color)
+              nil 1.2)
              (cmacs-gnuseye-redraw buffer)))))
       (when cmacs-gnuseye-lakes
         (cmacs-gnuseye--geojson
@@ -2194,15 +2258,17 @@ Each layer's data is downloaded + cached once.  Honours the
            (when (buffer-live-p buffer)
              (cmacs-gnuseye--draw-polygons
               buffer d (cmacs-gnuseye--color->rgba cmacs-gnuseye-lake-color)
-              nil)
+              nil 2 1.0 cmacs-gnuseye--detail-distance)
              (cmacs-gnuseye-redraw buffer)))))
       (when cmacs-gnuseye-borders
         (cmacs-gnuseye--geojson
-         "ne_110m_admin_0_boundary_lines_land.geojson"
+         (format "ne_%s_admin_0_boundary_lines_land.geojson"
+                 cmacs-gnuseye-map-detail)
          (lambda (d)
            (when (buffer-live-p buffer)
              (cmacs-gnuseye--draw-lines
-              buffer d (cmacs-gnuseye--color->rgba cmacs-gnuseye-border-color))
+              buffer d (cmacs-gnuseye--color->rgba cmacs-gnuseye-border-color)
+              nil 1.3)
              (cmacs-gnuseye-redraw buffer)))))
       (when cmacs-gnuseye-admin1
         (cmacs-gnuseye--geojson
@@ -2214,7 +2280,7 @@ Each layer's data is downloaded + cached once.  Honours the
               (lambda (f)
                 (member (alist-get 'adm0_a3 (alist-get 'properties f))
                         cmacs-gnuseye-admin1-countries))
-              2)
+              2 1.0 cmacs-gnuseye--detail-distance)
              (cmacs-gnuseye-redraw buffer)))))
       (when (or cmacs-gnuseye-labels cmacs-gnuseye-flags)
         (cmacs-gnuseye--geojson
@@ -2303,7 +2369,57 @@ into an oval.  No-ops when the size is unchanged (the C side guards)."
               (h (window-body-height win t)))
           (when (and (> w 1) (> h 1))
             (ignore-errors
-              (cmacs-libregnum-resize cmacs-gnuseye-buffer w h))))))))
+              (cmacs-libregnum-resize cmacs-gnuseye-buffer w h)
+              (cmacs-gnuseye--apply-label-size cmacs-gnuseye-buffer h))))))))
+
+(defcustom cmacs-gnuseye-label-size nil
+  "Height of the globe's labels in pixels, or nil to go with the window."
+  :type '(choice (const :tag "Go with the window" nil) integer)
+  :group 'cmacs-gnuseye)
+
+(defcustom cmacs-gnuseye-label-font "sans-serif"
+  "Font family of the globe's labels, or nil for the frame's font.
+Names on a map read better in a proportional face."
+  :type '(choice (const :tag "The frame's font" nil) string)
+  :group 'cmacs-gnuseye)
+
+(defun cmacs-gnuseye--label-font-file ()
+  "File of the font for the globe's labels, or nil."
+  (or (and cmacs-gnuseye-label-font
+           (executable-find "fc-match")
+           (with-temp-buffer
+             (and (eq 0 (ignore-errors
+                          (call-process "fc-match" nil t nil "-f" "%{file}"
+                                        (concat cmacs-gnuseye-label-font
+                                                ":medium"))))
+                  (file-readable-p (buffer-string))
+                  (string-match-p "\\.\\(ttf\\|otf\\)\\'" (buffer-string))
+                  (buffer-string))))
+      (and (fboundp 'cmacs-libregnum-default-font-file)
+           (cmacs-libregnum-default-font-file))))
+
+(defun cmacs-gnuseye--apply-label-size (buffer height)
+  "Set BUFFER's label size for a globe HEIGHT pixels high."
+  (when (fboundp 'cmacs-libregnum-set-label-style)
+    (cmacs-libregnum-set-label-style
+     buffer (or cmacs-gnuseye-label-size
+                (max 12 (min 22 (round (/ height 62.0)))))
+     t t 160)))
+
+(defun cmacs-gnuseye--labels-in-scene (buffer)
+  "Draw BUFFER's labels as part of the picture.
+Painted over it, they exist only on GTK: `emacs --lrg' and snapshots
+would have none.  In the picture they also make room for each other."
+  (when (fboundp 'cmacs-libregnum-set-inscene-labels)
+    (let ((font (cmacs-gnuseye--label-font-file)))
+      ;; Baked large and drawn smaller, which is what makes it smooth.
+      (when font
+        (ignore-errors (cmacs-libregnum-set-label-font buffer font 40))))
+    (cmacs-gnuseye--apply-label-size buffer 900)
+    ;; A ring round the selection, not the default wire box.
+    (cmacs-libregnum-set-label-decor buffer nil t)
+    (cmacs-libregnum-set-selection-style buffer 'none)
+    (cmacs-libregnum-set-inscene-labels buffer t)))
 
 (defun cmacs-gnuseye--on-size-change (&optional _frame)
   "Coalesce window size changes, then refit the globe (see `…-fit-window-now')."
@@ -2331,14 +2447,9 @@ just the globe viewport."
       (unless (cmacs-gnuseye-attached-p buf)
         (cmacs-gnuseye-attach
          buf 900 600
-         (or (and cmacs-gnuseye-base-texture
-                  (file-exists-p cmacs-gnuseye-base-texture)
-                  (expand-file-name cmacs-gnuseye-base-texture))
-             ;; Real Blue-Marble style Earth when the celestial texture
-             ;; fetcher has cached one (cmacs-gnuseye-celestial.el).
-             (let ((f (expand-file-name
-                       "~/.cache/cmacs/gnuseye/textures/2k_earth_daymap.png")))
-               (and (file-exists-p f) f)))))
+         (cmacs-gnuseye-maps-day-file))
+        (cmacs-gnuseye--labels-in-scene buf)
+        (cmacs-gnuseye-maps-apply buf))
       ;; Start with every entity type OFF -- the user enables them from the
       ;; type-toggle pane.  (Layers are only loaded/registered here.)
       (cmacs-gnuseye--load-layers)

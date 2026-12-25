@@ -28,8 +28,6 @@
 (require 'cl-lib)
 (require 'cmacs-lrgscript)
 
-(declare-function cmacs-gi-call "cmacs-gi" (namespace function &rest args))
-
 (defgroup cmacs-lrgscript-breakout nil
   "A Breakout game authored in Emacs Lisp on libregnum."
   :group 'cmacs)
@@ -178,44 +176,52 @@ collisions, scoring, and win/lose.  No engine API is touched."
   (setq cmacs-lrgscript-breakout--state
         (cmacs-lrgscript-breakout--step cmacs-lrgscript-breakout--state dt)))
 
-(defun cmacs-lrgscript-breakout--update (_dt)
+(defconst cmacs-lrgscript-breakout--paddle-speed 560.0
+  "How fast a held key moves the paddle, in pixels a second.")
+
+(defun cmacs-lrgscript-breakout--update (dt)
   "Read input and steer the paddle (called from the :update hook).
-Uses graylib key state via GI; falls back to no movement if unavailable."
-  (let ((s cmacs-lrgscript-breakout--state)
-        (step 26))
-    (ignore-errors
-      ;; raylib key codes: LEFT=263, RIGHT=262, A=65, D=68
-      (when (or (cmacs-gi-call "Graylib" "is_key_down" 263)
-                (cmacs-gi-call "Graylib" "is_key_down" 65))
-        (plist-put s :paddle-target (- (plist-get s :paddle-target) step)))
-      (when (or (cmacs-gi-call "Graylib" "is_key_down" 262)
-                (cmacs-gi-call "Graylib" "is_key_down" 68))
-        (plist-put s :paddle-target (+ (plist-get s :paddle-target) step))))))
+DT is the time since the last frame.  A new game starts with the space bar
+once this one is over."
+  (let* ((s cmacs-lrgscript-breakout--state)
+         (target (plist-get s :paddle-target))
+         (step (* cmacs-lrgscript-breakout--paddle-speed dt)))
+    (when (or (cmacs-lrgscript-key-down-p 'left)
+              (cmacs-lrgscript-key-down-p ?a))
+      (setq target (- target step)))
+    (when (or (cmacs-lrgscript-key-down-p 'right)
+              (cmacs-lrgscript-key-down-p ?d))
+      (setq target (+ target step)))
+    (when (cmacs-lrgscript-mouse-down-p)
+      (setq target (- (car (cmacs-lrgscript-mouse-position))
+                      (/ cmacs-lrgscript-breakout--paddle-w 2.0))))
+    (plist-put s :paddle-target
+               (max 0 (min (- cmacs-lrgscript-breakout--w
+                              cmacs-lrgscript-breakout--paddle-w)
+                           target)))
+    (when (and (not (eq (plist-get s :status) 'playing))
+               (cmacs-lrgscript-key-pressed-p 'space))
+      (setq cmacs-lrgscript-breakout--state
+            (cmacs-lrgscript-breakout--new-state)))))
 
 ;;;###autoload
 (defun cmacs-lrgscript-breakout ()
   "Play Breakout -- a complete libregnum game authored in Emacs Lisp.
-Opens a game buffer and runs the loop.  Move the paddle with the arrow keys
-(or A/D).  Requires a graphical libregnum display."
+Opens a game buffer and runs the loop.  Move the paddle with the arrow keys,
+with A and D, or by dragging it with the mouse; \\<cmacs-libregnum-game-mode-map>\\[cmacs-libregnum-game-quit] quits.
+Requires a graphical frame."
   (interactive)
-  (unless (cmacs-lrgscript-available-p*)
-    (user-error "cmacs-lrgscript: elisp scripting backend not available"))
-  (let ((buf (get-buffer-create "*Breakout*")))
-    (with-current-buffer buf
-      (setq cmacs-lrgscript-breakout--state (cmacs-lrgscript-breakout--new-state))
-      (cmacs-lrgscript-play
-       :buffer buf
-       :title "Breakout (Emacs Lisp)"
-       :width cmacs-lrgscript-breakout--w
-       :height cmacs-lrgscript-breakout--h
-       :startup (lambda ()
-                  (setq cmacs-lrgscript-breakout--state
-                        (cmacs-lrgscript-breakout--new-state)))
-       :update #'cmacs-lrgscript-breakout--update
-       :fixed-update #'cmacs-lrgscript-breakout--fixed-update
-       :draw #'cmacs-lrgscript-breakout--draw))
-    (switch-to-buffer buf)
-    buf))
+  (cmacs-lrgscript-play
+   :title "Breakout"
+   :width cmacs-lrgscript-breakout--w
+   :height cmacs-lrgscript-breakout--h
+   :startup (lambda ()
+              (setq cmacs-lrgscript-breakout--state
+                    (cmacs-lrgscript-breakout--new-state)))
+   :update #'cmacs-lrgscript-breakout--update
+   :fixed-update #'cmacs-lrgscript-breakout--fixed-update
+   :draw #'cmacs-lrgscript-breakout--draw)
+  (get-buffer "*Breakout*"))
 
 (provide 'cmacs-lrgscript-examples)
 ;;; cmacs-lrgscript-examples.el ends here

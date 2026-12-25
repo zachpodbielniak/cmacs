@@ -296,6 +296,35 @@ so this setting is simply inert there."
   :type 'number
   :group 'cmacs-secondbrain)
 
+(defcustom cmacs-secondbrain-organic 0.7
+  "How loosely the rings are laid out, from 0 to 1.
+
+At 0 the members of a department sit on a strict lattice of rows and
+columns.  Above it the rows are evenly filled and staggered, each node is
+nudged by an amount that depends on its id alone, and the departments
+trail back into arms.  Nodes keep their order, and their places from one
+session to the next, at any setting."
+  :type 'number
+  :group 'cmacs-secondbrain)
+
+(defcustom cmacs-secondbrain-link-bundling 0.45
+  "How far long links bend toward the centre of the map, from 0 to 1.
+
+Links that cross the map are then drawn together in the middle and part
+near their ends, so that a thousand of them read as a few streams instead
+of a hatching.  0 draws straight lines."
+  :type 'number
+  :group 'cmacs-secondbrain)
+
+(defcustom cmacs-secondbrain-view-angle '(24.0 . 38.0)
+  "Where the 3D view looks from when it frames the map: (AZIMUTH . ELEVATION).
+
+Both in degrees; ELEVATION is the height above the plane of the disc.
+Lower angles show the dish in profile and hide its middle behind the near
+side, higher ones flatten it."
+  :type '(cons (number :tag "Azimuth") (number :tag "Elevation"))
+  :group 'cmacs-secondbrain)
+
 (defcustom cmacs-secondbrain-node-glow t
   "When non-nil, draw a soft additive halo behind every node.
 
@@ -592,8 +621,10 @@ useless."
       ;; view, where orbiting is locked outright.
       (cmacs-libregnum-set-orbit-continuous buf t))
     (when (fboundp 'cmacs-libregnum-set-selection-style)
-      ;; A halo, not the default wireframe cube: these are round.
-      (cmacs-libregnum-set-selection-style buf 'halo))
+      ;; Not the default wireframe cube: the ring round the selection is
+      ;; drawn with the labels, on top of everything and at full
+      ;; sharpness.
+      (cmacs-libregnum-set-selection-style buf 'none))
     (when (fboundp 'cmacs-libregnum-set-inscene-labels)
       (cmacs-libregnum-set-inscene-labels buf t))
     (when (fboundp 'cmacs-secondbrain-set-shading)
@@ -612,6 +643,14 @@ useless."
       ;; `v'.
       (ignore-errors
         (cmacs-secondbrain-set-galaxy-tilt buf cmacs-secondbrain-galaxy-tilt)))
+    (when (fboundp 'cmacs-secondbrain-set-organic)
+      (ignore-errors
+        (cmacs-secondbrain-set-organic buf cmacs-secondbrain-organic)
+        (cmacs-secondbrain-set-link-bundling
+         buf cmacs-secondbrain-link-bundling)
+        (cmacs-secondbrain-set-view-angle
+         buf (car cmacs-secondbrain-view-angle)
+         (cdr cmacs-secondbrain-view-angle))))
     (when (fboundp 'cmacs-libregnum-set-drag-nodes)
       ;; Nodes are draggable: this is a map you arrange, not only one
       ;; you read.  Empty space still orbits and pans, so the camera
@@ -819,9 +858,9 @@ type."
 ;;;; Animation --------------------------------------------------------
 
 (defvar-local cmacs-secondbrain--intro nil
-  "The fly-in in progress: (FROM TO TARGET FOV T0 SECS), or nil.
+  "The fly-in in progress: (FROM TO TARGET FOV T0 SECS [AIM]), or nil.
 FROM and TO are camera positions; the camera eases from FROM to TO
-while aiming at TARGET.  Defined here, ahead of the clock code that
+while aiming at TARGET, turning to it from AIM when that is given.  Defined here, ahead of the clock code that
 clears it; the fly-in itself lives further down.")
 
 (defun cmacs-secondbrain--stop-animation (&optional hard)
@@ -1062,19 +1101,35 @@ roam on from the spot you were at."
           (cmacs-secondbrain--animate))
       (message "Nothing to expand there"))))
 
+(defun cmacs-secondbrain--collapse-all-gliding (collapsed)
+  "Fold (COLLAPSED non-nil) or unfold everything, and glide to the new frame.
+
+Folding all of a map changes its size, so it is framed again.  The camera
+travels there with the nodes instead of jumping ahead of them."
+  (let* ((buf (current-buffer))
+         (from (ignore-errors (cmacs-libregnum-camera-state buf))))
+    (cmacs-secondbrain-collapse-all buf collapsed
+                                    cmacs-secondbrain-transition-frames)
+    (let ((to (ignore-errors (cmacs-libregnum-camera-state buf))))
+      (when (and from to (> cmacs-secondbrain-transition-frames 0))
+        (setq cmacs-secondbrain--intro
+              (list (plist-get from :position) (plist-get to :position)
+                    (plist-get to :target) (or (plist-get to :fov) 40.0)
+                    (float-time)
+                    (* 0.03 cmacs-secondbrain-transition-frames)
+                    (plist-get from :target)))
+        (cmacs-secondbrain--intro-step buf)))
+    (cmacs-secondbrain--animate)))
+
 (defun cmacs-secondbrain-expand-all ()
   "Expand every department."
   (interactive)
-  (cmacs-secondbrain-collapse-all (current-buffer) nil
-                                  cmacs-secondbrain-transition-frames)
-  (cmacs-secondbrain--animate))
+  (cmacs-secondbrain--collapse-all-gliding nil))
 
 (defun cmacs-secondbrain-collapse-all-cmd ()
   "Collapse every department."
   (interactive)
-  (cmacs-secondbrain-collapse-all (current-buffer) t
-                                  cmacs-secondbrain-transition-frames)
-  (cmacs-secondbrain--animate))
+  (cmacs-secondbrain--collapse-all-gliding t))
 
 ;;;; Dragging ---------------------------------------------------------
 
@@ -1180,14 +1235,16 @@ shares a timer with the tween and ends with it."
   "Advance BUF's fly-in to now; clear it once it has landed."
   (when (and (buffer-live-p buf) (buffer-local-value 'cmacs-secondbrain--intro buf))
     (with-current-buffer buf
-      (pcase-let* ((`(,from ,to ,tgt ,fov ,t0 ,secs) cmacs-secondbrain--intro)
+      (pcase-let* ((`(,from ,to ,tgt ,fov ,t0 ,secs . ,aim) cmacs-secondbrain--intro)
                    (u (min 1.0 (/ (- (float-time) t0) secs)))
                    ;; Ease-out cubic: fast off the mark, gentle landing.
                    ;; A linear fly-in arrives with a bump; an ease-in-out
                    ;; hangs at the start, where nothing is happening yet.
                    (e (- 1.0 (expt (- 1.0 u) 3)))
-                   (pos (cl-mapcar (lambda (a b) (+ a (* e (- b a)))) from to)))
-        (ignore-errors (cmacs-libregnum-set-camera buf pos tgt fov))
+                   (ease (lambda (a b) (+ a (* e (- b a)))))
+                   (pos (cl-mapcar ease from to))
+                   (at (if (car aim) (cl-mapcar ease (car aim) tgt) tgt)))
+        (ignore-errors (cmacs-libregnum-set-camera buf pos at fov))
         (when (>= u 1.0)
           (setq cmacs-secondbrain--intro nil))))))
 

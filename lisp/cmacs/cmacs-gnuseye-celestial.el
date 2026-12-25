@@ -65,20 +65,13 @@ is in the linear regime, so the orbital structure is exact."
 
 ;;;; Realistic body textures ---------------------------------------------------
 ;;
-;; Equirectangular planet maps (Solar System Scope, CC BY 4.0) are fetched
-;; once into the cache, converted JPEG -> PNG in-process via gdk-pixbuf (the
-;; bundled renderer reads PNG only), and rendered as textured spheres over
-;; the flat marker (which remains the pick target + keyless fallback).  The
-;; Earth daymap doubles as the globe's base texture on next launch.
+;; Equirectangular planet maps (Solar System Scope, CC BY 4.0) on textured
+;; spheres over the flat markers, which remain the pick targets and the
+;; fallback.  Fetching and choosing the files is cmacs-gnuseye-maps.el.
 
 (defcustom cmacs-gnuseye-celestial-textures t
   "Non-nil renders Sun/Moon/planets with real surface maps (auto-fetched)."
   :type 'boolean :group 'cmacs-gnuseye)
-
-(defcustom cmacs-gnuseye-celestial-texture-url
-  "https://www.solarsystemscope.com/textures/download/2k_%s.jpg"
-  "URL pattern for the equirectangular body maps (%s = body map name)."
-  :type 'string :group 'cmacs-gnuseye)
 
 (defconst cmacs-gnuseye-celestial--texture-names
   '((sun . "sun") (moon . "moon") (mercury . "mercury")
@@ -87,67 +80,19 @@ is in the linear regime, so the orbital structure is exact."
     (earth . "earth_daymap"))
   "BODY -> Solar System Scope map name.")
 
-(defun cmacs-gnuseye-celestial--texture-dir ()
-  (expand-file-name "~/.cache/cmacs/gnuseye/textures/"))
-
 (defun cmacs-gnuseye-celestial--texture-file (body)
-  "Cached PNG path for BODY's map, or nil when not (yet) available."
+  "Cached map of BODY, or nil when not (yet) available."
   (let ((name (alist-get body cmacs-gnuseye-celestial--texture-names)))
-    (when name
-      (let ((f (concat (cmacs-gnuseye-celestial--texture-dir)
-                       "2k_" name ".png")))
-        (and (file-exists-p f) f)))))
-
-(defvar cmacs-gnuseye-celestial--fetching nil)
-
-(defun cmacs-gnuseye-celestial--fetch-texture (name done)
-  "Download map NAME (jpg), convert to PNG in the cache, then call DONE."
-  (let* ((dir (cmacs-gnuseye-celestial--texture-dir))
-         (jpg (concat dir "2k_" name ".jpg"))
-         (png (concat dir "2k_" name ".png"))
-         (url (format cmacs-gnuseye-celestial-texture-url name)))
-    (make-directory dir t)
-    (url-retrieve
-     url
-     (lambda (status)
-       (unwind-protect
-           (when (and (not (plist-get status :error))
-                      (re-search-forward "\n\n" nil t))
-             (let ((coding-system-for-write 'binary))
-               (write-region (point) (point-max) jpg nil 'silent))
-             (when (and (fboundp 'cmacs-gnuseye-convert-image)
-                        (cmacs-gnuseye-convert-image jpg png))
-               (ignore-errors (delete-file jpg))))
-         (kill-buffer (current-buffer))
-         (funcall done)))
-     nil t t)))
+    (and name (cmacs-gnuseye-maps-file name))))
 
 (defun cmacs-gnuseye-celestial-ensure-textures ()
-  "Fetch any missing body maps (once), then re-render the celestial layers."
+  "Fetch the maps that are missing, in the background.
+The Earth's and the sky's always, the bodies' when
+`cmacs-gnuseye-celestial-textures' says so."
   (interactive)
-  (when (and cmacs-gnuseye-celestial-textures
-             (not cmacs-gnuseye-celestial--fetching))
-    (let ((missing (delq nil
-                         (mapcar (lambda (kv)
-                                   (unless (cmacs-gnuseye-celestial--texture-file
-                                            (car kv))
-                                     (cdr kv)))
-                                 cmacs-gnuseye-celestial--texture-names))))
-      (when missing
-        (setq cmacs-gnuseye-celestial--fetching t)
-        (message "GNU's Eye: fetching %d body maps…" (length missing))
-        (let ((pending (length missing)))
-          (dolist (name missing)
-            (cmacs-gnuseye-celestial--fetch-texture
-             name
-             (lambda ()
-               (when (zerop (setq pending (1- pending)))
-                 (setq cmacs-gnuseye-celestial--fetching nil)
-                 (message "GNU's Eye: body maps ready")
-                 (when (and (fboundp 'cmacs-gnuseye--render-all)
-                            cmacs-gnuseye-buffer
-                            (buffer-live-p cmacs-gnuseye-buffer))
-                   (cmacs-gnuseye--render-all)))))))))))
+  (cmacs-gnuseye-maps-fetch
+   (unless cmacs-gnuseye-celestial-textures
+     '("earth_daymap" "earth_nightmap" "earth_clouds" "stars_milky_way"))))
 
 ;;;; Sun + Moon + planets (local ephemeris; always live) ----------------------
 
@@ -195,7 +140,9 @@ The C sphere radius is 0.9 * 0.11 * scale = 0.099 * scale world units."
                                          ratio (sqrt ratio)))
                         (sub-point . ,(format "%.2f, %.2f"
                                               (plist-get p :sublat)
-                                              (plist-get p :sublon))))))))))
+                                              (plist-get p :sublon)))
+                        ,@(and cmacs-gnuseye-celestial-textures
+                               '((map . "Solar System Scope, CC BY 4.0"))))))))))
 
 (defun cmacs-gnuseye-celestial--fetch (cb)
   (funcall cb (delq nil (mapcar #'cmacs-gnuseye-celestial--body-entity
@@ -342,7 +289,7 @@ RA - GMST and moves ~15 deg/hour."
   "The pending idle timer of the one-time body-map fetch, or nil.")
 
 (defun cmacs-gnuseye-celestial--textures-soon ()
-  "Fetch the missing body maps once Emacs is idle; a globe is open.
+  "Fetch the missing maps once Emacs is idle; a globe is open.
 A no-op once they are cached.  Bodies render flat-coloured until the maps
 arrive, then re-render."
   (unless (timerp cmacs-gnuseye-celestial--texture-timer)

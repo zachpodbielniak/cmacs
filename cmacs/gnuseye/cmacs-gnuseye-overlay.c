@@ -65,11 +65,12 @@ DEFUN ("cmacs-gnuseye-overlay-ensure", Fcmacs_gnuseye_overlay_ensure,
        doc: /* Create weather overlay channel NAME on BUFFER's globe.
 NAME is a symbol (e.g. `radar', `clouds').  A channel is a cache of
 draped raster frames that are composited (in RADIUS-SCALE order, higher
-over lower) onto the globe's base texture -- so the weather picks up the
+over lower) into one map laid over the globe's imagery -- so the weather picks up the
 day/night terminator, follows the globe's spin, and registers exactly
 with the markers.  TEX-W and TEX-H are accepted for compatibility but
-ignored (frames follow the globe texture's dimensions).  CACHE-BYTES
-caps the channel's composed-frame cache (default 64 MiB).  Idempotent.
+ignored (every frame is kept at 2048 x 1024).  CACHE-BYTES
+caps the channel's composed-frame cache (default 160 MiB,
+20 frames).  Idempotent.
 Returns t, or nil when no globe is attached or the globe is in flat-map
 mode (draped rasters are globe-only).  */)
   (Lisp_Object buffer, Lisp_Object name, Lisp_Object radius_scale,
@@ -127,8 +128,8 @@ OPTS is a plist:
   :tint         0xRRGGBBAA recolour applied by :luma-alpha (default white)
   :show         non-nil to also upload the frame and make it current
 
-The canvas is warped through the globe's mesh-UV transform, so the drape
-registers exactly with the lat/lon marker convention.  Returns the number
+The globe samples the result by latitude and longitude, so the drape
+registers exactly with the markers.  Returns the number
 of tiles decoded, or nil when nothing was composed.  */)
   (Lisp_Object buffer, Lisp_Object name, Lisp_Object tag,
    Lisp_Object tiles, Lisp_Object opts)
@@ -292,11 +293,10 @@ Releases the shell model, texture, and frame cache.  */)
 DEFUN ("cmacs-gnuseye-set-base-texture", Fcmacs_gnuseye_set_base_texture,
        Scmacs_gnuseye_set_base_texture, 2, 2, 0,
        doc: /* Re-skin BUFFER's globe from equirectangular image PATH.
-PATH may be PNG or JPEG (JPEG decodes via gdk-pixbuf) -- the "Earth
-today" live swap for real daily satellite imagery.  Markers keep their
-alignment (the image goes through the same mesh-UV warp as the default
-texture).  Returns t, or nil when the image cannot be read or no globe
-is attached.  */)
+PATH may be PNG or JPEG -- the "Earth today" live swap for real daily
+satellite imagery.  It is decoded in the background and replaces what is
+shown when it is ready.  The same as `cmacs-gnuseye-set-map' with `day'.
+Returns t, or nil when PATH is not an image or no globe is attached.  */)
   (Lisp_Object buffer, Lisp_Object path)
 {
   CmacsLibregnumView *v = NULL;
@@ -304,7 +304,7 @@ is attached.  */)
   if (!ctx) return Qnil;
   CHECK_STRING (path);
   Lisp_Object enc = ENCODE_FILE (Fexpand_file_name (path, Qnil));
-  if (!cmacs_gnuseye_globe_set_base_texture (ctx, SSDATA (enc)))
+  if (!cmacs_gnuseye_globe_set_map (ctx, CMACS_GNUSEYE_MAP_DAY, SSDATA (enc)))
     return Qnil;
   cmacs_libregnum_view_request_redraw (v);
   return Qt;

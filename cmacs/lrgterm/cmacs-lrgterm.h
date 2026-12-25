@@ -87,9 +87,36 @@ extern void mark_lrgterm (void);
 /* Per-frame state.  */
 struct lrg_output
 {
+  /* The first members, up to bottom_left_corner_cursor, are those of struct
+     pgtk_output in the same order: xdisp.c reads the pointer shapes with
+     FRAME_OUTPUT_DATA, which is output_data.pgtk for an lrg frame too.  The
+     asserts below keep the two alike.  */
+
   /* Colors (24-bit packed 0xRRGGBB).  */
   unsigned long foreground_color;
   unsigned long background_color;
+  void *unused_toolbar;
+  guint32 unused_last_user_time;
+
+  /* Pointer shapes: a GrlMouseCursor plus one, so that none is No_Cursor;
+     never a pointer.  See lrg_init_frame_cursors.  */
+  Emacs_Cursor current_cursor;
+  Emacs_Cursor text_cursor;
+  Emacs_Cursor nontext_cursor;
+  Emacs_Cursor modeline_cursor;
+  Emacs_Cursor hand_cursor;
+  Emacs_Cursor hourglass_cursor;
+  Emacs_Cursor horizontal_drag_cursor;
+  Emacs_Cursor vertical_drag_cursor;
+  Emacs_Cursor left_edge_cursor;
+  Emacs_Cursor top_left_corner_cursor;
+  Emacs_Cursor top_edge_cursor;
+  Emacs_Cursor top_right_corner_cursor;
+  Emacs_Cursor right_edge_cursor;
+  Emacs_Cursor bottom_right_corner_cursor;
+  Emacs_Cursor bottom_edge_cursor;
+  Emacs_Cursor bottom_left_corner_cursor;
+
   unsigned long cursor_color;
   unsigned long cursor_foreground_color;
   unsigned long mouse_color;
@@ -114,14 +141,6 @@ struct lrg_output
   int has_been_visible;
   int focus_state;
 
-  /* Cursor shapes (placeholders; see note above).  */
-  Emacs_Cursor current_cursor;
-  Emacs_Cursor text_cursor;
-  Emacs_Cursor nontext_cursor;
-  Emacs_Cursor modeline_cursor;
-  Emacs_Cursor hand_cursor;
-  Emacs_Cursor hourglass_cursor;
-
   /* Relief GCs/colors for 3D box faces.  */
   struct
   {
@@ -133,6 +152,30 @@ struct lrg_output
 
   int internal_border_width;
 };
+
+#ifdef HAVE_PGTK
+#define LRG_OUTPUT_MATCHES_PGTK(member) \
+  static_assert (offsetof (struct lrg_output, member) \
+                 == offsetof (struct pgtk_output, member))
+LRG_OUTPUT_MATCHES_PGTK (foreground_color);
+LRG_OUTPUT_MATCHES_PGTK (background_color);
+LRG_OUTPUT_MATCHES_PGTK (current_cursor);
+LRG_OUTPUT_MATCHES_PGTK (text_cursor);
+LRG_OUTPUT_MATCHES_PGTK (nontext_cursor);
+LRG_OUTPUT_MATCHES_PGTK (modeline_cursor);
+LRG_OUTPUT_MATCHES_PGTK (hand_cursor);
+LRG_OUTPUT_MATCHES_PGTK (hourglass_cursor);
+LRG_OUTPUT_MATCHES_PGTK (horizontal_drag_cursor);
+LRG_OUTPUT_MATCHES_PGTK (vertical_drag_cursor);
+LRG_OUTPUT_MATCHES_PGTK (left_edge_cursor);
+LRG_OUTPUT_MATCHES_PGTK (top_left_corner_cursor);
+LRG_OUTPUT_MATCHES_PGTK (top_edge_cursor);
+LRG_OUTPUT_MATCHES_PGTK (top_right_corner_cursor);
+LRG_OUTPUT_MATCHES_PGTK (right_edge_cursor);
+LRG_OUTPUT_MATCHES_PGTK (bottom_right_corner_cursor);
+LRG_OUTPUT_MATCHES_PGTK (bottom_edge_cursor);
+LRG_OUTPUT_MATCHES_PGTK (bottom_left_corner_cursor);
+#endif
 
 /* lrg-specific frame accessors (distinct names so they never collide with
    pgtk's FRAME_X_OUTPUT / FRAME_DISPLAY_INFO from pgtkterm.h).  */
@@ -209,6 +252,22 @@ extern GrlWindow *lrg_window_of_frame (struct frame *);
 extern void lrg_window_begin (struct frame *);
 extern void lrg_window_end (struct frame *);
 extern void lrg_window_destroy (struct frame *);
+
+/* What the window library does not do for us (cmacs-lrgwindow.c).  */
+extern void lrg_init_frame_cursors (struct frame *);
+extern void lrg_show_pointer (Emacs_Cursor);
+extern void lrg_show_default_pointer (void);
+extern void lrg_window_make_current (void);
+extern void lrg_window_sync_scale (void);
+extern void lrg_window_unscale (int *width, int *height);
+extern int lrg_window_input_tick (struct frame *, struct input_event *,
+                                  bool allowed);
+extern void lrg_input_method_reset (void);
+extern int lrg_take_chord_char (int key, bool shift, bool named);
+extern void lrg_forget_chord_chars (void);
+extern void lrg_push_chord_char (int c);
+extern bool lrg_pick_frame_xy (struct frame *, int, int, int *, int *);
+extern void syms_of_cmacs_lrgwindow (void);
 
 /* Font driver registration + glyph blit (lrgfont.c).  */
 extern void lrg_register_font_drivers (struct frame *);

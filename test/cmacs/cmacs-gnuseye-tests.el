@@ -926,12 +926,13 @@ payload entity, the inspector still shows it and the selection is set."
   "Bodies carry :texture when the cached map exists; normalize passes it on."
   (cmacs-gnuseye-tests--skip)
   (require 'cmacs-gnuseye-celestial)
-  (cl-letf (((symbol-function 'file-exists-p) (lambda (_f) t)))
+  (cl-letf (((symbol-function 'file-exists-p) (lambda (_f) t))
+            (cmacs-gnuseye-texture-size 4096))
     (let* ((spec (assq 'jupiter cmacs-gnuseye-celestial--bodies))
            (e (cmacs-gnuseye-celestial--body-entity
                spec cmacs-gnuseye-tests--epoch)))
       (should (stringp (plist-get e :texture)))
-      (should (string-match-p "2k_jupiter\\.png\\'" (plist-get e :texture)))
+      (should (string-match-p "/4k_jupiter\\.jpg\\'" (plist-get e :texture)))
       ;; normalize must pass :texture through to the C side
       (let ((n (cmacs-gnuseye--normalize-entity e)))
         (should (equal (plist-get n :texture) (plist-get e :texture))))))
@@ -1519,6 +1520,255 @@ from replay snapshots."
                #'cmacs-gnuseye-forecast-here))
    (should (eq (lookup-key cmacs-gnuseye-mode-map (kbd "E"))
                #'cmacs-gnuseye-earth-today))))
+
+;;;; Planet maps, appearance, frames (v5) -------------------------------------
+
+(defun cmacs-gnuseye-tests--ppm (file width height fn)
+  "Write FILE as a WIDTH x HEIGHT PPM; FN maps (X Y) to a list (R G B)."
+  (let ((coding-system-for-write 'binary))
+    (with-temp-file file
+      (set-buffer-multibyte nil)
+      (insert (format "P6\n%d %d\n255\n" width height))
+      (dotimes (y height)
+        (dotimes (x width)
+          (dolist (byte (funcall fn x y))
+            (insert-byte byte 1)))))))
+
+(defmacro cmacs-gnuseye-tests--with-maps (dir &rest body)
+  "Run BODY with DIR bound to a fresh map directory."
+  (declare (indent 1))
+  `(let ((,dir (file-name-as-directory (make-temp-file "gnuseye-maps" t))))
+     (unwind-protect
+         (cl-letf (((symbol-function 'cmacs-gnuseye-maps-directory)
+                    (lambda () ,dir)))
+           ,@body)
+       (delete-directory ,dir t))))
+
+(ert-deftest cmacs-gnuseye--maps-file-choice ()
+  "The wanted size wins, then a larger file, then a smaller one."
+  (cmacs-gnuseye-tests--skip)
+  (cmacs-gnuseye-tests--with-maps dir
+    (cl-flet ((put (f) (write-region "x" nil (concat dir f) nil 'silent))
+              (best () (let ((f (cmacs-gnuseye-maps-file "moon")))
+                         (and f (file-name-nondirectory f)))))
+      (let ((cmacs-gnuseye-texture-size 4096))
+        (should-not (best))
+        (should (cmacs-gnuseye-maps--missing-p "moon"))
+        ;; What earlier versions left behind still serves.
+        (put "2k_moon.png")
+        (should (equal (best) "2k_moon.png"))
+        (should (cmacs-gnuseye-maps--missing-p "moon"))
+        (put "8k_moon.jpg")
+        (should (equal (best) "8k_moon.jpg"))
+        (should-not (cmacs-gnuseye-maps--missing-p "moon"))
+        (put "4k_moon.jpg")
+        (should (equal (best) "4k_moon.jpg")))
+      ;; Uranus exists at 2k only: that is not a gap.
+      (let ((cmacs-gnuseye-texture-size 8192))
+        (put "2k_uranus.jpg")
+        (should-not (cmacs-gnuseye-maps--missing-p "uranus"))))))
+
+(ert-deftest cmacs-gnuseye--maps-url ()
+  "The smallest file that will do; old one-size patterns still work."
+  (cmacs-gnuseye-tests--skip)
+  (let ((cmacs-gnuseye-texture-size 4096))
+    (should (string-suffix-p "/8k_moon.jpg" (cmacs-gnuseye-maps-url "moon")))
+    (should (string-suffix-p "/4k_venus_atmosphere.jpg"
+                             (cmacs-gnuseye-maps-url "venus_atmosphere")))
+    (should (string-suffix-p "/8k_saturn_ring_alpha.png"
+                             (cmacs-gnuseye-maps-url "saturn_ring_alpha")))
+    (let ((cmacs-gnuseye-celestial-texture-url "https://x.test/2k_%s.jpg"))
+      (should (equal (cmacs-gnuseye-maps-url "mars")
+                     "https://x.test/2k_mars.jpg"))))
+  (let ((cmacs-gnuseye-texture-size 2048))
+    (should (string-suffix-p "/2k_moon.jpg" (cmacs-gnuseye-maps-url "moon")))))
+
+(ert-deftest cmacs-gnuseye--maps-quiet-without-globe ()
+  "Without an open globe nothing is fetched, whatever is missing."
+  (cmacs-gnuseye-tests--skip)
+  (cmacs-gnuseye-tests--with-maps dir
+    (let ((cmacs-gnuseye-buffer nil) (cmacs-gnuseye-maps--fetching nil) got)
+      (cl-letf (((symbol-function 'cmacs-gnuseye-fetch-map)
+                 (lambda (&rest args) (push args got))))
+        (cmacs-gnuseye-maps-fetch)
+        (should-not got)
+        (should-not cmacs-gnuseye-maps--fetching)))))
+
+(defun cmacs-gnuseye-tests--fetch-map (src dst width)
+  "Install SRC as DST, WIDTH wide, and return (OK ERROR)."
+  (let ((result 'none) (end (+ (float-time) 20)))
+    (cmacs-gnuseye-fetch-map src dst width
+                             (lambda (&rest args) (setq result args)))
+    (while (and (eq result 'none) (< (float-time) end))
+      (accept-process-output nil 0.05))
+    result))
+
+(ert-deftest cmacs-gnuseye--fetch-map-whole-or-nothing ()
+  "A map is installed scaled, and a cut-off one not at all."
+  (cmacs-gnuseye-tests--skip)
+  (let* ((dir (file-name-as-directory (make-temp-file "gnuseye-fetch" t)))
+         (ppm (concat dir "a.ppm")) (jpg (concat dir "a.jpg"))
+         (cut (concat dir "cut.jpg")) (dst (concat dir "4k_x.jpg")))
+    (unwind-protect
+        (progn
+          (cmacs-gnuseye-tests--ppm
+           ppm 512 256 (lambda (x y) (list (logand x 255) y (logxor (logand x 255) y))))
+          ;; Scaled on the way in, and written as what its name says.
+          (should (equal (cmacs-gnuseye-tests--fetch-map ppm jpg 256) '(t nil)))
+          (should (file-exists-p jpg))
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert-file-contents-literally jpg)
+            (should (equal (buffer-substring 1 3) "\377\330"))
+            ;; Two thirds of it: libjpeg would decode that, with a warning.
+            (let ((coding-system-for-write 'binary))
+              (write-region 1 (/ (* 2 (point-max)) 3) cut nil 'silent)))
+          (should (equal (cmacs-gnuseye-tests--fetch-map jpg dst 4096) '(t nil)))
+          (delete-file dst)
+          (let ((r (cmacs-gnuseye-tests--fetch-map cut dst 4096)))
+            (should-not (car r))
+            (should (stringp (cadr r))))
+          (should-not (file-exists-p dst))
+          (should-not (directory-files dir nil "\\.\\(part\\|download\\)\\'")))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-gnuseye--appearance ()
+  "Options are clamped, kept, and partial changes leave the rest."
+  (cmacs-gnuseye-tests--skip)
+  (let ((old (cmacs-gnuseye-set-appearance nil)))
+    (unwind-protect
+        (let ((new (cmacs-gnuseye-set-appearance
+                    nil '(:night-floor 7 :clouds 0.25))))
+          (should (= (plist-get new :night-floor) 1.0))
+          (should (= (plist-get new :clouds) 0.25))
+          (should (= (plist-get new :atmosphere) (plist-get old :atmosphere)))
+          (should (equal new (cmacs-gnuseye-set-appearance nil))))
+      (cmacs-gnuseye-set-appearance nil old))
+    (should-error (cmacs-gnuseye-set-appearance nil '(:clouds "x")))))
+
+(ert-deftest cmacs-gnuseye--labels-important-first ()
+  "Large countries are placed first, and named from farther away."
+  (cmacs-gnuseye-tests--skip)
+  (let* ((f (lambda (name rank pop)
+              `((properties . ((NAME . ,name) (LABELRANK . ,rank)
+                               (POP_EST . ,pop))))))
+         (sorted (cmacs-gnuseye--by-importance
+                  (list (funcall f "Luxembourg" 6 600000)
+                        (funcall f "Austria" 4 9000000)
+                        (funcall f "France" 2 67000000)
+                        (funcall f "Germany" 2 83000000)))))
+    (should (equal (mapcar (lambda (x)
+                             (alist-get 'NAME (alist-get 'properties x)))
+                           sorted)
+                   '("Germany" "France" "Austria" "Luxembourg")))
+    (let ((reach (mapcar (lambda (x) (cmacs-gnuseye--label-reach
+                                      (alist-get 'properties x)))
+                         sorted)))
+      (should (equal reach (sort (copy-sequence reach) #'>)))
+      (should (> (car reach) (car (last reach)))))))
+
+(defmacro cmacs-gnuseye-tests--with-globe (buf &rest body)
+  "Run BODY with BUF bound to a buffer holding a 240x240 globe."
+  (declare (indent 1))
+  `(progn
+     (skip-unless (or (getenv "DISPLAY") (getenv "WAYLAND_DISPLAY")))
+     (let ((,buf (generate-new-buffer " *gnuseye-test*"))
+           (look (cmacs-gnuseye-set-appearance nil)))
+       (unwind-protect
+           (progn (cmacs-gnuseye-attach ,buf 240 240 nil) ,@body)
+         (cmacs-gnuseye-set-appearance nil look)
+         (ignore-errors (cmacs-gnuseye-detach ,buf))
+         (kill-buffer ,buf)))))
+
+(defun cmacs-gnuseye-tests--maps-ready ()
+  "Wait for every map being loaded."
+  (let ((end (+ (float-time) 20)))
+    (while (and (> (cmacs-gnuseye-maps-pending) 0) (< (float-time) end))
+      (accept-process-output nil 0.03))))
+
+(ert-deftest cmacs-gnuseye--map-registration ()
+  "The globe shows a map's texel at the latitude and longitude it is for.
+A map that is green except for red patches: looking straight down on a
+patch the picture is red, and looking anywhere else it is green."
+  (cmacs-gnuseye-tests--skip)
+  (let ((file (make-temp-file "gnuseye-map" nil ".ppm"))
+        (spots '((51.0 . 0.0) (35.0 . 139.0) (-34.0 . -58.0) (0.0 . 180.0)
+                 (88.0 . 0.0) (-88.0 . 90.0))))
+    (unwind-protect
+        (progn
+          (cmacs-gnuseye-tests--ppm
+           file 360 180
+           (lambda (x y)
+             (let ((lat (- 89.5 y)) (lon (- x 179.5)))
+               (if (cl-some
+                    (lambda (s)
+                      (< (cmacs-gnuseye-haversine lat lon (car s) (cdr s))
+                         900000.0))
+                    spots)
+                   '(230 20 20) '(20 160 20)))))
+          (cmacs-gnuseye-tests--with-globe buf
+            (cmacs-gnuseye-set-appearance
+             buf '(:night-floor 1.0 :city-lights 0 :clouds 0 :atmosphere 0
+                                :stars 0))
+            (should (cmacs-gnuseye-set-map buf 'day file))
+            (cmacs-gnuseye-tests--maps-ready)
+            (cl-flet ((red-p (lat lon)
+                        (cmacs-gnuseye-fly-to buf lat lon 0.9)
+                        (pcase-let ((`(,r ,g . ,_)
+                                     (cmacs-libregnum-mean-color buf)))
+                          (> r g))))
+              (dolist (s spots)
+                (should (red-p (car s) (cdr s))))
+              ;; Mirrored, or a quarter turn off, would find these.
+              (dolist (s '((51.0 . 60.0) (-51.0 . 0.0) (35.0 . -139.0)
+                           (0.0 . 0.0) (0.0 . 90.0) (0.0 . -90.0)))
+                (should-not (red-p (car s) (cdr s)))))))
+      (delete-file file))))
+
+(ert-deftest cmacs-gnuseye--no-frame-clock ()
+  "The globe is not animated, and a layer's markers are there when asked."
+  (cmacs-gnuseye-tests--skip)
+  (cmacs-gnuseye-tests--with-globe buf
+    (when (fboundp 'cmacs-libregnum-animated-p)
+      (should-not (cmacs-libregnum-animated-p buf)))
+    ;; Built lazily, but never late.
+    (cmacs-gnuseye-set-entities
+     buf 'a (cmacs-gnuseye--entities->vector
+             '((:id "one" :lat 1.0 :lon 2.0 :kind quake))))
+    (should (equal (plist-get (cmacs-gnuseye-entity-at buf 0) :id) "one"))
+    (cmacs-gnuseye-clear-layer buf 'a)
+    (should-not (cmacs-gnuseye-entity-at buf 0))))
+
+(ert-deftest cmacs-gnuseye--fly-to-animates ()
+  "An animated flight passes through the middle and arrives."
+  (cmacs-gnuseye-tests--skip)
+  (cmacs-gnuseye-tests--with-globe buf
+    (cmacs-gnuseye-fly-to buf 0.0 0.0 8.0)
+    (cmacs-gnuseye-fly-to buf 0.0 90.0 8.0 t)
+    ;; It has not jumped ...
+    (should (< (nth 1 (cmacs-gnuseye-view-center buf)) 45.0))
+    (let ((end (+ (float-time) 5)) (seen nil))
+      (while (and (< (float-time) end)
+                  (< (nth 1 (cmacs-gnuseye-view-center buf)) 89.9))
+        (accept-process-output nil 0.02)
+        (push (nth 1 (cmacs-gnuseye-view-center buf)) seen))
+      ;; ... it went there.
+      (should (cl-some (lambda (lon) (< 20.0 lon 70.0)) seen)))
+    (should (< (abs (- (nth 1 (cmacs-gnuseye-view-center buf)) 90.0)) 0.2))
+    (should (< (abs (- (nth 2 (cmacs-gnuseye-view-center buf)) 14.371)) 0.05))))
+
+(ert-deftest cmacs-gnuseye--flat-map-north-up ()
+  "The 2D map has north at the top, like its imagery."
+  (cmacs-gnuseye-tests--skip)
+  (cmacs-gnuseye-tests--with-globe buf
+    (unwind-protect
+        (progn
+          (cmacs-gnuseye-set-projection buf t)
+          (let ((top (cmacs-gnuseye-screen-to-globe buf 120 95))
+                (right (cmacs-gnuseye-screen-to-globe buf 160 120)))
+            (should (> (nth 0 top) 5.0))
+            (should (> (nth 1 right) 5.0))))
+      (cmacs-gnuseye-set-projection buf nil))))
 
 (provide 'cmacs-gnuseye-tests)
 

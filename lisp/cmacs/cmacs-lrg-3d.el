@@ -22,11 +22,15 @@
   :group 'cmacs
   :prefix "cmacs-lrg-3d-")
 
-(defconst cmacs-lrg-3d-arrangements '("single-panel" "per-window" "free")
-  "Built-in 3D panel arrangements (see `cmacs-lrg-set-arrangement').")
+(defconst cmacs-lrg-3d-arrangements
+  '("single-panel" "per-window" "free" "carousel" "grid" "stack")
+  "Built-in 3D panel arrangements (see `cmacs-lrg-set-arrangement').
+Those libregnum's mode registry knows (lrg-mode-registry.c).")
 
-(defconst cmacs-lrg-3d-environments '("void" "workshop" "cockpit")
-  "Built-in 3D ambient environments (see `cmacs-lrg-set-environment').")
+(defconst cmacs-lrg-3d-environments
+  '("void" "workshop" "cockpit" "sky" "studio")
+  "Built-in 3D ambient environments (see `cmacs-lrg-set-environment').
+Those libregnum's mode registry knows (lrg-mode-registry.c).")
 
 (defcustom cmacs-lrg-3d-follow-selected-window t
   "When non-nil, depth-of-field focus follows the selected window.
@@ -57,7 +61,8 @@ ARRANGEMENT is an id string such as \"single-panel\" or \"per-window\"."
 ;;;###autoload
 (defun cmacs-lrg-set-environment (environment)
   "Set the 3D ambient ENVIRONMENT of the selected lrg frame.
-ENVIRONMENT is an id string such as \"void\", \"workshop\" or \"cockpit\"."
+ENVIRONMENT is an id string such as \"void\" or \"studio\", one of
+`cmacs-lrg-3d-environments'."
   (interactive
    (list (completing-read
           "3D environment: " cmacs-lrg-3d-environments nil nil nil nil

@@ -33,9 +33,23 @@
   :prefix "cmacs-screensaver-")
 
 (defcustom cmacs-screensaver-modules-alist
-  '((blackhole   . "blackhole")
+  '((blackhole . "blackhole")
     (singularity . "singularity")
-    (helios      . "helios"))
+    (helios . "helios")
+    (aurora . "aurora")
+    (bhmerger . "bhmerger")
+    (earth . "earth")
+    (einsteinrosen . "einsteinrosen")
+    (fractal . "fractal")
+    (galaxy . "galaxy")
+    (nebula . "nebula")
+    (neutronstar . "neutronstar")
+    (plasma . "plasma")
+    (reaction . "reaction")
+    (saturn . "saturn")
+    (sun . "sun")
+    (supernova . "supernova")
+    (wormhole . "wormhole"))
   "Alist mapping a module symbol to its `.so' base name.
 The base name is resolved against `cmacs-screensaver-module-path'."
   :type '(alist :key-type symbol :value-type string)
@@ -56,7 +70,23 @@ The base name is resolved against `cmacs-screensaver-module-path'."
     ;; than left off, because "blue (default)" is a default of the
     ;; MODULE, and a config that relies on one silently changes meaning
     ;; if the module ever picks a different one.
-    (helios-blue      . (:module helios       :args ("--stars" "3" "--profile" "blue"))))
+    (helios-blue      . (:module helios       :args ("--stars" "3" "--profile" "blue")))
+    ;; Every other shipped module as it comes, so the picker shows it.
+    (singularity . (:module singularity :args nil))
+    (aurora . (:module aurora :args nil))
+    (bhmerger . (:module bhmerger :args nil))
+    (earth . (:module earth :args nil))
+    (einsteinrosen . (:module einsteinrosen :args nil))
+    (fractal . (:module fractal :args nil))
+    (galaxy . (:module galaxy :args nil))
+    (nebula . (:module nebula :args nil))
+    (neutronstar . (:module neutronstar :args nil))
+    (plasma . (:module plasma :args nil))
+    (reaction . (:module reaction :args nil))
+    (saturn . (:module saturn :args nil))
+    (sun . (:module sun :args nil))
+    (supernova . (:module supernova :args nil))
+    (wormhole . (:module wormhole :args nil)))
   "Named screensaver configurations.
 Each entry is (NAME . PLIST) where PLIST understands:
   :module  a key of `cmacs-screensaver-modules-alist', or an absolute
@@ -86,6 +116,16 @@ screensaver commands."
   "When non-nil, stop rendering a monitor whose wallpaper is fully
 covered by a fullscreen window (saves GPU/battery; the monitor resumes
 when re-exposed)."
+  :type 'boolean
+  :group 'cmacs-screensaver)
+
+(defcustom cmacs-screensaver-pause-in-power-saver t
+  "When non-nil, freeze the animated wallpaper while in power saver.
+The renderer stops drawing and the last picture stays on the screen; it
+moves again when the power profile leaves power saver.  The lock
+background and a libregnum scene background come from the same renderer
+and freeze with it.  Needs `cmacs-gowl-power-saver-mode', which decides
+which profiles count."
   :type 'boolean
   :group 'cmacs-screensaver)
 
@@ -227,6 +267,7 @@ base name, or an absolute path.  Signal a `user-error' if not found."
   (pcase-let ((`(,so . ,argv) (cmacs-screensaver--resolve-config name)))
     (cmacs-screensaver--start-wallpaper
      so argv cmacs-screensaver-fps cmacs-screensaver-pause-when-covered))
+  (cmacs-screensaver--freeze-soon)
   (message "Animated wallpaper: %s" name))
 
 ;;;###autoload
@@ -304,6 +345,52 @@ Keys: :running :pid :fps :paused :gave-up :targets :wallpaper :lock
   (message "Screensaver FPS: %d" cmacs-screensaver-fps))
 
 ;; ---------------------------------------------------------------------------
+;; Power saver
+;; ---------------------------------------------------------------------------
+
+(declare-function cmacs-gowl-power-holding-p "cmacs-gowl-power" ())
+(defvar cmacs-gowl-power-hold-functions)
+
+(defvar cmacs-screensaver--power-paused nil
+  "Non-nil when power saver, and not the user, paused the renderer.")
+
+(defconst cmacs-screensaver--freeze-delay 3
+  "Seconds a renderer started in power saver may draw before it freezes.
+A renderer paused before its first frame leaves an empty wallpaper.")
+
+(defun cmacs-screensaver--on-power-hold (holding)
+  "Freeze the renderer when HOLDING, and let it go again otherwise.
+A pause the user asked for is left alone both ways."
+  (cond
+   ((and holding cmacs-screensaver-pause-in-power-saver)
+    (when (and (fboundp 'cmacs-screensaver--pause)
+               (plist-get (cmacs-screensaver-status) :running)
+               (not (plist-get (cmacs-screensaver-status) :paused)))
+      (setq cmacs-screensaver--power-paused t)
+      (cmacs-screensaver--pause)))
+   ((and (not holding) cmacs-screensaver--power-paused)
+    (setq cmacs-screensaver--power-paused nil)
+    (when (fboundp 'cmacs-screensaver--resume)
+      (cmacs-screensaver--resume)))))
+
+(defun cmacs-screensaver--freeze-soon ()
+  "Freeze a renderer started during power saver once it has drawn.
+Does nothing outside power saver."
+  (when (and (fboundp 'cmacs-gowl-power-holding-p)
+             (cmacs-gowl-power-holding-p))
+    ;; The pause is the child's, not a session's: a frozen renderer
+    ;; given a new wallpaper has to move again to draw it.
+    (when cmacs-screensaver--power-paused
+      (cmacs-screensaver--on-power-hold nil))
+    (run-at-time cmacs-screensaver--freeze-delay nil
+                 (lambda ()
+                   (when (cmacs-gowl-power-holding-p)
+                     (cmacs-screensaver--on-power-hold t))))))
+
+(add-hook 'cmacs-gowl-power-hold-functions
+          #'cmacs-screensaver--on-power-hold)
+
+;; ---------------------------------------------------------------------------
 ;; gowl-lock integration
 ;; ---------------------------------------------------------------------------
 
@@ -318,7 +405,8 @@ Failure is non-fatal: the lock keeps its solid backdrop."
         (pcase-let ((`(,so . ,argv)
                      (cmacs-screensaver--resolve-config
                       cmacs-screensaver-lock-config)))
-          (cmacs-screensaver--start-lock-bg so argv cmacs-screensaver-fps))
+          (cmacs-screensaver--start-lock-bg so argv cmacs-screensaver-fps)
+          (cmacs-screensaver--freeze-soon))
       (error
        (message "cmacs-screensaver: lock background failed: %s"
                 (error-message-string err))))))

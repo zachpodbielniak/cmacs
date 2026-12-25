@@ -105,8 +105,8 @@ Raster products (radar mosaics, cloud imagery, SST, …) don't fit the
 entity model — they drape through the *overlay channels*: create a
 channel, compose frames from cached image files, and step between
 cached frames for animation.  ~cmacs-gnuseye-overlay.el~ supplies the
-downloads and tile math; frames are warped into the globe texture's own
-layout, so they register exactly with the markers:
+downloads and tile math; frames are kept as
+equirectangular maps the globe samples by lat/lon, so they register exactly with the markers:
 
 #+begin_src elisp
 (cmacs-gnuseye-define-layer sst

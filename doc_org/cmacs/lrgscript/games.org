@@ -26,9 +26,10 @@ You get the full engine two ways, both already shipped:
 
 1. *GObject Introspection* (=--with-cmacs-gi=) — the *entire* graylib/libregnum
    API (ECS, input, audio, cameras, tilemaps, particles, physics, UI, assets) is
-   callable from elisp via =cmacs-gi-call=.  No bespoke bindings needed.
-2. Thin drawing wrappers (=cmacs-lrgscript-draw-*=) for the common immediate-mode
-   primitives, built on (1).
+   callable from elisp via =gi-call= and =gi-method=
+   ([[file:../gi.org][GObject Introspection]]).  No bespoke bindings needed.
+2. Thin wrappers for drawing (=cmacs-lrgscript-draw-*=) and input
+   (=cmacs-lrgscript-key-down-p= ...), built on (1).
 
 * The loop hooks
 
@@ -80,10 +81,10 @@ evolves — proving a whole game is authored in elisp *without* a display.
 (defvar my/x 40.0)
 
 (defun my/update (dt)
-  ;; move a box with the arrow keys (raylib key codes: LEFT 263, RIGHT 262)
-  (when (ignore-errors (cmacs-gi-call "Graylib" "is_key_down" 262))
+  ;; move a box with the arrow keys
+  (when (cmacs-lrgscript-key-down-p 'right)
     (setq my/x (+ my/x (* 200 dt))))
-  (when (ignore-errors (cmacs-gi-call "Graylib" "is_key_down" 263))
+  (when (cmacs-lrgscript-key-down-p 'left)
     (setq my/x (- my/x (* 200 dt)))))
 
 (defun my/draw ()
@@ -97,7 +98,51 @@ evolves — proving a whole game is authored in elisp *without* a display.
  :draw   #'my/draw)
 #+end_src
 
-Evaluate that in a graphical cmacs and a game buffer opens.
+Evaluate that in a graphical cmacs and a game buffer named after the title opens.  Its keys go to the game (=cmacs-libregnum-game-mode=); =C-c C-q= quits.
+
+* The canvas
+
+=:draw= draws on a canvas of =:width= by =:height= (640 by 480 unless you say otherwise).  It is scaled to the window, keeping its shape, and centred.  With =:fit nil= there is no scaling and =:draw= has the view itself, whose size follows the window; =(cmacs-lrgscript-game-view cmacs-lrgscript-game)= returns =(WIDTH HEIGHT SCALE X Y)= either way.  =cmacs-lrgscript-game= is the id of the game whose hook is running.
+
+After =BeginMode3D= / =EndMode3D= through GI the canvas's scaling is gone for the rest of the frame: that is how raylib resets its matrices.  Draw 3D first, or use =:fit nil=, or a level.
+
+* Input
+
+| function                               | true ...                                  |
+|----------------------------------------+-------------------------------------------|
+| =(cmacs-lrgscript-key-down-p KEY)=     | while KEY is held                         |
+| =(cmacs-lrgscript-key-pressed-p KEY)=  | in the one frame in which it goes down    |
+| =(cmacs-lrgscript-mouse-down-p &optional BUTTON)=    | while the button is held    |
+| =(cmacs-lrgscript-mouse-pressed-p &optional BUTTON)= | in the one frame in which it goes down |
+| =(cmacs-lrgscript-mouse-position)=     | returns =(X . Y)= on the canvas           |
+
+KEY is a character (=?a=) or a member of =GrlKey= as a symbol (=left=, =space=, =enter=, =f1=).  Ask for =pressed= in =:update=: =:fixed-update= can run twice or not at all in a frame.
+
+Emacs is not told when a key goes up, so a key counts as held for =cmacs-libregnum-game-key-release-delay= seconds after its last repeat.  The game has no window of its own: raylib's =input_is_key_down= never sees anything.
+
+* A 3D level
+
+#+begin_src emacs-lisp
+(let (box)
+  (cmacs-lrgscript-play
+   :title "level" :level "~/game/levels/one.rlevel"
+   :startup (lambda ()
+              (setq box (gi-method (cmacs-lrgscript-game-world cmacs-lrgscript-game)
+                                   "find_by_name" "Crate")))
+   :update (lambda (dt)
+             (when (cmacs-lrgscript-key-down-p 'right)
+               (pcase-let ((`(,x ,y ,z) (gi-method box "get_position")))
+                 (gi-method box "set_position" (list (+ x (* 2 dt)) y z)))))
+   :draw (lambda ()
+           (cmacs-lrgscript-draw-text "HUD" 12 12 20 '(255 255 255)))))
+#+end_src
+
+The level becomes an =LrgWorld3D= that is stepped after =:update= and drawn by an =LrgWorld3DRenderer= before =:draw=, so do not call =cmacs-lrgscript-clear= there.  =cmacs-lrgscript-game-world= and =cmacs-lrgscript-game-renderer= return the two objects for a game id.  The level's active camera is used, or one that looks at the origin when it has none.
+
+- *Quality.* =:quality= is a level of [[file:../deps/libregnum/modules/world3d/index.org][LrgRenderQuality]], =low= by default (=cmacs-lrgscript-level-quality=): the game shares its thread with the editor.  =nil= is what the level asks for.
+- *Loading.* What takes long -- meshes from recipes, textures, skies, people -- is made by a second cmacs in batch mode into libregnum's asset cache while the buffer shows how far it is; it can take minutes the first time and half a second later on.  Killing the buffer stops it.  The level is then read, and its entities made, in one frame, and the first frame compiles shaders the driver has not seen.  Emacs does not answer during those two; from 0.1 seconds for a small level to about 2 for libregnum's photoreal lane.  =:startup= and the other hooks run after that.  When it fails, the buffer says why.
+- *Scripts.* A level can name scripts, and some of the languages are native code.  They are taken out before the level is loaded unless you pass =:scripts t=.  libregnum 0.35 starts scripts in 2D worlds only, so for now they do not run either way.
+- *Which file.* Only one you name.  A level names other files, and those are read relative to it.
 
 * Retained-mode (scene) authoring
 
@@ -114,11 +159,10 @@ the HUD/overlay.
 - *60 fps* is viable via the retained-mode model; the immediate-mode helpers are
   fine for a HUD or a simple game.  Keep per-frame allocation light.
 - *Error isolation*: every hook is dispatched through the =waiting_for_input=
-  guard *and* (via =cmacs-lrgscript-play=) wrapped in a logging
-  =condition-case=.  A signalling hook is caught and logged to =*Messages*=; the
-  loop keeps running.  A buggy game never aborts Emacs or the compositor.
-- *Input* is routed through cmacs's software input source (keyboard/mouse/
-  gamepad), not raylib polling — the render is offscreen.
+  guard *and* (via =cmacs-lrgscript-play=) wrapped in a =condition-case=.  An
+  error is shown in =*Messages*= once, not once a frame, and again after a
+  different one; the loop keeps running.  Do not wrap calls in =ignore-errors=:
+  a misspelt function then looks like a key that is never pressed.
 - *State* lives in ordinary elisp variables, naturally persistent across frames.
 
 * Distribution
@@ -131,5 +175,7 @@ runtime in the host, the very dependency this subsystem keeps out of libregnum.)
 * Verifying the example
 
 =M-x cmacs-lrgscript-breakout= in a graphical cmacs, then play with the arrow
-keys (or A/D).  Headlessly, the simulation is exercised by
-=make -C test check-cmacs= (the =cmacs-lrgscript-test-breakout-*= tests).
+keys, A/D or the mouse.  Headlessly, the simulation is exercised by
+=make -C test check-cmacs= (the =cmacs-lrgscript-test-breakout-*= tests); where
+a display is reachable, =cmacs-lrgscript-test-draws-and-reads-input= and
+=-plays-a-level= check pixels and key presses in a child cmacs.

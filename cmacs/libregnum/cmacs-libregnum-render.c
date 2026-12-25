@@ -37,6 +37,7 @@
 #endif
 #include <graylib.h>
 #include <raylib.h>
+#include <raymath.h>
 #include <rlgl.h>     /* rlBegin/rlVertex3f/rlSetTexture for the tilemap quad */
 #include <glib.h>
 #include <string.h>
@@ -50,6 +51,9 @@
  * including the system GL header in this TU is safe and gives us the
  * glReadPixels prototype + GL_BGRA enum. */
 #include <GL/gl.h>
+
+/* The GPU passes: multisampling, instanced balls, links, dust, sky. */
+#include "cmacs-libregnum-gfx.h"
 
 /* ── Process-shared hidden raylib window ────────────────────────── */
 
@@ -176,6 +180,7 @@ typedef struct
   float    hw, hh, hd;    /* half-extents (AABB) */
   int      label_mode;    /* CmacsLibregnumLabelMode; -1 == legacy default */
   guint    flags;         /* CmacsLibregnumNodeFlags */
+  float    clear;         /* radius a label keeps clear of, 0 = the box */
 } CmacsNode;
 
 static void
@@ -194,6 +199,9 @@ typedef struct
   float    x, y, z;
   gchar   *text;        /* owned */
   guint8   r, g, b;
+  float    reach;       /* hidden from farther than this; 0 = never */
+  gboolean placed;      /* this frame: drawn, at ... */
+  float    lx, ly;
 } CmacsMapLabel;
 
 static void
@@ -212,6 +220,7 @@ typedef struct
   GrlTexture *tex;       /* owned */
   guint8      layer;     /* 0 = alpha-blended, depth-sorted;
                             1 = additive glow, drawn after, unsorted */
+  gboolean    hidden;    /* this frame: its map label has no place */
 } CmacsBillboard;
 
 /* One vertex of an additive ribbon; see the ribbon pass. */
@@ -239,26 +248,11 @@ cmacs_ribbon_clear (gpointer p)
   rb->verts = NULL;
 }
 
-/* One distant star; see the starfield pass.  Generated once from a
- * seed and never touched again: a starfield that is regenerated is a
- * starfield that shimmers. */
+/* A lit ball at a world point; see the orb pass near the billboards.
+ * GFX_ORB's own instance, plus which mesh it is drawn with. */
 typedef struct
 {
-  float  x, y, z;
-  float  size;       /* world units, edge of the quad */
-  guint8 cr, cg, cb; /* already scaled by the star's brightness */
-  float  phase;      /* twinkle offset, radians */
-  float  rate;       /* twinkle rate, radians per second */
-} CmacsStar;
-
-/* A real, per-vertex-lit sphere at a fixed world point; see the orb
- * pass near the billboards.  Deliberately a POD in a flat array rather
- * than an LrgShape3D: there are thousands of these, they are all the
- * same unit sphere at different centres, and the whole point of the
- * pass is that their shading is computed once per frame and shared. */
-typedef struct {
-  float  x, y, z, r;
-  guint32 rgba;
+  GfxOrb gfx;
   guint8 lod;
 } CmacsOrb;
 
@@ -331,12 +325,34 @@ typedef struct
 } CmacsEditorModel;
 #endif
 
+/* A keyed see-through model; see ctx_draw_shells. */
+typedef struct
+{
+  gchar    *key;
+  GrlModel *model;     /* owned */
+  double    x, y, z;
+  gboolean  additive;  /* else alpha-blended */
+  gboolean  two_sided;
+} CmacsShell;
+
+static void
+cmacs_shell_free (gpointer p)
+{
+  CmacsShell *sh = p;
+
+  if (!sh) return;
+  g_free (sh->key);
+  g_clear_object (&sh->model);
+  g_free (sh);
+}
+
 /* A persistent positioned textured model (gnuseye celestial body). */
 typedef struct
 {
   gchar    *key;
   GrlModel *model;     /* owned */
   double    x, y, z;
+  double    radius;    /* > 0: hides labels behind it */
 } BodyModel;
 
 static void
@@ -346,25 +362,6 @@ body_model_free (gpointer p)
   g_free (b->key);
   g_clear_object (&b->model);
   g_free (b);
-}
-
-/* A translucent overlay shell (gnuseye weather: radar/cloud drapes). */
-typedef struct
-{
-  gchar    *key;
-  GrlModel *model;      /* owned */
-  gfloat    alpha;      /* 0..1, applied via the draw tint */
-  gboolean  enabled;
-  gfloat    sort_key;   /* shell radius scale; ascending draw order */
-} CmacsOverlayModel;
-
-static void
-overlay_model_free (gpointer p)
-{
-  CmacsOverlayModel *o = p;
-  g_free (o->key);
-  g_clear_object (&o->model);
-  g_free (o);
 }
 
 /* One clip block on the in-viewport timeline strip. */
@@ -384,6 +381,9 @@ struct CmacsLibregnumRenderCtx
   GPtrArray      *drawables;
   RenderTexture2D fbo;
   gboolean        fbo_valid;
+  GfxMsaa         msaa;             /* the 3D scene is drawn here and
+                                       resolved into fbo; unused when
+                                       antialiasing is off */
   GrlTexture     *fbo_grl_texture;  /* non-owning wrapper of fbo.texture for
                                        the lrg overlay blit; lazily created,
                                        dropped on resize/free */
@@ -432,6 +432,10 @@ struct CmacsLibregnumRenderCtx
    * so one code path serves both.  Contexts that leave it FALSE keep the
    * legacy cairo overlay untouched. */
   GrlFont      *label_font;        /* owned, or NULL for the default */
+  LrgPaintFont *label_paint_font;  /* owned: the same face as distance
+                                      fields, with the system's fonts for
+                                      every script it lacks */
+  LrgPaintList *label_list;        /* owned; reused each frame */
   gboolean      inscene_labels;
   gboolean      orbit_locked;    /* flat views must stay flat */
   gboolean      orbit_continuous; /* tumble through the poles, no clamp */
@@ -519,17 +523,20 @@ struct CmacsLibregnumRenderCtx
    * entries, drawn right after the background model.  Owned. */
   GPtrArray        *body_models;
 
-  /* Translucent overlay shells (gnuseye weather: radar/cloud drapes).
-   * Keyed CmacsOverlayModel entries drawn after the body models, BEFORE
-   * the polygon models, alpha-blended with depth writes DISABLED (see the
-   * draw block).  Lazily created; owned. */
-  GPtrArray        *overlay_models;
-
   /* Filled translucent polygon models (GrlModel*) draped on the globe:
    * `polygon_models' is per-tick (alert zones), `static_polygon_models' is
    * persistent (choropleth/aurora).  Owned (g_object_unref per element). */
   GPtrArray        *polygon_models;
   GPtrArray        *static_polygon_models;
+
+  /* Sky dome and additive/alpha shells (gnuseye): see ctx_draw_sky and
+   * ctx_draw_shells.  Owned. */
+  GrlModel         *sky_model;
+  GPtrArray        *shells;           /* CmacsShell* */
+  /* Called before a 3D frame is drawn; see ..._set_prepare_hook. */
+  void            (*prepare) (gpointer data);
+  gpointer          prepare_data;
+  GDestroyNotify    prepare_free;
 
   /* Persistent map labels (country/region names), drawn by the overlay. */
   GArray           *map_labels;       /* CmacsMapLabel */
@@ -538,8 +545,14 @@ struct CmacsLibregnumRenderCtx
   GArray           *billboards;       /* CmacsBillboard */
   /* Real, per-vertex-lit sphere geometry; see the orb pass. */
   GArray           *orbs;             /* CmacsOrb */
-  /* Shared lit-sphere impostor texture; see orb_texture(). */
-  GrlTexture       *orb_tex;          /* owned */
+  /* Links and guides (curved ribbons of constant pixel width) and flat
+   * circles; see the link pass.  link_vbo is uploaded again only when
+   * links_dirty. */
+  GArray           *links;            /* GfxLink */
+  GfxInstances      link_vbo;
+  gboolean          links_dirty;
+  double            link_phase;       /* the travelling light, in beads */
+  GArray           *rings;            /* GfxRing */
   /* Shared radial-falloff glow texture; see ctx_glow_texture(). */
   GrlTexture       *glow_tex;         /* owned */
 
@@ -547,7 +560,11 @@ struct CmacsLibregnumRenderCtx
    * starfield, and the breathing clock the glow layer and the stars
    * read.  See the "Ribbons, starfield, breathing" section. */
   GArray           *ribbons;          /* CmacsRibbon */
-  GArray           *stars;            /* CmacsStar */
+  GfxDust           dust;             /* the ribbons, as uploaded */
+  gboolean          ribbons_dirty;
+  GArray           *stars;            /* GfxStar */
+  GfxInstances      star_vbo;
+  gboolean          stars_dirty;
   guint             star_count;
   float             star_radius;
   guint32           star_seed;
@@ -573,6 +590,9 @@ struct CmacsLibregnumRenderCtx
   gboolean           bg_tex_ok;
   int                bg_tex_w, bg_tex_h;
   gboolean           bg_dirty;
+  /* The nebula, as a sphere of sky a turning view looks round in
+     (bg_tex is then a map of directions, not a picture). */
+  gboolean           bg_sphere;
   CmacsLibregnumFrameSource bg_src;
   gpointer           bg_src_data;
   GDestroyNotify     bg_src_notify;
@@ -665,6 +685,28 @@ struct CmacsLibregnumRenderCtx
 
 static void ctx_destroy (CmacsLibregnumRenderCtx *r);
 
+/* Samples per pixel for every 3D view, 0 or 1 for none.  One setting for
+   the process: it is about the screen and the GPU, not about a scene. */
+static int view_samples = 4;
+
+void
+cmacs_libregnum_render_set_antialiasing (int samples)
+{
+  view_samples = CLAMP (samples, 0, 16);
+}
+
+int
+cmacs_libregnum_render_get_antialiasing (void)
+{
+  return view_samples;
+}
+
+int
+cmacs_libregnum_render_ctx_samples (CmacsLibregnumRenderCtx *r)
+{
+  return r ? r->msaa.samples : 0;
+}
+
 CmacsLibregnumRenderCtx *
 cmacs_libregnum_render_ctx_new (int w, int h)
 {
@@ -699,7 +741,9 @@ cmacs_libregnum_render_ctx_new (int w, int h)
   r->orbs = g_array_new (FALSE, TRUE, sizeof (CmacsOrb));
   r->ribbons = g_array_new (FALSE, TRUE, sizeof (CmacsRibbon));
   g_array_set_clear_func (r->ribbons, cmacs_ribbon_clear);
-  r->stars = g_array_new (FALSE, TRUE, sizeof (CmacsStar));
+  r->stars = g_array_new (FALSE, TRUE, sizeof (GfxStar));
+  r->links = g_array_new (FALSE, TRUE, sizeof (GfxLink));
+  r->rings = g_array_new (FALSE, TRUE, sizeof (GfxRing));
   /* Live clock by default.  g_new0 left this at 0, which would PIN the
      clock at t = 0 and quietly freeze every breathing effect. */
   r->effect_epoch_us = g_get_monotonic_time ();
@@ -770,23 +814,32 @@ ctx_destroy (CmacsLibregnumRenderCtx *r)
   g_clear_pointer (&r->image_rgba, g_free);
   if (r->image_clips) g_array_unref (r->image_clips);
   g_clear_object (&r->label_font);
+  g_clear_object (&r->label_paint_font);
+  g_clear_object (&r->label_list);
   /* Chart-mode resources (owned). */
   g_clear_object ((GObject **) &r->chart);
   /* Non-owning wrapper: drop it before the FBO it points at.  */
   g_clear_object (&r->fbo_grl_texture);
   if (r->fbo_valid) UnloadRenderTexture (r->fbo);
+  cmacs_libregnum_render_ctx_set_prepare_hook (r, NULL, NULL, NULL);
   g_clear_object (&r->background_model);
+  g_clear_object (&r->sky_model);
+  if (r->shells) g_ptr_array_unref (r->shells);
   if (r->polygon_models) g_ptr_array_unref (r->polygon_models);
   if (r->static_polygon_models) g_ptr_array_unref (r->static_polygon_models);
   if (r->static_drawables) g_ptr_array_unref (r->static_drawables);
   if (r->body_models) g_ptr_array_unref (r->body_models);
-  if (r->overlay_models) g_ptr_array_unref (r->overlay_models);
   if (r->map_labels) g_array_free (r->map_labels, TRUE);
   if (r->billboards) g_array_free (r->billboards, TRUE);
   if (r->orbs) g_array_free (r->orbs, TRUE);
   if (r->ribbons) g_array_free (r->ribbons, TRUE);
   if (r->stars) g_array_free (r->stars, TRUE);
-  g_clear_object (&r->orb_tex);
+  if (r->links) g_array_free (r->links, TRUE);
+  if (r->rings) g_array_free (r->rings, TRUE);
+  gfx_instances_free (&r->link_vbo);
+  gfx_instances_free (&r->star_vbo);
+  gfx_dust_free (&r->dust);
+  gfx_msaa_free (&r->msaa);
   g_clear_object (&r->glow_tex);
   if (r->bg_tex_ok) UnloadTexture (r->bg_tex);
   if (r->bg_src_notify && r->bg_src_data) r->bg_src_notify (r->bg_src_data);
@@ -1161,8 +1214,16 @@ cmacs_libregnum_render_ctx_set_label_font (CmacsLibregnumRenderCtx *r,
 {
   if (!r) return;
   g_clear_object (&r->label_font);
+  g_clear_object (&r->label_paint_font);
   if (path != NULL && path[0] != '\0')
     {
+      /* Node labels use the face as distance fields: a glyph is made when
+         a label first needs it, and one the face lacks -- a Japanese
+         title in a Latin font -- comes from the system font that has it.
+         The files behind those fallbacks are opened only then. */
+      r->label_paint_font = lrg_paint_font_new_from_file (path, NULL);
+      if (r->label_paint_font)
+        lrg_paint_font_add_system_fallbacks (r->label_paint_font);
       /* Bake large and draw small: downsampling a 32px atlas through the
        * bilinear filter is what makes the text look right, and it makes
        * the draw size a free runtime knob with no font reload. */
@@ -1387,8 +1448,9 @@ ctx_render_image (CmacsLibregnumRenderCtx *r, unsigned char *dst)
   /* Flush the rlgl 2D batch to the FBO BEFORE reading it back: DrawRectangle/
    * DrawTexturePro queue into the render batch and are only submitted to GL on
    * a batch flush (normally EndTextureMode).  Without this the glReadPixels
-   * below would capture the just-cleared FBO -- an all-background frame. */
-  rlDrawRenderBatchActive ();
+   * below would capture the just-cleared FBO -- an all-background frame.
+   * Sealing the alpha does that. */
+  gfx_seal_alpha ();
   if (dst)
     glReadPixels (0, 0, r->width, r->height, GL_BGRA, GL_UNSIGNED_BYTE, dst);
   EndTextureMode ();
@@ -1463,7 +1525,7 @@ ctx_render_app (CmacsLibregnumRenderCtx *r, unsigned char *dst)
   BeginTextureMode (r->fbo);
   ClearBackground ((Color){ 30, 30, 46, 255 });
   cmacs_lrgeditor_host_draw (r->app_host);
-  rlDrawRenderBatchActive ();
+  gfx_seal_alpha ();
   if (dst)
     glReadPixels (0, 0, r->width, r->height, GL_BGRA, GL_UNSIGNED_BYTE, dst);
   EndTextureMode ();
@@ -1530,7 +1592,7 @@ ctx_render_guest (CmacsLibregnumRenderCtx *r, unsigned char *dst)
   BeginTextureMode (r->fbo);
   ClearBackground ((Color){ 30, 30, 46, 255 });
   r->guest->draw (r->guest_data, r->width, r->height);
-  rlDrawRenderBatchActive ();
+  gfx_seal_alpha ();
   if (dst)
     glReadPixels (0, 0, r->width, r->height, GL_BGRA, GL_UNSIGNED_BYTE, dst);
   EndTextureMode ();
@@ -1909,103 +1971,6 @@ cmacs_libregnum_render_ctx_clear_body_models (CmacsLibregnumRenderCtx *r)
     g_ptr_array_set_size (r->body_models, 0);
 }
 
-/* ── Translucent overlay shells (gnuseye weather drapes) ────────────── */
-
-static CmacsOverlayModel *
-ctx_find_overlay (CmacsLibregnumRenderCtx *r, const gchar *key)
-{
-  if (!r || !r->overlay_models || !key) return NULL;
-  for (guint i = 0; i < r->overlay_models->len; i++)
-    {
-      CmacsOverlayModel *o = g_ptr_array_index (r->overlay_models, i);
-      if (g_strcmp0 (o->key, key) == 0) return o;
-    }
-  return NULL;
-}
-
-void
-cmacs_libregnum_render_ctx_overlay_model_set (CmacsLibregnumRenderCtx *r,
-                                              const gchar *key,
-                                              gpointer model, double sort_key)
-{
-  if (!r || !key) return;
-  CmacsOverlayModel *o = ctx_find_overlay (r, key);
-  if (!model)
-    {
-      if (o) g_ptr_array_remove (r->overlay_models, o);
-      return;
-    }
-  if (o)
-    {
-      g_clear_object (&o->model);
-      o->model = model;
-      o->sort_key = (gfloat) sort_key;
-    }
-  else
-    {
-      if (!r->overlay_models)
-        r->overlay_models =
-          g_ptr_array_new_with_free_func (overlay_model_free);
-      o = g_new0 (CmacsOverlayModel, 1);
-      o->key = g_strdup (key);
-      o->model = model;
-      o->alpha = 1.0f;
-      o->enabled = TRUE;
-      o->sort_key = (gfloat) sort_key;
-      g_ptr_array_add (r->overlay_models, o);
-    }
-  /* Keep ascending by sort_key: higher shells draw later and composite
-   * over the lower ones. */
-  if (r->overlay_models->len > 1)
-    {
-      GPtrArray *a = r->overlay_models;
-      for (guint i = 1; i < a->len; i++)
-        for (guint j = i; j > 0; j--)
-          {
-            CmacsOverlayModel *p = g_ptr_array_index (a, j - 1);
-            CmacsOverlayModel *q = g_ptr_array_index (a, j);
-            if (p->sort_key <= q->sort_key) break;
-            a->pdata[j - 1] = q;
-            a->pdata[j] = p;
-          }
-    }
-}
-
-gpointer
-cmacs_libregnum_render_ctx_overlay_model_get (CmacsLibregnumRenderCtx *r,
-                                              const gchar *key)
-{
-  CmacsOverlayModel *o = ctx_find_overlay (r, key);
-  return o ? o->model : NULL;
-}
-
-void
-cmacs_libregnum_render_ctx_overlay_set_alpha (CmacsLibregnumRenderCtx *r,
-                                              const gchar *key, double alpha)
-{
-  CmacsOverlayModel *o = ctx_find_overlay (r, key);
-  if (!o) return;
-  if (alpha < 0.0) alpha = 0.0;
-  if (alpha > 1.0) alpha = 1.0;
-  o->alpha = (gfloat) alpha;
-}
-
-void
-cmacs_libregnum_render_ctx_overlay_set_enabled (CmacsLibregnumRenderCtx *r,
-                                                const gchar *key,
-                                                gboolean enabled)
-{
-  CmacsOverlayModel *o = ctx_find_overlay (r, key);
-  if (o) o->enabled = enabled;
-}
-
-void
-cmacs_libregnum_render_ctx_clear_overlay_models (CmacsLibregnumRenderCtx *r)
-{
-  if (r && r->overlay_models)
-    g_ptr_array_set_size (r->overlay_models, 0);
-}
-
 /* TRUE if world point (X,Y,Z) is visible from the camera, i.e. the globe
  * does not block the line of sight.  The point is occluded only when the
  * SEGMENT from the camera to the point passes through the occluder sphere
@@ -2020,6 +1985,21 @@ ctx_point_near_side (CmacsLibregnumRenderCtx *r, double x, double y, double z)
   double px, py, pz, tx, ty, tz, fov;
   cmacs_libregnum_render_ctx_get_camera_state (r, &px, &py, &pz,
                                                &tx, &ty, &tz, &fov);
+  /* The same for the celestial bodies, each about its own centre.  A
+   * body does not hide itself: its label sits at that centre. */
+  for (guint i = 0; r->body_models && i < r->body_models->len; i++)
+    {
+      BodyModel *b = g_ptr_array_index (r->body_models, i);
+      double ax = px - b->x, ay = py - b->y, az = pz - b->z;
+      double ex = x - px, ey = y - py, ez = z - pz;
+      double l2 = ex * ex + ey * ey + ez * ez, t, rr = b->radius * b->radius;
+      double sx = x - b->x, sy = y - b->y, sz = z - b->z;
+      if (rr <= 0.0 || l2 < 1e-12 || sx*sx + sy*sy + sz*sz <= rr) continue;
+      t = -(ax * ex + ay * ey + az * ez) / l2;
+      if (t <= 0.0 || t >= 1.0) continue;
+      ax += t * ex; ay += t * ey; az += t * ez;
+      if (ax * ax + ay * ay + az * az < rr) return FALSE;
+    }
   double r2 = r->occluder_radius * r->occluder_radius;
   double c2 = px * px + py * py + pz * pz;
   if (c2 <= r2) return TRUE;            /* camera inside the sphere: show */
@@ -2205,124 +2185,6 @@ cmacs_libregnum_render_ctx_set_billboard_size (CmacsLibregnumRenderCtx *r,
   g_array_index (r->billboards, CmacsBillboard, idx).size = size;
 }
 
-/* ── The lit-sphere impostor ─────────────────────────────────────── */
-
-#define CMACS_ORB_PX 256
-
-/* Shade one texel of a sphere seen head-on.
- *
- * U and V are in [-1,1] across the quad.  Outside the unit disc the
- * texel is transparent; inside, the surface normal of a unit sphere at
- * that point is (u, v, sqrt (1 - r^2)) -- the near hemisphere, which is
- * all a viewer ever sees.  From that: a Lambert term for the body, a
- * Blinn-Phong specular for the highlight, and a Fresnel-ish rim.
- *
- * The result is a GREY level, because the caller tints it: one texture
- * serves every node colour.  That also decides the shape of the curve --
- * the tint is multiplied in, so the brightest a texel can be is the
- * node's own colour, and the useful range is therefore ambient..1. */
-static void
-orb_shade (double u, double v, double *out_lum, double *out_alpha)
-{
-  /* Light: upper-left and toward the viewer.  View is +Z by
-     construction -- the quad always faces the camera, which is the
-     whole reason this works from any angle. */
-  static const double lx = -0.42, ly = 0.50, lz = 0.76;
-  double r2 = u * u + v * v;
-  double nz, ndl, spec, rim, lum;
-  double hx, hy, hz, hlen, ndh;
-
-  if (r2 >= 1.0)
-    {
-      *out_lum = 0.0;
-      *out_alpha = 0.0;
-      return;
-    }
-
-  nz = sqrt (1.0 - r2);
-
-  ndl = u * lx + v * ly + nz * lz;
-  if (ndl < 0.0) ndl = 0.0;
-
-  /* Half-vector between light and view (0,0,1). */
-  hx = lx; hy = ly; hz = lz + 1.0;
-  hlen = sqrt (hx * hx + hy * hy + hz * hz);
-  hx /= hlen; hy /= hlen; hz /= hlen;
-  ndh = u * hx + v * hy + nz * hz;
-  if (ndh < 0.0) ndh = 0.0;
-  spec = pow (ndh, 42.0);
-
-  /* Rim: bright where the surface turns away from the viewer.  This is
-     what keeps a small node's silhouette readable against a dark
-     background -- without it the unlit limb fades into the sky and the
-     node looks like a crescent. */
-  rim = pow (1.0 - nz, 3.0) * 0.45;
-
-  /* Ambient is high on purpose.  The node's colour IS its PARA
-     category, so a realistically dark terminator would make half of
-     every node unidentifiable. */
-  lum = 0.34 + 0.62 * ndl + 0.55 * spec + rim;
-  if (lum > 1.0) lum = 1.0;
-
-  /* Antialias the silhouette over roughly one texel of the 256 grid;
-     a hard cut aliases badly once the orb is a few pixels across. */
-  {
-    double r = sqrt (r2);
-    double edge = (1.0 - r) / (1.6 / (double) CMACS_ORB_PX * 2.0);
-    *out_alpha = CLAMP (edge, 0.0, 1.0);
-  }
-  *out_lum = lum;
-}
-
-void *
-cmacs_libregnum_render_ctx_orb_texture (CmacsLibregnumRenderCtx *r)
-{
-  const int N = CMACS_ORB_PX;
-  Color *px;
-  Image img = { 0 };
-  Texture2D tex;
-  int x, y;
-
-  if (!r) return NULL;
-  if (r->orb_tex) return r->orb_tex;
-
-  px = g_new0 (Color, (gsize) N * N);
-  for (y = 0; y < N; y++)
-    for (x = 0; x < N; x++)
-      {
-        double u = (2.0 * ((double) x + 0.5) / N) - 1.0;
-        double v = 1.0 - (2.0 * ((double) y + 0.5) / N);
-        double lum, a;
-        unsigned char c;
-
-        orb_shade (u, v, &lum, &a);
-        c = (unsigned char) CLAMP (lum * 255.0, 0.0, 255.0);
-        px[y * N + x] = (Color){ c, c, c,
-                                 (unsigned char) CLAMP (a * 255.0,
-                                                        0.0, 255.0) };
-      }
-
-  img.data = px;
-  img.width = N;
-  img.height = N;
-  img.mipmaps = 1;
-  img.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
-
-  tex = LoadTextureFromImage (img);
-  g_free (px);
-  if (tex.id == 0) return NULL;
-
-  /* Nodes are drawn a few pixels across.  Without mipmaps, minifying a
-     256px texture that far aliases into a shimmering dot on every
-     camera move -- the artefact is motion, so a still screenshot hides
-     it completely. */
-  GenTextureMipmaps (&tex);
-  SetTextureFilter (tex, TEXTURE_FILTER_TRILINEAR);
-
-  r->orb_tex = grl_texture_new_from_handle (&tex);
-  return r->orb_tex;
-}
-
 /* ── The glow ────────────────────────────────────────────────────── */
 
 #define CMACS_GLOW_PX 128
@@ -2378,8 +2240,8 @@ ctx_glow_texture (CmacsLibregnumRenderCtx *r)
   g_free (px);
   if (tex.id == 0) return NULL;
 
-  /* Same reasoning as the orb: glows minify to a few pixels, and an
-     unmipped texture shimmers there on every camera move. */
+  /* Glows minify to a few pixels, and an unmipped texture shimmers
+     there on every camera move. */
   GenTextureMipmaps (&tex);
   SetTextureFilter (tex, TEXTURE_FILTER_TRILINEAR);
 
@@ -2415,7 +2277,7 @@ cmacs_libregnum_render_ctx_clear_billboards (CmacsLibregnumRenderCtx *r)
   if (r && r->billboards) g_array_set_size (r->billboards, 0);
 }
 
-/* ── Shaded orbs ─────────────────────────────────────────────────── */
+/* ── Lit balls ───────────────────────────────────────────────────── */
 
 gint
 cmacs_libregnum_render_ctx_add_orb (CmacsLibregnumRenderCtx *r,
@@ -2425,38 +2287,58 @@ cmacs_libregnum_render_ctx_add_orb (CmacsLibregnumRenderCtx *r,
   CmacsOrb o = { 0 };
 
   if (!r || !r->orbs) return -1;
-  o.x = x; o.y = y; o.z = z;
-  o.r = (radius > 0.0f) ? radius : 0.01f;
-  o.rgba = rgba;
+  /* No program, no pass: say so, and the scene draws plain geometry. */
+  if (!gfx_program (GFX_ORB)) return -1;
+  o.gfx.sphere[0] = x; o.gfx.sphere[1] = y; o.gfx.sphere[2] = z;
+  o.gfx.sphere[3] = (radius > 0.0f) ? radius : 0.01f;
+  gfx_rgba (rgba, o.gfx.color);
   o.lod = (guint8) CLAMP (lod, 0, CMACS_LIBREGNUM_ORB_LOD_COUNT - 1);
+  o.gfx.mat[2] = (o.lod >= CMACS_LIBREGNUM_ORB_PRISM) ? 255 : 0;
   g_array_append_val (r->orbs, o);
   return (gint) r->orbs->len - 1;
+}
+
+static CmacsOrb *
+ctx_orb (CmacsLibregnumRenderCtx *r, gint idx)
+{
+  if (!r || !r->orbs || idx < 0 || (guint) idx >= r->orbs->len) return NULL;
+  return &g_array_index (r->orbs, CmacsOrb, idx);
 }
 
 void
 cmacs_libregnum_render_ctx_move_orb (CmacsLibregnumRenderCtx *r, gint idx,
                                      float x, float y, float z)
 {
-  CmacsOrb *o;
-  if (!r || !r->orbs || idx < 0 || (guint) idx >= r->orbs->len) return;
-  o = &g_array_index (r->orbs, CmacsOrb, idx);
-  o->x = x; o->y = y; o->z = z;
+  CmacsOrb *o = ctx_orb (r, idx);
+  if (!o) return;
+  o->gfx.sphere[0] = x; o->gfx.sphere[1] = y; o->gfx.sphere[2] = z;
 }
 
 void
 cmacs_libregnum_render_ctx_set_orb_color (CmacsLibregnumRenderCtx *r,
                                           gint idx, guint32 rgba)
 {
-  if (!r || !r->orbs || idx < 0 || (guint) idx >= r->orbs->len) return;
-  g_array_index (r->orbs, CmacsOrb, idx).rgba = rgba;
+  CmacsOrb *o = ctx_orb (r, idx);
+  if (o) gfx_rgba (rgba, o->gfx.color);
 }
 
 void
 cmacs_libregnum_render_ctx_set_orb_radius (CmacsLibregnumRenderCtx *r,
                                            gint idx, float radius)
 {
-  if (!r || !r->orbs || idx < 0 || (guint) idx >= r->orbs->len) return;
-  g_array_index (r->orbs, CmacsOrb, idx).r = (radius > 0.0f) ? radius : 0.01f;
+  CmacsOrb *o = ctx_orb (r, idx);
+  if (o) o->gfx.sphere[3] = (radius > 0.0f) ? radius : 0.01f;
+}
+
+void
+cmacs_libregnum_render_ctx_set_orb_material (CmacsLibregnumRenderCtx *r,
+                                             gint idx, float self_light,
+                                             float landmark)
+{
+  CmacsOrb *o = ctx_orb (r, idx);
+  if (!o) return;
+  o->gfx.mat[0] = (guint8) (CLAMP (self_light, 0.0f, 1.0f) * 255.0f);
+  o->gfx.mat[1] = (guint8) (CLAMP (landmark, 0.0f, 1.0f) * 255.0f);
 }
 
 void
@@ -2471,227 +2353,263 @@ cmacs_libregnum_render_ctx_orb_count (CmacsLibregnumRenderCtx *r)
   return (r && r->orbs) ? r->orbs->len : 0;
 }
 
-/* ── The shaded-orb pass ──────────────────────────────────────────
- *
- * A unit sphere per LOD, generated once for the process, plus two
- * per-vertex shading tables recomputed once per frame per LOD.
- *
- * The tables are the reason this is affordable.  Every orb is the same
- * unit sphere translated and scaled, so every orb's vertex NORMALS are
- * identical -- and the lighting term depends only on the normal and the
- * camera.  Shade the mesh once and thousands of orbs cost a multiply per
- * vertex instead of a lighting equation per vertex.  Scaling and
- * translating are done here rather than through rlPushMatrix because
- * rlgl applies a pushed matrix on the CPU per vertex anyway; doing it
- * inline is the same arithmetic without the matrix multiply. */
+/* Cells per LOD.  Shading is per pixel, so these only have to make the
+   OUTLINE round: a leaf is a few pixels across and a hub is a landmark. */
+static const int orb_lod_rings[]  = {  6, 10, 24 };
+static const int orb_lod_slices[] = { 10, 18, 40 };
 
-typedef struct
+/* Which balls ctx_draw_orbs draws. */
+typedef enum { ORBS_OPAQUE, ORBS_TRANSLUCENT } OrbPass;
+
+typedef struct { float key; guint idx; } OrbOrder;
+
+static int
+orb_order_cmp (const void *pa, const void *pb)
 {
-  int     rings, slices;
-  int     rows, cols;   /* (rings + 2) x (slices + 1) grid points */
-  float  *pos;          /* 3 floats per point; a unit sphere, so also the
-                           vertex normal -- which is what lets one table
-                           of shades serve every orb */
-  guint8 *lum;          /* ambient + diffuse + rim: MULTIPLIES the colour */
-  guint8 *spc;          /* specular: ADDED as white, so a saturated node
-                           can still show a highlight */
-} CmacsOrbMesh;
-
-static CmacsOrbMesh orb_meshes[CMACS_LIBREGNUM_ORB_LOD_COUNT];
-
-/* Rings x slices per LOD.  A leaf is a few pixels across and a hub is a
-   landmark, so they are not worth the same number of triangles. */
-static const int orb_lod_rings[CMACS_LIBREGNUM_ORB_LOD_COUNT]  = {  5,  6, 12 };
-static const int orb_lod_slices[CMACS_LIBREGNUM_ORB_LOD_COUNT] = {  8, 10, 20 };
-
-/* The two triangles of one grid cell, wound exactly as raylib winds
-   DrawSphereEx -- backface culling is on, and a reversed winding shows
-   the inside of every sphere: still round, lit from the wrong side, and
-   not obviously a bug. */
-static const int orb_tri_di[6] = { 0, 1, 1, 0, 0, 1 };
-static const int orb_tri_dj[6] = { 0, 1, 0, 0, 1, 1 };
-
-static CmacsOrbMesh *
-orb_mesh (int lod)
-{
-  CmacsOrbMesh *m;
-  int i, j;
-
-  lod = CLAMP (lod, 0, CMACS_LIBREGNUM_ORB_LOD_COUNT - 1);
-  m = &orb_meshes[lod];
-  if (m->pos) return m;
-
-  m->rings  = orb_lod_rings[lod];
-  m->slices = orb_lod_slices[lod];
-  m->rows   = m->rings + 2;
-  /* The seam column is duplicated so a cell can index j and j+1 without
-     wrapping -- the wrap is one branch per vertex otherwise, in the
-     hottest loop in the pass. */
-  m->cols   = m->slices + 1;
-  m->pos = g_new (float,  (gsize) m->rows * m->cols * 3);
-  m->lum = g_new0 (guint8, (gsize) m->rows * m->cols);
-  m->spc = g_new0 (guint8, (gsize) m->rows * m->cols);
-
-  for (i = 0; i < m->rows; i++)
-    {
-      /* raylib's parametrisation: latitude runs 270 -> 450 degrees, so
-         row 0 is the south pole and row rings+1 the north. */
-      double lat = (270.0 + (180.0 / (double) (m->rings + 1)) * i)
-                     * (G_PI / 180.0);
-      double cl = cos (lat), sl = sin (lat);
-
-      for (j = 0; j < m->cols; j++)
-        {
-          double lon = (360.0 * (double) j / (double) m->slices)
-                         * (G_PI / 180.0);
-          float *p = &m->pos[((gsize) i * m->cols + j) * 3];
-          p[0] = (float) (cl * sin (lon));
-          p[1] = (float) sl;
-          p[2] = (float) (cl * cos (lon));
-        }
-    }
-  return m;
+  const OrbOrder *a = pa, *b = pb;
+  if (a->key > b->key) return -1;
+  if (a->key < b->key) return 1;
+  return (a->idx < b->idx) ? -1 : (a->idx > b->idx) ? 1 : 0;
 }
 
-/* Shade one mesh for this frame's camera.
+/* Draw the balls of one PASS, one instanced call per LOD.  Must be inside
+ * the 3D bracket with normal blending and the depth test on.
  *
- * KEY is world-fixed, FILL follows the camera, and having both is the
- * point.  A pure headlight is the trap: a sphere lit from wherever you
- * happen to be standing looks EXACTLY the same from every angle, so the
- * geometry would be real and the picture would still read as a sticker.
- * A pure key light is the opposite trap -- half the graph turns to
- * silhouette as you orbit, and in a map whose colours ARE the taxonomy
- * an unidentifiable node is a lost node.  Key for form, fill for
- * legibility, and the specular comes off the key alone so there is one
- * highlight that visibly travels as the scene turns.
- *
- * Every vector points FROM the surface TOWARD the thing.  H is the key's
- * half-vector with the view. */
+ * Opaque ones need no order.  Translucent ones -- dimmed by a search or
+ * a filter -- are drawn farthest first, after the links, so what is
+ * behind them shows through instead of being cut out. */
 static void
-orb_mesh_light (CmacsOrbMesh *m, const float key[3], const float fill[3],
-                const float H[3], const float V[3])
-{
-  gsize n = (gsize) m->rows * m->cols, i;
-
-  for (i = 0; i < n; i++)
-    {
-      const float *p = &m->pos[i * 3];
-      float ndk = p[0] * key[0]  + p[1] * key[1]  + p[2] * key[2];
-      float ndf = p[0] * fill[0] + p[1] * fill[1] + p[2] * fill[2];
-      float ndh = p[0] * H[0] + p[1] * H[1] + p[2] * H[2];
-      float ndv = p[0] * V[0] + p[1] * V[1] + p[2] * V[2];
-      float rim, lum, spec;
-
-      if (ndk < 0.0f) ndk = 0.0f;
-      if (ndf < 0.0f) ndf = 0.0f;
-      if (ndh < 0.0f) ndh = 0.0f;
-      if (ndv < 0.0f) ndv = 0.0f;
-
-      /* Rim light where the surface turns away from the viewer: without
-         it a small node's unlit limb fades into the sky and the ball
-         reads as a crescent rather than a ball. */
-      rim  = powf (1.0f - ndv, 3.0f) * 0.26f;
-      lum  = 0.30f + 0.55f * ndk + 0.26f * ndf + rim;
-      spec = powf (ndh, 34.0f) * 0.90f;
-
-      m->lum[i] = (guint8) CLAMP (lum  * 255.0f, 0.0f, 255.0f);
-      m->spc[i] = (guint8) CLAMP (spec * 255.0f, 0.0f, 255.0f);
-    }
-}
-
-static inline guint8
-orb_channel (guint8 c, guint8 lum, guint8 spc)
-{
-  int v = ((int) c * (int) lum) / 255 + (int) spc;
-  return (guint8) (v > 255 ? 255 : v);
-}
-
-/* Draw every orb.  Must be called inside the 3D bracket, with the depth
-   test on and normal blending -- orbs are opaque geometry and rely on
-   the depth buffer rather than on draw order. */
-static void
-ctx_draw_orbs (CmacsLibregnumRenderCtx *r, Camera3D cam)
+ctx_draw_orbs (CmacsLibregnumRenderCtx *r, const GfxCamera *cam,
+               OrbPass pass)
 {
   /* The key light, in WORLD space: up, a little left, a little front.
-     Fixed rather than camera-relative so that orbiting the scene sweeps
-     the terminator across every node -- which is the whole difference
-     between geometry that reads as three-dimensional and geometry that
-     reads as a picture of a ball. */
-  static const float ORB_KEY[3] = { -0.35f, 0.86f, 0.37f };
-  gboolean used[CMACS_LIBREGNUM_ORB_LOD_COUNT];
-  float fwd[3], key[3], V[3], H[3];
-  float len;
+     Fixed, so that orbiting sweeps the terminator across every node --
+     the whole difference between geometry that reads as a ball and a
+     picture of one.  Leaned a little toward the eye, because the flat
+     view looks along a direction this light hardly comes from. */
+  static const float ORB_KEY[3] = { -0.40f, 0.80f, 0.42f };
+  static GfxMesh ball[CMACS_LIBREGNUM_ORB_LOD_COUNT];
+  static GfxInstances inst[2][CMACS_LIBREGNUM_ORB_LOD_COUNT];
+  static GArray *batch;
+  static GArray *order;
+  float key[3], len;
   guint i;
   int k;
 
   if (!r || !r->orbs || r->orbs->len == 0) return;
+  if (!batch) batch = g_array_new (FALSE, FALSE, sizeof (GfxOrb));
+  if (!order) order = g_array_new (FALSE, FALSE, sizeof (OrbOrder));
 
-  /* V is the direction from a surface toward the viewer.  Treating it as
-     constant across the scene is exact for an orthographic camera and
-     close enough for a perspective one whose orbs are far smaller than
-     its distance to them, which is every scene that uses this -- and it
-     is what lets the shading tables be built once per frame rather than
-     once per orb. */
-  fwd[0] = cam.target.x - cam.position.x;
-  fwd[1] = cam.target.y - cam.position.y;
-  fwd[2] = cam.target.z - cam.position.z;
-  len = sqrtf (fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2]);
-  if (len < 1e-6f) return;
-  fwd[0] /= len; fwd[1] /= len; fwd[2] /= len;
+  for (k = 0; k < 3; k++) key[k] = ORB_KEY[k] - 0.30f * cam->fwd[k];
+  len = sqrtf (key[0] * key[0] + key[1] * key[1] + key[2] * key[2]);
+  if (len < 1e-6f) len = 1.0f;
+  for (k = 0; k < 3; k++) key[k] /= len;
 
-  V[0] = -fwd[0]; V[1] = -fwd[1]; V[2] = -fwd[2];
-
-  len = sqrtf (ORB_KEY[0]*ORB_KEY[0] + ORB_KEY[1]*ORB_KEY[1]
-               + ORB_KEY[2]*ORB_KEY[2]);
-  key[0] = ORB_KEY[0] / len;
-  key[1] = ORB_KEY[1] / len;
-  key[2] = ORB_KEY[2] / len;
-
-  H[0] = key[0] + V[0]; H[1] = key[1] + V[1]; H[2] = key[2] + V[2];
-  len = sqrtf (H[0]*H[0] + H[1]*H[1] + H[2]*H[2]);
-  if (len < 1e-6f) { H[0] = key[0]; H[1] = key[1]; H[2] = key[2]; }
-  else { H[0] /= len; H[1] /= len; H[2] /= len; }
-
-  for (k = 0; k < CMACS_LIBREGNUM_ORB_LOD_COUNT; k++) used[k] = FALSE;
-  for (i = 0; i < r->orbs->len; i++)
-    used[g_array_index (r->orbs, CmacsOrb, i).lod] = TRUE;
-  /* The fill light IS the view direction: a node facing you is never
-     dark, whatever the key is doing on the far side. */
-  for (k = 0; k < CMACS_LIBREGNUM_ORB_LOD_COUNT; k++)
-    if (used[k]) orb_mesh_light (orb_mesh (k), key, V, H, V);
-
-  rlBegin (RL_TRIANGLES);
+  g_array_set_size (order, 0);
   for (i = 0; i < r->orbs->len; i++)
     {
-      CmacsOrb *o = &g_array_index (r->orbs, CmacsOrb, i);
-      CmacsOrbMesh *m = orb_mesh (o->lod);
-      guint8 cr = (guint8) ((o->rgba >> 24) & 0xFF);
-      guint8 cg = (guint8) ((o->rgba >> 16) & 0xFF);
-      guint8 cb = (guint8) ((o->rgba >>  8) & 0xFF);
-      guint8 ca = (guint8) ( o->rgba        & 0xFF);
-      int row, col, v;
+      const CmacsOrb *o = &g_array_index (r->orbs, CmacsOrb, i);
+      const float *c = o->gfx.sphere;
+      OrbOrder e = { 0.0f, i };
 
-      if (ca == 0) continue;
-      if (!ctx_point_near_side (r, o->x, o->y, o->z)) continue;
-
-      for (row = 0; row + 1 < m->rows; row++)
-        for (col = 0; col < m->slices; col++)
-          for (v = 0; v < 6; v++)
-            {
-              gsize idx = (gsize) (row + orb_tri_di[v]) * m->cols
-                            + (col + orb_tri_dj[v]);
-              const float *p = &m->pos[idx * 3];
-              guint8 lum = m->lum[idx], spc = m->spc[idx];
-
-              rlColor4ub (orb_channel (cr, lum, spc),
-                          orb_channel (cg, lum, spc),
-                          orb_channel (cb, lum, spc), ca);
-              rlVertex3f (o->x + o->r * p[0],
-                          o->y + o->r * p[1],
-                          o->z + o->r * p[2]);
-            }
+      if (o->gfx.color[3] == 0) continue;
+      if ((o->gfx.color[3] == 255) != (pass == ORBS_OPAQUE)) continue;
+      if (!ctx_point_near_side (r, c[0], c[1], c[2])) continue;
+      if (pass == ORBS_TRANSLUCENT)
+        e.key = (c[0] - cam->eye[0]) * cam->fwd[0]
+                + (c[1] - cam->eye[1]) * cam->fwd[1]
+                + (c[2] - cam->eye[2]) * cam->fwd[2];
+      g_array_append_val (order, e);
     }
-  rlEnd ();
+  if (order->len == 0) return;
+  if (pass == ORBS_TRANSLUCENT)
+    qsort (order->data, order->len, sizeof (OrbOrder), orb_order_cmp);
+
+  for (k = 0; k < CMACS_LIBREGNUM_ORB_LOD_COUNT; k++)
+    {
+      g_array_set_size (batch, 0);
+      for (i = 0; i < order->len; i++)
+        {
+          guint idx = g_array_index (order, OrbOrder, i).idx;
+          const CmacsOrb *o = &g_array_index (r->orbs, CmacsOrb, idx);
+          if (o->lod == k) g_array_append_val (batch, o->gfx);
+        }
+      if (batch->len == 0) continue;
+      if (ball[k].vbo)
+        ;
+      else if (k == CMACS_LIBREGNUM_ORB_PRISM)
+        gfx_prism_make (&ball[k]);
+      else if (k == CMACS_LIBREGNUM_ORB_GEM)
+        gfx_gem_make (&ball[k]);
+      else
+        gfx_ball_make (&ball[k], orb_lod_rings[k], orb_lod_slices[k]);
+      gfx_draw_orbs (&inst[pass][k], &ball[k], cam, key,
+                     (const GfxOrb *) (void *) batch->data, batch->len);
+    }
+}
+
+/* ── Links, guides and circles ─────────────────────────────────────
+ *
+ * A link is a ribbon along a quadratic curve, a few pixels wide at any
+ * zoom, tapering toward its middle, with a colour at each end and
+ * optionally a run of lights travelling from the first end to the
+ * second.  A guide is the same thing without the taper.  A ring is a
+ * flat circle of constant pixel width.
+ *
+ * All of them test depth and write none.  A link used to be a raylib
+ * line, drawn before the nodes and writing depth, so every translucent
+ * line that passed in front of a node cut a dark scratch across it. */
+
+gint
+cmacs_libregnum_render_ctx_add_link (CmacsLibregnumRenderCtx *r,
+                                     const float a[3], const float b[3],
+                                     const float c[3], float width_px,
+                                     guint32 rgba_a, guint32 rgba_b,
+                                     gboolean guide)
+{
+  GfxLink l = { 0 };
+
+  if (!r || !r->links || !a || !b) return -1;
+  if (!gfx_program (GFX_LINK)) return -1;
+  l.b[3] = guide ? 1.0f : 0.0f;
+  l.a[3] = width_px;
+  gfx_rgba (rgba_a, l.ca);
+  gfx_rgba (rgba_b, l.cb);
+  g_array_append_val (r->links, l);
+  cmacs_libregnum_render_ctx_move_link (r, (gint) r->links->len - 1,
+                                        a, b, c);
+  return (gint) r->links->len - 1;
+}
+
+static GfxLink *
+ctx_link (CmacsLibregnumRenderCtx *r, gint idx)
+{
+  if (!r || !r->links || idx < 0 || (guint) idx >= r->links->len)
+    return NULL;
+  return &g_array_index (r->links, GfxLink, idx);
+}
+
+void
+cmacs_libregnum_render_ctx_move_link (CmacsLibregnumRenderCtx *r, gint idx,
+                                      const float a[3], const float b[3],
+                                      const float c[3])
+{
+  GfxLink *l = ctx_link (r, idx);
+  int k;
+
+  if (!l || !a || !b) return;
+  for (k = 0; k < 3; k++)
+    {
+      l->a[k] = a[k];
+      l->b[k] = b[k];
+      /* No control point: straight. */
+      l->c[k] = c ? c[k] : 0.5f * (a[k] + b[k]);
+    }
+  r->links_dirty = TRUE;
+}
+
+void
+cmacs_libregnum_render_ctx_style_link (CmacsLibregnumRenderCtx *r, gint idx,
+                                       float width_px, guint32 rgba_a,
+                                       guint32 rgba_b, float beads)
+{
+  GfxLink *l = ctx_link (r, idx);
+
+  if (!l) return;
+  l->a[3] = width_px;
+  l->c[3] = beads;
+  gfx_rgba (rgba_a, l->ca);
+  gfx_rgba (rgba_b, l->cb);
+  r->links_dirty = TRUE;
+}
+
+void
+cmacs_libregnum_render_ctx_set_link_phase (CmacsLibregnumRenderCtx *r,
+                                           double phase)
+{
+  if (r) r->link_phase = phase;
+}
+
+void
+cmacs_libregnum_render_ctx_clear_links (CmacsLibregnumRenderCtx *r)
+{
+  if (!r || !r->links) return;
+  g_array_set_size (r->links, 0);
+  r->links_dirty = TRUE;
+}
+
+guint
+cmacs_libregnum_render_ctx_link_count (CmacsLibregnumRenderCtx *r)
+{
+  return (r && r->links) ? r->links->len : 0;
+}
+
+gint
+cmacs_libregnum_render_ctx_add_ring (CmacsLibregnumRenderCtx *r,
+                                     float x, float y, float z, float radius,
+                                     const float normal[3], float width_px,
+                                     guint32 rgba, guint32 fill)
+{
+  GfxRing g = { 0 };
+
+  if (!r || !r->rings || !normal) return -1;
+  g.c[0] = x; g.c[1] = y; g.c[2] = z; g.c[3] = radius;
+  g.n[0] = normal[0]; g.n[1] = normal[1]; g.n[2] = normal[2];
+  g.n[3] = width_px;
+  gfx_rgba (rgba, g.color);
+  gfx_rgba (fill, g.fill);
+  g_array_append_val (r->rings, g);
+  return (gint) r->rings->len - 1;
+}
+
+void
+cmacs_libregnum_render_ctx_move_ring (CmacsLibregnumRenderCtx *r, gint idx,
+                                      float x, float y, float z)
+{
+  GfxRing *g;
+  if (!r || !r->rings || idx < 0 || (guint) idx >= r->rings->len) return;
+  g = &g_array_index (r->rings, GfxRing, idx);
+  g->c[0] = x; g->c[1] = y; g->c[2] = z;
+}
+
+void
+cmacs_libregnum_render_ctx_set_ring_color (CmacsLibregnumRenderCtx *r,
+                                           gint idx, guint32 rgba,
+                                           guint32 fill)
+{
+  GfxRing *g;
+  if (!r || !r->rings || idx < 0 || (guint) idx >= r->rings->len) return;
+  g = &g_array_index (r->rings, GfxRing, idx);
+  gfx_rgba (rgba, g->color);
+  gfx_rgba (fill, g->fill);
+}
+
+void
+cmacs_libregnum_render_ctx_clear_rings (CmacsLibregnumRenderCtx *r)
+{
+  if (r && r->rings) g_array_set_size (r->rings, 0);
+}
+
+guint
+cmacs_libregnum_render_ctx_ring_count (CmacsLibregnumRenderCtx *r)
+{
+  return (r && r->rings) ? r->rings->len : 0;
+}
+
+static void
+ctx_draw_links (CmacsLibregnumRenderCtx *r, const GfxCamera *cam)
+{
+  static GfxInstances ring_inst;
+
+  if (r->links->len > 0)
+    gfx_draw_links (&r->link_vbo, cam,
+                    (const GfxLink *) (void *) r->links->data,
+                    r->links->len, r->links_dirty, r->link_phase);
+  r->links_dirty = FALSE;
+  if (r->rings->len > 0)
+    gfx_draw_rings (&ring_inst, cam,
+                    (const GfxRing *) (void *) r->rings->data,
+                    r->rings->len);
 }
 
 /* ── Particles ─────────────────────────────────────────────────────
@@ -2829,13 +2747,16 @@ cmacs_libregnum_render_ctx_add_ribbon (CmacsLibregnumRenderCtx *r,
     }
   rb.closed = closed;
   g_array_append_val (r->ribbons, rb);
+  r->ribbons_dirty = TRUE;
   return (gint) r->ribbons->len - 1;
 }
 
 void
 cmacs_libregnum_render_ctx_clear_ribbons (CmacsLibregnumRenderCtx *r)
 {
-  if (r && r->ribbons) g_array_set_size (r->ribbons, 0);
+  if (!r || !r->ribbons) return;
+  g_array_set_size (r->ribbons, 0);
+  r->ribbons_dirty = TRUE;
 }
 
 guint
@@ -2845,29 +2766,22 @@ cmacs_libregnum_render_ctx_ribbon_count (CmacsLibregnumRenderCtx *r)
 }
 
 static void
-ribbon_vertex (const CmacsRibbonVertex *v)
+dust_vertex (GArray *out, const CmacsRibbonVertex *v)
 {
-  rlColor4ub ((unsigned char) ((v->rgba >> 24) & 0xFF),
-              (unsigned char) ((v->rgba >> 16) & 0xFF),
-              (unsigned char) ((v->rgba >>  8) & 0xFF),
-              (unsigned char) ( v->rgba        & 0xFF));
-  rlVertex3f (v->x, v->y, v->z);
+  GfxDustVertex d;
+
+  d.pos[0] = v->x; d.pos[1] = v->y; d.pos[2] = v->z;
+  gfx_rgba (v->rgba, d.color);
+  g_array_append_val (out, d);
 }
 
+/* Hand the ribbons to the GPU as one triangle list. */
 static void
-ctx_draw_ribbons (CmacsLibregnumRenderCtx *r)
+ctx_upload_ribbons (CmacsLibregnumRenderCtx *r)
 {
+  g_autoptr (GArray) out = g_array_new (FALSE, FALSE, sizeof (GfxDustVertex));
   guint k;
 
-  if (!r || !r->ribbons || r->ribbons->len == 0) return;
-
-  /* Flush first: rlgl applies the mask and cull changes immediately,
-     while whatever was drawn before us may still be sitting batched. */
-  rlDrawRenderBatchActive ();
-  rlDisableDepthMask ();
-  rlDisableBackfaceCulling ();
-  BeginBlendMode (BLEND_ADDITIVE);
-  rlBegin (RL_TRIANGLES);
   for (k = 0; k < r->ribbons->len; k++)
     {
       CmacsRibbon *rb = &g_array_index (r->ribbons, CmacsRibbon, k);
@@ -2888,15 +2802,24 @@ ctx_draw_ribbons (CmacsLibregnumRenderCtx *r)
           const CmacsRibbonVertex *d =
             &g_array_index (rb->verts, CmacsRibbonVertex, i1 * 2 + 1);
 
-          ribbon_vertex (a); ribbon_vertex (b); ribbon_vertex (d);
-          ribbon_vertex (a); ribbon_vertex (d); ribbon_vertex (c);
+          dust_vertex (out, a); dust_vertex (out, b); dust_vertex (out, d);
+          dust_vertex (out, a); dust_vertex (out, d); dust_vertex (out, c);
         }
     }
-  rlEnd ();
-  EndBlendMode ();
-  rlDrawRenderBatchActive ();
-  rlEnableBackfaceCulling ();
-  rlEnableDepthMask ();
+  gfx_dust_upload (&r->dust, (const GfxDustVertex *) (void *) out->data,
+                   out->len);
+}
+
+static void
+ctx_draw_ribbons (CmacsLibregnumRenderCtx *r, const GfxCamera *cam)
+{
+  if (!r->ribbons || (r->ribbons->len == 0 && r->dust.count == 0)) return;
+  if (r->ribbons_dirty)
+    {
+      ctx_upload_ribbons (r);
+      r->ribbons_dirty = FALSE;
+    }
+  gfx_draw_dust (&r->dust, cam, gfx_dust_map (FALSE));
 }
 
 void
@@ -2912,13 +2835,19 @@ cmacs_libregnum_render_ctx_set_starfield (CmacsLibregnumRenderCtx *r,
   r->star_count  = count;
   r->star_radius = radius;
   r->star_seed   = seed;
+  r->stars_dirty = TRUE;
   if (count == 0 || radius <= 0.0f) return;
 
   st = seed ^ 0xA5A5F00Du;
   for (i = 0; i < count; i++)
     {
-      CmacsStar s;
-      double z, a, rxy, rr, u, b, t;
+      GfxStar s;
+      double z, a, rxy, rr, m, t;
+      static const guint8 hue[4][3] = {
+        { 168, 196, 255 }, { 232, 238, 255 }, { 255, 240, 214 },
+        { 255, 206, 160 }
+      };
+      const guint8 *c;
 
       /* Uniform over the sphere: z uniform in [-1, 1], azimuth uniform.
          Picking latitude uniformly instead bunches stars at the poles,
@@ -2929,35 +2858,25 @@ cmacs_libregnum_render_ctx_set_starfield (CmacsLibregnumRenderCtx *r,
       /* A shell, not a surface: the radius jitter is what makes near
          stars slide against far ones under orbit. */
       rr  = (double) radius * (0.72 + 0.56 * bg_randf (&st));
-      s.x = (float) (rr * rxy * cos (a));
-      s.y = (float) (rr * z);
-      s.z = (float) (rr * rxy * sin (a));
+      s.pos[0] = (float) (rr * rxy * cos (a));
+      s.pos[1] = (float) (rr * z);
+      s.pos[2] = (float) (rr * rxy * sin (a));
 
-      /* Sizes in world units, scaled to the radius so a star keeps the
-         same ANGULAR size whatever shell it was given.  Most are a few
-         pixels; the fourth power keeps the bright ones rare. */
-      u = bg_randf (&st);
-      s.size = (float) ((double) radius * (0.0058 + 0.0140 * u * u * u * u));
-
-      /* Brightness, then a colour temperature: a few blue-white, most
-         white, some warm -- the mix a real sky has.  The floor is high
-         because a star is drawn through the glow texture, whose alpha
-         is 1 only at the very centre: a two-pixel star at brightness
-         0.3 rounds to nothing at all. */
-      b = 0.55 + 0.45 * bg_randf (&st) * bg_randf (&st);
+      /* Magnitudes.  A real sky has several times more stars at each
+         fainter magnitude; what a fixed-size bright dot everywhere looks
+         like is noise.  Size in pixels, so a star is a point at any
+         zoom. */
+      m = bg_randf (&st);
+      m = m * m * m * m * m;
+      s.pos[3] = (float) (1.15 + 2.1 * m);
       t = bg_randf (&st);
-      if (t < 0.18)
-        { s.cr = (guint8) (185 * b); s.cg = (guint8) (200 * b);
-          s.cb = (guint8) (255 * b); }
-      else if (t < 0.78)
-        { s.cr = (guint8) (236 * b); s.cg = (guint8) (240 * b);
-          s.cb = (guint8) (255 * b); }
-      else
-        { s.cr = (guint8) (255 * b); s.cg = (guint8) (222 * b);
-          s.cb = (guint8) (178 * b); }
+      c = hue[t < 0.22 ? 0 : t < 0.70 ? 1 : t < 0.90 ? 2 : 3];
+      s.color[0] = c[0]; s.color[1] = c[1]; s.color[2] = c[2];
+      s.color[3] = (guint8) (255.0 * CLAMP (0.24 + 0.34 * bg_randf (&st)
+                                            + 0.6 * m, 0.0, 1.0));
 
-      s.phase = (float) (2.0 * G_PI * bg_randf (&st));
-      s.rate  = (float) (0.5 + 1.6 * bg_randf (&st));
+      s.twinkle[0] = (float) (2.0 * G_PI * bg_randf (&st));
+      s.twinkle[1] = (float) (0.5 + 1.6 * bg_randf (&st));
       g_array_append_val (r->stars, s);
     }
 }
@@ -2969,76 +2888,13 @@ cmacs_libregnum_render_ctx_starfield_count (CmacsLibregnumRenderCtx *r)
 }
 
 static void
-ctx_draw_stars (CmacsLibregnumRenderCtx *r, Camera3D cam)
+ctx_draw_stars (CmacsLibregnumRenderCtx *r, const GfxCamera *cam)
 {
-  GrlTexture *gt;
-  Texture2D *tex;
-  float fwd[3], right[3], up[3], len;
-  double now;
-  guint i;
-
-  if (!r || !r->stars || r->stars->len == 0) return;
-  gt = ctx_glow_texture (r);
-  tex = gt ? grl_texture_get_handle (gt) : NULL;
-  if (!tex || !tex->id) return;
-
-  /* Camera basis, so every quad faces the viewer.  Built once here
-     rather than per star through DrawBillboard, which recomputes it --
-     and the whole point of a few thousand stars is that they are
-     cheap. */
-  fwd[0] = cam.target.x - cam.position.x;
-  fwd[1] = cam.target.y - cam.position.y;
-  fwd[2] = cam.target.z - cam.position.z;
-  len = sqrtf (fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2]);
-  if (len < 1e-6f) return;
-  fwd[0] /= len; fwd[1] /= len; fwd[2] /= len;
-  right[0] = fwd[1]*cam.up.z - fwd[2]*cam.up.y;
-  right[1] = fwd[2]*cam.up.x - fwd[0]*cam.up.z;
-  right[2] = fwd[0]*cam.up.y - fwd[1]*cam.up.x;
-  len = sqrtf (right[0]*right[0] + right[1]*right[1] + right[2]*right[2]);
-  if (len < 1e-6f) { right[0] = 1; right[1] = 0; right[2] = 0; }
-  else { right[0] /= len; right[1] /= len; right[2] /= len; }
-  up[0] = right[1]*fwd[2] - right[2]*fwd[1];
-  up[1] = right[2]*fwd[0] - right[0]*fwd[2];
-  up[2] = right[0]*fwd[1] - right[1]*fwd[0];
-
-  now = ctx_effect_time (r);
-
-  rlDrawRenderBatchActive ();
-  rlDisableDepthMask ();
-  /* Two-sided: the glow texture is symmetric, so the winding of a quad
-     seen from behind is irrelevant and culling it would only make a
-     star vanish depending on which way the camera happens to face. */
-  rlDisableBackfaceCulling ();
-  BeginBlendMode (BLEND_ADDITIVE);
-  rlSetTexture (tex->id);
-  rlBegin (RL_QUADS);
-  for (i = 0; i < r->stars->len; i++)
-    {
-      CmacsStar *s = &g_array_index (r->stars, CmacsStar, i);
-      /* A gentle twinkle, always on: it is what makes the sky read as a
-         sky and not a texture, and it costs one sine per star. */
-      double tw = 0.82 + 0.18 * sin (now * (double) s->rate + (double) s->phase);
-      float h = (float) (0.5 * (double) s->size * tw);
-      float rx = right[0] * h, ry = right[1] * h, rz = right[2] * h;
-      float ux = up[0] * h, uy = up[1] * h, uz = up[2] * h;
-
-      rlColor4ub (s->cr, s->cg, s->cb, 255);
-      rlTexCoord2f (0.0f, 0.0f);
-      rlVertex3f (s->x - rx + ux, s->y - ry + uy, s->z - rz + uz);
-      rlTexCoord2f (0.0f, 1.0f);
-      rlVertex3f (s->x - rx - ux, s->y - ry - uy, s->z - rz - uz);
-      rlTexCoord2f (1.0f, 1.0f);
-      rlVertex3f (s->x + rx - ux, s->y + ry - uy, s->z + rz - uz);
-      rlTexCoord2f (1.0f, 0.0f);
-      rlVertex3f (s->x + rx + ux, s->y + ry + uy, s->z + rz + uz);
-    }
-  rlEnd ();
-  rlSetTexture (0);
-  EndBlendMode ();
-  rlDrawRenderBatchActive ();
-  rlEnableBackfaceCulling ();
-  rlEnableDepthMask ();
+  if (!r->stars || r->stars->len == 0) return;
+  gfx_draw_stars (&r->star_vbo, cam,
+                  (const GfxStar *) (void *) r->stars->data, r->stars->len,
+                  r->stars_dirty, ctx_effect_time (r));
+  r->stars_dirty = FALSE;
 }
 
 /* ── Background ────────────────────────────────────────────────────
@@ -3097,6 +2953,44 @@ bg_noise (guint32 seed, double x, double y)
     }
   return (v[0] * (1 - fx) + v[1] * fx) * (1 - fy)
        + (v[2] * (1 - fx) + v[3] * fx) * fy;
+}
+
+/* The nebula.  Baked once at a fixed size and cropped to the view, so
+ * that resizing a window costs nothing; a view that can turn gets a
+ * sphere of sky to look round in instead of a picture that stays put
+ * behind a moving scene. */
+#define BG_SKY_W       2560
+#define BG_SKY_H       1600
+#define BG_SPHERE_W    4096
+
+static gboolean
+bg_bake_nebula (CmacsLibregnumRenderCtx *r)
+{
+  gboolean sphere = !r->orbit_locked && gfx_program (GFX_SKY_VIEW) != NULL;
+  int w = sphere ? BG_SPHERE_W : BG_SKY_W;
+  int h = sphere ? BG_SPHERE_W / 2 : BG_SKY_H;
+  double c[6];
+  float top[3], bottom[3];
+  Texture2D tex;
+  int i;
+
+  bg_unpack (r->bg_top, &c[0], &c[1], &c[2]);
+  bg_unpack (r->bg_bottom, &c[3], &c[4], &c[5]);
+  for (i = 0; i < 3; i++)
+    {
+      top[i] = (float) (c[i] / 255.0);
+      bottom[i] = (float) (c[i + 3] / 255.0);
+    }
+  tex = gfx_bake_sky (w, h, sphere, top, bottom, 1.0);
+  if (tex.id == 0) return FALSE;
+
+  if (r->bg_tex_ok) UnloadTexture (r->bg_tex);
+  r->bg_tex = tex;
+  r->bg_tex_ok = TRUE;
+  r->bg_tex_w = w;
+  r->bg_tex_h = h;
+  r->bg_sphere = sphere;
+  return TRUE;
 }
 
 /* Build the procedural background for the current kind at W x H. */
@@ -3341,8 +3235,43 @@ cmacs_libregnum_render_ctx_get_background (CmacsLibregnumRenderCtx *r)
   return r ? r->bg_kind : CMACS_LIBREGNUM_BG_NONE;
 }
 
+/* Make bg_tex what this frame needs.  Before the target is bound: the
+ * nebula is drawn on the GPU, into a target of its own. */
+static void
+ctx_prepare_background (CmacsLibregnumRenderCtx *r)
+{
+  gboolean stale;
+
+  if (r->bg_kind == CMACS_LIBREGNUM_BG_NONE
+      || r->bg_kind == CMACS_LIBREGNUM_BG_SOURCE)
+    return;
+
+  stale = r->bg_dirty || !r->bg_tex_ok;
+  if (r->bg_kind == CMACS_LIBREGNUM_BG_NEBULA)
+    {
+      if (!stale && r->bg_sphere != !r->orbit_locked)
+        stale = TRUE;
+      if (stale && bg_bake_nebula (r))
+        stale = FALSE;
+      else if (stale && gfx_program (GFX_SKY) != NULL)
+        return;                         /* no texture: the clear colour */
+    }
+  else if (r->bg_kind != CMACS_LIBREGNUM_BG_IMAGE
+           && (r->bg_tex_w != r->width || r->bg_tex_h != r->height))
+    stale = TRUE;
+
+  if (stale)
+    {
+      r->bg_sphere = FALSE;
+      if (r->bg_kind == CMACS_LIBREGNUM_BG_IMAGE) bg_load_image (r);
+      else bg_generate (r, r->width, r->height);
+    }
+  r->bg_dirty = FALSE;
+}
+
 /* Blit the background over the whole FBO.  Called after the clear and
- * before any 3D, so it sits behind everything. */
+ * before any 3D, so it sits behind everything.  A sphere of sky needs
+ * the camera and is drawn from inside the 3D bracket instead. */
 static void
 ctx_draw_background (CmacsLibregnumRenderCtx *r, int w, int h)
 {
@@ -3355,21 +3284,14 @@ ctx_draw_background (CmacsLibregnumRenderCtx *r, int w, int h)
       /* Re-pulled every frame: that is the whole point of a live
          source, and the generation check makes a repeat cheap. */
       if (!bg_pull_source (r)) return;
+      r->bg_sphere = FALSE;
       r->bg_dirty = FALSE;
     }
-  else if (r->bg_dirty
-           || !r->bg_tex_ok
-           || (r->bg_kind != CMACS_LIBREGNUM_BG_IMAGE
-               && (r->bg_tex_w != w || r->bg_tex_h != h)))
-    {
-      if (r->bg_kind == CMACS_LIBREGNUM_BG_IMAGE) bg_load_image (r);
-      else bg_generate (r, w, h);
-      r->bg_dirty = FALSE;
-    }
-  if (!r->bg_tex_ok) return;
+  if (!r->bg_tex_ok || r->bg_sphere) return;
 
   if (r->bg_kind == CMACS_LIBREGNUM_BG_IMAGE
-      || r->bg_kind == CMACS_LIBREGNUM_BG_SOURCE)
+      || r->bg_kind == CMACS_LIBREGNUM_BG_SOURCE
+      || r->bg_kind == CMACS_LIBREGNUM_BG_NEBULA)
     {
       /* Cover fit: crop the longer axis rather than squashing it.  A
          wallpaper stretched to the viewport's aspect looks broken in a
@@ -3911,6 +3833,16 @@ cmacs_libregnum_render_ctx_project (CmacsLibregnumRenderCtx *r,
   return TRUE;
 }
 
+/* Give node ID something drawn round it, RADIUS world units wide, that
+ * its label should stand clear of.  Picking is not affected. */
+void
+cmacs_libregnum_render_ctx_set_node_clearance (CmacsLibregnumRenderCtx *r,
+                                               gint id, float radius)
+{
+  if (!r || !r->nodes || id < 0 || (guint) id >= r->nodes->len) return;
+  g_array_index (r->nodes, CmacsNode, id).clear = radius;
+}
+
 /* Project node ID's label anchor (just above its top) to view-local
  * pixels and report its name + type.  Returns FALSE if the node is out
  * of range or behind the camera.  Used by the overlay to draw labels. */
@@ -4106,6 +4038,7 @@ typedef struct
   guint  id;
   float  sx, sy;        /* projected centre, FBO space */
   float  rpx;           /* projected radius in pixels */
+  float  clear;         /* the same, of what is drawn round the node */
   float  priority;      /* higher wins a collision */
   const char *text;
 } LabelCand;
@@ -4121,17 +4054,121 @@ label_cand_cmp (const void *pa, const void *pb)
   return (a->id < b->id) ? -1 : (a->id > b->id) ? 1 : 0;
 }
 
+/* The font node labels are drawn and measured with; NULL is raylib's own
+   bitmap font, through the same calls. */
+static LrgPaintFont *
+ctx_label_paint_font (CmacsLibregnumRenderCtx *r)
+{
+  if (r->label_paint_font) return r->label_paint_font;
+  return lrg_paint_font_get_system_default ();
+}
+
+/* Letter spacing: distance-field text at label sizes is set a little
+   open, or the stems of a small bold face run together. */
+#define LABEL_SPACING 0.25f
+
+static void
+label_measure (LrgPaintFont *font, const char *text, gssize len, float fs,
+               float *w, float *h)
+{
+  *w = *h = 0.0f;
+  if (font)
+    lrg_paint_font_measure_text (font, text, len, fs, LABEL_SPACING,
+                                 LRG_TEXT_DIRECTION_AUTO, w, h);
+  else
+    {
+      g_autofree gchar *t = g_strndup (text, len < 0 ? strlen (text)
+                                                     : (gsize) len);
+      lrg_paint_measure_text (NULL, t, fs, LABEL_SPACING, w, h);
+    }
+}
+
+static void
+label_draw (LrgPaintFont *font, LrgPaintList *list, const char *text,
+            gssize len, float x, float y, float fs, const GrlColor *color)
+{
+  if (font)
+    {
+      LrgPaintTextStyle st;
+      lrg_paint_text_style_init (&st, color);
+      st.spacing = LABEL_SPACING;
+      lrg_paint_font_draw_text (font, list, text, len, x, y, fs, &st);
+    }
+  else
+    {
+      g_autofree gchar *t = g_strndup (text, len < 0 ? strlen (text)
+                                                     : (gsize) len);
+      lrg_paint_list_text (list, NULL, t, x, y, fs, LABEL_SPACING, color);
+    }
+}
+
+/* Where a trailing count starts in TEXT ("areas   179" -> "179"), or
+   NULL.  A name and how much is in it are two things, and set in one
+   colour the eye has to find the join itself. */
+static const char *
+label_count_part (const char *text)
+{
+  const char *e = text + strlen (text), *p = e;
+
+  while (p > text && g_ascii_isdigit (p[-1])) p--;
+  if (p == e || p - text < 3 || p[-1] != ' ' || p[-2] != ' ') return NULL;
+  return p;
+}
+
+/* A circle round a node: LINE wide, plus HALO rings fading outward. */
+static void
+label_ring (LrgPaintList *list, const LabelCand *c, float gap, float line,
+            float halo, guint8 cr, guint8 cg, guint8 cb, guint8 ca)
+{
+  float rr = MAX (c->rpx, 3.0f) + gap;
+  GrlColor col = { cr, cg, cb, ca };
+  int k;
+
+  for (k = 0; k < 4 && halo > 0.0f; k++)
+    {
+      float w = halo * (float) (k + 1) / 4.0f;
+      GrlColor soft = { cr, cg, cb, (guint8) (ca / 9) };
+      lrg_paint_list_border (list, c->sx - rr - w, c->sy - rr - w,
+                             2.0f * (rr + w), 2.0f * (rr + w), rr + w, w,
+                             &soft);
+    }
+  lrg_paint_list_border (list, c->sx - rr - line, c->sy - rr - line,
+                         2.0f * (rr + line), 2.0f * (rr + line), rr + line,
+                         line, &col);
+}
+
+typedef struct { float x, y, w, h; } LabelRect;
+
+static gboolean
+label_hits (const LabelRect *a, const LabelRect *b, float margin)
+{
+  return a->x < b->x + b->w + margin && a->x + a->w + margin > b->x
+         && a->y < b->y + b->h + margin && a->y + a->h + margin > b->y;
+}
+
+/* X for a plate W wide whose node is at SX: moved aside as far as it
+   takes to keep the name of a node near the edge on the screen. */
+static float
+label_inside (float x, float w, float sx, float vw)
+{
+  if (sx < 0.0f || sx > vw || w + 8.0f > vw) return x;
+  return CLAMP (x, 4.0f, vw - w - 4.0f);
+}
+
 static void
 ctx_draw_node_labels (CmacsLibregnumRenderCtx *r)
 {
-  guint nc, i, ncand = 0, drawn = 0;
+  guint nc, i, ncand = 0, drawn = 0, ntaken = 0;
   int vw, vh, fs, cap;
   LabelCand *cand;
   Camera3D cam;
   float rightx, righty, rightz;
-  /* Accepted label rectangles, for the greedy overlap test. */
-  float *taken;
-  guint ntaken = 0;
+  /* What is already on the screen: accepted plates, and the nodes whose
+     names are shown -- a plate over a neighbour's node hides the very
+     thing that neighbour's name points at. */
+  LabelRect *taken;
+  LrgPaintFont *font;
+  LrgPaintList *list;
 
   if (!r || !r->nodes) return;
   nc = r->nodes->len;
@@ -4143,6 +4180,10 @@ ctx_draw_node_labels (CmacsLibregnumRenderCtx *r)
 
   fs = (r->label_px > 0) ? r->label_px : 13;
   cap = (r->label_max > 0) ? r->label_max : 120;
+  font = ctx_label_paint_font (r);
+  if (!r->label_list) r->label_list = lrg_paint_list_new ();
+  list = r->label_list;
+  lrg_paint_list_clear (list);
 
   cam = ctx_raylib_camera (r);
 
@@ -4163,7 +4204,6 @@ ctx_draw_node_labels (CmacsLibregnumRenderCtx *r)
   }
 
   cand  = g_new0 (LabelCand, nc);
-  taken = g_new0 (float, (gsize) cap * 4);
 
   for (i = 0; i < nc; i++)
     {
@@ -4191,7 +4231,10 @@ ctx_draw_node_labels (CmacsLibregnumRenderCtx *r)
       cand[ncand].id   = i;
       cand[ncand].sx   = (float) sx;
       cand[ncand].sy   = (float) sy;
-      cand[ncand].rpx  = (float) fabs (ex - sx);
+      cand[ncand].rpx  = (float) hypot (ex - sx, ey - sy);
+      cand[ncand].clear = (n->clear > extent && extent > 0.0f)
+                          ? cand[ncand].rpx * n->clear / extent
+                          : cand[ncand].rpx;
       cand[ncand].text = n->name;
       /* Selection and hover always win, then a match or a neighbour of
          the selection, and only then size (which favours hubs) and
@@ -4218,9 +4261,7 @@ ctx_draw_node_labels (CmacsLibregnumRenderCtx *r)
   if (ncand > 1)
     qsort (cand, ncand, sizeof (LabelCand), label_cand_cmp);
 
-  rlDisableDepthTest ();
-
-  /* Screen-space emphasis rings, drawn before the text so the labels
+  /* Screen-space emphasis rings, recorded before the text so the labels
      stay on top.  A ring scales with the node's projected size, so it
      reads the same whether you are zoomed right in or looking at the
      whole graph -- which a fixed-size world-space marker does not. */
@@ -4232,165 +4273,140 @@ ctx_draw_node_labels (CmacsLibregnumRenderCtx *r)
         gboolean hov = (r->hovered == (gint) c->id);
         guint flags = g_array_index (r->nodes, CmacsNode, c->id).flags;
         gboolean cur = (flags & CMACS_LIBREGNUM_NODE_CURSOR) != 0;
-        float rr;
 
-        if (!sel && !hov && !cur && !(flags & CMACS_LIBREGNUM_NODE_MATCH))
-          continue;
-
-        rr = MAX (c->rpx, 3.0f);
-        {
-          g_autoptr (GrlVector2) at = grl_vector2_new (c->sx, c->sy);
-          if (sel)
-            {
-              /* Two rings: a soft outer glow and a crisp inner one, so
-                 the selection is unmistakable against any background. */
-              g_autoptr (GrlColor) glow = grl_color_new (255, 235, 120, 60);
-              g_autoptr (GrlColor) edge = grl_color_new (255, 235, 120, 235);
-              grl_draw_ring (at, rr + 3.0f, rr + 11.0f, 0.0f, 360.0f, 40, glow);
-              grl_draw_ring (at, rr + 3.0f, rr + 5.0f, 0.0f, 360.0f, 40, edge);
-            }
-          else if (cur)
-            {
-              /* The cursor: a crisp white ring with a thin outer halo,
-                 inside where the selection's rings would sit, so the
-                 two are legible together when the cursor is standing on
-                 the anchor.  White, because every other colour in the
-                 scene means something. */
-              g_autoptr (GrlColor) halo = grl_color_new (255, 255, 255, 50);
-              g_autoptr (GrlColor) edge = grl_color_new (245, 250, 255, 240);
-              grl_draw_ring (at, rr + 1.0f, rr + 7.0f, 0.0f, 360.0f, 40, halo);
-              grl_draw_ring (at, rr + 1.5f, rr + 3.5f, 0.0f, 360.0f, 40, edge);
-            }
-          else if (hov)
-            {
-              g_autoptr (GrlColor) edge = grl_color_new (170, 220, 255, 190);
-              grl_draw_ring (at, rr + 2.0f, rr + 3.5f, 0.0f, 360.0f, 32, edge);
-            }
-          else
-            {
-              /* A search hit: the accent colour again, thinner. */
-              g_autoptr (GrlColor) edge = grl_color_new (255, 210, 74, 200);
-              grl_draw_ring (at, rr + 2.0f, rr + 4.0f, 0.0f, 360.0f, 32, edge);
-            }
-        }
+        /* The cursor is white, because every other colour in the scene
+           means something, and sits inside where the selection's ring
+           is, so the two are legible together. */
+        if (cur) label_ring (list, c, 1.5f, 1.8f, sel ? 0.0f : 5.0f,
+                             245, 250, 255, 240);
+        if (sel) label_ring (list, c, cur ? 5.5f : 3.0f, 2.4f, 14.0f,
+                             255, 226, 110, 245);
+        else if (hov && !cur)
+          label_ring (list, c, 2.5f, 1.8f, 7.0f, 176, 224, 255, 225);
+        else if (!cur && (flags & CMACS_LIBREGNUM_NODE_MATCH))
+          label_ring (list, c, 2.0f, 1.8f, 4.0f, 255, 210, 74, 210);
       }
+
+  taken = g_new (LabelRect, (gsize) MIN (ncand, (guint) cap) * 2 + 1);
 
   for (i = 0; i < ncand && drawn < (guint) cap; i++)
     {
       LabelCand *c = &cand[i];
-      float tw, th, lx, ly, y_fbo;
-      gboolean collides = FALSE;
+      gboolean sel = (r->selected == (gint) c->id);
+      gboolean hov = (r->hovered == (gint) c->id);
+      float tw, th, nw = 0.0f, nh, gap = c->clear + 6.0f;
+      float padx = r->label_backdrop ? 5.0f + (float) fs * 0.22f : 0.0f;
+      float pady = r->label_backdrop ? 2.0f + (float) fs * 0.12f : 0.0f;
+      LabelRect at, disc;
+      const char *count = label_count_part (c->text);
+      gssize name_len = -1;
+      int side, sides;
       guint j;
 
-      if (r->label_font != NULL)
+      label_measure (font, c->text, -1, (float) fs, &tw, &th);
+      if (count)
         {
-          g_autoptr (GrlVector2) m =
-            grl_font_measure_text (r->label_font, c->text, (gfloat) fs, 1.0f);
-          tw = m ? grl_vector2_get_x (m) : (float) (fs * 2);
-          th = m ? grl_vector2_get_y (m) : (float) fs;
-        }
-      else
-        {
-          tw = (float) grl_measure_text (c->text, fs);
-          th = (float) fs;
+          name_len = count - c->text;
+          while (name_len > 0 && c->text[name_len - 1] == ' ') name_len--;
+          label_measure (font, c->text, count - c->text, (float) fs,
+                         &nw, &nh);
         }
 
-      /* Centre over the node, just above its silhouette. */
-      lx = c->sx - tw * 0.5f;
-      ly = c->sy - (c->rpx + 6.0f) - th;
-
-      if (r->label_declutter)
+      at.w = tw + 2.0f * padx;
+      at.h = th + 2.0f * pady;
+      /* Above its node; failing that below, then to either side.  A name
+         a little out of place says far more than one left out. */
+      sides = r->label_declutter ? 4 : 1;
+      for (side = 0; side < sides; side++)
         {
-          for (j = 0; j < ntaken; j++)
+          gboolean hit = FALSE;
+
+          at.x = c->sx - at.w * 0.5f;
+          at.y = c->sy - gap - at.h;
+          if (side == 1) at.y = c->sy + gap;
+          else if (side >= 2)
             {
-              const float *t = &taken[j * 4];
-              if (lx < t[0] + t[2] && lx + tw > t[0]
-                  && ly < t[1] + t[3] && ly + th > t[1])
-                { collides = TRUE; break; }
+              at.y = c->sy - at.h * 0.5f;
+              at.x = (side == 2) ? c->sx + gap : c->sx - gap - at.w;
             }
+          at.x = label_inside (at.x, at.w, c->sx, (float) vw);
+          for (j = 0; r->label_declutter && j < ntaken && !hit; j++)
+            hit = label_hits (&at, &taken[j], 2.0f);
+          if (!hit) break;
+        }
+      if (side == sides && r->label_declutter)
+        {
           /* Selection and hover are never suppressed -- the whole point
              of pointing at something is to read its name. */
-          if (collides
-              && r->selected != (gint) c->id
-              && r->hovered != (gint) c->id)
-            continue;
-          if (ntaken < (guint) cap)
-            {
-              float *t = &taken[ntaken * 4];
-              t[0] = lx; t[1] = ly; t[2] = tw; t[3] = th;
-              ntaken++;
-            }
+          if (!sel && !hov) continue;
+          at.x = label_inside (c->sx - at.w * 0.5f, at.w, c->sx, (float) vw);
+          at.y = c->sy - gap - at.h;
+        }
+      at.x = floorf (at.x + 0.5f);
+      at.y = floorf (at.y + 0.5f);
+      if (r->label_declutter)
+        {
+          disc.x = c->sx - c->rpx; disc.y = c->sy - c->rpx;
+          disc.w = disc.h = 2.0f * c->rpx;
+          taken[ntaken++] = at;
+          taken[ntaken++] = disc;
         }
 
-      /* No flip.  The colour attachment is bottom-up in memory, but
-         BeginTextureMode installs a projection that makes raylib's 2D
-         drawing top-down in the texture's own space -- the same
-         orientation GetWorldToScreenEx reports and the blit displays.
-         Flipping here would mirror the label about the middle of the
-         viewport, putting it below its node instead of above (which is
-         precisely what cmacs-roamgraph-test-inscene-label-is-above-its-node
-         exists to catch, and did). */
-      y_fbo = ly;
-
-      /* Backdrop pill.  Over a dense graph the edges run straight
-         through the text and it becomes unreadable; a translucent
-         plate behind each label costs one quad and fixes it. */
+      /* The plate.  All but opaque: it exists precisely for the case
+         where the scene behind the text is bright and busy, and any
+         translucency there puts that texture straight through the
+         glyphs.  Legibility is the whole job; subtlety is not. */
       if (r->label_backdrop)
         {
-          /* Padding scales with the text: at a 22px label the old flat
-             4px inset left the glyphs touching the plate edge, so the
-             plate stopped reading as a plate and the text stopped
-             separating from what was behind it. */
-          float padx = 4.0f + (float) fs * 0.18f;
-          float pady = 2.0f + (float) fs * 0.10f;
-          g_autoptr (GrlRectangle) rect =
-            grl_rectangle_new (lx - padx, y_fbo - pady,
-                               tw + padx * 2.0f, th + pady * 2.0f);
-          /* Opaque.  The plate exists precisely for the case where the
-             scene behind the text is bright and busy -- a ring of a
-             few hundred nodes with a thousand links over it -- and any
-             translucency there puts that texture straight through the
-             glyphs.  Legibility is the whole job; subtlety is not. */
-          g_autoptr (GrlColor) bgc =
-            (r->selected == (gint) c->id)
-            ? grl_color_new (62, 55, 20, 255)
-            : grl_color_new (10, 11, 16, 250);
-          grl_draw_rectangle_rounded (rect, 0.45f, 6, bgc);
+          GrlColor fill = { 11, 13, 20, 238 };
+          GrlColor edge = { 150, 170, 215, 62 };
+          GrlColor shade = { 0, 0, 0, 120 };
+          float rad = MIN (at.h * 0.5f, 5.0f + (float) fs * 0.12f);
+
+          if (sel)
+            {
+              fill = (GrlColor) { 52, 44, 16, 246 };
+              edge = (GrlColor) { 255, 226, 110, 210 };
+            }
+          else if (hov)
+            edge = (GrlColor) { 176, 224, 255, 190 };
+          lrg_paint_list_shadow (list, at.x, at.y, at.w, at.h, rad, 7.0f,
+                                 0.0f, 0.0f, 2.0f, &shade);
+          lrg_paint_list_rect (list, at.x, at.y, at.w, at.h, rad, &fill);
+          lrg_paint_list_border (list, at.x, at.y, at.w, at.h, rad, 1.0f,
+                                 &edge);
         }
 
       {
-        g_autoptr (GrlColor) sh = grl_color_new (0, 0, 0, 200);
-        g_autoptr (GrlColor) fg =
-          (r->selected == (gint) c->id)
-          ? grl_color_new (255, 240, 150, 255)
-          : grl_color_new (248, 250, 255, 255);
+        GrlColor fg = { 240, 244, 252, 255 };
+        GrlColor dim = { 150, 172, 208, 255 };
+        GrlColor dark = { 0, 0, 0, 200 };
+        float x = at.x + padx, y = at.y + pady;
 
-        if (r->label_font != NULL)
+        if (sel)
           {
-            if (r->label_shadow)
-              {
-                g_autoptr (GrlVector2) ps =
-                  grl_vector2_new (lx + 1.0f, y_fbo + 1.0f);
-                grl_draw_text_ex (r->label_font, c->text, ps,
-                                  (gfloat) fs, 1.0f, sh);
-              }
-            {
-              g_autoptr (GrlVector2) pf = grl_vector2_new (lx, y_fbo);
-              grl_draw_text_ex (r->label_font, c->text, pf,
-                                (gfloat) fs, 1.0f, fg);
-            }
+            fg = (GrlColor) { 255, 240, 176, 255 };
+            dim = (GrlColor) { 226, 200, 120, 255 };
           }
-        else
-          {
-            if (r->label_shadow)
-              grl_draw_text (c->text, (int) lx + 1, (int) y_fbo + 1, fs, sh);
-            grl_draw_text (c->text, (int) lx, (int) y_fbo, fs, fg);
-          }
+        if (r->label_shadow && !r->label_backdrop)
+          label_draw (font, list, c->text, -1, x + 1.0f, y + 1.0f,
+                      (float) fs, &dark);
+        label_draw (font, list, c->text, name_len, x, y, (float) fs, &fg);
+        if (count)
+          label_draw (font, list, count, -1, x + nw, y, (float) fs, &dim);
       }
       drawn++;
     }
 
-  rlEnableDepthTest ();
+  /* One pass, drawn before this returns.  The depth test has to be off
+     while it is DRAWN, not while it is recorded: labels queued in
+     raylib's batch with the test off and flushed after it had been
+     turned on again were cut up by whatever the scene had left in the
+     depth buffer. */
+  rlDrawRenderBatchActive ();
+  rlDisableDepthTest ();
+  lrg_paint_renderer_render (lrg_paint_renderer_get_default (), list);
+
   g_free (cand);
   g_free (taken);
 }
@@ -4982,6 +4998,406 @@ cmacs_editor_rotation_for_draw (float rx, float ry, float rz,
 static gboolean render_to_bgra_1 (CmacsLibregnumRenderCtx *r,
                                   unsigned char *dst, int dst_w, int dst_h);
 
+/* ── Sky, shells, prepare hook, in-scene map labels (gnuseye) ────── */
+
+void
+cmacs_libregnum_render_ctx_set_prepare_hook (CmacsLibregnumRenderCtx *r,
+                                             void (*fn) (gpointer),
+                                             gpointer data,
+                                             GDestroyNotify free_data)
+{
+  if (!r) return;
+  if (r->prepare_free) r->prepare_free (r->prepare_data);
+  r->prepare = fn;
+  r->prepare_data = data;
+  r->prepare_free = free_data;
+}
+
+void
+cmacs_libregnum_render_ctx_body_model_set_radius (CmacsLibregnumRenderCtx *r,
+                                                  const gchar *key,
+                                                  double radius)
+{
+  BodyModel *b = ctx_find_body (r, key);
+  if (b) b->radius = radius;
+}
+
+void
+cmacs_libregnum_render_ctx_map_label_set_reach (CmacsLibregnumRenderCtx *r,
+                                                guint id, double reach)
+{
+  if (r && r->map_labels && id < r->map_labels->len)
+    g_array_index (r->map_labels, CmacsMapLabel, id).reach = (float) reach;
+}
+
+void *
+cmacs_libregnum_render_ctx_body_model_get (CmacsLibregnumRenderCtx *r,
+                                           const gchar *key)
+{
+  BodyModel *b = ctx_find_body (r, key);
+  return b ? b->model : NULL;
+}
+
+void
+cmacs_libregnum_render_ctx_set_sky_model (CmacsLibregnumRenderCtx *r,
+                                          void *model)
+{
+  if (!r || r->sky_model == (GrlModel *) model) return;
+  g_clear_object (&r->sky_model);
+  r->sky_model = (GrlModel *) model;    /* takes ownership */
+}
+
+void
+cmacs_libregnum_render_ctx_shell_set (CmacsLibregnumRenderCtx *r,
+                                      const gchar *key, void *model,
+                                      double x, double y, double z,
+                                      gboolean additive, gboolean two_sided)
+{
+  CmacsShell *sh = NULL;
+  guint i;
+
+  if (!r || !key) return;
+  for (i = 0; r->shells && i < r->shells->len; i++)
+    {
+      CmacsShell *c = g_ptr_array_index (r->shells, i);
+      if (g_strcmp0 (c->key, key) == 0) { sh = c; break; }
+    }
+  if (!model)
+    {
+      if (sh) g_ptr_array_remove (r->shells, sh);
+      return;
+    }
+  if (!sh)
+    {
+      if (!r->shells)
+        r->shells = g_ptr_array_new_with_free_func (cmacs_shell_free);
+      sh = g_new0 (CmacsShell, 1);
+      sh->key = g_strdup (key);
+      g_ptr_array_add (r->shells, sh);
+    }
+  if (sh->model != (GrlModel *) model)
+    {
+      g_clear_object (&sh->model);
+      sh->model = (GrlModel *) model;   /* takes ownership */
+    }
+  sh->x = x; sh->y = y; sh->z = z;
+  sh->additive = additive;
+  sh->two_sided = two_sided;
+}
+
+gboolean
+cmacs_libregnum_render_ctx_shell_move (CmacsLibregnumRenderCtx *r,
+                                       const gchar *key,
+                                       double x, double y, double z)
+{
+  guint i;
+
+  for (i = 0; r && r->shells && i < r->shells->len; i++)
+    {
+      CmacsShell *c = g_ptr_array_index (r->shells, i);
+      if (g_strcmp0 (c->key, key) != 0) continue;
+      c->x = x; c->y = y; c->z = z;
+      return TRUE;
+    }
+  return FALSE;
+}
+
+/* The sky dome: centred on the camera, so it turns with the view and has
+ * no parallax.  Neither tests nor writes depth -- it is behind
+ * everything whatever its size. */
+static void
+ctx_draw_sky (CmacsLibregnumRenderCtx *r, Camera3D cam)
+{
+  if (!r->sky_model) return;
+  {
+    g_autoptr (GrlVector3) pos =
+      grl_vector3_new (cam.position.x, cam.position.y, cam.position.z);
+    g_autoptr (GrlVector3) axis = grl_vector3_new (0.0f, 1.0f, 0.0f);
+    g_autoptr (GrlVector3) scl  = grl_vector3_new (1.0f, 1.0f, 1.0f);
+    g_autoptr (GrlColor) white  = grl_color_new (255, 255, 255, 255);
+
+    rlDrawRenderBatchActive ();
+    rlDisableDepthTest ();
+    rlDisableDepthMask ();
+    rlDisableBackfaceCulling ();
+    grl_model_draw_ex (r->sky_model, pos, axis, 0.0f, scl, white);
+    rlEnableBackfaceCulling ();
+    rlEnableDepthMask ();
+    rlEnableDepthTest ();
+  }
+}
+
+/* See-through models: atmosphere halos (additive) and rings (alpha).
+ * Depth-tested and not depth-written, like the overlay models.  The
+ * target's own alpha is left at 1 (glBlendFuncSeparate's last two): the
+ * frame goes to cairo as ARGB32, where an alpha below 1 would let the
+ * window show through. */
+static void
+ctx_draw_shells (CmacsLibregnumRenderCtx *r)
+{
+  g_autoptr (GrlVector3) axis = NULL;
+  g_autoptr (GrlVector3) scl = NULL;
+  g_autoptr (GrlColor) white = NULL;
+  guint i;
+
+  if (!r->shells || r->shells->len == 0) return;
+  axis = grl_vector3_new (0.0f, 1.0f, 0.0f);
+  scl = grl_vector3_new (1.0f, 1.0f, 1.0f);
+  white = grl_color_new (255, 255, 255, 255);
+
+  rlDrawRenderBatchActive ();
+  rlDisableDepthMask ();
+  for (i = 0; i < r->shells->len; i++)
+    {
+      CmacsShell *sh = g_ptr_array_index (r->shells, i);
+      g_autoptr (GrlVector3) pos =
+        grl_vector3_new ((gfloat) sh->x, (gfloat) sh->y, (gfloat) sh->z);
+
+      rlSetBlendFactorsSeparate (sh->additive ? RL_ONE : RL_SRC_ALPHA,
+                                 sh->additive ? RL_ONE
+                                              : RL_ONE_MINUS_SRC_ALPHA,
+                                 RL_ZERO, RL_ONE,
+                                 RL_FUNC_ADD, RL_FUNC_ADD);
+      rlSetBlendMode (RL_BLEND_CUSTOM_SEPARATE);
+      if (sh->two_sided) rlDisableBackfaceCulling ();
+      grl_model_draw_ex (sh->model, pos, axis, 0.0f, scl, white);
+      if (sh->two_sided) rlEnableBackfaceCulling ();
+      rlSetBlendMode (RL_BLEND_ALPHA);
+    }
+  rlEnableDepthMask ();
+}
+
+/* Map labels (country names) inside the FBO, for contexts with in-scene
+ * labels; the cairo overlay skips them then.  Same rule as the overlay --
+ * only once zoomed in -- but decluttered.  Places are given out in this
+ * order: the labels of markers, then map labels as they were added (the
+ * caller adds the important ones first).  A name goes with the flag at
+ * the same spot: both have a place, or neither is drawn. */
+#define MAP_LABEL_NODES 128     /* marker labels names make room for */
+
+static float
+ctx_map_text_width (CmacsLibregnumRenderCtx *r, const char *text, int fs)
+{
+  float w = 0.0f, h = 0.0f;
+  label_measure (ctx_label_paint_font (r), text, -1, (float) fs, &w, &h);
+  return w;
+}
+
+/* Decide, before the flags are drawn, which names and flags this frame
+ * shows and where. */
+static void
+ctx_place_map_labels (CmacsLibregnumRenderCtx *r)
+{
+  guint i, j, k, n, ntaken = 0;
+  int fs = (r->label_px > 0) ? r->label_px : 13;
+  double cd, near, fov, q;
+  float *taken;
+
+  if (!r->map_labels || !r->inscene_labels) return;
+  n = r->map_labels->len;
+  if (n == 0) return;
+  cd = cmacs_libregnum_render_ctx_camera_distance (r);
+  cmacs_libregnum_render_ctx_get_camera_state (r, &q, &q, &q, &q, &q, &q,
+                                               &fov);
+  near = MAX (0.6, cd - r->occluder_radius);
+  taken = g_new (float, ((gsize) n + MAP_LABEL_NODES) * 4);
+
+  /* Marker labels, where ctx_draw_node_labels will put them. */
+  for (i = 0; r->nodes && i < r->nodes->len && ntaken < MAP_LABEL_NODES; i++)
+    {
+      CmacsNode *nd = &g_array_index (r->nodes, CmacsNode, i);
+      double sx = 0, sy = 0, tx = 0, ty = 0;
+      float *t = &taken[ntaken * 4], w, up, half;
+
+      if (!nd->name || !nd->name[0]
+          || !cmacs_libregnum_render_ctx_label_visible_p (r, i)
+          || !ctx_point_near_side (r, nd->x, nd->y, nd->z)
+          || !cmacs_libregnum_render_ctx_project (r, nd->x, nd->y, nd->z,
+                                                  r->width, r->height,
+                                                  &sx, &sy))
+        continue;
+      if (!cmacs_libregnum_render_ctx_project (r, nd->x, nd->y + nd->hh,
+                                               nd->z, r->width, r->height,
+                                               &tx, &ty))
+        ty = sy;
+      half = (float) fabs (ty - sy);
+      up = half + 6.0f + (float) fs;
+      w = MAX (ctx_map_text_width (r, nd->name, fs), half * 2.0f);
+      t[0] = (float) sx - w * 0.5f;
+      t[1] = (float) sy - up;
+      t[2] = w;
+      t[3] = up + half;                 /* and the marker itself */
+      ntaken++;
+    }
+
+  for (i = 0; i < n; i++)
+    {
+      CmacsMapLabel *l = &g_array_index (r->map_labels, CmacsMapLabel, i);
+      CmacsBillboard *flag = NULL;
+      const char *text = NULL;
+      double sx = 0, sy = 0;
+      float tw, fh = 0.0f, x0, y0, w, h;
+      gboolean hit;
+
+      l->placed = FALSE;
+      /* Its flag: the billboard over the same spot. */
+      for (j = 0; r->billboards && j < r->billboards->len; j++)
+        {
+          CmacsBillboard *b = &g_array_index (r->billboards, CmacsBillboard, j);
+          float dx = b->x - l->x, dy = b->y - l->y, dz = b->z - l->z;
+          if (b->layer == 0 && dx*dx + dy*dy + dz*dz < 2.5e-4f)
+            { flag = b; break; }
+        }
+      if (flag) flag->hidden = TRUE;
+      if (cd > 13.0 || (l->reach > 0.0f && cd > (double) l->reach)) continue;
+      if (!cmacs_libregnum_render_ctx_map_label_at (r, i, r->width, r->height,
+                                                    &sx, &sy, &text,
+                                                    NULL, NULL, NULL)
+          || !text || !text[0]
+          || sx < 0 || sy < 0 || sx > r->width || sy > r->height)
+        continue;
+      tw = ctx_map_text_width (r, text, fs);
+      if (flag)
+        /* As big on the screen as the billboard pass makes it. */
+        fh = (float) ((double) flag->size * near / MAX (near, 1e-3)
+                      * r->height * 0.5
+                      / tan (CLAMP (fov, 5.0, 150.0) * G_PI / 360.0));
+      l->lx = floorf ((float) sx - tw * 0.5f);
+      l->ly = floorf ((float) sy + (flag ? fh * 0.5f + 4.0f
+                                         : -(float) fs * 0.5f));
+      w = MAX (tw, fh * 1.5f);
+      h = (flag ? fh + 2.0f : 0.0f) + (float) fs;
+      x0 = (float) sx - w * 0.5f;
+      y0 = flag ? (float) sy - fh * 0.5f : l->ly;
+      hit = FALSE;
+      for (k = 0; r->label_declutter && k < ntaken && !hit; k++)
+        {
+          const float *t = &taken[k * 4];
+          hit = (x0 < t[0] + t[2] + 8.0f && x0 + w + 8.0f > t[0]
+                 && y0 < t[1] + t[3] + 4.0f && y0 + h + 4.0f > t[1]);
+        }
+      if (hit) continue;
+      taken[ntaken * 4 + 0] = x0;
+      taken[ntaken * 4 + 1] = y0;
+      taken[ntaken * 4 + 2] = w;
+      taken[ntaken * 4 + 3] = h;
+      ntaken++;
+      l->placed = TRUE;
+      if (flag) flag->hidden = FALSE;
+    }
+  g_free (taken);
+}
+
+static void
+ctx_draw_map_labels (CmacsLibregnumRenderCtx *r)
+{
+  static const signed char o[4][2] = { {-1,0}, {1,0}, {0,-1}, {0,1} };
+  LrgPaintFont *font;
+  LrgPaintList *list;
+  int fs = (r->label_px > 0) ? r->label_px : 13;
+  guint i, j;
+
+  if (!r->map_labels || r->map_labels->len == 0) return;
+  font = ctx_label_paint_font (r);
+  if (!r->label_list) r->label_list = lrg_paint_list_new ();
+  list = r->label_list;
+  lrg_paint_list_clear (list);
+  for (i = 0; i < r->map_labels->len; i++)
+    {
+      CmacsMapLabel *l = &g_array_index (r->map_labels, CmacsMapLabel, i);
+      GrlColor edge = { 4, 8, 16, 120 };
+      GrlColor fg = { l->r, l->g, l->b, 250 };
+
+      if (!l->placed) continue;
+      /* An outline, not a drop shadow: the text lies over snow, desert
+       * and city lights alike. */
+      for (j = 0; j < 4; j++)
+        label_draw (font, list, l->text, -1, l->lx + (float) o[j][0],
+                    l->ly + (float) o[j][1], (float) fs, &edge);
+      label_draw (font, list, l->text, -1, l->lx, l->ly, (float) fs, &fg);
+    }
+  /* As at the end of ctx_draw_node_labels, and for the same reason. */
+  rlDrawRenderBatchActive ();
+  rlDisableDepthTest ();
+  lrg_paint_renderer_render (lrg_paint_renderer_get_default (), list);
+}
+
+typedef struct { float key; gpointer d; } DrawableOrder;
+
+static int
+drawable_order_cmp (const void *pa, const void *pb)
+{
+  const DrawableOrder *a = pa, *b = pb;
+  if (a->key > b->key) return -1;
+  if (a->key < b->key) return 1;
+  return 0;
+}
+
+static gboolean
+drawable_translucent_p (gpointer d)
+{
+  GrlColor *c = LRG_IS_SHAPE (d) ? lrg_shape_get_color (LRG_SHAPE (d)) : NULL;
+  return c != NULL && grl_color_get_a (c) < 255;
+}
+
+/* Draw the scene's drawables: the solid ones, batched so that a tree of
+ * a few thousand boxes is a handful of draw calls, or the TRANSLUCENT
+ * ones, farthest first and writing no depth. */
+static void
+ctx_draw_drawables (CmacsLibregnumRenderCtx *r, const GfxCamera *cam,
+                    gboolean translucent)
+{
+  static GArray *order;
+  guint i;
+
+  if (!r->drawables || r->drawables->len == 0) return;
+
+  if (!translucent)
+    {
+      lrg_shape3d_begin_batch ();
+      for (i = 0; i < r->drawables->len; i++)
+        {
+          gpointer d = g_ptr_array_index (r->drawables, i);
+          if (LRG_IS_DRAWABLE (d) && !drawable_translucent_p (d))
+            lrg_drawable_draw (LRG_DRAWABLE (d), 0.0f);
+        }
+      lrg_shape3d_end_batch ();
+      return;
+    }
+
+  if (!order) order = g_array_new (FALSE, FALSE, sizeof (DrawableOrder));
+  g_array_set_size (order, 0);
+  for (i = 0; i < r->drawables->len; i++)
+    {
+      DrawableOrder e = { 0.0f, g_ptr_array_index (r->drawables, i) };
+
+      if (!LRG_IS_DRAWABLE (e.d) || !drawable_translucent_p (e.d)) continue;
+      if (grl_color_get_a (lrg_shape_get_color (LRG_SHAPE (e.d))) == 0)
+        continue;
+      if (LRG_IS_SHAPE3D (e.d))
+        {
+          GrlVector3 p = { 0 };
+          lrg_shape3d_get_render_transform (LRG_SHAPE3D (e.d), &p,
+                                            NULL, NULL);
+          e.key = (p.x - cam->eye[0]) * cam->fwd[0]
+                  + (p.y - cam->eye[1]) * cam->fwd[1]
+                  + (p.z - cam->eye[2]) * cam->fwd[2];
+        }
+      g_array_append_val (order, e);
+    }
+  if (order->len == 0) return;
+  qsort (order->data, order->len, sizeof (DrawableOrder),
+         drawable_order_cmp);
+
+  rlDrawRenderBatchActive ();
+  rlDisableDepthMask ();
+  for (i = 0; i < order->len; i++)
+    lrg_drawable_draw (LRG_DRAWABLE (g_array_index (order, DrawableOrder,
+                                                    i).d), 0.0f);
+  rlDrawRenderBatchActive ();
+  rlEnableDepthMask ();
+}
+
 /* Render the scene into the FBO, and read it into DST unless it is NULL.
 
    Leaves the depth test OFF -- raylib's state outside BeginMode3D -- on
@@ -5012,6 +5428,8 @@ static gboolean
 render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
                   int dst_w, int dst_h)
 {
+  gboolean multisampled;
+
   /* DST may be NULL: callers that only want the scene rendered INTO the FBO
      (the lrg overlay, which then draws fbo.texture directly) pass NULL to
      skip the glReadPixels copy.  */
@@ -5035,8 +5453,8 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
       r->in_game_frame = TRUE;
 
       dt = lrg_game_host_get_frame_delta (host);
-      if (r->game_input)
-        lrg_input_software_update (r->game_input);
+      /* This polls the input manager, which advances r->game_input.  A second
+         advance here would clear "pressed" before the game could see it.  */
       lrg_game_template_update (game, dt);
 
       /* Stopped, replaced or resized by its own update: no frame. */
@@ -5079,6 +5497,10 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
   if (r->chart_mode)
     return ctx_render_chart (r, dst);
 
+  /* Let the owner bring a lazily rebuilt scene up to date. */
+  if (r->prepare)
+    r->prepare (r->prepare_data);
+
   /* Advance the camera focus tween (if any) before drawing this
    * frame; the view re-requests a redraw while focus_active is true. */
   ctx_step_focus (r);
@@ -5106,7 +5528,18 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
    * only BeginTextureMode/EndTextureMode + a current GL context; the
    * default render batch is initialised by InitWindow and flushed by
    * EndTextureMode, so no BeginDrawing is required. */
+  ctx_prepare_background (r);
+  /* Baked here, on the first frame that needs it: a bake binds a target
+     of its own. */
+  if (r->ribbons && r->ribbons->len > 0)
+    (void) gfx_dust_map (TRUE);
+  multisampled = gfx_msaa_ensure (&r->msaa, r->width, r->height,
+                                  view_samples);
   BeginTextureMode (r->fbo);
+  /* Same size, so the viewport and matrices raylib has just set up hold
+     for the multisampled target too. */
+  if (multisampled)
+    rlEnableFramebuffer (r->msaa.fbo);
   {
     Color bg = (Color){ 16, 16, 21, 255 };
     ClearBackground (bg);
@@ -5114,6 +5547,9 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
     ctx_draw_background (r, r->width, r->height);
     if (r->camera)
       {
+        GfxCamera gcam;
+        gboolean  late = FALSE;
+
         /* begin_LAYER only, never begin_FRAME -- see the note above.
            The renderer's frame bracket presents the hidden shared
            window; the layer bracket is the part that sets up the
@@ -5123,7 +5559,12 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
         lrg_renderer_begin_layer (r->renderer, LRG_RENDER_LAYER_WORLD);
         /* The sky first: a world-space shell far behind everything,
          * writing no depth, so every later pass simply paints over it. */
-        ctx_draw_stars (r, ctx_raylib_camera (r));
+        ctx_draw_sky (r, ctx_raylib_camera (r));
+        gfx_camera_init (&gcam, ctx_raylib_camera (r), r->width, r->height);
+        if (r->bg_kind == CMACS_LIBREGNUM_BG_NEBULA && r->bg_tex_ok
+            && r->bg_sphere)
+          gfx_draw_sky (r->bg_tex.id, &gcam);
+        ctx_draw_stars (r, &gcam);
         /* Persistent background model (e.g. the gnuseye Earth sphere):
          * drawn first, behind the per-tick scene drawables, with an
          * optional spin about +Y.  Depth-tested so surface markers
@@ -5159,41 +5600,7 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
                 grl_model_draw_ex (b->model, bp, naxis, 0.0f, nscl, nwhite);
               }
           }
-        /* Translucent overlay shells (gnuseye weather: radar/cloud drapes):
-         * alpha-blended, depth-TESTED against the opaque globe/bodies (the
-         * far limb culls them) but NOT depth-written, so every later pass
-         * (polygon fills, coastlines, markers, billboards) depth-tests
-         * against the base globe only and always reads on top.  Painter's
-         * order, not geometry, provides the layering -- any future slot
-         * inserted between here and the markers inherits that contract.
-         * Backface culling stays on (near hemisphere only), and the shells
-         * follow background_spin_deg so a draped texture stays glued to
-         * the globe's geography. */
-        if (r->overlay_models && r->overlay_models->len)
-          {
-            g_autoptr (GrlVector3) opos  = grl_vector3_new (0.0f, 0.0f, 0.0f);
-            g_autoptr (GrlVector3) oaxis = grl_vector3_new (0.0f, 1.0f, 0.0f);
-            g_autoptr (GrlVector3) oscl  = grl_vector3_new (1.0f, 1.0f, 1.0f);
-            g_autoptr (GrlColor)   owhite = grl_color_new (255, 255, 255,
-                                                           255);
-            BeginBlendMode (BLEND_ALPHA);
-            rlDisableDepthMask ();
-            for (guint i = 0; i < r->overlay_models->len; i++)
-              {
-                CmacsOverlayModel *o =
-                  g_ptr_array_index (r->overlay_models, i);
-                if (!o->model || !o->enabled || o->alpha <= 0.0f) continue;
-                /* Always a WHITE OPAQUE tint: the per-channel opacity is
-                 * applied by the shell's own shader (an "overlayAlpha"
-                 * uniform the gnuseye overlay code sets), NOT by the draw
-                 * tint -- a sub-opaque colDiffuse showed sampling
-                 * artifacts in the par_shapes pole zones. */
-                grl_model_draw_ex (o->model, opos, oaxis,
-                                   r->background_spin_deg, oscl, owhite);
-              }
-            rlEnableDepthMask ();
-            EndBlendMode ();
-          }
+        ctx_draw_shells (r);
         /* Filled translucent polygon fills (alert zones, choropleth, aurora):
          * drawn after the globe but before coastlines/markers so those
          * overlay them.  Alpha-blended and two-sided (cull disabled) so the
@@ -5232,17 +5639,24 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
         /* Additive ribbons -- band fills and discs -- UNDER the
          * per-tick geometry: they write no depth, so what is drawn after
          * them sits on them rather than being brightened by them. */
-        ctx_draw_ribbons (r);
-        for (guint i = 0; r->drawables && i < r->drawables->len; i++)
-          {
-            gpointer d = g_ptr_array_index (r->drawables, i);
-            if (LRG_IS_DRAWABLE (d))
-              lrg_drawable_draw (LRG_DRAWABLE (d), 0.0f);
-          }
-        /* Real, lit sphere geometry.  Before the billboards, because the
-         * glow layer is additive and has to sum ON TOP of the node it
-         * belongs to rather than under it. */
-        ctx_draw_orbs (r, ctx_raylib_camera (r));
+        ctx_draw_ribbons (r, &gcam);
+        /* Everything solid first, then everything see-through, farthest
+         * first.  In the order they were added, a translucent line in
+         * front of a node wrote depth and the node behind it was cut. */
+        ctx_draw_drawables (r, &gcam, FALSE);
+        /* Lit balls.  Before the billboards, because the glow layer is
+         * additive and has to sum ON TOP of the node it belongs to
+         * rather than under it. */
+        ctx_draw_orbs (r, &gcam, ORBS_OPAQUE);
+        ctx_draw_links (r, &gcam);
+        ctx_draw_orbs (r, &gcam, ORBS_TRANSLUCENT);
+#ifdef LRG_BUILD_EDITOR
+        /* An editor's or a CAD view's models are drawn further down;
+         * its translucent drawables (grid, guides) wait for them. */
+        late = (r->editor_models && r->editor_models->len > 0);
+#endif
+        if (!late)
+          ctx_draw_drawables (r, &gcam, TRUE);
 
         /* Camera-facing billboards.
          *
@@ -5255,6 +5669,7 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
          * sense: the zoom gate keys on distance from the ORIGIN, so a
          * scene laid out past radius 13 would simply never draw an
          * icon, and the altitude scaling has no surface to be above. */
+        ctx_place_map_labels (r);
         if (r->billboards && r->billboards->len > 0)
           {
             Camera3D bcam = ctx_raylib_camera (r);
@@ -5283,7 +5698,7 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
                       &g_array_index (r->billboards, CmacsBillboard, i);
                     float dx, dy, dz;
 
-                    if (!bb->tex) continue;
+                    if (!bb->tex || bb->hidden) continue;
                     /* Skip flags on the far side of the globe. */
                     if (!ctx_point_near_side (r, bb->x, bb->y, bb->z))
                       continue;
@@ -5325,9 +5740,43 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
                                      (unsigned char) ((bb->rgba >>  8) & 0xFF),
                                      (unsigned char) ( bb->rgba        & 0xFF) }
                           : bw;
-                        DrawBillboard (bcam, *t,
-                                       (Vector3){ bb->x, bb->y, bb->z },
-                                       esize, tint);
+                        Vector3 at = (Vector3){ bb->x, bb->y, bb->z };
+                        if (globe)
+                          {
+                            /* Seen at a slant, the lower half of an
+                             * upright flag is inside the globe.  Bring
+                             * it towards the eye by its own height. */
+                            float dx = bcam.position.x - at.x;
+                            float dy = bcam.position.y - at.y;
+                            float dz = bcam.position.z - at.z;
+                            float dl = sqrtf (dx*dx + dy*dy + dz*dz);
+                            if (dl > esize * 2.0f)
+                              {
+                                at.x += dx / dl * esize;
+                                at.y += dy / dl * esize;
+                                at.z += dz / dl * esize;
+                              }
+                          }
+                        if (globe)
+                          {
+                            /* Upright on the SCREEN: with the world's up,
+                             * a flag seen from the north is squashed to a
+                             * sheared sliver. */
+                            Vector3 fw = Vector3Normalize
+                              (Vector3Subtract (bcam.target, bcam.position));
+                            Vector3 rt = Vector3Normalize
+                              (Vector3CrossProduct (fw, bcam.up));
+                            Vector2 sz = { esize * (float) t->width
+                                           / (float) t->height, esize };
+                            DrawBillboardPro
+                              (bcam, *t,
+                               (Rectangle){ 0, 0, (float) t->width,
+                                            (float) t->height },
+                               at, Vector3CrossProduct (rt, fw), sz,
+                               Vector2Scale (sz, 0.5f), 0.0f, tint);
+                          }
+                        else
+                          DrawBillboard (bcam, *t, at, esize, tint);
                       }
                   }
                 g_free (order);
@@ -5354,6 +5803,7 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
                         Texture2D *t;
 
                         if (!bb->tex || bb->layer != 1) continue;
+                        if (bb->rgba != 0 && (bb->rgba & 0xFF) == 0) continue;
                         if (!ctx_point_near_side (r, bb->x, bb->y, bb->z))
                           continue;
                         t = grl_texture_get_handle (bb->tex);
@@ -5616,6 +6066,8 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
               }
           }
 #endif
+        if (late)
+          ctx_draw_drawables (r, &gcam, TRUE);
         /* Selection highlight: wireframe boxes around selected nodes.
          * In editor mode, draw ALL nodes in the multi-selection (dimmer
          * color), plus a bright box around the primary (r->selected).
@@ -5699,6 +6151,11 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
         lrg_renderer_end_layer (r->renderer);
       }
 
+    /* From here on the view's own texture: text is drawn at full
+     * sharpness over the resolved picture, by itself. */
+    if (multisampled)
+      gfx_msaa_resolve (&r->msaa, r->fbo.id);
+
     /* Screen-space label pass, INSIDE the FBO bracket.  Drawing labels
      * here rather than in the pgtk cairo overlay is what makes them
      * appear under `emacs --lrg' as well: both backends funnel through
@@ -5706,15 +6163,18 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
      * path serves both -- and snapshot_png can see them, which is what
      * makes them testable at all. */
     if (r->inscene_labels)
-      ctx_draw_node_labels (r);
+      {
+        ctx_draw_map_labels (r);
+        ctx_draw_node_labels (r);
+      }
 
     /* Flush unconditionally.  EndMode3D (inside lrg_renderer_end_layer)
      * submits the 3D batch, but anything drawn AFTER it opens a fresh
      * batch that EndTextureMode would only submit *after* the readback
      * below.  Omit this and labels render fine under --lrg (which never
      * reads back) and are invisible under pgtk.  Same asymmetry the
-     * chart-mode path documents. */
-    rlDrawRenderBatchActive ();
+     * chart-mode path documents.  Sealing the alpha flushes too. */
+    gfx_seal_alpha ();
 
     /* Read the FBO colour attachment back while it is still bound.
      * GL_BGRA + GL_UNSIGNED_BYTE matches cairo's ARGB32 byte order on

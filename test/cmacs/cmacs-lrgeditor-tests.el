@@ -13,6 +13,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'cmacs)
 (require 'cmacs-lrgeditor)
 
@@ -156,7 +157,9 @@
           (should (eq (window-buffer (selected-window))
                       (get-buffer "*lrgeditor*")))
           (should (cmacs-lrgeditor-attached-p (get-buffer "*lrgeditor*"))))
-      (when (get-buffer "*lrgeditor*") (kill-buffer "*lrgeditor*"))
+      (when (get-buffer "*lrgeditor*")
+        (let ((cmacs-lrgeditor-confirm-unsaved nil))
+          (kill-buffer "*lrgeditor*")))
       (when (get-file-buffer song) (kill-buffer (get-file-buffer song)))
       (delete-directory dir t))))
 
@@ -170,7 +173,10 @@
                 cmacs-lrgeditor--release-all cmacs-lrgeditor--idle-seconds
                 cmacs-lrgeditor-playing-p cmacs-lrgeditor-quit-requested-p
                 cmacs-lrgeditor-status cmacs-lrgeditor-activate-action
-                cmacs-lrgeditor-actions))
+                cmacs-lrgeditor-actions cmacs-lrgeditor-unsaved
+                cmacs-lrgeditor--open-replaces-p
+                cmacs-lrgeditor--needs-frame-p cmacs-lrgeditor--idle
+                cmacs-lrgeditor--dispatch cmacs-lrgeditor--asset-cache))
     (should (fboundp fn))))
 
 (ert-deftest cmacs-lrgeditor-tests-host-project-and-play ()
@@ -210,7 +216,8 @@
           (should (cmacs-lrgeditor-playing-p buf))
           (should (cmacs-lrgeditor-activate-action buf "play.stop"))
           (should-not (cmacs-lrgeditor-playing-p buf)))
-      (when (buffer-live-p buf) (kill-buffer buf))
+      (when (buffer-live-p buf)
+        (let ((cmacs-lrgeditor-confirm-unsaved nil)) (kill-buffer buf)))
       (delete-directory dir t))))
 
 (ert-deftest cmacs-lrgeditor-tests-server-socket ()
@@ -223,7 +230,9 @@
          (cmacs-lrgeditor-connect-libregnum-el nil)
          (buf nil))
     ;; A shell left by another test was started without a server.
-    (when (get-buffer "*lrgeditor*") (kill-buffer "*lrgeditor*"))
+    (when (get-buffer "*lrgeditor*")
+        (let ((cmacs-lrgeditor-confirm-unsaved nil))
+          (kill-buffer "*lrgeditor*")))
     (unwind-protect
         (progn
           (setq buf (cmacs-lrgeditor))
@@ -248,7 +257,209 @@
                   (should reply)
                   (should (string-match-p "\"id\" *: *1" reply)))
               (delete-process proc))))
-      (when (buffer-live-p buf) (kill-buffer buf))
+      (when (buffer-live-p buf)
+        (let ((cmacs-lrgeditor-confirm-unsaved nil)) (kill-buffer buf)))
+      (delete-directory dir t))))
+
+;;;; Unsaved work (batch: the C half stubbed).
+
+(defmacro cmacs-lrgeditor-tests--with-unsaved (names answers &rest body)
+  "Run BODY in an editor buffer whose unsaved work is NAMES.
+ANSWERS is a variable: what `yes-or-no-p' gives; each question is pushed
+on `asked'.  Somebody is there to answer unless BODY says otherwise."
+  (declare (indent 2) (debug t))
+  `(let ((asked nil))
+     (with-temp-buffer
+       (setq major-mode 'cmacs-lrgeditor-mode)
+       (cl-letf (((symbol-function 'cmacs-lrgeditor-attached-p)
+                  (lambda (&rest _) t))
+                 ((symbol-function 'cmacs-lrgeditor-quit-requested-p)
+                  (lambda (&rest _) nil))
+                 ((symbol-function 'cmacs-lrgeditor-unsaved)
+                  (lambda (&rest _) ,names))
+                 ((symbol-function 'yes-or-no-p)
+                  (lambda (q) (push q asked) ,answers)))
+         (let ((noninteractive nil) (inhibit-interaction nil)
+               (cmacs-lrgeditor-confirm-unsaved t))
+           ,@body)))))
+
+(ert-deftest cmacs-lrgeditor-tests-kill-asks-once-by-name ()
+  "Killing the buffer and leaving Emacs each ask once, with the names."
+  (cmacs-lrgeditor-tests--with-unsaved '("levels/one.rlevel" "a.rpixel") nil
+    (should-not (cmacs-lrgeditor--confirm-kill))
+    (should (= (length asked) 1))
+    (should (string-match-p "levels/one\\.rlevel, a\\.rpixel" (car asked)))
+    (setq asked nil)
+    (should-not (cmacs-lrgeditor--confirm-exit))
+    (should (= (length asked) 1))
+    (should (string-match-p "levels/one\\.rlevel" (car asked)))))
+
+(ert-deftest cmacs-lrgeditor-tests-kill-does-not-ask-needlessly ()
+  "Nothing unsaved, the option off, or a quit the shell confirmed: no question."
+  (cmacs-lrgeditor-tests--with-unsaved nil nil
+    (should (cmacs-lrgeditor--confirm-kill))
+    (should (cmacs-lrgeditor--confirm-exit))
+    (should-not asked))
+  (cmacs-lrgeditor-tests--with-unsaved '("x") nil
+    (let ((cmacs-lrgeditor-confirm-unsaved nil))
+      (should (cmacs-lrgeditor--confirm-kill)))
+    (cl-letf (((symbol-function 'cmacs-lrgeditor-quit-requested-p)
+               (lambda (&rest _) t)))
+      (should (cmacs-lrgeditor--confirm-kill))
+      (should (cmacs-lrgeditor--confirm-exit)))
+    (should-not asked)))
+
+(ert-deftest cmacs-lrgeditor-tests-never-prompts-an-rpc ()
+  "In batch, an RPC or a tool call unsaved work is an error, not a prompt."
+  (cmacs-lrgeditor-tests--with-unsaved '("one.rlevel") t
+    (let ((inhibit-interaction t))
+      (should (string-match-p
+               "one\\.rlevel"
+               (cadr (should-error (cmacs-lrgeditor--confirm-kill)))))
+      (should-error (cmacs-lrgeditor--confirm-exit)))
+    (let ((noninteractive t))
+      (should-error (cmacs-lrgeditor--confirm-kill)))
+    (cl-progv '(cmacs-brigade-current-call) '(t)
+      (should-error (cmacs-lrgeditor--confirm-kill)))
+    (should-not asked)))
+
+(ert-deftest cmacs-lrgeditor-tests-open-asks-only-when-it-replaces ()
+  "Opening from Lisp asks when the level goes, and not otherwise."
+  (let ((opened nil) (replaces t))
+    (cmacs-lrgeditor-tests--with-unsaved '("one.rlevel") nil
+      (cl-letf (((symbol-function 'cmacs-lrgeditor--open-replaces-p)
+                 (lambda (&rest _) replaces))
+                ((symbol-function 'cmacs-lrgeditor--open)
+                 (lambda (_b p) (push p opened))))
+        (cmacs-lrgeditor--open-asking (current-buffer) "/p/two.rlevel")
+        (should-not opened)
+        (should (= (length asked) 1))
+        (setq replaces nil)
+        (cmacs-lrgeditor--open-asking (current-buffer) "/p/a.rsong")
+        (should (equal opened '("/p/a.rsong")))
+        (should (= (length asked) 1))))))
+
+;;;; The clock (batch).
+
+(ert-deftest cmacs-lrgeditor-tests-tick-keeps-what-needs-frames ()
+  "An idle editor stops, unless something in it needs frames."
+  (let ((needs t) (animated 'unset) (idled 0))
+    (cmacs-lrgeditor-tests--with-unsaved nil nil
+      (cl-letf (((symbol-function 'cmacs-lrgeditor--idle-seconds)
+                 (lambda (&rest _) 60.0))
+                ((symbol-function 'cmacs-lrgeditor--needs-frame-p)
+                 (lambda (&rest _) needs))
+                ((symbol-function 'cmacs-lrgeditor--idle)
+                 (lambda (&rest _) (cl-incf idled)))
+                ((symbol-function 'cmacs-libregnum-set-animated)
+                 (lambda (_b on &rest _) (setq animated on))))
+        (cmacs-lrgeditor--tick (current-buffer))
+        (should (eq animated t))
+        (should (= idled 0))
+        (setq needs nil)
+        (cmacs-lrgeditor--tick (current-buffer))
+        (should (eq animated nil))
+        ;; Autosave still has a clock.
+        (should (= idled 1))))))
+
+(ert-deftest cmacs-lrgeditor-tests-asset-cache-options ()
+  "The cache options reach libregnum in its units."
+  (let ((got nil))
+    (cl-letf (((symbol-function 'cmacs-lrgeditor--asset-cache)
+               (lambda (&rest args) (setq got args) (list "/c" 0 t))))
+      (let ((cmacs-lrgeditor-asset-cache-directory "/c")
+            (cmacs-lrgeditor-asset-cache-size 3)
+            (cmacs-lrgeditor-asset-cache nil))
+        (cmacs-lrgeditor--set-up-asset-cache)
+        (should (equal got (list "/c" (* 3 1024 1024) t))))
+      (let ((cmacs-lrgeditor-asset-cache-directory nil)
+            (cmacs-lrgeditor-asset-cache-size nil)
+            (cmacs-lrgeditor-asset-cache t))
+        (cmacs-lrgeditor--set-up-asset-cache)
+        (should (equal got '(nil nil nil)))))))
+
+;;;; The spend gate.
+
+(ert-deftest cmacs-lrgeditor-tests-generate-refusal-in-source ()
+  "The shell replaces both generate.* methods.
+Read from the source, so it holds in a run without a display too; the
+GL test below asks the real shell."
+  (let ((f (expand-file-name "cmacs/libregnum/cmacs-libregnum-lrgeditor.c"
+                             (or (bound-and-true-p source-directory) ""))))
+    (skip-unless (file-readable-p f))
+    (with-temp-buffer
+      (insert-file-contents f)
+      (dolist (re '("register_method (server, \"generate\\.start\",[ \n]*host_refuse_generate"
+                    "register_method (server, \"generate\\.status\",[ \n]*host_generate_status"
+                    "lrg_editor_app_set_hosted (self->app, TRUE)"
+                    "lrg_editor_job_abandon_all (self->editor)"))
+        (goto-char (point-min))
+        (should (re-search-forward re nil t))))))
+
+(ert-deftest cmacs-lrgeditor-tests-only-the-server-generates ()
+  "No part of libregnum's editor starts a generator but generate.start.
+A panel that called one itself would go around the refusal."
+  (let ((dir (expand-file-name "deps/libregnum/src/editor"
+                               (or (bound-and-true-p source-directory) ""))))
+    (skip-unless (file-directory-p dir))
+    (dolist (f (directory-files-recursively dir "\\.c\\'"))
+      (with-temp-buffer
+        (insert-file-contents f)
+        (when (re-search-forward
+               "asset_generator_\\(?:generate\\|new\\)\\|make_generator (" nil t)
+          (should (equal (file-name-nondirectory f)
+                         "lrg-editor-server-studio.c")))))))
+
+(ert-deftest cmacs-lrgeditor-tests-real-unsaved-and-refusals ()
+  "The real shell: what is unsaved, the refusals, a job, a quick close."
+  (cmacs-lrgeditor-tests--gl-skip-or)
+  (let* ((dir (make-temp-file "cmacs-lrgeditor-" t))
+         (settings (expand-file-name "editor.yaml" dir))
+         (cmacs-lrgeditor-settings-file settings)
+         (cmacs-lrgeditor-start-server nil)
+         (cmacs-lrgeditor-connect-libregnum-el nil)
+         (buf nil))
+    (when (get-buffer "*lrgeditor*")
+        (let ((cmacs-lrgeditor-confirm-unsaved nil))
+          (kill-buffer "*lrgeditor*")))
+    ;; Even the free mock generator is refused: one answer for all.
+    (with-temp-file settings (insert "asset-generator: mock\n"))
+    (unwind-protect
+        (progn
+          (setq buf (cmacs-lrgeditor))
+          (cmacs-lrgeditor--new-project buf (expand-file-name "game" dir) "g")
+          (should-not (cmacs-lrgeditor-unsaved buf))
+          (let ((r (cmacs-lrgeditor--dispatch
+                    buf "{\"id\":1,\"method\":\"generate.start\",\"params\":{\"output\":\"assets\"}}")))
+            (should (string-match-p "\"error\"" r))
+            (should (string-match-p "cmacs-ai-media" r)))
+          (should (string-match-p
+                   "\"enabled\" *: *false"
+                   (cmacs-lrgeditor--dispatch
+                    buf "{\"id\":1,\"method\":\"generate.status\"}")))
+          (should (string-match-p
+                   "\"jobs\" *: *\\[\\]"
+                   (cmacs-lrgeditor--dispatch
+                    buf "{\"id\":1,\"method\":\"job.list\"}")))
+          (cmacs-lrgeditor--dispatch
+           buf "{\"id\":1,\"method\":\"node.create\",\"params\":{\"name\":\"K\"}}")
+          (should (cmacs-lrgeditor-unsaved buf))
+          ;; The shell asks before Quit; it did nothing of the kind while
+          ;; it took itself for headless.
+          (cmacs-lrgeditor-activate-action buf "file.quit")
+          (should-not (cmacs-lrgeditor-quit-requested-p buf))
+          (should (string-match-p
+                   "\"dialog\" *: *\"confirm\""
+                   (cmacs-lrgeditor--dispatch
+                    buf "{\"id\":1,\"method\":\"ui.state\"}")))
+          ;; Closing does not wait for the threads.
+          (let ((cmacs-lrgeditor-confirm-unsaved nil)
+                (start (float-time)))
+            (kill-buffer buf)
+            (should-not (buffer-live-p buf))
+            (should (< (- (float-time) start) 3.0))))
+      (when (buffer-live-p buf)
+        (let ((cmacs-lrgeditor-confirm-unsaved nil)) (kill-buffer buf)))
       (delete-directory dir t))))
 
 (provide 'cmacs-lrgeditor-tests)

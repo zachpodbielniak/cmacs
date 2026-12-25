@@ -113,11 +113,13 @@ The ERT `cmacs-lsp-tests-gnucalc-data-in-sync` fails on drift. For an external e
 | `C-c C-c` | `cmacs-cad-eval-buffer` (async; also on save with `cmacs-cad-eval-on-save`) |
 | `C-c C-p` / `C-c C-i` | `cmacs-cad-show-params` / `cmacs-cad-show-inspect` |
 | `C-c C-m` / `C-c C-s` | `cmacs-cad-measure` / `cmacs-cad-section-at` |
-| `C-c C-e` | `cmacs-cad-export-part` (STL/OBJ/STEP/IGES) |
+| `C-c C-e` | `cmacs-cad-export-part` (STL/OBJ/STEP/IGES/GLB) |
+| `C-c C-r` | `cmacs-cad-render-still`: photoreal PNG, path-traced by a child process |
 | `C-c C-v` | `cmacs-cad-workbench` (opens on its own, for a `.ccad` only once the user let it run, unless `cmacs-cad-auto-workbench` is nil) |
 
 - Lisp DEFUNs: `cmacs-cad-eval`, `cmacs-cad-params`, `cmacs-cad-inspect`, `cmacs-cad-section`, `cmacs-cad-export`. Errors signal `cmacs-cad-error` with a source location.
 - Evaluation is debounced by `cmacs-cad-eval-debounce`. `cmacs-cad-after-eval-hook` runs after each evaluation.
+- Stills (`cmacs-cad-render.el`, `cmacs-libregnum-still.el`, `doc_org/cmacs/cmacs-stills.org`): `cmacs-cad-render-start`, `cmacs-cad-export-gltf`; levels with `M-x cmacs-libregnum-render-still` / `-still-wallpaper` / `-still-cancel` and `cmacs-libregnum-still-start` (`:hour :sky :scenery :camera`). A level with compiled scripts is refused unless `cmacs-libregnum-still-allow-native`.
 - Org Babel: `cad` and `ccad` src blocks take `:var`, `:file out.png`, `:export out.stl` and `:bom NAME`. A `ccad` block asks before it runs.
 
 ### Vibe-CAD tools (MCP, brigade, `emacsctl tool cad …`)
@@ -127,7 +129,8 @@ The ERT `cmacs-lsp-tests-gnucalc-data-in-sync` fails on drift. For an external e
 | `cad_open`, `cad_get_source`, `cad_eval`, `cad_params`, `cad_inspect`, `cad_feature_tree`, `cad_section`, `cad_printers` | read |
 | `cad_set_source` (`path`, `source`), `cad_patch_source` (`path`, `old`, `new`) | destructive, irreversible, `:confirm ask`. `old` must occur exactly once |
 | `cad_export` (`path`, `out`, `format`), `cad_slice` (`path`, `timeout`) | write files; slicing waits, default 300 s |
-| `cad_snapshot` | C tool; returns an inline PNG of the workbench |
+| `cad_snapshot` | C tool; returns an inline PNG of the workbench and puts the windows back |
+| `cad_render_still` (`path`, `out`, `part`, `assembly`, `material`, `width`, `height`, `samples`, `azimuth`, `elevation`) | photoreal PNG file, no window touched; half a minute to minutes. One at a time |
 | `cad_print` (`printer`, `gcode`, `start`, `confirm`) | uploads only. A print **starts only when both** `start` and `confirm` are true |
 | `cad_assembly_info` / `_bom` / `_interference` / `_set_joint` | assemblies |
 

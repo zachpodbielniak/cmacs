@@ -177,7 +177,10 @@ Node list and tags are =motion= state under Evil; the inspector is =normal=. All
 | =cmacs-roamgraph-hub-degree=           | 12         | Permanent-label threshold     |
 | =cmacs-roamgraph-neighbour-labels=     | 8          | Cap on labelled neighbours    |
 | =cmacs-roamgraph-max-labels=           | 120        | Per-frame label cap           |
-| =cmacs-roamgraph-label-size=           | 13         | Label pixels                  |
+| =cmacs-roamgraph-label-size=           | 15         | Label pixels in an 800-pixel-high view; grows with it |
+| =cmacs-roamgraph-background=           | =nebula=   | What is behind the graph; nil is plain |
+| =cmacs-roamgraph-background-colors=    | dark blue  | (TOP . BOTTOM) as 0xRRGGBBAA |
+| =cmacs-roamgraph-starfield=            | 900        | Stars round the graph, with =nebula= |
 | =cmacs-roamgraph-follow-camera=        | ='edge=     | When a move flies the camera  |
 | =cmacs-roamgraph-peer-sort=            | ='title=    | Peer/link ordering            |
 | =cmacs-roamgraph-cone-degrees=         | 45         | Spatial-nav cone half-angle   |

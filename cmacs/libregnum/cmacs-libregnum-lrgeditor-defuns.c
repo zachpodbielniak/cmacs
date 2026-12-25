@@ -66,13 +66,23 @@ lrgeditor_signal (char *msg, const char *fallback)
   xsignal1 (Qcmacs_libregnum_error, text);
 }
 
+/* The host asks for a picture (CmacsLrgeditorWakeFunc).  DATA is the view,
+   which outlives the host its render context owns. */
+static void
+lrgeditor_host_wake (gpointer data)
+{
+  cmacs_libregnum_view_set_animated ((CmacsLibregnumView *) data, TRUE, 0);
+}
+
 DEFUN ("cmacs-lrgeditor--attach", Fcmacs_lrgeditor__attach,
-       Scmacs_lrgeditor__attach, 1, 2, 0,
+       Scmacs_lrgeditor__attach, 1, 3, 0,
        doc: /* Host libregnum's lrgeditor shell in BUFFER's libregnum view.
 SETTINGS, a file name, is the editor preferences file; nil shares the
-standalone editor's $XDG_CONFIG_HOME/libregnum/editor.yaml.  Replaces any
+standalone editor's $XDG_CONFIG_HOME/libregnum/editor.yaml.  RAY-TRACING
+non-nil lets a level that asks for ray tracing have it, although its
+first picture can then hold up Emacs for half a second.  Replaces any
 level an older editor session had open in that view.  */)
-  (Lisp_Object buffer, Lisp_Object settings)
+  (Lisp_Object buffer, Lisp_Object settings, Lisp_Object ray_tracing)
 {
   CmacsLibregnumView *v = lrgeditor_view (buffer);
   CmacsLrgeditorHost *host;
@@ -85,11 +95,12 @@ level an older editor session had open in that view.  */)
       settings = ENCODE_FILE (Fexpand_file_name (settings, Qnil));
       path = SSDATA (settings);
     }
-  host = cmacs_lrgeditor_host_new (path, &err);
+  host = cmacs_lrgeditor_host_new (path, !NILP (ray_tracing), &err);
   if (!host)
     lrgeditor_signal (err, "could not start the editor");
   cmacs_libregnum_render_ctx_app_attach
     (cmacs_libregnum_view_get_render_ctx (v), host);
+  cmacs_lrgeditor_host_set_wake (host, lrgeditor_host_wake, v);
   lrgeditor_wake (buffer);
   return Qt;
 }
@@ -141,6 +152,113 @@ needs to be open to ask.  */)
   CHECK_STRING (file);
   file = ENCODE_FILE (Fexpand_file_name (file, Qnil));
   return cmacs_lrgeditor_host_can_open (SSDATA (file)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-lrgeditor--open-replaces-p", Fcmacs_lrgeditor__open_replaces_p,
+       Scmacs_lrgeditor__open_replaces_p, 2, 2, 0,
+       doc: /* Return non-nil if opening PATH in BUFFER's shell replaces its level.
+That is a project, a level or prefab, or a file of another project.  */)
+  (Lisp_Object buffer, Lisp_Object path)
+{
+  CmacsLrgeditorHost *host = lrgeditor_host (buffer);
+
+  CHECK_STRING (path);
+  path = ENCODE_FILE (Fexpand_file_name (path, Qnil));
+  return cmacs_lrgeditor_host_open_replaces (host, SSDATA (path)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-lrgeditor-unsaved", Fcmacs_lrgeditor_unsaved,
+       Scmacs_lrgeditor_unsaved, 1, 2, 0,
+       doc: /* Return the names of what the shell in BUFFER has not saved, or nil.
+These are the level ("untitled" when it has no file) and its sculpts and,
+unless LEVEL-ONLY is non-nil, open pictures, data files, scripts and the
+sequence.  Another level replaces only the first two.  Names are relative
+to the project.  */)
+  (Lisp_Object buffer, Lisp_Object level_only)
+{
+  char **names = cmacs_lrgeditor_host_list_unsaved (lrgeditor_host (buffer),
+                                                    NILP (level_only));
+  Lisp_Object result = Qnil;
+  ptrdiff_t i;
+
+  for (i = 0; names && names[i]; i++)
+    result = Fcons (DECODE_FILE (build_unibyte_string (names[i])), result);
+  g_strfreev (names);
+  return Fnreverse (result);
+}
+
+DEFUN ("cmacs-lrgeditor--needs-frame-p", Fcmacs_lrgeditor__needs_frame_p,
+       Scmacs_lrgeditor__needs_frame_p, 1, 1, 0,
+       doc: /* Return non-nil while the shell in BUFFER needs frames without input.
+A job runs (a film drawn on the GPU advances only with the frames), the
+level or a timeline plays, a voxel world streams in, something is
+animated.  */)
+  (Lisp_Object buffer)
+{
+  return cmacs_lrgeditor_host_needs_frame (lrgeditor_host (buffer))
+         ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-lrgeditor--idle", Fcmacs_lrgeditor__idle,
+       Scmacs_lrgeditor__idle, 1, 1, 0,
+       doc: /* Let the clock of the shell in BUFFER run while it is not drawn.
+Autosave and validation need it.  Draws nothing.  */)
+  (Lisp_Object buffer)
+{
+  cmacs_lrgeditor_host_idle (lrgeditor_host (buffer));
+  return Qnil;
+}
+
+DEFUN ("cmacs-lrgeditor--dispatch", Fcmacs_lrgeditor__dispatch,
+       Scmacs_lrgeditor__dispatch, 2, 2, 0,
+       doc: /* Handle LINE, a request of the editor protocol, in BUFFER's shell.
+LINE is JSON text: {"id":1,"method":"node.list","params":{...}}.  Return
+the reply, JSON text with a "result" or an "error", or nil for a request
+without an id.  No socket is needed.  Every method is reachable here but
+generate.start, which the shell refuses; the tools an agent gets are
+narrower (see `cmacs-libregnum-tools-methods').  */)
+  (Lisp_Object buffer, Lisp_Object line)
+{
+  CmacsLrgeditorHost *host = lrgeditor_host (buffer);
+  Lisp_Object result = Qnil;
+  char *reply;
+
+  CHECK_STRING (line);
+  line = ENCODE_UTF_8 (line);
+  reply = cmacs_lrgeditor_host_dispatch (host, SSDATA (line));
+  if (reply)
+    result = code_convert_string_norecord (build_unibyte_string (reply),
+                                           Qutf_8, false);
+  g_free (reply);
+  return result;
+}
+
+DEFUN ("cmacs-lrgeditor--asset-cache", Fcmacs_lrgeditor__asset_cache,
+       Scmacs_lrgeditor__asset_cache, 0, 3, 0,
+       doc: /* Set up libregnum's cache of generated assets; return its state.
+DIRECTORY nil is libregnum's own (~/.cache/libregnum/assets).  It can be
+chosen only before the process first uses the cache.  MAX-BYTES, a
+positive integer, limits it.  DISABLED non-nil turns it off.  Return its
+state as (DIRECTORY MAX-BYTES ENABLED).  */)
+  (Lisp_Object directory, Lisp_Object max_bytes, Lisp_Object disabled)
+{
+  const char *used;
+  guint64 most = 0;
+  gboolean enabled;
+
+  if (!NILP (directory))
+    {
+      CHECK_STRING (directory);
+      directory = ENCODE_FILE (Fexpand_file_name (directory, Qnil));
+    }
+  if (!NILP (max_bytes))
+    most = check_uinteger_max (max_bytes, UINTMAX_MAX);
+  used = cmacs_lrgeditor_asset_cache_configure
+           (NILP (directory) ? NULL : SSDATA (directory), NILP (disabled),
+            most);
+  enabled = cmacs_lrgeditor_asset_cache_get (&most);
+  return list3 (used ? DECODE_FILE (build_unibyte_string (used)) : Qnil,
+                make_uint (most), enabled ? Qt : Qnil);
 }
 
 DEFUN ("cmacs-lrgeditor--new-project", Fcmacs_lrgeditor__new_project,
@@ -329,6 +447,12 @@ syms_of_cmacs_libregnum_lrgeditor (void)
   defsubr (&Scmacs_lrgeditor__open);
   defsubr (&Scmacs_lrgeditor_can_open_p);
   defsubr (&Scmacs_lrgeditor__new_project);
+  defsubr (&Scmacs_lrgeditor__open_replaces_p);
+  defsubr (&Scmacs_lrgeditor_unsaved);
+  defsubr (&Scmacs_lrgeditor__needs_frame_p);
+  defsubr (&Scmacs_lrgeditor__idle);
+  defsubr (&Scmacs_lrgeditor__dispatch);
+  defsubr (&Scmacs_lrgeditor__asset_cache);
   defsubr (&Scmacs_lrgeditor__start_server);
   defsubr (&Scmacs_lrgeditor_socket);
   defsubr (&Scmacs_lrgeditor__key);

@@ -480,7 +480,7 @@
       "source": "cmacs-mcp-tools-cad.c",
       "order": 10,
       "ifdef": ["HAVE_CMACS_CAD"],
-      "description": "Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges).",
+      "description": "Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges/glb).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -650,6 +650,59 @@
       },
       "inputSchema": {
         "type": "object"
+      }
+    },
+    {
+      "name": "cad_render_still",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Make a photoreal PNG of a part or assembly: path-traced on the CPU, in a studio with a ground shadow. Works in a separate process and does not touch the user's windows; takes from half a minute to some minutes. Returns the file.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The part file"
+          },
+          "out": {
+            "type": "string",
+            "description": "PNG to write (default: NAME-still.png beside the part)"
+          },
+          "part": {
+            "type": "string",
+            "description": "Show only this part"
+          },
+          "assembly": {
+            "type": "string",
+            "description": "Show this assembly"
+          },
+          "material": {
+            "type": "string",
+            "description": "Material for every part without one: steel, aluminium, black steel, brass, copper, gold, pla, abs, red plastic, orange plastic, blue plastic, rubber or glass"
+          },
+          "width": {
+            "type": "integer",
+            "description": "Pixels, 64 to 4096 (default 1024)"
+          },
+          "height": {
+            "type": "integer",
+            "description": "Pixels, 64 to 4096 (default 768)"
+          },
+          "samples": {
+            "type": "integer",
+            "description": "Light paths per pixel, 1 to 1024 (default 96)"
+          },
+          "azimuth": {
+            "type": "number",
+            "description": "Camera around the part, degrees, 0 is the front (default 35)"
+          },
+          "elevation": {
+            "type": "number",
+            "description": "Camera above the ground, degrees (default 25)"
+          }
+        },
+        "required": ["path"]
       }
     },
     {
@@ -3423,6 +3476,39 @@
       }
     },
     {
+      "name": "imgedit_clean_up",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Turn a generated picture into an asset: always a new file NAME-clean.png beside it, the original is not changed.  KIND pixel (default): enlarged, blurred pixel art to its true resolution, one pixel per art pixel, with a small palette and a transparent background; sprite: background removed, cropped; tile: made to repeat.  Returns the new file with the grid size and confidence found, or an error and no file when there is no grid.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The picture: png, jpg, bmp or gif"
+          },
+          "kind": {
+            "type": "string",
+            "description": "pixel, sprite or tile"
+          },
+          "colors": {
+            "type": "integer",
+            "description": "Most colours for pixel, 0 for all (default 32)"
+          },
+          "grid": {
+            "type": "number",
+            "description": "Size of an art pixel when known (default: find it)"
+          },
+          "background": {
+            "type": "string",
+            "description": "yes or no: make the ground transparent (pixel; default yes)"
+          }
+        },
+        "required": ["path"]
+      }
+    },
+    {
       "name": "imgedit_draw_shape",
       "source": "cmacs-mcp-tools-imgedit.c",
       "order": 6,
@@ -3626,6 +3712,43 @@
           }
         },
         "required": ["handle", "r", "g", "b"]
+      }
+    },
+    {
+      "name": "imgedit_set_layer",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Set how a layer is composited (one undo step): BLEND mode, OPACITY, VISIBLE.  Modes: replace, normal, add, multiply, subtract, screen, overlay, soft-light, color-dodge, color-burn, darken, lighten, hard-light, difference, exclusion, divide, hue, saturation, color, luminosity.  OVER_CLEAR is of the whole document: whether a layer with a mode shows where nothing lies below it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "integer",
+            "description": "Document handle"
+          },
+          "layer": {
+            "type": "integer",
+            "description": "Layer index, 0 is the bottom (default: the active one)"
+          },
+          "blend": {
+            "type": "string",
+            "description": "Blend mode"
+          },
+          "opacity": {
+            "type": "number",
+            "description": "0 to 1"
+          },
+          "visible": {
+            "type": "string",
+            "description": "yes or no"
+          },
+          "over_clear": {
+            "type": "string",
+            "description": "yes or no"
+          }
+        },
+        "required": ["handle"]
       }
     },
     {
@@ -4096,6 +4219,60 @@
       }
     },
     {
+      "name": "lrgeditor_job_cancel",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Cancel a running job of the embedded lrgeditor.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Job id, from lrgeditor_jobs"
+          }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "lrgeditor_jobs",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Show the embedded lrgeditor's jobs (renders, bakes, mesh builds): state, progress and, when done, the result. With ID only that job.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Job id; all jobs without it"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "lrgeditor_methods",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "List the methods of libregnum's editor protocol that lrgeditor_query (class read) and lrgeditor_request (all) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; a wrong call answers with what is missing.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
       "name": "lrgeditor_move",
       "source": "cmacs-mcp-tools-libregnum.c",
       "order": 8,
@@ -4156,6 +4333,52 @@
       "description": "Play-in-editor: instantiate the level into a runtime world and run it.",
       "inputSchema": {
         "type": "object"
+      }
+    },
+    {
+      "name": "lrgeditor_query",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Ask the embedded lrgeditor something with a read-only METHOD of its protocol (node.tree, node.get, level.serialize, mesh.info, pixel.info, project.info, ui.state, ...). Returns the result as JSON. lrgeditor_methods lists them.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "method": {
+            "type": "string",
+            "description": "Method name, e.g. node.get"
+          },
+          "params": {
+            "type": "object",
+            "description": "Its parameters"
+          }
+        },
+        "required": ["method"]
+      }
+    },
+    {
+      "name": "lrgeditor_request",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Do something in the embedded lrgeditor with a METHOD of its protocol: build and boolean meshes, sculpt, bake textures and sprites, draw pixel art, edit nodes, timelines, tilemaps and voxels, render path traced stills. Returns the result as JSON; long work returns a job, see lrgeditor_jobs. lrgeditor_methods lists the methods. Methods that run code, open other projects or cost money are refused.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "method": {
+            "type": "string",
+            "description": "Method name, e.g. mesh.boolean"
+          },
+          "params": {
+            "type": "object",
+            "description": "Its parameters"
+          }
+        },
+        "required": ["method"]
       }
     },
     {
@@ -4228,7 +4451,7 @@
       "source": "cmacs-mcp-tools-lrgterm.c",
       "order": 6,
       "ifdef": ["HAVE_CMACS_LRGTERM"],
-      "description": "Cycle the 3D panel arrangement (single-panel -> per-window -> free).",
+      "description": "Cycle the 3D panel arrangement (single-panel -> per-window -> free -> carousel -> grid -> stack).",
       "inputSchema": {
         "type": "object"
       }
@@ -4238,7 +4461,7 @@
       "source": "cmacs-mcp-tools-lrgterm.c",
       "order": 7,
       "ifdef": ["HAVE_CMACS_LRGTERM"],
-      "description": "Cycle the 3D ambient environment (void -> workshop -> cockpit).",
+      "description": "Cycle the 3D ambient environment (void -> workshop -> cockpit -> sky -> studio).",
       "inputSchema": {
         "type": "object"
       }

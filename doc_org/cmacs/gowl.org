@@ -2889,6 +2889,7 @@ So by default the effects follow the system power profile. =cmacs-gowl-power-sav
 
 - *Both ways in are the same signal.* A profile already set to power saver when the session starts --- at the GDM greeter, or left over from last time --- holds from the first frame: the backdrop is never pushed at all, so not one frame of rain is drawn. One changed later from the bar's power panel, =powerprofilesctl= or GNOME settings arrives as =PropertiesChanged= on the daemon and is handled the same way.
 - *Your choice is never written.* =cmacs-gowl-backdrop= and =cmacs-gowl-crt= keep saying what you want; the hold is applied on top of them and remembers the live state, so a backdrop picked with Super+" earlier in the session is the one that comes back.
+- *Other things can follow.* =cmacs-gowl-power-hold-functions= runs with =t= when the hold begins and =nil= when it ends; the animated wallpaper freezes through it (=cmacs-screensaver-pause-in-power-saver=).
 - *A choice made during power saver wins.* Pressing Super+" while the hold is on is an explicit request for an effect; leaving power saver does not take it away again.
 - *A dark desktop stays quiet.* With the backdrop already =none= and no tube, there is nothing to switch off and no toast.
 

@@ -103,9 +103,9 @@ timestep, for simulation), @code{:draw} (immediate-mode, after the scene),
 
 The whole engine is reachable from elisp two ways, both already shipped: the
 GObject-Introspection bridge (@option{--with-cmacs-gi}) can call @emph{any}
-graylib/libregnum function via @code{cmacs-gi-call}, and thin
-@code{cmacs-lrgscript-draw-*} wrappers cover the common immediate-mode
-primitives.
+graylib/libregnum function via @code{gi-call} and @code{gi-method}, and thin
+wrappers cover the common immediate-mode primitives
+(@code{cmacs-lrgscript-draw-*}) and input.
 
 @strong{Recommended shape:} make your game logic a @emph{pure} function
 @code{state -> state}, and let the hooks wire it to input and rendering.  This
@@ -122,7 +122,7 @@ A minimal complete game:
 (require 'cmacs-lrgscript)
 (defvar my/x 40.0)
 (defun my/update (dt)
-  (when (ignore-errors (cmacs-gi-call "Graylib" "is_key_down" 262))
+  (when (cmacs-lrgscript-key-down-p 'right)
     (setq my/x (+ my/x (* 200 dt)))))
 (defun my/draw ()
   (cmacs-lrgscript-clear '(10 10 16))
@@ -131,15 +131,40 @@ A minimal complete game:
                       :update #'my/update :draw #'my/draw)
 @end lisp
 
+@code{cmacs-lrgscript-play} shows the game in a buffer named after its title,
+whose keys go to the game (@kbd{C-c C-q} quits).  @code{:draw} draws on a canvas
+of @code{:width} by @code{:height}, which is scaled to the window; with
+@code{:fit nil} it has the view itself (@code{cmacs-lrgscript-game-view}).
+
+Input: @code{cmacs-lrgscript-key-down-p} and @code{cmacs-lrgscript-key-pressed-p}
+take a character or a symbol such as @code{left};
+@code{cmacs-lrgscript-mouse-down-p}, @code{cmacs-lrgscript-mouse-pressed-p} and
+@code{cmacs-lrgscript-mouse-position} read the mouse.  @emph{Pressed} is true for
+one frame, so ask in @code{:update}.  The game has no window of its own, so
+raylib's own input functions never see anything.
+
+@strong{Levels:} @code{:level "one.rlevel"} plays a libregnum 3D level under what
+@code{:draw} draws.  Its assets are made by a second cmacs in batch mode into
+libregnum's asset cache while the buffer shows how far it is; Emacs itself then
+stops only to make the entities and compile shaders, 0.1 to about 2 seconds.
+@code{:startup} runs when the level is in.
+@code{cmacs-lrgscript-game-world} and @code{cmacs-lrgscript-game-renderer} return
+its @code{LrgWorld3D} and @code{LrgWorld3DRenderer} for a game id
+(@code{cmacs-lrgscript-game} during a hook).  @code{:quality} is a level of
+@code{LrgRenderQuality}, by default @code{cmacs-lrgscript-level-quality}
+(@code{low}).  The level's scripts, which can be native code, are taken out
+unless @code{:scripts} is non-nil; libregnum 0.35 does not start the scripts of a
+3D level in any case.
+
 For many objects, prefer @emph{retained-mode}: build the scene once in
 @code{:startup} via GI (an @code{LrgWorld} of entities + components), then mutate
 component properties in @code{:fixed-update} while libregnum renders in C ---
 far cheaper than issuing many immediate-mode draws from elisp.
 
 Every hook is dispatched through the signal guard and (via
-@code{cmacs-lrgscript-play}) a logging @code{condition-case}, so a signalling
-hook is caught and logged; the loop keeps running and never aborts Emacs or the
-compositor.  A game runs @emph{inside} cmacs and ships as an ordinary Emacs Lisp
+@code{cmacs-lrgscript-play}) a @code{condition-case}: an error is shown in the
+@file{*Messages*} buffer once rather than every frame, and the loop keeps
+running.  A game runs @emph{inside} cmacs and ships as an ordinary Emacs Lisp
 package; a standalone Emacs-less host is out of scope (it would need an elisp
 runtime, the dependency this subsystem keeps out of libregnum).
 
@@ -171,6 +196,14 @@ Get/set an elisp global through the backend's @code{get_global} /
 @deffn Command cmacs-lrgscript-run-game buffer hooks &optional title width height
 Host a whole game in @var{buffer}, driven by the @var{hooks} plist.  Returns an
 integer game id.  @code{cmacs-lrgscript-stop-game} stops it.
+@end deffn
+
+@deffn Command cmacs-lrgscript-game-view id
+@deffnx Command cmacs-lrgscript-game-world id
+@deffnx Command cmacs-lrgscript-game-renderer id
+@deffnx Command cmacs-lrgscript-game-load-level id file &optional quality scripts
+The view of a game as @code{(WIDTH HEIGHT SCALE X Y)}, the objects of its level,
+and loading one before its next frame.
 @end deffn
 
 Scalars (integers, floats, strings, booleans) round-trip across the

@@ -53,8 +53,24 @@ struct CmacsLrgeditorHost
 
   gulong          changed_id;
   gulong          replaced_id;
+  gulong          handled_id;
   gboolean        level_changed;
+
+  CmacsLrgeditorWakeFunc wake;
+  gpointer        wake_data;
+  GSource        *wake_source;   /* owned while pending */
 };
+
+/* What the protocol's generate.* methods answer here.  libregnum would
+ * hand the prompt to whatever the `asset-generator' preference names --
+ * an HTTP service that charges, for all this side knows -- with nobody
+ * asked.  In cmacs every paid job goes through the spend gate of
+ * cmacs/ai/cmacs-ai-media.c; this is not a second way around it. */
+#define CMACS_LRGEDITOR_NO_GENERATE \
+  "Generating assets is off in the editor inside cmacs: the request could " \
+  "reach a service that charges, and nobody would have been asked. Use " \
+  "M-x cmacs-ai-media (tool media_submit), which asks first, and import " \
+  "the file it makes."
 
 /* Reset the pending input to an empty frame that still carries the
  * persistent state (pointer, held buttons, modifiers). */
@@ -68,6 +84,32 @@ host_reset_pending (CmacsLrgeditorHost *self)
   self->pending.modifiers = (LrgInputModifiers) self->modifiers;
 }
 
+static gboolean
+host_wake_idle (gpointer user_data)
+{
+  CmacsLrgeditorHost *self = user_data;
+
+  g_clear_pointer (&self->wake_source, g_source_unref);
+  if (self->wake != NULL)
+    self->wake (self->wake_data);
+  return G_SOURCE_REMOVE;
+}
+
+/* Something changed from outside.  The picture is drawn from an idle
+ * source: we may be inside a request handler or the editor's own frame,
+ * and a wake draws at once. */
+static void
+host_wake (CmacsLrgeditorHost *self)
+{
+  self->last_input_us = g_get_monotonic_time ();
+  if (self->wake == NULL || self->wake_source != NULL)
+    return;
+  self->wake_source = g_idle_source_new ();
+  g_source_set_priority (self->wake_source, G_PRIORITY_DEFAULT);
+  g_source_set_callback (self->wake_source, host_wake_idle, self, NULL);
+  g_source_attach (self->wake_source, cmacs_glib_get_context ());
+}
+
 static void
 host_on_level_changed (gpointer instance, gpointer user_data)
 {
@@ -75,6 +117,49 @@ host_on_level_changed (gpointer instance, gpointer user_data)
 
   (void) instance;
   self->level_changed = TRUE;
+  /* While a level plays it changes every frame, and is drawn anyway.  */
+  if (!lrg_editor_app_is_playing (self->app))
+    host_wake (self);
+}
+
+static void
+host_on_handled (gpointer server, const gchar *method, gpointer user_data)
+{
+  (void) server;
+  (void) method;
+  host_wake (user_data);
+}
+
+static JsonNode *
+host_refuse_generate (LrgEditorServer *server, JsonObject *params,
+                      gpointer user_data, GError **error)
+{
+  (void) server;
+  (void) params;
+  (void) user_data;
+  g_set_error_literal (error, LRG_EDITOR_SERVER_ERROR,
+                       LRG_EDITOR_SERVER_ERROR_FAILED,
+                       CMACS_LRGEDITOR_NO_GENERATE);
+  return NULL;
+}
+
+/* generate.status, in the shape libregnum gives it, says why. */
+static JsonNode *
+host_generate_status (LrgEditorServer *server, JsonObject *params,
+                      gpointer user_data, GError **error)
+{
+  JsonObject *o = json_object_new ();
+  JsonNode *node = json_node_new (JSON_NODE_OBJECT);
+
+  (void) server;
+  (void) params;
+  (void) user_data;
+  (void) error;
+  json_object_set_boolean_member (o, "enabled", FALSE);
+  json_object_set_string_member (o, "reason", CMACS_LRGEDITOR_NO_GENERATE);
+  json_object_set_array_member (o, "kinds", json_array_new ());
+  json_node_take_object (node, o);
+  return node;
 }
 
 /* "level-replaced" carries the new LrgLevel before the user data. */
@@ -92,8 +177,10 @@ host_touch (CmacsLrgeditorHost *self)
 }
 
 CmacsLrgeditorHost *
-cmacs_lrgeditor_host_new (const char *settings_path, char **error_msg)
+cmacs_lrgeditor_host_new (const char *settings_path, gboolean ray_tracing,
+                          char **error_msg)
 {
+  LrgEditorServer *server;
   CmacsLrgeditorHost *self;
   GError *error = NULL;
 
@@ -128,6 +215,22 @@ cmacs_lrgeditor_host_new (const char *settings_path, char **error_msg)
   self->replaced_id = g_signal_connect (self->editor, "level-replaced",
                                         G_CALLBACK (host_on_level_replaced),
                                         self);
+
+  /* Somebody looks at this editor: without this it counts as headless,
+   * and New, Open and Quit throw unsaved work away without asking. */
+  lrg_editor_app_set_hosted (self->app, TRUE);
+  lrg_editor_app_set_ray_tracing (self->app, ray_tracing);
+
+  /* Every way to generate goes through these two: the socket, the script
+   * console and cmacs-lrgeditor--dispatch.  The preference is the user's
+   * and stays as it is.  */
+  server = lrg_editor_app_get_server (self->app);
+  lrg_editor_server_register_method (server, "generate.start",
+                                     host_refuse_generate, NULL, NULL);
+  lrg_editor_server_register_method (server, "generate.status",
+                                     host_generate_status, NULL, NULL);
+  self->handled_id = g_signal_connect (server, "handled",
+                                       G_CALLBACK (host_on_handled), self);
   g_main_context_pop_thread_default (cmacs_glib_get_context ());
 
   self->pointer_x = -1.0f;
@@ -143,18 +246,46 @@ cmacs_lrgeditor_host_free (CmacsLrgeditorHost *self)
 {
   if (self == NULL)
     return;
+  self->wake = NULL;
+  if (self->wake_source != NULL)
+    {
+      g_source_destroy (self->wake_source);
+      g_clear_pointer (&self->wake_source, g_source_unref);
+    }
+  if (self->app != NULL)
+    {
+      if (self->handled_id != 0)
+        g_signal_handler_disconnect (lrg_editor_app_get_server (self->app),
+                                     self->handled_id);
+      /* Ends a film drawn on the GPU and frees what is there, while the
+       * context is current. */
+      lrg_editor_app_set_hosted (self->app, FALSE);
+    }
   if (self->editor != NULL)
     {
       if (self->changed_id != 0)
         g_signal_handler_disconnect (self->editor, self->changed_id);
       if (self->replaced_id != 0)
         g_signal_handler_disconnect (self->editor, self->replaced_id);
+      /* Freeing the editor would wait for its threads, up to 20 s, and
+       * under --gowl this thread is the desktop. */
+      lrg_editor_job_abandon_all (self->editor);
     }
   /* The app before the editor it wraps: its panels and server hold
    * references into the editor's documents. */
   g_clear_object (&self->app);
   g_clear_object (&self->editor);
   g_free (self);
+}
+
+void
+cmacs_lrgeditor_host_set_wake (CmacsLrgeditorHost *self,
+                               CmacsLrgeditorWakeFunc wake, gpointer data)
+{
+  if (self == NULL)
+    return;
+  self->wake = wake;
+  self->wake_data = data;
 }
 
 gpointer
@@ -285,6 +416,28 @@ cmacs_lrgeditor_host_can_open (const char *path)
          || lrg_editor_data_editor_can_open (path);
 }
 
+/* TRUE if cmacs_lrgeditor_host_open() of PATH replaces the level: PATH is
+ * a project, a level or prefab, or a file of a project that is not open. */
+gboolean
+cmacs_lrgeditor_host_open_replaces (CmacsLrgeditorHost *self, const char *path)
+{
+  g_autofree gchar *base = NULL;
+  g_autofree gchar *project = NULL;
+
+  if (self == NULL || path == NULL)
+    return FALSE;
+  base = g_path_get_basename (path);
+  if (g_file_test (path, G_FILE_TEST_IS_DIR)
+      || g_strcmp0 (base, "project.ryaml") == 0
+      || g_str_has_suffix (path, ".rlevel")
+      || g_str_has_suffix (path, ".rprefab"))
+    return TRUE;
+  project = host_find_project_dir (path);
+  return project != NULL
+         && g_strcmp0 (project,
+                       lrg_editor_app_get_project_dir (self->app)) != 0;
+}
+
 gboolean
 cmacs_lrgeditor_host_new_project (CmacsLrgeditorHost *self, const char *dir,
                                   const char *name, char **error_msg)
@@ -339,6 +492,22 @@ cmacs_lrgeditor_host_socket_path (CmacsLrgeditorHost *self)
   if (server == NULL)
     return NULL;
   return lrg_editor_server_get_socket_path (server);
+}
+
+char *
+cmacs_lrgeditor_host_dispatch (CmacsLrgeditorHost *self, const char *line)
+{
+  char *reply;
+
+  if (self == NULL || line == NULL)
+    return NULL;
+  /* Jobs report back, and monitors are made, on the thread's default
+   * context: same rule as _new. */
+  g_main_context_push_thread_default (cmacs_glib_get_context ());
+  reply = lrg_editor_server_dispatch (lrg_editor_app_get_server (self->app),
+                                      line);
+  g_main_context_pop_thread_default (cmacs_glib_get_context ());
+  return reply;
 }
 
 /* ── Input ─────────────────────────────────────────────────────────── */
@@ -467,7 +636,12 @@ cmacs_lrgeditor_host_frame (CmacsLrgeditorHost *self, int width, int height)
 
   self->pending.delta_time = (gfloat) dt;
   self->pending.buttons_down |= self->buttons_down;
+  /* A panel's button starts jobs and monitors from inside the frame: the
+   * context rule of _new again.  Without it a job started by a click
+   * finishes on the default context, which only a nested GTK loop runs. */
+  g_main_context_push_thread_default (cmacs_glib_get_context ());
   lrg_editor_app_process_frame (self->app, &self->pending, width, height);
+  g_main_context_pop_thread_default (cmacs_glib_get_context ());
 
   self->prev_buttons = self->buttons_down;
   host_reset_pending (self);
@@ -507,6 +681,65 @@ cmacs_lrgeditor_host_should_quit (CmacsLrgeditorHost *self)
   return self != NULL && lrg_editor_app_should_quit (self->app);
 }
 
+char **
+cmacs_lrgeditor_host_list_unsaved (CmacsLrgeditorHost *self, gboolean tabs)
+{
+  return self != NULL ? lrg_editor_app_list_unsaved (self->app, tabs) : NULL;
+}
+
+gboolean
+cmacs_lrgeditor_host_needs_frame (CmacsLrgeditorHost *self)
+{
+  return self != NULL && lrg_editor_app_needs_frame (self->app);
+}
+
+void
+cmacs_lrgeditor_host_idle (CmacsLrgeditorHost *self)
+{
+  gint64 now = g_get_monotonic_time ();
+
+  if (self == NULL)
+    return;
+  if (self->last_frame_us > 0)
+    lrg_editor_app_idle (self->app,
+                         (gdouble) (now - self->last_frame_us)
+                         / G_USEC_PER_SEC);
+  self->last_frame_us = now;
+}
+
+const char *
+cmacs_lrgeditor_asset_cache_configure (const char *directory, gboolean enabled,
+                                       guint64 max_bytes)
+{
+  LrgAssetCache *cache;
+
+  /* The default cache takes its directory from the environment, once,
+   * when it is first asked for.  A user's own LRG_ASSET_CACHE wins. */
+  if (directory != NULL && g_getenv ("LRG_ASSET_CACHE") == NULL)
+    {
+      g_setenv ("LRG_ASSET_CACHE", directory, TRUE);
+      cache = lrg_asset_cache_get_default ();
+      g_unsetenv ("LRG_ASSET_CACHE");
+    }
+  else
+    cache = lrg_asset_cache_get_default ();
+  /* LRG_ASSET_CACHE=off is not ours to undo.  */
+  if (!enabled || g_strcmp0 (g_getenv ("LRG_ASSET_CACHE"), "off") != 0)
+    lrg_asset_cache_set_enabled (cache, enabled);
+  if (max_bytes > 0)
+    g_object_set (cache, "max-size", max_bytes, NULL);
+  return lrg_asset_cache_get_directory (cache);
+}
+
+gboolean
+cmacs_lrgeditor_asset_cache_get (guint64 *max_bytes)
+{
+  LrgAssetCache *cache = lrg_asset_cache_get_default ();
+
+  g_object_get (cache, "max-size", max_bytes, NULL);
+  return lrg_asset_cache_get_enabled (cache);
+}
+
 gint64
 cmacs_lrgeditor_host_last_input_us (CmacsLrgeditorHost *self)
 {
@@ -526,7 +759,9 @@ cmacs_lrgeditor_host_activate_action (CmacsLrgeditorHost *self, const char *id)
 
   if (self == NULL || id == NULL)
     return FALSE;
+  g_main_context_push_thread_default (cmacs_glib_get_context ());
   ok = lrg_editor_app_activate_action (self->app, id);
+  g_main_context_pop_thread_default (cmacs_glib_get_context ());
   host_touch (self);
   return ok;
 }

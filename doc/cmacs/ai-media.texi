@@ -30,7 +30,8 @@ with Export (API) in @code{cmacs-ai-media-comfyui-workflow}.
 In the list @kbd{a} approves a pending job, @kbd{r} refuses it, @kbd{+}
 asks for a new one, @kbd{x} cancels, @kbd{c} checks, @kbd{d} downloads
 what is missing, @kbd{o} opens a result, @kbd{i} links it in an Org
-buffer, @kbd{I} adds it to an imgedit buffer, @kbd{RET} shows everything.
+buffer, @kbd{I} adds it to an imgedit buffer, @kbd{C} cleans up
+fake pixel art into a new file, @kbd{RET} shows everything.
 
 @findex cmacs-ai-media-song
 @findex cmacs-ai-media-render-plan

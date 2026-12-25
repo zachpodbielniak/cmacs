@@ -44,15 +44,56 @@ gboolean cmacs_lrgscript_game_dispatch (guint64            game_id,
                                         CmacsLrgScriptHook hook,
                                         gdouble            delta);
 
+/* A game's level is in, or could not be loaded: ERROR says why, NULL when it
+ * is.  Lisp side; calls the game's `:level-ready' hook.  */
+void cmacs_lrgscript_game_level_ready (guint64 game_id, const gchar *error);
+
+/* A game is gone for good; forget its hooks.  Lisp side.  */
+void cmacs_lrgscript_game_forget (guint64 game_id);
+
 /* Build a CmacsLrgScriptGame bound to GAME_ID and host it in the render ctx
- * RENDER_CTX (opaque; a CmacsLibregnumRenderCtx*).  Implemented libregnum-side
- * in cmacs-lrgscript-game.c.  On failure returns FALSE and sets *ERR (g_free). */
+ * RENDER_CTX (opaque; a CmacsLibregnumRenderCtx*).  With FIT, what the draw
+ * hook draws in WIDTH x HEIGHT is scaled to the size of the view.  Implemented
+ * libregnum-side in cmacs-lrgscript-game.c.  On failure returns FALSE and sets
+ * *ERR (g_free). */
 gboolean cmacs_lrgscript_game_run_in_ctx (gpointer     render_ctx,
                                           guint64      game_id,
                                           const gchar *title,
                                           gint         width,
                                           gint         height,
+                                          gboolean     fit,
                                           gchar      **err);
+
+/* The size of a game's view, and where a point of the draw hook lands in it:
+ * at (X * *SCALE + *OX, Y * *SCALE + *OY).  FALSE when there is no such game. */
+gboolean cmacs_lrgscript_game_get_view (guint64  game_id,
+                                        gint    *width,
+                                        gint    *height,
+                                        gdouble *scale,
+                                        gdouble *ox,
+                                        gdouble *oy);
+
+/* Load the level at PATH into a game before its next frame, when GL can be
+ * used.  QUALITY is a level of LrgRenderQuality ("low"), or NULL for the
+ * level's own.  Without SCRIPTS the level's scripts are taken out first.
+ * cmacs_lrgscript_game_level_ready says how it went.  FALSE when there is no
+ * such game or quality. */
+gboolean cmacs_lrgscript_game_set_level (guint64      game_id,
+                                         const gchar *path,
+                                         const gchar *quality,
+                                         gboolean     scripts);
+
+/* The LrgWorld3D and LrgWorld3DRenderer of a game with a level, borrowed; NULL
+ * before it is in. */
+gpointer cmacs_lrgscript_game_get_world (guint64 game_id);
+gpointer cmacs_lrgscript_game_get_renderer (guint64 game_id);
+
+/* Make everything the level at PATH names that takes time -- meshes from
+ * recipes, textures, skies, grooms -- and leave it in libregnum's asset cache.
+ * Needs no GL.  Blocks; for a process of its own.  Prints progress to stdout,
+ * a line of "PERCENT NAME" at a time.  On failure returns FALSE and sets *ERR
+ * (g_free). */
+gboolean cmacs_lrgscript_bake_level (const gchar *path, gchar **err);
 
 G_END_DECLS
 

@@ -123,6 +123,15 @@ extern double cmacs_graph_layout_get_spin (CmacsGraphLayout *l);
 extern void   cmacs_graph_layout_set_ring_gap (CmacsGraphLayout *l, double gap);
 extern double cmacs_graph_layout_get_ring_gap (CmacsGraphLayout *l);
 
+/* How loosely the RINGS layout sets a department's members, 0..1.  0
+ * (the default) is a strict lattice of rows and columns.  Above it, rows
+ * are evenly filled and staggered, each member is nudged by a hash of its
+ * id, and the wedges trail back into arms; the order and the stability
+ * are the same. */
+extern void   cmacs_graph_layout_set_organic (CmacsGraphLayout *l,
+                                              double amount);
+extern double cmacs_graph_layout_get_organic (CmacsGraphLayout *l);
+
 /* What shape the RINGS layout bends its disc into.
  *
  * FLARE (the default) is a saucer: the height depends only on the
@@ -163,7 +172,7 @@ extern CmacsGraphGalaxyShape
  * TILT is the total arc the disc spans: the drop from the dish's centre
  * to its rim subtends exactly TILT at the reference radius, and for the
  * WARP shape the crest reaches it exactly.  With the thickness on top,
- * no node exceeds atan(1.34 * tan(TILT)).
+ * no node exceeds atan(1.15 * tan(TILT)).
  *
  * The height axis is Y (a 3D planar layout lies in the world's ground
  * plane, XZ).  Only the RINGS layout warps, and only in 3D: `place_set'
@@ -199,6 +208,37 @@ extern double cmacs_graph_layout_warp_height (CmacsGraphLayout *l,
                                               double r, double angle);
 
 extern CmacsGraphLayoutKind cmacs_graph_layout_get_kind (CmacsGraphLayout *l);
+
+/* ---- Framing ------------------------------------------------------
+ *
+ * The camera that shows the visible nodes, as large as they fit and in
+ * the middle of the frame.  Exact for a perspective camera: it solves
+ * for the distance and the offset instead of backing off by a multiple
+ * of the extent.  Positions are where a running tween is GOING.
+ *
+ * A concentric layout is framed about its axis: the target stays on it,
+ * so that turning the view turns the disc about its own centre. */
+typedef struct
+{
+  gboolean flat;             /* head-on at the XY plane; no angles */
+  double   azimuth;          /* radians round Y, 0 = from +Z */
+  double   elevation;        /* radians above the ground plane */
+  double   fov;              /* vertical field of view, radians */
+  double   aspect;           /* width / height */
+  double   margin;           /* 1 = touching the edges */
+  double   headroom;         /* fraction of the height left free at the
+                                top, for labels standing above nodes */
+  double   trim;             /* fraction of a cloud that may be left
+                                outside when it lies well clear of the
+                                rest: one stray pair should not decide the
+                                size of a thousand.  Not used for a
+                                concentric layout. */
+} CmacsGraphFrame;
+
+/* FALSE when nothing is visible; POS and TARGET are then untouched. */
+extern gboolean cmacs_graph_layout_frame (CmacsGraphLayout *l, CmacsGraph *g,
+                                          const CmacsGraphFrame *want,
+                                          double pos[3], double target[3]);
 
 /* ---- Tweening -----------------------------------------------------
  *

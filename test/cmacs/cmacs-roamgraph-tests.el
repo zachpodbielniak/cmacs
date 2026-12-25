@@ -743,6 +743,48 @@ ink downward instead."
         ;; it did.  If the flip were inverted this is what would grow.
         (should (= (nth 3 labelled) (nth 3 bare)))))))
 
+(defun cmacs-roamgraph-tests--label-frame (title)
+  "Return the PNG bytes of a one-note graph whose note is called TITLE."
+  (cmacs-roamgraph-tests--with-graph
+      (buf (vector (list :id "solo" :title title)) [] 2)
+    (cmacs-roamgraph--configure-labels)
+    (cmacs-libregnum-set-node-label-mode buf 0 'always)
+    (cmacs-libregnum-set-inscene-labels buf t)
+    (let ((f (make-temp-file "rg-label-" nil ".png")))
+      (unwind-protect
+          (progn
+            (cmacs-libregnum-snapshot buf f)
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (insert-file-contents-literally f)
+              (buffer-string)))
+        (delete-file f)))))
+
+(ert-deftest cmacs-roamgraph-test-labels-in-other-scripts ()
+  "A title in a script the label font lacks is drawn, not boxed.
+
+Two different titles of one length drew the SAME picture: a row of
+missing-glyph boxes, because only Latin had been baked."
+  (cmacs-roamgraph-tests--skip)
+  (skip-unless (and (executable-find "fc-list")
+                    (not (string-empty-p
+                          (shell-command-to-string
+                           "fc-list ':lang=ja' file")))))
+  (should-not (equal (cmacs-roamgraph-tests--label-frame "\u65e5\u672c")
+                     (cmacs-roamgraph-tests--label-frame "\u6728\u5c71"))))
+
+(ert-deftest cmacs-roamgraph-test-notes-are-lit-balls ()
+  "Every note is one instance in the lit pass, and a rebuild adds none."
+  (cmacs-roamgraph-tests--skip)
+  (skip-unless (fboundp 'cmacs-libregnum-orb-count))
+  (cmacs-roamgraph-tests--with-graph
+      (buf (cmacs-roamgraph-tests--nodes "a" "b" "c")
+           (vector '(:from "a" :to "b")) 3)
+    (should (= 3 (cmacs-libregnum-orb-count buf)))
+    (cmacs-roamgraph-set-graph buf (cmacs-roamgraph-tests--nodes "a" "b")
+                               (vector '(:from "a" :to "b")) 3)
+    (should (= 2 (cmacs-libregnum-orb-count buf)))))
+
 ;;;; Spatial navigation primitives -------------------------------------
 
 (ert-deftest cmacs-roamgraph-test-nearest-in-direction ()

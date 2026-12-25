@@ -385,5 +385,155 @@ the introspection data."
                   :type 'args-out-of-range)
     (should (integerp value))))
 
+;;; Types, out arguments, arrays, names
+
+(ert-deftest cmacs-gi-test-type-functions ()
+  "\"Type.function\" reaches constructors, statics and methods of types."
+  (skip-unless (cmacs-feature-p 'gi))
+  (gi-require "Gio" "2.0")
+  ;; A struct's constructor, and a method called by name.
+  (let ((when (gi-call "GLib" "DateTime.new_utc" 2026 12 25 1 2 3)))
+    (should (equal (gi-call "GLib" "DateTime.format" when "%Y") "2026"))
+    (should (= (gi-method when "get_month") 12)))
+  ;; An interface's function; the object's own class is in no typelib.
+  (let ((file (gi-call "Gio" "File.new_for_path" "/tmp/x")))
+    (should (gobject-p file))
+    (should (equal (gi-method file "get_basename") "x")))
+  ;; A method of a parent class.
+  (let ((icon (gi-call "Gio" "ThemedIcon.new" "folder")))
+    (should (stringp (gi-method icon "to_string"))))
+  (should (gi-function-info "Gio" "File.new_for_path"))
+  (should-not (gi-function-info "Gio" "File.nonsense")))
+
+(ert-deftest cmacs-gi-test-loads-the-namespace ()
+  "`gi-call' loads a namespace nobody asked for yet, or says it cannot."
+  (skip-unless (cmacs-feature-p 'gi))
+  (should-error (gi-call "NoSuchNamespace9" "x") :type 'gi-error))
+
+(ert-deftest cmacs-gi-test-out-arguments ()
+  "What comes out is returned: alone, or in a list after the value."
+  (skip-unless (cmacs-feature-p 'gi))
+  (gi-require "GLib" "2.0")
+  (let ((when (gi-call "GLib" "DateTime.new_utc" 2026 12 25 1 2 3)))
+    ;; No value, three of them.
+    (should (equal (gi-method when "get_ymd") '(2026 12 25))))
+  ;; A value, and an array whose length is not mentioned.
+  (let ((file (make-temp-file "cmacs-gi" nil nil "hello")))
+    (unwind-protect
+        (should (equal (gi-call "GLib" "file_get_contents" file) '(t "hello")))
+      (delete-file file)))
+  ;; An error is an error, not a value.
+  (should-error (gi-call "GLib" "file_get_contents" "/nonexistent/x")
+                :type 'gi-error))
+
+(ert-deftest cmacs-gi-test-arrays ()
+  "Lists and vectors are arrays, both ways."
+  (skip-unless (cmacs-feature-p 'gi))
+  (gi-require "GLib" "2.0")
+  (should (equal (gi-call "GLib" "build_filenamev" '("a" "b" "c")) "a/b/c"))
+  (should (equal (gi-call "GLib" "build_filenamev" ["a" "b"]) "a/b"))
+  (should (equal (gi-call "GLib" "strsplit" "x:y:z" ":" -1) '("x" "y" "z")))
+  ;; Bytes, with their length.
+  (should (equal (gi-call "GLib" "base64_encode" "hello") "aGVsbG8="))
+  (should (equal (gi-call "GLib" "base64_encode" '(104 101 108 108 111))
+                 "aGVsbG8="))
+  (should (equal (gi-call "GLib" "base64_decode" "aGVsbG8=") "hello"))
+  (should-error (gi-call "GLib" "base64_encode" '(104 256))
+                :type 'args-out-of-range)
+  (should-error (gi-call "GLib" "build_filenamev" '("a" 2)))
+  (should-error (gi-call "GLib" "build_filenamev" "a") :type 'gi-error))
+
+(ert-deftest cmacs-gi-test-enum-arguments-by-name ()
+  "Enumerations and flags take names, with dashes or underscores."
+  (skip-unless (cmacs-feature-p 'gi))
+  (gi-require "GLib" "2.0")
+  (let ((sum (gi-call "GLib" "compute_checksum_for_string" 2 "x" -1)))
+    (dolist (type '(sha256 :sha256 "sha256"))
+      (should (equal sum (gi-call "GLib" "compute_checksum_for_string"
+                                  type "x" -1)))))
+  (let ((err (should-error (gi-call "GLib" "compute_checksum_for_string"
+                                    'sha257 "x" -1)
+                           :type 'gi-error)))
+    ;; It says what there is.
+    (should (string-search "sha512" (cadr err))))
+  (gi-require "Gio" "2.0")
+  (dolist (flags '((is-service non_unique) (is_service "non-unique")))
+    (let ((app (gi-call "Gio" "Application.new" nil flags)))
+      (should (= (gi-method app "get_flags")
+                 (logior (gi-enum "Gio" "ApplicationFlags" "is_service")
+                         (gi-enum "Gio" "ApplicationFlags" "non_unique")))))))
+
+(ert-deftest cmacs-gi-test-wrong-arguments-do-not-reach-c ()
+  "Wrong objects, boxed values and counts signal with the argument's name."
+  (skip-unless (cmacs-feature-p 'gi))
+  (gi-require "Gio" "2.0")
+  (let ((icon (gi-call "Gio" "ThemedIcon.new" "folder"))
+        (when (gi-call "GLib" "DateTime.new_utc" 2026 12 25 1 2 3)))
+    (should-error (gi-method when "compare" icon) :type 'gi-error)
+    (should-error (gi-method when "difference"
+                             (gi-call "GLib" "main_context_default"))
+                  :type 'gi-error)
+    (should-error (gi-call "GLib" "DateTime.format" icon "%Y")
+                  :type 'gi-error)
+    (let ((err (should-error (gi-method when "format") :type 'gi-error)))
+      (should (string-search "format" (cadr err))))))
+
+;;; What is linked into the executable
+
+(defmacro cmacs-gi-tests--libregnum ()
+  "Skip unless this build has libregnum and its typelibs."
+  '(skip-unless (and (cmacs-feature-p 'gi) (bound-and-true-p IS-CMACS-LIBREGNUM)
+                    (executable-find "g-ir-compiler"))))
+
+(ert-deftest cmacs-gi-test-libregnum-is-this-program ()
+  "libregnum and graylib are called in the executable, not in a library.
+Their typelibs named liblibregnum.so.0, so no function was ever found."
+  (cmacs-gi-tests--libregnum)
+  (let ((color (gi-call "Graylib" "Color.new" 1 2 3 4))
+        (level (gi-call "Libregnum" "Level.new" "My level")))
+    (should color)
+    (should (equal (gi-method level "get_name") "My level"))
+    ;; A method it has from its parent class or itself; out arguments.
+    (should (gobject-p (gi-call "Libregnum" "InputManager.get_default")))
+    (should (= 2 (length (gi-method (gi-call "Libregnum"
+                                             "InputManager.get_default")
+                                    "get_mouse_position"))))
+    ;; A boxed value of another type is refused.
+    (should-error (gi-call "Graylib" "draw_clear_background"
+                           (gi-call "Graylib" "Vector2.new" 1 2))
+                  :type 'gi-error)
+    ;; An array the caller fills in, and one that has to have its length.
+    (let ((entity (gi-call "Libregnum" "Entity3D.new" "e")))
+      (gi-method entity "set_position" [1 2 3.5])
+      (should (equal (gi-method entity "get_position") '(1.0 2.0 3.5)))
+      (should-error (gi-method entity "set_position" [1 2])
+                    :type 'gi-error)))
+  (when (file-readable-p "/proc/self/maps")
+    (with-temp-buffer
+      (insert-file-contents-literally "/proc/self/maps")
+      (should-not (search-forward "liblibregnum" nil t))
+      (should-not (search-forward "libgraylib" nil t)))))
+
+(ert-deftest cmacs-gi-test-every-name-in-lisp-exists ()
+  "Every literal GI name cmacs's Lisp uses is in the typelib.
+The game helpers called functions that never existed, inside an
+`ignore-errors'."
+  (cmacs-gi-tests--libregnum)
+  (let ((seen 0))
+    (dolist (file (directory-files
+                   (file-name-directory (locate-library "cmacs-gi.el"))
+                   t "\\.el\\'"))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (while (re-search-forward
+                (concat "(\\(?:cmacs-\\)?gi-call[ \t\n]+"
+                        "\"\\(Graylib\\|Libregnum\\)\"[ \t\n]+\"\\([^\"]+\\)\"")
+                nil t)
+          (let ((ns (match-string 1)) (name (match-string 2)))
+            (setq seen (1+ seen))
+            (ert-info ((format "%s: %s.%s" file ns name))
+              (should (gi-function-info ns name)))))))
+    (should (> seen 5))))
+
 (provide 'cmacs-gi-tests)
 ;;; cmacs-gi-tests.el ends here

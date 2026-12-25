@@ -76,8 +76,31 @@
   :type '(cons integer integer)
   :group 'cmacs-roamgraph)
 
-(defcustom cmacs-roamgraph-label-size 13
-  "Height in pixels of in-scene node labels."
+(defcustom cmacs-roamgraph-background 'nebula
+  "What is drawn behind the graph.
+
+`nebula\=' and `starfield\=' are generated in the colours of
+`cmacs-roamgraph-background-colors\=', `gradient\=' is those colours alone,
+and nil is the plain dark background."
+  :type '(choice (const nebula) (const starfield) (const gradient)
+                 (const :tag "Plain" nil))
+  :group 'cmacs-roamgraph)
+
+(defcustom cmacs-roamgraph-background-colors '(#x202C4CFF . #x07080EFF)
+  "Colours (TOP . BOTTOM) of the background, as 0xRRGGBBAA integers."
+  :type '(cons integer integer)
+  :group 'cmacs-roamgraph)
+
+(defcustom cmacs-roamgraph-starfield 900
+  "How many stars surround the graph, or 0 for none.
+Only with a `cmacs-roamgraph-background\=' of `nebula\='."
+  :type 'natnum
+  :group 'cmacs-roamgraph)
+
+(defcustom cmacs-roamgraph-label-size 15
+  "Height in pixels of in-scene node labels, in a view 800 pixels high.
+A taller view gets proportionally larger ones, up to twice this: a label
+of a fixed size is unreadable on a large screen."
   :type 'integer
   :group 'cmacs-roamgraph)
 
@@ -765,6 +788,17 @@ loop from inside the GLib dispatch re-enters the event machinery."
     (when cmacs-roamgraph--selected
       (cmacs-roamgraph--select cmacs-roamgraph--selected nil 'rebuild))))
 
+(defun cmacs-roamgraph--apply-label-size (buf &optional height)
+  "Size BUF's labels for a view HEIGHT pixels high, its window's by default."
+  (let* ((win (get-buffer-window buf t))
+         (h (or height (and win (window-body-height win t))
+                (cdr cmacs-roamgraph-default-size)))
+         (px (round (* cmacs-roamgraph-label-size
+                       (min 2.0 (max 1.0 (/ h 800.0)))))))
+    (when (fboundp 'cmacs-libregnum-set-label-style)
+      (cmacs-libregnum-set-label-style buf px t t
+                                       cmacs-roamgraph-max-labels))))
+
 (defun cmacs-roamgraph--configure-labels ()
   "Set up the in-scene label pass for this buffer.
 
@@ -775,10 +809,9 @@ would be useless."
     (when (fboundp 'cmacs-libregnum-set-label-font)
       (let ((ff (and (fboundp 'cmacs-libregnum-default-font-file)
                      (cmacs-libregnum-default-font-file))))
-        (when ff (ignore-errors (cmacs-libregnum-set-label-font buf ff 32)))))
+        (when ff (ignore-errors (cmacs-libregnum-set-label-font buf ff 48)))))
     (when (fboundp 'cmacs-libregnum-set-label-style)
-      (cmacs-libregnum-set-label-style buf cmacs-roamgraph-label-size
-                                       t t cmacs-roamgraph-max-labels))
+      (cmacs-roamgraph--apply-label-size buf))
     (when (fboundp 'cmacs-libregnum-set-label-decor)
       ;; A plate behind the text (edges run straight through it
       ;; otherwise) and screen-space rings on the selection, the hovered
@@ -795,8 +828,21 @@ would be useless."
       (cmacs-libregnum-set-wheel-up-zooms-in buf t))
     (when (fboundp 'cmacs-libregnum-set-selection-style)
       ;; The default marker is a wireframe cube, which is right for the
-      ;; file-tree scene but wrong around a sphere.
-      (cmacs-libregnum-set-selection-style buf 'halo))
+      ;; file-tree scene but wrong around a sphere; the ring that the
+      ;; label pass draws is the marker here.
+      (cmacs-libregnum-set-selection-style buf 'none))
+    (when (fboundp 'cmacs-libregnum-set-background)
+      (ignore-errors
+        (cmacs-libregnum-set-background
+         buf (or cmacs-roamgraph-background 'none)
+         (car cmacs-roamgraph-background-colors)
+         (cdr cmacs-roamgraph-background-colors))))
+    (when (fboundp 'cmacs-libregnum-set-starfield)
+      (ignore-errors
+        (cmacs-libregnum-set-starfield
+         buf (if (eq cmacs-roamgraph-background 'nebula)
+                 cmacs-roamgraph-starfield 0)
+         420.0)))
     (when (fboundp 'cmacs-libregnum-set-inscene-labels)
       (cmacs-libregnum-set-inscene-labels buf t))))
 
@@ -861,7 +907,9 @@ and resamples the in-scene label text into mush."
           ;; every pick lands offset.
           (let ((w (window-body-width win t)) (h (window-body-height win t)))
             (when (and (> w 1) (> h 1))
-              (ignore-errors (cmacs-libregnum-resize buf w h)))))))))
+              (ignore-errors
+                (cmacs-libregnum-resize buf w h)
+                (cmacs-roamgraph--apply-label-size buf h)))))))))
 
 (defun cmacs-roamgraph--on-size-change (&optional _frame)
   "Coalesce window size changes into one refit."

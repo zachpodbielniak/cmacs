@@ -53,11 +53,11 @@
                   (&optional window frame))
 
 (defconst cmacs-lrgterm-tools--arrangements
-  '("single-panel" "per-window" "free")
+  '("single-panel" "per-window" "free" "carousel" "grid" "stack")
   "The 3D panel arrangements, in the order the cycle tool visits them.")
 
 (defconst cmacs-lrgterm-tools--environments
-  '("void" "workshop" "cockpit")
+  '("void" "workshop" "cockpit" "sky" "studio")
   "The 3D ambient environments, in the order the cycle tool visits them.")
 
 (defun cmacs-lrgterm-tools--frame ()
@@ -124,7 +124,8 @@ environment."
             (cmacs-lrg-3d-environment f))))
 
 (cmacs-brigade-deftool lrgterm-3d-cycle-arrangement
-    "Cycle the 3D panel arrangement (single-panel -> per-window -> free)."
+    "Cycle the 3D panel arrangement (single-panel -> per-window -> free \
+-> carousel -> grid -> stack)."
     ()
   :group 'lrgterm
   :destructive t
@@ -138,7 +139,8 @@ environment."
                              (format "arrangement -> %s" next))))
 
 (cmacs-brigade-deftool lrgterm-3d-cycle-environment
-    "Cycle the 3D ambient environment (void -> workshop -> cockpit)."
+    "Cycle the 3D ambient environment (void -> workshop -> cockpit -> sky \
+-> studio)."
     ()
   :group 'lrgterm
   :destructive t

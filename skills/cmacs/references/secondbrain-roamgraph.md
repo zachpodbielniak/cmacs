@@ -50,7 +50,7 @@ In-editor org-roam-ui replacement; needs `--with-cmacs-roamgraph` (+ libregnum, 
 
 Keys in the view: `h j k l` spatial; `]` / `[` descend / ascend (breadcrumb); `>` `<` peers; `o` pick a link; `/` incremental search; `g /` jump by name; `RET` open at the heading; `O` other window; `y` copy `[[id:]]`; `g r` re-root, `u` undo; `t` tag filter, `c` clear, `z` orphans, `C` colour scheme (`para degree tag recency`); `D` dashboard panes, `e` nodes, `i` inspector, `T` tags, `W` close panes.
 
-Data: `cmacs-roamgraph-source` (`auto`) reads `cmacs-roamgraph-db-location` via builtin SQLite, no org-roam package needed. Only `id` links become edges (`cmacs-roamgraph-include-cite-links` adds cites). Values are emacsql-`prin1`'d: unwrap with `cmacs-roamgraph-db--unwrap`. Orphans hidden by default (`cmacs-roamgraph-show-orphans`). Extend the inspector with `cmacs-roamgraph-register-inspector-action`.
+Data: `cmacs-roamgraph-source` (`auto`) reads `cmacs-roamgraph-db-location` via builtin SQLite, no org-roam package needed. Only `id` links become edges (`cmacs-roamgraph-include-cite-links` adds cites). Values are emacsql-`prin1`'d: unwrap with `cmacs-roamgraph-db--unwrap`. Orphans hidden by default (`cmacs-roamgraph-show-orphans`). Look: `cmacs-roamgraph-background` (`nebula`; nil = plain), `cmacs-roamgraph-starfield`, `cmacs-roamgraph-label-size` (15, scales with the view); node area goes by link count. Extend the inspector with `cmacs-roamgraph-register-inspector-action`.
 
 ## secondbrain ARMS (`cmacs-secondbrain*.el`, `cmacs/secondbrain/`)
 
@@ -66,6 +66,7 @@ Your agentic workspace as four rings around a centre: **Skills** (inner) → **M
 | `i` / `p` / `W` | Inspector / preview / close panes |
 | `I` | Ingest from the view |
 | `cmacs-secondbrain-enabled-sources` | Which sources contribute |
+| `cmacs-secondbrain-organic` / `-link-bundling` / `-view-angle` | Loose rings 0..1 (0 = lattice) / long links bend to the centre 0..1 / `(AZIMUTH . ELEVATION)` the 3D view is framed from |
 
 A failing source costs one ring member, not the map. Add members by registration, never by patching:
 

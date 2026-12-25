@@ -45,17 +45,47 @@ extern gboolean cmacs_gnuseye_build (CmacsLibregnumRenderCtx *r,
 /* True once the globe exists on R. */
 extern gboolean cmacs_gnuseye_built_p (CmacsLibregnumRenderCtx *r);
 
-/* Swap the base equirectangular texture (re-skins the whole sphere). */
-extern gboolean cmacs_gnuseye_globe_set_base_texture
-                (CmacsLibregnumRenderCtx *r, const char *path);
+/* The maps on the globe.  Each is a plain equirectangular image. */
+typedef enum
+{
+  CMACS_GNUSEYE_MAP_DAY = 0,
+  CMACS_GNUSEYE_MAP_NIGHT,      /* city lights */
+  CMACS_GNUSEYE_MAP_CLOUDS,     /* brightness = cloud */
+  CMACS_GNUSEYE_MAP_WEATHER,    /* the overlay channels'; not settable */
+  CMACS_GNUSEYE_MAP_SKY,        /* stars, galactic coordinates */
+  CMACS_GNUSEYE_N_MAPS,
+  CMACS_GNUSEYE_MAP_RING = 16   /* Saturn's rings, a radial strip */
+} CmacsGnuseyeMap;
 
-/* Live-tile overlay: blit an RGBA buffer (w*h*4, top-down) into the equirect
- * texture's sub-rectangle bounded by (lat0,lon0)..(lat1,lon1) in degrees.
- * Only the covered texels are uploaded (grl_texture_update_rec). */
-extern gboolean cmacs_gnuseye_globe_update_region
-                (CmacsLibregnumRenderCtx *r,
-                 const unsigned char *rgba, int w, int h,
-                 double lat0, double lon0, double lat1, double lon1);
+/* Show the image at PATH as map WHICH; NULL takes the map off.  Decoding
+ * happens on a worker thread and what was there stays until the new one is
+ * ready.  FALSE when PATH is not an image. */
+extern gboolean cmacs_gnuseye_globe_set_map (CmacsLibregnumRenderCtx *r,
+                                             CmacsGnuseyeMap which,
+                                             const char *path);
+extern const char *cmacs_gnuseye_globe_get_map (CmacsLibregnumRenderCtx *r,
+                                                CmacsGnuseyeMap which);
+/* Maps still being decoded or uploaded. */
+extern int cmacs_gnuseye_maps_pending (void);
+
+/* How the globe is drawn.  0 turns a thing off, 1 is its normal strength. */
+typedef struct
+{
+  float night_floor;            /* brightness of the unlit side, 0..1 */
+  float city_lights;
+  float clouds;                 /* opacity */
+  float atmosphere;
+  float stars;                  /* gain of the sky map */
+  int   max_texture;            /* widest map kept in GL */
+} CmacsGnuseyeAppearance;
+
+extern void cmacs_gnuseye_get_appearance (CmacsGnuseyeAppearance *out);
+extern void cmacs_gnuseye_set_appearance (CmacsLibregnumRenderCtx *r,
+                                          const CmacsGnuseyeAppearance *look);
+
+/* FN asks for a new frame of R: the render half cannot reach the view. */
+extern void cmacs_gnuseye_set_redraw_func
+                (void (*fn) (CmacsLibregnumRenderCtx *r));
 
 /* Optional idle spin about the polar axis (degrees, absolute). */
 extern void   cmacs_gnuseye_globe_set_spin (CmacsLibregnumRenderCtx *r,
@@ -82,13 +112,14 @@ extern int  cmacs_gnuseye_add_marker (CmacsLibregnumRenderCtx *r,
                                       int label_mode);
 
 /* Persistent coastline/landmass overlay drawn in OUR lat/lon convention, so
- * it always aligns with the markers (unlike a raster texture, which is bound
- * to the sphere mesh's own UV layout).  add appends one polyline (lat/lon
+ * it always aligns with the markers.  WIDTH is in pixels (<= 0: default);
+ * FADE > 0 hides the line from farther away than that.  add appends one polyline (lat/lon
  * arrays, degrees) as a static drawable lifted just above the surface; clear
  * removes them all. */
 extern void cmacs_gnuseye_add_coastline (CmacsLibregnumRenderCtx *r,
                                          const double *lats, const double *lons,
-                                         int n, unsigned int rgba);
+                                         int n, unsigned int rgba,
+                                         double width, double fade);
 extern void cmacs_gnuseye_clear_coastlines (CmacsLibregnumRenderCtx *r);
 
 /* Country flag: a camera-facing billboard at (lat,lon) textured with the
@@ -106,11 +137,10 @@ extern void cmacs_gnuseye_add_arc (CmacsLibregnumRenderCtx *r,
                                    const double *alts, int n,
                                    unsigned int rgba);
 
-/* Point the orbit camera at (lat,lon) from RANGE world units out.  When
- * ANIMATE is true, uses libregnum's focus tween; otherwise snaps. */
+/* Point the orbit camera at (lat,lon) from RANGE world units out, at once.
+ * (The flight there is a timer on the lisp.h side.) */
 extern void cmacs_gnuseye_camera_goto (CmacsLibregnumRenderCtx *r,
-                                       double lat, double lon, double range,
-                                       gboolean animate);
+                                       double lat, double lon, double range);
 
 /* Ray-pick a view-local pixel (VX,VY) in a VW x VH viewport to the geographic
  * point under it: casts the camera ray through the pixel and intersects the
@@ -135,16 +165,17 @@ extern gboolean cmacs_gnuseye_flat_p (CmacsLibregnumRenderCtx *r);
 extern void cmacs_gnuseye_project (double lat, double lon, double alt,
                                    double *x, double *y, double *z);
 
-/* Textured celestial bodies: persistent positioned textured spheres (same
- * equirect-warp pipeline as the Earth).  set_body upserts KEY -- a cheap
- * position move when the model exists, else builds it from TEXTURE_PATH
- * (PNG; FALSE when the texture is missing/unreadable).  clear removes all.
+/* Textured celestial bodies: persistent positioned textured spheres, lit
+ * from where the Sun is.  set_body upserts KEY -- a cheap move when the
+ * model exists, else builds it, plain RGBA until the map at TEXTURE_PATH is
+ * loaded (FALSE when that is not an image).  Saturn gets its rings and the
+ * Sun its glow.  clear removes all.
  * convert_image_to_png converts any gdk-pixbuf-readable file (JPEG maps)
- * to PNG for the raylib loader. */
+ * to PNG. */
 extern gboolean cmacs_gnuseye_set_body (CmacsLibregnumRenderCtx *r,
                                         const char *key,
                                         double lat, double lon, double alt_m,
-                                        double radius,
+                                        double radius, unsigned int rgba,
                                         const char *texture_path);
 extern void cmacs_gnuseye_clear_bodies (CmacsLibregnumRenderCtx *r);
 extern gboolean cmacs_gnuseye_convert_image_to_png (const char *src,
@@ -159,6 +190,9 @@ extern void cmacs_gnuseye_set_sun_direction (CmacsLibregnumRenderCtx *r,
 extern void cmacs_gnuseye_set_sun_time (CmacsLibregnumRenderCtx *r,
                                         double unix_s);
 
+/* Where the Sun is drawn, in world units. */
+extern void cmacs_gnuseye_sun_position (double out[3]);
+
 /* Filled translucent polygon draped on the globe (alert zones, choropleth,
  * aurora, AOIs).  LATS/LONS are an equal-length ring of degrees (the closing
  * vertex may be omitted).  RGBA is packed 0xRRGGBBAA; a moderate alpha gives a
@@ -171,6 +205,12 @@ extern void cmacs_gnuseye_add_polygon (CmacsLibregnumRenderCtx *r,
                                        gboolean persistent);
 extern void cmacs_gnuseye_clear_polygons (CmacsLibregnumRenderCtx *r,
                                           gboolean persistent);
+
+/* Any thread.  Check that SRC is a complete image, scale it to at most
+ * MAX_W wide (0 = keep) and put it at DST -- JPEG or PNG by DST's name --
+ * which appears whole or not at all.  On FALSE *ERROR_MSG says why. */
+extern gboolean cmacs_gnuseye_install_image (const char *src, const char *dst,
+                                             int max_w, gchar **error_msg);
 
 #endif /* HAVE_CMACS_GNUSEYE */
 #endif /* CMACS_GNUSEYE_GLOBE_H */

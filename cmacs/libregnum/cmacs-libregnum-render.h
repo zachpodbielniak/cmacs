@@ -91,30 +91,35 @@ extern void  cmacs_libregnum_render_ctx_body_model_add
 extern void  cmacs_libregnum_render_ctx_clear_body_models
                               (CmacsLibregnumRenderCtx *r);
 
-/* ── Translucent overlay shells ───────────────────────────────────
- * Keyed alpha-blended models draped concentrically over the background
- * globe (gnuseye weather: radar, clouds).  Drawn after the background +
- * body models and BEFORE the polygon models, sorted ascending by
- * SORT_KEY (shell radius) so higher shells composite over lower, with
- * depth WRITES disabled -- later passes (alert zones, coastlines,
- * markers, labels) depth-test against the base globe only and always
- * read on top.  They rotate with the background spin so a draped
- * texture stays glued to the globe's geography.  `set' takes ownership
- * of MODEL (a GrlModel*, void* to keep this header raylib-free); NULL
- * removes KEY.  `get' returns the model borrowed. */
-extern void  cmacs_libregnum_render_ctx_overlay_model_set
-                              (CmacsLibregnumRenderCtx *r, const gchar *key,
-                               gpointer model, double sort_key);
-extern gpointer cmacs_libregnum_render_ctx_overlay_model_get
+extern void *cmacs_libregnum_render_ctx_body_model_get
                               (CmacsLibregnumRenderCtx *r, const gchar *key);
-extern void  cmacs_libregnum_render_ctx_overlay_set_alpha
+/* A body with a RADIUS hides the labels behind it. */
+extern void  cmacs_libregnum_render_ctx_body_model_set_radius
                               (CmacsLibregnumRenderCtx *r, const gchar *key,
-                               double alpha);
-extern void  cmacs_libregnum_render_ctx_overlay_set_enabled
+                               double radius);
+
+/* ── Sky dome, shells, prepare hook ──────────────────────────────
+ * The sky model is drawn first, centred on the camera, outside the depth
+ * buffer.  A shell is a keyed see-through model drawn after the bodies:
+ * additive (an atmosphere) or alpha-blended (a ring), depth-tested, not
+ * depth-written.  Both take ownership of MODEL; NULL removes.
+ *
+ * FN (DATA) runs at the start of every 3D frame, before anything is
+ * drawn, so a scene can be rebuilt once per frame however often its data
+ * changed.  It must not free the context.  NULL removes it. */
+extern void  cmacs_libregnum_render_ctx_set_sky_model
+                              (CmacsLibregnumRenderCtx *r, void *model);
+extern void  cmacs_libregnum_render_ctx_shell_set
                               (CmacsLibregnumRenderCtx *r, const gchar *key,
-                               gboolean enabled);
-extern void  cmacs_libregnum_render_ctx_clear_overlay_models
-                              (CmacsLibregnumRenderCtx *r);
+                               void *model, double x, double y, double z,
+                               gboolean additive, gboolean two_sided);
+extern gboolean cmacs_libregnum_render_ctx_shell_move
+                              (CmacsLibregnumRenderCtx *r, const gchar *key,
+                               double x, double y, double z);
+extern void  cmacs_libregnum_render_ctx_set_prepare_hook
+                              (CmacsLibregnumRenderCtx *r,
+                               void (*fn) (gpointer), gpointer data,
+                               GDestroyNotify free_data);
 
 /* Persistent static drawables (e.g. a coastline overlay): drawn every frame
  * after the background model, NOT cleared by clear_drawables.  add transfers
@@ -152,6 +157,11 @@ extern void  cmacs_libregnum_render_ctx_add_map_label
                                guint8 cr, guint8 cg, guint8 cb);
 extern void  cmacs_libregnum_render_ctx_clear_map_labels
                               (CmacsLibregnumRenderCtx *r);
+/* In-scene map label ID is only drawn with the camera nearer than REACH
+ * to the origin (0 = always). */
+extern void  cmacs_libregnum_render_ctx_map_label_set_reach
+                              (CmacsLibregnumRenderCtx *r, guint id,
+                               double reach);
 extern guint cmacs_libregnum_render_ctx_map_label_count
                               (CmacsLibregnumRenderCtx *r);
 extern gboolean cmacs_libregnum_render_ctx_map_label_at
@@ -213,62 +223,39 @@ extern gint  cmacs_libregnum_render_ctx_add_billboard_glow
                                float x, float y, float z,
                                float size, guint32 rgba);
 
-/* A shared, lazily built texture of a lit sphere: ambient + diffuse +
- * a tight specular + a rim term, with a soft circular alpha mask.
- *
- * This is how a node gets to look like a ball.  raylib draws an unlit
- * sphere in one flat colour, and the renderer's real lighting applies
- * only to MESH_ASSET models inside the editor build -- so a graph of a
- * few thousand spheres has no shading available to it at all.  A
- * camera-facing quad carrying a pre-lit sphere is the standard answer
- * (an impostor), and unlike a highlight offset in world space it is
- * correct from every camera angle rather than from one.
- *
- * Mip-mapped, because these are drawn at a few pixels across and
- * minifying a sharp texture without mipmaps shimmers on every camera
- * move.  Borrowed: the context owns it. */
-extern void *cmacs_libregnum_render_ctx_orb_texture
-                              (CmacsLibregnumRenderCtx *r);
 extern void  cmacs_libregnum_render_ctx_clear_billboards
                               (CmacsLibregnumRenderCtx *r);
 extern guint cmacs_libregnum_render_ctx_billboard_count
                               (CmacsLibregnumRenderCtx *r);
 
-/* ── Shaded orbs: real, lit sphere GEOMETRY ───────────────────────
+/* ── Lit balls ───────────────────────────────────────────────────
  *
- * The impostor above is a flat quad wearing a picture of a sphere, and
- * that is exactly what it eventually looks like: its highlight is baked
- * into screen space, so orbiting the scene never changes how any node is
- * lit and the map reads as a sheet of stickers.  These are real
- * spheres -- correct silhouettes, correct occlusion, correct depth --
- * shaded per vertex so they are round rather than the flat discs
- * raylib's own DrawSphere produces (it draws unlit, in one colour, and
- * this renderer's real lighting reaches only MESH_ASSET models inside
- * the editor build).
+ * Real spheres, instanced and shaded per pixel: a ball costs the CPU
+ * thirty-two bytes, so thousands of them are one draw call per LOD.
  *
  * Lighting is a world-fixed KEY plus a camera-following FILL, and having
- * both is the point.  A pure headlight looks like the answer and is the
- * trap: a sphere lit from wherever you happen to be standing looks
- * exactly the same from every angle, so the geometry would be real and
- * the picture would still read as a sheet of stickers.  A pure key light
- * is the opposite trap -- half the graph turns to silhouette as you
- * orbit, and in a map whose colours ARE the taxonomy an unidentifiable
- * node is a lost node.  Key for form, fill for legibility.
+ * both is the point.  A sphere lit from wherever you happen to be
+ * standing looks exactly the same from every angle, and reads as a
+ * sticker.  A pure key light is the opposite trap -- half the graph
+ * turns to silhouette as you orbit, and in a map whose colours ARE the
+ * taxonomy an unidentifiable node is a lost node.  Key for form, fill
+ * for legibility.
  *
- * Cost is vertices, so LOD is per orb and chosen by the caller from how
- * big the thing actually is: a department hub is worth triangles, a leaf
- * a few pixels across is not.  Normals do not vary between orbs -- every
- * one is the same unit sphere -- so the per-vertex lighting term is
- * computed ONCE PER FRAME per LOD and reused by every orb at that LOD.
- * That is what keeps thousands of lit spheres affordable.
+ * LOD only has to make the outline round; the caller picks it from how
+ * big the thing is on screen.  A ball whose alpha is below 255 is drawn
+ * after the links, farthest first.  add_orb returns -1 when the pass is
+ * not available, and the caller then draws ordinary geometry.
  *
  * Indices are their own space (not the billboards'), valid until the
  * next clear_orbs. */
 typedef enum
 {
-  CMACS_LIBREGNUM_ORB_LOD_LOW = 0,   /* 5x8   -- leaves in a crowd */
-  CMACS_LIBREGNUM_ORB_LOD_MED,       /* 6x10  -- ordinary nodes */
-  CMACS_LIBREGNUM_ORB_LOD_HIGH,      /* 12x20 -- landmarks */
+  CMACS_LIBREGNUM_ORB_LOD_LOW = 0,   /* 6x10  -- leaves in a crowd */
+  CMACS_LIBREGNUM_ORB_LOD_MED,       /* 10x18 -- ordinary nodes */
+  CMACS_LIBREGNUM_ORB_LOD_HIGH,      /* 24x40 -- landmarks */
+  /* Not balls: faceted solids, lit in the same pass. */
+  CMACS_LIBREGNUM_ORB_PRISM,         /* a hexagonal plate */
+  CMACS_LIBREGNUM_ORB_GEM,           /* a cut stone */
   CMACS_LIBREGNUM_ORB_LOD_COUNT
 } CmacsLibregnumOrbLod;
 
@@ -285,9 +272,80 @@ extern void  cmacs_libregnum_render_ctx_set_orb_color
 extern void  cmacs_libregnum_render_ctx_set_orb_radius
                               (CmacsLibregnumRenderCtx *r, gint idx,
                                float radius);
+/* SELF_LIGHT 0..1 lets a ball shine by itself whatever the light (the
+ * selection); LANDMARK 0..1 lights it from inside as well (a hub). */
+extern void  cmacs_libregnum_render_ctx_set_orb_material
+                              (CmacsLibregnumRenderCtx *r, gint idx,
+                               float self_light, float landmark);
 extern void  cmacs_libregnum_render_ctx_clear_orbs
                               (CmacsLibregnumRenderCtx *r);
 extern guint cmacs_libregnum_render_ctx_orb_count
+                              (CmacsLibregnumRenderCtx *r);
+
+/* ── Links, guides and circles ───────────────────────────────────
+ *
+ * A LINK runs from A to B along a quadratic curve bent toward C (NULL:
+ * straight), WIDTH_PX pixels wide at the distance the camera looks at,
+ * tapering toward its middle, with a colour (0xRRGGBBAA) at each end.  A
+ * GUIDE is the same without the taper, for scenery that is a line in its
+ * own right.  BEADS > 0 sends that many lights along a link, from A to
+ * B, moved by set_link_phase (in beads).
+ *
+ * A RING is a flat circle of RADIUS about NORMAL, WIDTH_PX wide, with
+ * FILL faintly inside it.
+ *
+ * All of these test depth and write none: they pass behind the nodes in
+ * front of them, and cut nothing.  Drawn after the opaque geometry.
+ * Indices are valid until the matching clear.  add_link returns -1 when
+ * the pass is not available. */
+extern gint  cmacs_libregnum_render_ctx_add_link
+                              (CmacsLibregnumRenderCtx *r,
+                               const float a[3], const float b[3],
+                               const float c[3], float width_px,
+                               guint32 rgba_a, guint32 rgba_b,
+                               gboolean guide);
+extern void  cmacs_libregnum_render_ctx_move_link
+                              (CmacsLibregnumRenderCtx *r, gint idx,
+                               const float a[3], const float b[3],
+                               const float c[3]);
+extern void  cmacs_libregnum_render_ctx_style_link
+                              (CmacsLibregnumRenderCtx *r, gint idx,
+                               float width_px, guint32 rgba_a,
+                               guint32 rgba_b, float beads);
+extern void  cmacs_libregnum_render_ctx_set_link_phase
+                              (CmacsLibregnumRenderCtx *r, double phase);
+extern void  cmacs_libregnum_render_ctx_clear_links
+                              (CmacsLibregnumRenderCtx *r);
+extern guint cmacs_libregnum_render_ctx_link_count
+                              (CmacsLibregnumRenderCtx *r);
+extern gint  cmacs_libregnum_render_ctx_add_ring
+                              (CmacsLibregnumRenderCtx *r,
+                               float x, float y, float z, float radius,
+                               const float normal[3], float width_px,
+                               guint32 rgba, guint32 fill);
+extern void  cmacs_libregnum_render_ctx_move_ring
+                              (CmacsLibregnumRenderCtx *r, gint idx,
+                               float x, float y, float z);
+extern void  cmacs_libregnum_render_ctx_set_ring_color
+                              (CmacsLibregnumRenderCtx *r, gint idx,
+                               guint32 rgba, guint32 fill);
+extern void  cmacs_libregnum_render_ctx_clear_rings
+                              (CmacsLibregnumRenderCtx *r);
+extern guint cmacs_libregnum_render_ctx_ring_count
+                              (CmacsLibregnumRenderCtx *r);
+
+/* ── Antialiasing ────────────────────────────────────────────────
+ *
+ * Every 3D view is drawn into a multisampled target of SAMPLES per pixel
+ * and resolved into its own texture; labels are drawn after that, at
+ * full sharpness.  0 or 1 turns it off.  More than the GPU has is
+ * clamped, and where there is no multisampling the picture is drawn as
+ * before.  One setting for the process.  Views that something else draws
+ * (a game, a guest, the lrgeditor shell, an image, a chart) are not
+ * touched.  ctx_samples is what R's last frame was drawn with. */
+extern void  cmacs_libregnum_render_set_antialiasing (int samples);
+extern int   cmacs_libregnum_render_get_antialiasing (void);
+extern int   cmacs_libregnum_render_ctx_samples
                               (CmacsLibregnumRenderCtx *r);
 
 /* ── Ribbons, starfield, breathing ───────────────────────────────
@@ -307,7 +365,10 @@ extern guint cmacs_libregnum_render_ctx_orb_count
  * warped disc is looked at from both faces.  CLOSED joins the last
  * station back to the first.  Indices are valid until clear_ribbons.
  *
- * The STARFIELD is COUNT small additive quads on a shell of RADIUS world
+ * The intensity is broken up into dust that trails round the axis, in the
+ * proportions of whatever the ribbons cover.
+ *
+ * The STARFIELD is COUNT points, sized in pixels, on a shell of RADIUS world
  * units about the origin, generated once from SEED.  The 2D background
  * kinds already paint stars and they are wallpaper: they do not move
  * when the camera does.  A shell that is part of the world parallaxes
@@ -369,6 +430,11 @@ typedef enum
 
 extern void cmacs_libregnum_render_ctx_set_node_label_mode
                               (CmacsLibregnumRenderCtx *r, gint id, int mode);
+/* A label stands clear of RADIUS (world units) round node ID instead of
+ * the node itself: for a node with a ring or a halo round it. */
+extern void cmacs_libregnum_render_ctx_set_node_clearance
+                              (CmacsLibregnumRenderCtx *r, gint id,
+                               float radius);
 extern int  cmacs_libregnum_render_ctx_get_node_label_mode
                               (CmacsLibregnumRenderCtx *r, gint id);
 extern void cmacs_libregnum_render_ctx_set_hovered

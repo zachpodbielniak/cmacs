@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * Draped raster overlays for the GNU's Eye globe: named channels (radar,
- * clouds, ...), each an LRU cache of mesh-UV-warped RGBA frames that are
- * alpha-composited (CPU-side, in z-order) over a pristine copy of the
- * globe's base texture -- the albedo stays opaque, so day/night shading,
- * spin, and marker registration all apply to the weather for free.
+ * clouds, ...), each an LRU cache of equirect RGBA frames.  The enabled
+ * ones are composited in z-order into one map that the globe's shader
+ * lays over the day/night imagery, so shading, spin, and marker
+ * registration all apply to the weather for free.
  * Implemented by cmacs-gnuseye-overlay-render.c (a render-half TU,
  * includes <libregnum.h>); driven from the lisp.h side by
  * cmacs-gnuseye-overlay.c through this header only, mirroring the
@@ -44,9 +44,8 @@ enum
 /* Create (or update) overlay channel NAME on R's globe.  RADIUS_SCALE is
  * the channel's z-order (higher composites over lower; the historical
  * shell-radius parameter).  TEX_W/TEX_H are accepted for compatibility
- * but ignored -- frames are warped to the globe texture's own mesh-UV
- * dimensions so they composite 1:1.  CACHE_BYTES caps the channel's
- * composed-frame cache (<= 0: 64 MiB).  Idempotent; FALSE when the globe
+ * but ignored -- every frame is 2048 x 1024 equirect.  CACHE_BYTES caps the channel's
+ * composed-frame cache (<= 0: 160 MiB, 20 frames).  Idempotent; FALSE when the globe
  * is absent or in flat-map mode (draped rasters are globe-only). */
 extern gboolean cmacs_gnuseye_overlay_ensure   (CmacsLibregnumRenderCtx *r,
                                                 const char *name,
@@ -61,8 +60,8 @@ extern gboolean cmacs_gnuseye_overlay_exists_p (CmacsLibregnumRenderCtx *r,
  * canvases to equirect (PROJECTION, +-85.0511 clamp, polar rows left
  * transparent), optionally map luminance to alpha (LUMA_LO/LUMA_GAIN in
  * 0..1 luma units, LUMA_LO < 0 disables; TINT_RGBA recolours, default
- * white) for opaque grayscale IR imagery, warp into the mesh-UV texture
- * layout, and cache the result under TAG (LRU-evicting, never the shown
+ * white) for opaque grayscale IR imagery, resample to a
+ * frame, and cache the result under TAG (LRU-evicting, never the shown
  * frame).  SHOW also uploads it to the GPU and makes it current.
  * Returns the number of tiles decoded (0 = nothing composed/cached). */
 extern int cmacs_gnuseye_overlay_compose_frame
@@ -92,7 +91,7 @@ extern gboolean cmacs_gnuseye_overlay_set_enabled (CmacsLibregnumRenderCtx *r,
                                                    gboolean enabled);
 
 /* Drop channel NAME (or ALL channels when NAME is NULL): render-slot
- * model, texture, shader, warp LUT, and frame cache. */
+ * model, texture, shader, and frame cache. */
 extern void cmacs_gnuseye_overlay_clear (CmacsLibregnumRenderCtx *r,
                                          const char *name);
 

@@ -1272,7 +1272,12 @@ if test "$with_cmacs_libregnum" != "no"; then
   # lrg-paint-font.c when `pkg-config fribidi' succeeds (FRIBIDI ?= 1 in its
   # config.mk), so the same probe decides here -- the whole-archived objects
   # then call fribidi_* and need -lfribidi after the archive.
-  for cmacs_lrg_sm in luajit python3-embed gjs-1.0 girepository-2.0 fribidi; do
+  # wayland-client: libregnum (>= 0.35.4) turns HAS_WAYLAND_INPUT on when the
+  # wayland development files are there, and lrg-input-method.c and
+  # lrg-clipboard-reader.c then call wl_proxy_* / wl_display_* directly.  temacs
+  # gets the library from gowl's link line, cmacs-screensaver-render does not.
+  for cmacs_lrg_sm in luajit python3-embed gjs-1.0 girepository-2.0 fribidi \
+                      wayland-client; do
     if $PKG_CONFIG --exists "$cmacs_lrg_sm" 2>/dev/null; then
       CMACS_LIBREGNUM_LIBS="$CMACS_LIBREGNUM_LIBS `$PKG_CONFIG --libs $cmacs_lrg_sm`"
     fi
@@ -1283,7 +1288,8 @@ if test "$with_cmacs_libregnum" != "no"; then
     cmacs-libregnum-input.o cmacs-libregnum-render.o \
     cmacs-libregnum-scene-tree.o cmacs-libregnum-scene-gobject.o \
     cmacs-libregnum-scene-mindmap.o cmacs-libregnum-dnd.o \
-    cmacs-libregnum-lrgeditor.o cmacs-libregnum-lrgeditor-defuns.o"
+    cmacs-libregnum-lrgeditor.o cmacs-libregnum-lrgeditor-defuns.o \
+    cmacs-libregnum-still.o cmacs-libregnum-still-defuns.o"
 fi
 if test "$with_cmacs_lrgterm" != "no"; then
   # output_lrg renders the whole Emacs UI through libregnum's Lrg* surface/atlas
@@ -1354,7 +1360,8 @@ if test "$with_cmacs_imgedit" != "no"; then
   AC_DEFINE([HAVE_CMACS_IMGEDIT], 1, [CMacs 2D image / sprite editor])
   dnl cmacs-imgedit-clip.o: in-process GTK image clipboard (pgtk builds;
   dnl stubs elsewhere) -- compositor-portable copy/paste for annotations.
-  CMACS_IMGEDIT_OBJ="cmacs-imgedit-init.o cmacs-imgedit-defuns.o cmacs-imgedit-doc.o cmacs-imgedit-clip.o"
+  CMACS_IMGEDIT_OBJ="cmacs-imgedit-init.o cmacs-imgedit-defuns.o cmacs-imgedit-doc.o cmacs-imgedit-clip.o \
+    cmacs-imgedit-cleanup.o"
 fi
 if test "$with_cmacs_calculator" != "no"; then
   # The calculator engine is Elisp over GNU Calc (which ships with Emacs), so
@@ -1745,7 +1752,8 @@ if test "$with_cmacs_gnuseye" != "no"; then
   AC_DEFINE([HAVE_CMACS_GNUSEYE], 1, [CMacs gnuseye live planetary globe])
   CMACS_GNUSEYE_OBJ="cmacs-gnuseye-init.o cmacs-gnuseye-defuns.o \
     cmacs-gnuseye-geo.o cmacs-gnuseye-sgp4.o cmacs-gnuseye-http.o \
-    cmacs-gnuseye-globe.o cmacs-gnuseye-overlay.o \
+    cmacs-gnuseye-globe.o cmacs-gnuseye-texture.o cmacs-gnuseye-lines.o \
+    cmacs-gnuseye-overlay.o \
     cmacs-gnuseye-overlay-render.o"
 fi
 if test "$with_cmacs_roamgraph" != "no"; then

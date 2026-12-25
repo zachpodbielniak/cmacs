@@ -77,6 +77,30 @@ real-time rather than a slideshow:
    under a mutex held only for the pointer swap, so the paint hook
    never blocks on an in-flight render.
 
+*Antialiasing.*  Every 3D view is drawn into a multisampled target
+(=cmacs-libregnum-antialias=, 4 samples per pixel by default; nil turns
+it off) and resolved into the view's own texture.  Labels are drawn
+after that, straight onto the texture, so they stay sharp.  Where the
+GPU has no multisampling, views are drawn as they were before.  Games,
+the lrgeditor shell and other hosted drawing are not touched: they draw
+themselves.  =(cmacs-libregnum-antialiasing BUFFER)= says what a view's
+last frame was drawn with.
+
+*A view is opaque.*  Blending leaves the target's alpha below 1 wherever
+something translucent was drawn, and the picture is then painted over the
+frame, and written to a PNG, as ARGB -- so the frame shone through every
+line, and a snapshot turned pale blue lines green.  The alpha is set to 1
+at the end of a frame.
+
+*What is drawn in which order.*  Sky, stars, opaque geometry (batched),
+lit balls, links and rings, translucent geometry farthest first,
+billboards, glows, particles, resolve, labels.  Everything see-through
+tests depth and writes none.  The GPU passes are in
+=cmacs-libregnum-gfx.h=, which only =cmacs-libregnum-render.c= includes.
+A bake (the sky, the dust) binds a target of its own and must happen
+before the frame's target is bound: one done in the middle of a frame
+sends the rest of it to the hidden window.
+
 *Continuous animation.*  Static scenes render on demand (input,
 camera changes, explicit redraw).  For animated content, switch a
 view into animation mode — =M-x cmacs-libregnum-toggle-animation=
@@ -856,36 +880,28 @@ cmacs session — using =cmacs-gi-require= / =cmacs-gi-call= /
 The general approach for headless level authoring from Elisp:
 
 #+begin_src emacs-lisp
-  ;; Ensure the Libregnum typelib is loaded
   (cmacs-gi-require "Libregnum")
 
-  ;; Create a new level
-  (let ((editor (cmacs-gi-call "Libregnum" "editor_new"))
-        (level  (cmacs-gi-call "Libregnum" "level_new" "My Level")))
+  (let ((editor (cmacs-gi-call "Libregnum" "Editor.new"))
+        (level  (cmacs-gi-call "Libregnum" "Level.new" "My Level")))
+    (cmacs-gi-method-call editor "set_level" level)
 
     ;; Add a node with a primitive visual
-    (let* ((node   (cmacs-gi-call "Libregnum" "node_new" "Cube"))
-           (visual (cmacs-gi-call "Libregnum" "node_visual_new"
-                                  (cmacs-gi-enum-value "Libregnum"
-                                                       "NodeVisualKind"
-                                                       "PRIMITIVE"))))
-      (cmacs-gi-method-call visual "set_primitive"
-                            (cmacs-gi-enum-value "Libregnum"
-                                                 "PrimitiveType" "CUBE"))
+    (let ((node   (cmacs-gi-call "Libregnum" "Node.new" "Cube"))
+          (visual (cmacs-gi-call "Libregnum" "NodeVisual.new" 'primitive)))
+      (cmacs-gi-method-call visual "set_primitive" 'cube)
       (cmacs-gi-method-call node "set_visual" visual)
       (cmacs-gi-method-call editor "add_node" node nil))
 
     ;; Save to a .rlevel file
-    (cmacs-gi-method-call editor "save_level"
-                          "/tmp/my-level.rlevel" nil))
+    (cmacs-gi-method-call editor "save_level" "/tmp/my-level.rlevel"))
 #+end_src
 
-The snippet above illustrates the approach.  Exact GI function names follow
-the C symbols stripped of the =lrg_= prefix and with the class name portion
-also stripped per typelib convention; when in doubt, use
-=(gi-list-functions "Libregnum")= to enumerate what is available, or
-=(gi-function-info "Libregnum" "editor_new")= to inspect a specific function's
-signature.
+A constructor, or any other function of a type, is ="Type.function"=:
+=lrg_editor_new= is ="Editor.new"=.  Methods go through =cmacs-gi-method-call=
+with the name after the type's prefix.  Enumeration values are given by name.
+=(gi-function-info "Libregnum" "Editor.new")= shows a signature; see
+[[file:gi.org][GObject Introspection]] for arrays and out arguments.
 
 Play-in-editor from Elisp is also reachable: =lrg_level_instantiate= produces
 a =LrgWorld=, and the existing game =.so= hosting (=cmacs-libregnum-play=, see
@@ -1386,7 +1402,22 @@ Files the shell itself asks to open as text (its "open in external editor", thro
 
 ** Drawing only when needed
 
-A view draws on demand.  Input from either path restarts the view's animation clock (=cmacs-lrgeditor-fps=, default 30) so hover highlights and springs animate; a half-second timer in the buffer stops it again after =cmacs-lrgeditor-idle-seconds= without input, except while the level is playing.  A hidden buffer is skipped by the clock as for every libregnum view.
+A view draws on demand.  Input from either path restarts the view's animation clock (=cmacs-lrgeditor-fps=, default 30) so hover highlights and springs animate; a half-second timer in the buffer stops it again after =cmacs-lrgeditor-idle-seconds= without input, unless something needs frames (=lrg_editor_app_needs_frame()=): the level or a timeline plays, a render or bake runs, a voxel world streams in, thumbnails are due, something is animated.  A request over the editor protocol counts as input.  While nothing is drawn the timer still advances the editor's clock (=cmacs-lrgeditor--idle=), so autosave happens.  A hidden buffer is skipped by the clock as for every libregnum view.
+
+** Unsaved work
+
+The shell tells libregnum that it is shown by somebody (=lrg_editor_app_set_hosted()=).  Without that an embedded editor counts as headless, and File > New, Open and Quit throw the level away without a word.  Hosted, they ask in the shell's own dialog, and a level with a newer autosave offers to restore it.
+
+When it is Emacs that ends the editor, Emacs asks, once, and names what would be lost: on killing the buffer, on leaving Emacs, and when =cmacs-lrgeditor-open=, =cmacs-lrgeditor-new-project= or visiting a level would replace the one being edited.  =(cmacs-lrgeditor-unsaved BUFFER)= is that list: the level and its sculpts, and with them open pictures, data files, scripts and the sequence.  A quit confirmed in the shell is not asked about again.  Where nobody can answer -- a tool call, an RPC, batch -- the command signals an error with the names instead of prompting.  =cmacs-lrgeditor-confirm-unsaved= nil switches the questions off.
+
+Closing never waits for a running job.  Freeing an =LrgEditor= joins its threads for up to 20 seconds, and under =--gowl= that thread is the desktop; the host cancels the jobs and lets go of them (=lrg_editor_job_abandon_all()=), and they clean up on cmacs's main context when they end.
+
+** What the shell does not do here
+
+- *Generate assets.*  libregnum's =generate.start= hands a prompt to whatever the =asset-generator= preference names, which may be a service that charges, and asks nobody.  The host replaces it (and =generate.status=) with a refusal that points to =M-x cmacs-ai-media=, whose spend gate asks first.  The free =mock= generator is refused too: one answer, no way around it.  The preference file is not touched, so the standalone =lrgeditor= is as you set it up.
+- *Ray tracing*, unless =cmacs-lrgeditor-ray-tracing= is non-nil when the shell opens.  Its first picture waits up to half a second for the rays' scene, on Emacs's thread.  Without it the viewports and films drawn on the GPU use the level's quality with =ray-tracing= off; the level file and path traced renders are not affected.
+
+Generated assets (meshes, trees, coats) are cached on the disk.  =cmacs-lrgeditor-asset-cache-directory=, =cmacs-lrgeditor-asset-cache-size= (megabytes; libregnum's own limit is 2 GB) and =cmacs-lrgeditor-asset-cache= (nil switches it off) set that up before the shell opens.  There is one cache per process and its directory is fixed at the first use; the environment variable =LRG_ASSET_CACHE= wins.
 
 ** The editor protocol, lrgeditorctl and libregnum.el
 
@@ -1406,9 +1437,23 @@ The protocol's sources are created with cmacs's GLib context pushed as the threa
 | =cmacs-lrgeditor-run-action= | Run any editor action by id, from the editor's registry |
 | =cmacs-lrgeditor-activate-action= (=BUFFER ID=), =cmacs-lrgeditor-actions= | The same, as primitives |
 | =cmacs-lrgeditor-socket=, =-playing-p=, =-status=, =-quit-requested-p= | State |
+| =cmacs-lrgeditor-unsaved= (=BUFFER &optional LEVEL-ONLY=) | Names of what is in no file |
 | =cmacs-lrgeditor--key=, =--text=, =--release-all= | Input primitives (keys are raylib =KEY_*= codes) |
+| =cmacs-lrgeditor--dispatch= (=BUFFER LINE=) | One request of the editor protocol, answered in-process |
 
 MCP tools are named =lrgeditor_*= (=open=, =save=, =play=, =stop=, =object_tree=, =add_primitive=, =add_visual=, =move=, =select=, =delete=, plus =action=, =actions= and =socket= for the shell).  They prefer the shell's buffer, =*lrgeditor*=, when it is open, and fall back to the Emacs-panel editor below.  The old =lrg_editor_*= names are still registered for one release.  =org.cmacs.Editor1.Lrg= mirrors them, with =Action=, =Actions= and =Socket= added.
+
+The protocol itself is open to agents through five more, without a socket:
+
+| Tool | What |
+|------+------|
+| =lrgeditor_methods= | The methods the next two accept, by class |
+| =lrgeditor_query= (=method=, =params=) | A method that only reads: =node.tree=, =level.serialize=, =mesh.info=, ... |
+| =lrgeditor_request= (=method=, =params=) | Any allowed method: meshes, sculpting, textures, pixel art, nodes, timelines, tilemaps, voxels, stills |
+| =lrgeditor_jobs= (=id=) | Renders, bakes and builds: state, progress, result |
+| =lrgeditor_job_cancel= (=id=) | Cancel one |
+
+=cmacs-libregnum-tools-methods= is the allowlist, name by name; anything not in it is refused, also a method a later libregnum adds.  Left out are methods that run code (=script.*=, =play.start=, =run.*=, =export.run=, =action.run=, =vcs.*=), that load something which may carry scripts that run in the editor (=project.open=, =level.open=, =edit.paste=, =prefab.instantiate=), =generate.start= and =editor.quit=.  =force= is dropped from the parameters.  A change of the level made through =lrgeditor_request= can be undone from the action log: it goes back in the editor's own history, and is refused when the level was edited since.
 
 ** The Emacs-panel editor
 

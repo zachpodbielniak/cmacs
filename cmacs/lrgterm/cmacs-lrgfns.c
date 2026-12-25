@@ -243,6 +243,7 @@ The argument is an alist of frame parameters.  */)
   f->output_data.lrg = xzalloc (sizeof (struct lrg_output));
   FRAME_LRG_OUTPUT (f)->display_info = dpyinfo;
   FRAME_LRG_OUTPUT (f)->fontset = -1;
+  lrg_init_frame_cursors (f);
   FRAME_LRG_OUTPUT (f)->render_mode =
     lrg_requested_render_mode < 0 ? 0 : lrg_requested_render_mode;
   /* render_mode: 0 = 2d, 1 = 3d, 2 = 3dvr.  lrg_window_create instantiates the

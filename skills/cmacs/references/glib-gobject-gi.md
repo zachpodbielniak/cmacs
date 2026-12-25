@@ -82,13 +82,13 @@ Marshalling: boolean <-> `t`/`nil`; int/long/int64/char and unsigned <-> integer
 | DEFUN | Use |
 |-------|-----|
 | `(gi-require NS &optional VERSION)` | load a typelib (`"GLib"`, `"Gio" "2.0"`, ...); signals on failure |
-| `(gi-call NS FUNCTION &rest ARGS)` | call a namespace function (`"get_user_name"`, `"file_new_for_path"`) |
-| `(gi-method OBJ METHOD &rest ARGS)` | call a method on a wrapped GObject or boxed value |
+| `(gi-call NS FUNCTION &rest ARGS)` | call a function (`"get_user_name"`) or a type's, constructors included (`"File.new_for_path"`, `"DateTime.new_now_utc"`); loads NS if needed |
+| `(gi-method OBJ METHOD &rest ARGS)` | call a method (own type, parents, interfaces) on a wrapped GObject or boxed value |
 | `(gi-enum NS ENUM MEMBER)` | enum member -> integer |
 | `(gi-list-functions NS)` | function names |
 | `(gi-function-info NS FUNCTION)` | signature info |
 
-Values: objects/interfaces are wrapped GObjects; registered boxed structs (`GDateTime`, `GBytes`, `GMainContext`, ...) are wrapped boxed values usable as method instances or struct params; a plain C struct with no GType comes back `nil`. Enums/flags are integers, `GType` is a type-name string, `gunichar` a character. Ownership follows annotations (`transfer full` returns are released once wrapped; `transfer full` arguments are copied or referenced). 64-bit integers may be bignums. An integer outside its type's range, 8 to 64 bits wide, signals `args-out-of-range` (-1 for a `guint` is an error); flags alone also accept a negative 32-bit mask.
+Values: objects/interfaces are wrapped GObjects; registered boxed structs (`GDateTime`, `GBytes`, `GMainContext`, ...) are wrapped boxed values usable as method instances or struct params; a plain C struct with no GType comes back `nil`. Enum arguments are integers or names (`'sha256`), flags also lists of names; both come back as integers. Arrays are lists/vectors (bytes: strings), their lengths are neither passed nor returned. Out arguments are returned: `(VALUE OUT...)`, or the out argument alone when there is no value and only one. Callbacks, hash tables, struct arrays and in-out structs are refused by name with `gi-error`. `GType` is a type-name string, `gunichar` a character. Ownership follows annotations (`transfer full` returns are released once wrapped; `transfer full` arguments are copied or referenced). 64-bit integers may be bignums. An integer outside its type's range, 8 to 64 bits wide, signals `args-out-of-range` (-1 for a `guint` is an error); flags alone also accept a negative 32-bit mask.
 
 `cmacs-gi.el` layer: `(cmacs-gi-require NS &optional VERSION)` additionally defines `ns-function-name` wrappers for every function (`GLib.get_user_name` -> `glib-get-user-name`), plus `cmacs-gi-call`, `cmacs-gi-method-call`, `cmacs-gi-enum-value`, `cmacs-gi-describe-function`, `cmacs-gi-list-namespace-functions`, `cmacs-gi-with-namespace`, `cmacs-gi-loaded-p`.
 
@@ -105,7 +105,7 @@ Values: objects/interfaces are wrapped GObjects; registered boxed structs (`GDat
 (glib-get-host-name)
 ```
 
-Typelibs from cmacs's own deps (libregnum, graylib) are found through `GI_TYPELIB_PATH`, which `just run` / `just gowl` export. Their symbols are already in the binary (`-rdynamic`); do not add their `.so` to `LD_LIBRARY_PATH` (a second copy re-registers GTypes and crashes).
+`Libregnum` and `Graylib` are linked into the binary; the build makes typelibs for them that name no shared library (`src/cmacs-typelibs`, installed in `$libdir/cmacs/girepository-1.0`), and the bridge looks there first, with no environment variable. Do not add their `.so` to `LD_LIBRARY_PATH` (a second copy re-registers GTypes and crashes).
 
 ## Remote access to GI
 

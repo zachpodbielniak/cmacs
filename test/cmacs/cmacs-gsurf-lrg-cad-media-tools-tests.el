@@ -140,10 +140,14 @@ Returns the result string; a failure is a string starting \"Error: \"."
   '(("gsurf" "cmacs-mcp-tools-gsurf.c" 29 nil 0
      ("gsurf_export" "gsurf_frames"))
     ("gnuseye" "cmacs-mcp-tools-gnuseye.c" 11 nil 0)
-    ("libregnum" "cmacs-mcp-tools-libregnum.c" 13 nil 0)
+    ("libregnum" "cmacs-mcp-tools-libregnum.c" 13 nil 0
+     ("lrgeditor_methods" "lrgeditor_query" "lrgeditor_request"
+      "lrgeditor_jobs" "lrgeditor_job_cancel"))
     ("lrgterm" "cmacs-mcp-tools-lrgterm.c" 11 ("lrgterm_dump_screen") 0)
-    ("cad" "cmacs-mcp-tools-cad.c" 18 ("cad_snapshot") 0)
-    ("imgedit" "cmacs-mcp-tools-imgedit.c" 12 nil 0)
+    ("cad" "cmacs-mcp-tools-cad.c" 18 ("cad_snapshot") 0
+     ("cad_render_still"))
+    ("imgedit" "cmacs-mcp-tools-imgedit.c" 12 nil 0
+     ("imgedit_set_layer" "imgedit_clean_up"))
     ("vidstudio" "cmacs-mcp-tools-vidstudio.c" 11 nil 0
      ("vidstudio_add_skeleton2d_clip" "vidstudio_lip_sync")))
   "The migrated families and what the guard expects of each.
@@ -252,8 +256,9 @@ that is one tool with the `lrg_editor_*' name as an alias."
               (should-not (plist-get entry :aliases))
               (should-not (cmacs-capability-describe-tool old))))))
       (should (= legacy 10))
-      ;; Thirteen entries, not twenty-three.
-      (should (= (length (cmacs-capability-describe)) 13)))))
+      ;; Thirteen entries that were C tools, not twenty-three, and the
+      ;; five over the editor's protocol.
+      (should (= (length (cmacs-capability-describe)) 18)))))
 
 
 ;;;; gsurf: the redaction contract
@@ -721,6 +726,79 @@ helper and primitive the tools reach."
                        "Error: No libregnum editor open \
 (M-x cmacs-lrgeditor)"))))))
 
+(ert-deftest cmacs-ftools-test-lrgeditor-protocol-allowlist ()
+  "What the protocol tools refuse, before any editor is asked."
+  (cmacs-ftools-tests--with-family "libregnum" '(cmacs-lrgeditor)
+    (dolist (m '("script.run" "script.run_tool" "script.add" "generate.start"
+                 "run.start" "export.run" "editor.quit" "action.run"
+                 "play.start" "project.open" "level.open" "edit.paste"
+                 "vcs.commit" "file.open" "vscript.run" "no.such"))
+      (ert-info (m)
+        (should-not (cmacs-libregnum-tools--method-class m))
+        (should (string-prefix-p
+                 "Error: "
+                 (cmacs-ftools-tests--call "lrgeditor_request" "method" m)))))
+    ;; The query tool only reads.
+    (should (string-match-p
+             "use lrgeditor_request"
+             (cmacs-ftools-tests--call "lrgeditor_query"
+                                       "method" "node.create")))
+    (should (string-match-p "media_submit"
+                            (cmacs-ftools-tests--call
+                             "lrgeditor_request" "method" "generate.start")))
+    ;; Each name once, or its class would depend on the order.
+    (let ((all (apply #'append (mapcar #'cdr cmacs-libregnum-tools-methods))))
+      (should (= (length all) (length (delete-dups (copy-sequence all))))))))
+
+(ert-deftest cmacs-ftools-test-lrgeditor-protocol-names-are-real ()
+  "Every allowed method is registered by libregnum's editor."
+  (cmacs-ftools-tests--with-family "libregnum" '(cmacs-lrgeditor)
+    (let ((dir (expand-file-name "deps/libregnum/src/editor"
+                                 (or (bound-and-true-p source-directory) ""))))
+      (skip-unless (file-directory-p dir))
+      (with-temp-buffer
+        (dolist (f (directory-files-recursively dir "\\.c\\'"))
+          (insert-file-contents f))
+        (dolist (m (apply #'append
+                          (mapcar #'cdr cmacs-libregnum-tools-methods)))
+          (ert-info (m)
+            (goto-char (point-min))
+            (should (search-forward (format "\"%s\"" m) nil t))))))))
+
+(ert-deftest cmacs-ftools-test-lrgeditor-request-undo ()
+  "A level change is undone by a jump in the editor's history."
+  (cmacs-ftools-tests--with-family "libregnum" '(cmacs-lrgeditor)
+    (let ((now 2) (steps ["a" "b"]) (sent nil))
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'cmacs-libregnum-tools--shell)
+                   (let ((b (current-buffer))) (lambda () b)))
+                  ((symbol-function 'cmacs-lrgeditor--dispatch)
+                   (lambda (_b line)
+                     (let* ((r (json-parse-string line :object-type 'alist))
+                            (m (alist-get 'method r)))
+                       (push r sent)
+                       (if (equal m "edit.history")
+                           (json-serialize
+                            `((id . 1) (result . ((current . ,now)
+                                                  (steps . ,steps)))))
+                         "{\"id\":1,\"result\":true}")))))
+          (let* ((rec (cmacs-libregnum-tools--undo-request "node.create")))
+            ;; No new step: nothing to take back, and it says so.
+            (should (eq (car (funcall (plist-get rec :after) rec "true"))
+                        'irreversible))
+            (setq now 3 steps ["a" "b" "c"])
+            (setq rec (funcall (plist-get rec :after) rec "true"))
+            (should-not (funcall (plist-get rec :stale) rec))
+            (funcall (plist-get rec :inverse) rec)
+            (should (equal (alist-get 'method (car sent)) "edit.jump"))
+            (should (equal (alist-get 'index (alist-get 'params (car sent)))
+                           2))
+            ;; The user went on working.
+            (setq now 4 steps ["a" "b" "c" "d"])
+            (should (stringp (funcall (plist-get rec :stale) rec))))
+          (should (eq (car (cmacs-libregnum-tools--undo-request "mesh.build"))
+                      'irreversible)))))))
+
 (ert-deftest cmacs-ftools-test-lrgeditor-shell-and-panel ()
   "The shell's own actions are preferred when the shell is the editor."
   (cmacs-ftools-tests--with-family "libregnum" '(cmacs-lrgeditor)
@@ -793,7 +871,7 @@ helper and primitive the tools reach."
                 ((symbol-function 'cmacs-lrg-3d-set-arrangement)
                  (lambda (name &rest _) (setq set name) three-d))
                 ((symbol-function 'cmacs-lrg-3d-environment)
-                 (lambda (&rest _) "cockpit"))
+                 (lambda (&rest _) "studio"))
                 ((symbol-function 'cmacs-lrg-3d-set-environment)
                  (lambda (name &rest _) (setq set name) three-d)))
         (should (equal (cmacs-ftools-tests--call

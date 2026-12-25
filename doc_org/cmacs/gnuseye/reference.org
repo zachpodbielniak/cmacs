@@ -88,14 +88,18 @@ nearest of the 10 C meshes until they get bespoke icons).
 - Entities: ~cmacs-gnuseye-set-entities~ ~(BUFFER LAYER VECTOR)~,
   ~-clear-layer~ ~(BUFFER LAYER)~, ~-entity-at~ ~(BUFFER NODE-ID)~.
 - Camera: ~cmacs-gnuseye-fly-to~ ~(BUFFER LAT LON &optional RANGE ANIMATE)~,
+  (ANIMATE: about a second along a great circle, ended by touching the globe), ~-orbit-point~,
   ~-set-spin~, ~-view-center~ ~(BUFFER)~ → ~(LAT LON DISTANCE)~, ~-redraw~.
-- Geography: ~cmacs-gnuseye-add-coastline~ ~(BUFFER LATS LONS &optional COLOR)~,
-  ~-clear-coastlines~, ~-add-label~, ~-clear-labels~, ~-label-count~,
+- Geography: ~cmacs-gnuseye-add-coastline~ ~(BUFFER LATS LONS &optional COLOR WIDTH FADE)~
+  (pixels; hidden from beyond that camera distance), ~-clear-coastlines~,
+  ~-add-label~ ~(BUFFER LAT LON TEXT &optional COLOR REACH)~ (the earlier label wins a place; hidden from beyond REACH), ~-clear-labels~, ~-label-count~,
   ~-add-flag~, ~-clear-flags~, ~-flag-count~.
 - Polygons: ~cmacs-gnuseye-add-polygon~ ~(BUFFER LATS LONS &optional COLOR
   PERSISTENT)~, ~-clear-polygons~ ~(BUFFER &optional PERSISTENT)~.
 - Day/night: ~cmacs-gnuseye-set-sun-time~ ~(BUFFER &optional TIME)~.
-- Weather overlays (raster drapes composited into the globe albedo, so
+- Maps: ~cmacs-gnuseye-set-map~ ~(BUFFER WHICH PATH)~ with WHICH one of ~day~, ~night~, ~clouds~, ~sky~, ~ring~ (nil PATH takes it off; decoded in the background), ~cmacs-gnuseye-map~ ~(BUFFER WHICH)~, ~-maps-pending~, ~-fetch-map~ ~(URL FILE MAX-WIDTH CALLBACK)~ (download or copy, check, scale, install; all on a worker thread).
+- Appearance: ~cmacs-gnuseye-set-appearance~ ~(BUFFER &optional PLIST)~ with ~:night-floor :city-lights :clouds :atmosphere :stars :max-texture~; returns all of them.
+- Weather overlays (raster drapes laid over the globe's imagery, so
   they inherit day/night + spin + marker overdraw):
   ~cmacs-gnuseye-overlay-ensure~ ~(BUFFER NAME &optional Z-ORDER _ _
   CACHE-BYTES)~, ~-overlay-p~, ~-overlay-compose-frame~ ~(BUFFER NAME TAG
@@ -105,7 +109,7 @@ nearest of the 10 C meshes until they get bespoke icons).
   ~-overlay-show-frame~ (cheap animation step; nil when the tag is not
   cached), ~-overlay-frames~, ~-overlay-set-alpha~, ~-overlay-set-enabled~,
   ~-overlay-clear~; ~cmacs-gnuseye-set-base-texture~ ~(BUFFER PATH)~
-  re-skins the globe live (PNG or JPEG — "Earth today").
+  re-skins the globe live, as ~-set-map~ with ~day~ does ("Earth today").
 - Projection (v2): ~cmacs-gnuseye-set-projection~ ~(BUFFER FLAT)~ (3D globe ↔
   2D flat map), ~-flat-p~ ~(BUFFER)~, and ~cmacs-gnuseye-screen-to-globe~
   ~(BUFFER VX VY)~ → ~(LAT LON)~ (camera-ray globe pick, for measurement).

@@ -58,8 +58,12 @@ extern void   cmacs_imgedit_doc_set_layer_name (CmacsImgeditDoc *d, guint idx,
 extern double cmacs_imgedit_doc_layer_opacity (CmacsImgeditDoc *d, guint idx);
 extern void   cmacs_imgedit_doc_set_layer_opacity (CmacsImgeditDoc *d,
                                                    guint idx, double o);
-/* Blend mode == GrlImageBlendMode int: 0 replace,1 over,2 add,3 multiply,
- * 4 subtract. */
+/* Blend mode: 0 replace, 1 over, 2 add, 3 multiply, 4 subtract
+ * (GrlImageBlendMode), then LrgImageLayerBlend: 5 screen, 6 overlay, 7 soft
+ * light, 8 color dodge, 9 color burn, 10 darken, 11 lighten, 12 hard light,
+ * 13 difference, 14 exclusion, 15 divide, 16 hue, 17 saturation, 18 color,
+ * 19 luminosity. */
+#define CMACS_IMGEDIT_BLEND_LAST 19
 extern gint   cmacs_imgedit_doc_layer_blend (CmacsImgeditDoc *d, guint idx);
 extern void   cmacs_imgedit_doc_set_layer_blend (CmacsImgeditDoc *d, guint idx,
                                                  gint mode);
@@ -217,11 +221,23 @@ extern gboolean cmacs_imgedit_doc_get_pixel (CmacsImgeditDoc *d, int x, int y,
                                              guint8 *r, guint8 *g, guint8 *b,
                                              guint8 *a);
 
+/* Whether a layer with a blend mode shows over transparency, as in
+ * Photoshop and Aseprite, instead of only changing what is below it. */
+extern void cmacs_imgedit_doc_set_blend_over_clear (CmacsImgeditDoc *d,
+                                                    gboolean on);
+extern gboolean cmacs_imgedit_doc_blend_over_clear (CmacsImgeditDoc *d);
+
 /* Set the per-layer blend mode + opacity scratch state used by drawing. */
 extern void cmacs_imgedit_doc_set_draw_blend (CmacsImgeditDoc *d, gint mode);
 
-/* Undo / redo (active-layer pixel snapshots). */
-extern void     cmacs_imgedit_doc_push_undo (CmacsImgeditDoc *d);
+/* Undo / redo.  A step is a snapshot of the active layer or of the whole
+ * document (canvas size, all layers, their order and settings).  BUDGET is
+ * how many bytes the steps may take together. */
+extern void     cmacs_imgedit_doc_push_undo (CmacsImgeditDoc *d,
+                                             gsize budget);
+extern void     cmacs_imgedit_doc_push_document_undo (CmacsImgeditDoc *d,
+                                                      gsize budget);
+extern guint    cmacs_imgedit_doc_undo_limit (CmacsImgeditDoc *d);
 extern gboolean cmacs_imgedit_doc_undo (CmacsImgeditDoc *d);
 extern gboolean cmacs_imgedit_doc_redo (CmacsImgeditDoc *d);
 extern gboolean cmacs_imgedit_doc_can_undo (CmacsImgeditDoc *d);

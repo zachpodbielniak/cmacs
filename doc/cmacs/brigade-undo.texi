@@ -284,6 +284,7 @@ tool has none, and when this table is stale; regenerate it with
 @item @code{cad_export} @tab cad @tab irreversible @tab the export overwrites its destination
 @item @code{cad_patch_source} @tab cad @tab irreversible @tab no CAD undo is reachable from the tools
 @item @code{cad_print} @tab cad @tab irreversible @tab a print job cannot be taken back
+@item @code{cad_render_still} @tab cad @tab inverse @tab Put back, or take away, the file rendering PATH to OUT makes.
 @item @code{cad_set_source} @tab cad @tab irreversible @tab no CAD undo is reachable from the tools
 @item @code{cad_slice} @tab cad @tab irreversible @tab slicer output is written by another program
 @item @code{context_switch} @tab context @tab inverse @tab Switch back to the context that was current (nothing it opened is closed).
@@ -357,12 +358,14 @@ tool has none, and when this table is stale; regenerate it with
 @item @code{gsurf_type_text} @tab gsurf @tab irreversible @tab input delivered to a page cannot be taken back
 @item @code{imgedit_add_layer} @tab imgedit @tab inverse @tab Remove the layer the call added.
 @item @code{imgedit_adjust} @tab imgedit @tab inverse @tab One step of the document's own undo.
+@item @code{imgedit_clean_up} @tab imgedit @tab inverse @tab Take away the file cleaning up PATH makes.
 @item @code{imgedit_draw_shape} @tab imgedit @tab inverse @tab One step of the document's own undo.
 @item @code{imgedit_draw_text} @tab imgedit @tab inverse @tab One step of the document's own undo.
 @item @code{imgedit_filter} @tab imgedit @tab inverse @tab One step of the document's own undo.
 @item @code{imgedit_prompt} @tab imgedit @tab irreversible @tab a model-driven edit is several edits; use imgedit_undo on the document
 @item @code{imgedit_save} @tab imgedit @tab inverse @tab Put the file the call saved over back as it was (or trash a new one).
 @item @code{imgedit_set_color} @tab imgedit @tab irreversible @tab the draw colour has no reader to restore from
+@item @code{imgedit_set_layer} @tab imgedit @tab inverse @tab One step of the document's own undo.
 @item @code{imgedit_transform} @tab imgedit @tab inverse @tab One step of the document's own undo.
 @item @code{imgedit_undo} @tab imgedit @tab inverse @tab Redo the step the call undid.
 @item @code{insert_org} @tab edit @tab inverse @tab Restore the buffer's text (its own undo list, else a snapshot).
@@ -371,9 +374,11 @@ tool has none, and when this table is stale; regenerate it with
 @item @code{lrgeditor_add_primitive} @tab lrgeditor @tab irreversible @tab lrgeditor's own undo is not reached from here
 @item @code{lrgeditor_add_visual} @tab lrgeditor @tab irreversible @tab lrgeditor's own undo is not reached from here
 @item @code{lrgeditor_delete} @tab lrgeditor @tab irreversible @tab lrgeditor's own undo is not reached from here
+@item @code{lrgeditor_job_cancel} @tab lrgeditor @tab irreversible @tab a cancelled job does not go on; start it again
 @item @code{lrgeditor_move} @tab lrgeditor @tab irreversible @tab lrgeditor's own undo is not reached from here
 @item @code{lrgeditor_open} @tab lrgeditor @tab irreversible @tab close the editor it opened
 @item @code{lrgeditor_play} @tab lrgeditor @tab irreversible @tab stop it with lrgeditor_stop
+@item @code{lrgeditor_request} @tab lrgeditor @tab inverse @tab Undo record of `lrgeditor_request' for METHOD.
 @item @code{lrgeditor_save} @tab lrgeditor @tab irreversible @tab the saved file it overwrote is not kept
 @item @code{lrgeditor_select} @tab lrgeditor @tab irreversible @tab the selection before is not kept
 @item @code{lrgeditor_stop} @tab lrgeditor @tab irreversible @tab start it again with lrgeditor_play

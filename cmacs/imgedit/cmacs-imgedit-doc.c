@@ -23,7 +23,72 @@ struct CmacsImgeditDoc
   gboolean          antialias;   /* rect/circle/ellipse via SDF coverage */
   guint8           *sel;         /* w*h selection mask (255=in), or NULL */
   int               sel_w, sel_h;
+  GArray           *onion;       /* of IeOnionSave while onion skin is on */
+  double            onion_prev, onion_next;
 };
+
+/* What a layer looked like before onion skin ghosted it. */
+typedef struct
+{
+  LrgImageLayer *layer;         /* ref */
+  gboolean       visible;
+  gfloat         opacity;
+} IeOnionSave;
+
+static void
+ie_onion_save_clear (gpointer data)
+{
+  g_clear_object (&((IeOnionSave *) data)->layer);
+}
+
+/* Give every layer its own visibility and opacity back. */
+static void
+ie_onion_lift (CmacsImgeditDoc *d)
+{
+  guint i;
+
+  if (d->onion == NULL)
+    return;
+  for (i = 0; i < d->onion->len; i++)
+    {
+      IeOnionSave *save = &g_array_index (d->onion, IeOnionSave, i);
+
+      lrg_image_layer_set_visible (save->layer, save->visible);
+      lrg_image_layer_set_opacity (save->layer, save->opacity);
+    }
+  g_clear_pointer (&d->onion, g_array_unref);
+  lrg_image_document_mark_dirty (d->doc);
+}
+
+/* Ghost the neighbours of the active layer, remembering how every layer
+   was.  Onion skin must not be on already.  */
+static void
+ie_onion_lay (CmacsImgeditDoc *d)
+{
+  guint n = lrg_image_document_get_n_layers (d->doc);
+  guint active = lrg_image_document_get_active_index (d->doc);
+  guint i;
+
+  d->onion = g_array_sized_new (FALSE, FALSE, sizeof (IeOnionSave), n);
+  g_array_set_clear_func (d->onion, ie_onion_save_clear);
+  for (i = 0; i < n; i++)
+    {
+      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
+      gboolean is_prev = active > 0 && i == active - 1;
+      gboolean is_next = i == active + 1;
+      IeOnionSave save;
+
+      save.layer = g_object_ref (l);
+      save.visible = lrg_image_layer_get_visible (l);
+      save.opacity = lrg_image_layer_get_opacity (l);
+      g_array_append_val (d->onion, save);
+      lrg_image_layer_set_visible (l, i == active || is_prev || is_next);
+      lrg_image_layer_set_opacity (l, i == active ? 1.0f
+                                      : is_prev ? (gfloat) d->onion_prev
+                                      : (gfloat) d->onion_next);
+    }
+  lrg_image_document_mark_dirty (d->doc);
+}
 
 CmacsImgeditDoc *
 cmacs_imgedit_doc_new (int w, int h)
@@ -68,6 +133,7 @@ cmacs_imgedit_doc_free (CmacsImgeditDoc *d)
 {
   if (d == NULL)
     return;
+  g_clear_pointer (&d->onion, g_array_unref);
   g_clear_object (&d->doc);
   g_clear_pointer (&d->sel, g_free);
   g_free (d);
@@ -167,7 +233,16 @@ cmacs_imgedit_doc_active (CmacsImgeditDoc *d)
 void
 cmacs_imgedit_doc_set_active (CmacsImgeditDoc *d, guint idx)
 {
-  if (d)
+  if (d == NULL || idx == lrg_image_document_get_active_index (d->doc))
+    return;
+  /* onion skin follows the frame being drawn */
+  if (d->onion != NULL)
+    {
+      ie_onion_lift (d);
+      lrg_image_document_set_active_index (d->doc, idx);
+      ie_onion_lay (d);
+    }
+  else
     lrg_image_document_set_active_index (d->doc, idx);
 }
 
@@ -817,33 +892,21 @@ cmacs_imgedit_doc_slice_grid (CmacsImgeditDoc *d, int cols, int rows)
   return TRUE;
 }
 
-/* Onion-skin display: show the active layer solid + the adjacent frames
-   ghosted (non-destructive; ON = FALSE restores full visibility/opacity). */
+/* Onion-skin display: the active layer solid, the frames next to it ghosted.
+   Every layer's own visibility and opacity are kept aside and come back when
+   it is turned off.  */
 void
 cmacs_imgedit_doc_onion_skin (CmacsImgeditDoc *d, gboolean on,
                              double prev_op, double next_op)
 {
-  guint n, i, active;
-  if (!d) return;
-  n = lrg_image_document_get_n_layers (d->doc);
-  active = lrg_image_document_get_active_index (d->doc);
-  for (i = 0; i < n; i++)
-    {
-      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
-      if (!on)
-        { lrg_image_layer_set_visible (l, TRUE);
-          lrg_image_layer_set_opacity (l, 1.0f); }
-      else
-        {
-          gboolean is_prev = (active > 0 && i == active - 1);
-          gboolean is_next = (i == active + 1);
-          lrg_image_layer_set_visible (l, i == active || is_prev || is_next);
-          lrg_image_layer_set_opacity (l, (i == active) ? 1.0f
-                                       : is_prev ? (gfloat) prev_op
-                                       : (gfloat) next_op);
-        }
-    }
-  lrg_image_document_mark_dirty (d->doc);
+  if (!d)
+    return;
+  ie_onion_lift (d);
+  if (!on)
+    return;
+  d->onion_prev = prev_op;
+  d->onion_next = next_op;
+  ie_onion_lay (d);
 }
 
 /* Extract a MAX_COLORS palette (median-cut) of the flattened doc into OUT_RGB
@@ -1596,23 +1659,94 @@ cmacs_imgedit_doc_get_pixel (CmacsImgeditDoc *d, int x, int y,
   return TRUE;
 }
 
-void
-cmacs_imgedit_doc_push_undo (CmacsImgeditDoc *d)
+/* Keep the undo steps of D within BUDGET bytes, at 4 bytes per pixel and
+   layer: a big picture keeps fewer steps than a sprite, but always some.  */
+static void
+ie_undo_bound (CmacsImgeditDoc *d, gsize budget)
 {
-  if (d)
-    lrg_image_document_push_undo (d->doc);
+  gsize layer = (gsize) lrg_image_document_get_width (d->doc)
+                * (gsize) lrg_image_document_get_height (d->doc) * 4;
+  guint limit = (guint) CLAMP (budget / MAX (layer, 1), 4, 256);
+
+  if (limit != lrg_image_document_get_undo_limit (d->doc))
+    lrg_image_document_set_undo_limit (d->doc, limit);
+}
+
+void
+cmacs_imgedit_doc_push_undo (CmacsImgeditDoc *d, gsize budget)
+{
+  if (d == NULL)
+    return;
+  ie_undo_bound (d, budget);
+  lrg_image_document_push_undo (d->doc);
+}
+
+/* A step of the whole document must not remember the ghosts of onion skin,
+   and one that is undone must not be shown without them.  */
+void
+cmacs_imgedit_doc_push_document_undo (CmacsImgeditDoc *d, gsize budget)
+{
+  gboolean onion;
+
+  if (d == NULL)
+    return;
+  onion = d->onion != NULL;
+  ie_onion_lift (d);
+  ie_undo_bound (d, budget);
+  lrg_image_document_push_document_undo (d->doc);
+  if (onion)
+    ie_onion_lay (d);
+}
+
+guint
+cmacs_imgedit_doc_undo_limit (CmacsImgeditDoc *d)
+{
+  return d ? lrg_image_document_get_undo_limit (d->doc) : 0;
+}
+
+static gboolean
+ie_undo_step (CmacsImgeditDoc *d, gboolean (*step) (LrgImageDocument *))
+{
+  gboolean onion, done;
+
+  if (d == NULL)
+    return FALSE;
+  onion = d->onion != NULL;
+  ie_onion_lift (d);
+  done = step (d->doc);
+  if (onion)
+    ie_onion_lay (d);
+  /* the mask is of a canvas that may be gone */
+  if (d->sel != NULL
+      && (d->sel_w != lrg_image_document_get_width (d->doc)
+          || d->sel_h != lrg_image_document_get_height (d->doc)))
+    g_clear_pointer (&d->sel, g_free);
+  return done;
 }
 
 gboolean
 cmacs_imgedit_doc_undo (CmacsImgeditDoc *d)
 {
-  return d ? lrg_image_document_undo (d->doc) : FALSE;
+  return ie_undo_step (d, lrg_image_document_undo);
 }
 
 gboolean
 cmacs_imgedit_doc_redo (CmacsImgeditDoc *d)
 {
-  return d ? lrg_image_document_redo (d->doc) : FALSE;
+  return ie_undo_step (d, lrg_image_document_redo);
+}
+
+void
+cmacs_imgedit_doc_set_blend_over_clear (CmacsImgeditDoc *d, gboolean on)
+{
+  if (d)
+    lrg_image_document_set_blend_over_clear (d->doc, on);
+}
+
+gboolean
+cmacs_imgedit_doc_blend_over_clear (CmacsImgeditDoc *d)
+{
+  return d ? lrg_image_document_get_blend_over_clear (d->doc) : FALSE;
 }
 
 gboolean

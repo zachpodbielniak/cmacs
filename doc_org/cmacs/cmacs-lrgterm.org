@@ -209,6 +209,28 @@ uses ~glfwGetCurrentContext()~ — raylib's ~GetWindowHandle()~ returns the
 NATIVE X11/Wayland handle, not the GLFWwindow, a trap that once left this
 whole mechanism silently inert.)
 
+*** Input methods
+
+On Wayland the desktop's input method (ibus, fcitx, ... over text-input-v3) writes in an lrg frame (~cmacs-lrg-input-method~, on by default).  What is being composed shows in an overlay at point, as under pgtk (a ~preedit-text~ event); finished text arrives as typed characters, so abbrevs, electric pairs, macros and Evil's repeat see it like any typing.  On X11 the window library speaks to XIM itself, without showing the preedit.
+
+- *An input method never gets a key that is a command.*  It is told that text is written only when ~cmacs-lrg-input-method-wanted-p~ says so after a command: not in Evil's normal, visual, motion and operator states (~cmacs-lrg-input-method-evil-states~ names the others), not under a transient map, not in a read-only buffer (but in the terminals of ~cmacs-lrg-input-method-read-only-modes~), not at a password prompt, not while an input method of Emacs's own is on.  C adds: not in the middle of a key sequence, not while a command asks for a key in the echo area, not while a web page or a menu has the keys, and not in VR.
+- ~cmacs-lrg-input-method-functions~ is an abnormal hook; a function in it that returns nil keeps the input method off.
+- The candidate window follows the selected window's cursor, a child frame's too; in 3D the place on screen is looked for through the panels' picking.
+- A mouse click gives up what is being composed.
+- ~cmacs-lrgterm-input-method-state~ says what it is doing: whether the compositor offers one, whether it is wanted and enabled, and the caret it was told.
+
+*Internals.*  ~LrgInputMethod~ (libregnum) is given the caret once per poll with ~lrg_input_method_update_caret~ and answers with signals from inside of that call, on Emacs's thread; nothing waits.  ~cmacs-lrgwindow.c~ turns them into events, ~cmacs-lrg-input.el~ holds the policy.  While a command runs the last answer stands: Emacs polls for input during redisplay, and switching off there would end the composing whose first characters are just being inserted.
+
+*** Keys of other layouts
+
+GLFW names a key by its place on a US keyboard.  A plain key takes its character from the character queue; for a chord (=C-=, =M-=) GLFW puts none there, so the character comes from its char-mods callback, which has the layout and Shift applied: =C-q= on AZERTY is the key that says Q, and =M-<= is =M-<= wherever =<= is.  Where that callback has nothing to say (X11, with Ctrl) the layout's name of the key is used.  A key that makes no character, such as a dead key, types nothing; the next key brings the composed one.
+
+*** Scaled outputs and pointer shapes
+
+A frame pixel is a framebuffer pixel.  On a scaled Wayland output the framebuffer is larger than the window, while the pointer and window sizes are in window units.  ~lrg_window_sync_scale~ measures the ratio after every poll and has raylib report the pointer in frame pixels; resizing the window and the input method's caret go the other way.  Text is drawn at the framebuffer's full resolution and is not enlarged, so choose a larger font on such an output.
+
+The pointer is a beam over text, a hand over links, and shows the way a border can be dragged.  raylib has no hourglass.
+
 *** Frame-parameter parity with pgtk
 
 ~lrg-create-frame~ defaults ~menu-bar-lines~, ~tab-bar-lines~ and
@@ -381,7 +403,9 @@ buttons / wheel to =cmacs_gsurf_lrg_handle_*= right after the libregnum
 handlers, and — while a page holds focus
 (=cmacs_gsurf_lrg_page_focused_p=) — routes the keyboard to it via
 =lrg_route_keys_to_gsurf= instead of =lrg_drain_keys= (Escape releases focus
-back to Emacs).  See *CMacs Gsurf* → *Render backends* for the full model.
+back to Emacs).  The page is captured on a 60 Hz clock, but the frame is
+presented only when the pixels changed; a page that stood still for a second
+is looked at ten times a second until input is sent to it.  See *CMacs Gsurf* → *Render backends* for the full model.
 
 * Render modes (2D, 3D, VR)
 
@@ -422,11 +446,17 @@ Two orthogonal axes, each also switchable at runtime:
 - ~per-window~ — each Emacs window on its own panel, mirroring the window tree
   (the minibuffer becomes its own panel).
 - ~free~ — per-window panels with independent transforms (spatial WM; basic).
+- ~carousel~, ~grid~, ~stack~ — a panel per window, all of one height: on a ring
+  that turns to bring the selected window in front, on a curved wall in rows
+  (step back with =C-c 3 -= to see all of it), or one behind the other with the
+  selected window in front.  The minibuffer keeps a place of its own below.
 
 *Environment* (ambient scene):
 - ~void~ — plain dark backdrop.
 - ~workshop~ — a grid floor beneath the panels.
 - ~cockpit~ — an enclosed grid room (floor + back + side walls).
+- ~sky~ — a sky dome over a faint ground grid.
+- ~studio~ — a neutral grey backdrop over a ringed floor.
 
 New arrangements / environments are added by implementing the
 ~LrgSceneArrangement~ / ~LrgPanelEnvironment~ GInterfaces and registering an id
@@ -1037,6 +1067,8 @@ than Steam, SteamVR may keep it merely visible.
 | ~lrg-capture-screen~ FILE &optional FRAME | Repaint the frame and write a PNG of exactly what the backend renders — the reliable rendering oracle for tests and the basis of the ~lrgterm_dump_screen~ MCP tool |
 | ~lrg-display-pixel-size~    | =(WIDTH . HEIGHT)= of the current monitor |
 | ~lrg-set-clipboard~ / ~lrg-get-clipboard~ | System-clipboard text (UTF-8) |
+| ~lrg-clipboard-types~ / ~lrg-get-clipboard-data~ | What is on the clipboard, and its bytes as one type (Wayland) |
+| ~cmacs-lrgterm-input-method-state~ | What the input method is doing |
 
 * GObject Introspection
 
@@ -1061,16 +1093,22 @@ With ~--with-cmacs-mcp~, the backend registers MCP tools
 | ~lrgterm_force_redraw~  | force a full redraw + present |
 | ~lrgterm_dump_screen~   | capture the lrg frame to a PNG and return it *as an image* — an agent can see exactly what the backend renders |
 | ~lrgterm_3d_state~      | report the 3D render mode, arrangement and environment |
-| ~lrgterm_3d_cycle_arrangement~ | cycle single-panel → per-window → free |
-| ~lrgterm_3d_cycle_environment~ | cycle void → workshop → cockpit |
+| ~lrgterm_3d_cycle_arrangement~ | cycle single-panel → per-window → free → carousel → grid → stack |
+| ~lrgterm_3d_cycle_environment~ | cycle void → workshop → cockpit → sky → studio |
 | ~lrgterm_3d_camera_orbit~ | orbit the 3D camera around the panels |
 
 * Clipboard, fonts, faces
 
-- *Clipboard*: the system clipboard maps to Emacs's ~CLIPBOARD~ selection
-  (~grl_window_get/set_clipboard_text~); kill/yank interoperate with other
-  applications.  ~PRIMARY~ and non-text targets are not supported by the
-  windowing layer.
+- *Clipboard*: the system clipboard maps to Emacs's ~CLIPBOARD~ selection;
+  kill/yank interoperate with other applications.  On Wayland pictures and
+  other types can be read too: ~TARGETS~ lists them and ~yank-media~ works.
+  Only text can be put there, and ~PRIMARY~ is not supported by the windowing
+  layer.  *Reading never hangs Emacs*: GLFW's own read waits for the owner for
+  as long as that takes, so it is not used on Wayland.  What the lrg window
+  copied comes from its own copy, what a GTK frame of the same Emacs copied
+  from that frame, and any other program has ~cmacs-lrg-clipboard-timeout~
+  seconds (1) and ~cmacs-lrg-clipboard-max-bytes~ bytes; =C-g= ends the wait.
+  On X11 GLFW is still asked.
 - *Colours*: colour names are resolved through pango's X11 ~rgb.txt~ table, so
   the full Emacs default-face palette (~Firebrick~, ~Blue1~, ~grey75~, …)
   renders correctly.
@@ -1123,8 +1161,6 @@ These are genuine, acceptable and documented; most match the phased plan:
 - *Tool bar*: not drawn.  (Child frames / popups *are* composited as in-window
   overlays — see the one-OS-window item above; inline images *are* drawn — see
   /Clipboard, fonts, faces/.)
-- *Mouse-pointer shapes*: the pointer does not change to an I-beam etc. yet.
-- *IME*: direct/Quail input only (real CJK *input* — not display — is a gap).
 - ~--lrg~ and ~--gowl~ are mutually exclusive at startup.
 - *3D mode resize*: panels re-fit on a window resize — the surface reconciles
   its geometry to the live window each frame, re-runs the arrangement layout, and
@@ -1203,6 +1239,10 @@ touch-points add ~lrg~ beside ~pgtk~ in the graphical-display predicates of
 
 ~test/cmacs/cmacs-lrgterm-tests.el~ (run via ~make -C test check-cmacs~)
 covers window-system selection, the colour/display predicates, the clipboard
-round-trip and the render-mode flag surface.  libregnum's own GTest
+round-trip and the render-mode flag surface.
+~test/cmacs/cmacs-lrg-input-tests.el~ covers input methods, chords, scale and
+the clipboard; its live tests need an ~--lrg~ frame (the file's commentary has
+the command for a private display) and inject what an input method would send.
+libregnum's own GTest
 (~deps/libregnum/tests/test-term.c~) covers the Layer-2 ~Lrg*~ types
 (atlas packer, glyph-key hashing, surface upload/draw/readback).

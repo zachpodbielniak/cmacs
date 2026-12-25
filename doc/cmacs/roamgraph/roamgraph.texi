@@ -304,13 +304,22 @@ hover, plus the selection and its best-connected neighbours up to
 @code{cmacs-roamgraph-neighbour-labels} (8).  That cap matters: a hub can
 have a hundred links, and naming all of them buries the map.
 
-Edges are tinted with the average of the two notes they join, muted
-toward grey, so a link inside one PARA bucket reads as that bucket's
-colour and a cross-bucket link reads as neutral.
+A note is a lit ball whose area goes by its number of links.  Each end of
+a link has the colour of its own note, muted, so a link inside one PARA
+bucket reads as that bucket's colour and a cross-bucket link runs from
+one to the other.  The whole-graph view leaves out up to one note in
+fifty when it lies well clear of the rest, since a stray pair would
+otherwise decide the size of all the others.
 
-Labels sit on a translucent plate, since the geometry would otherwise
-run through the text.  The selection gets a wireframe halo in the scene
-plus a two-ring screen-space marker; the hovered node and search hits
+@vindex cmacs-roamgraph-background
+@code{cmacs-roamgraph-background} (@code{nebula}, with
+@code{cmacs-roamgraph-background-colors} and
+@code{cmacs-roamgraph-starfield}) is what is drawn behind the graph;
+@code{nil} is a plain dark background.
+
+Labels sit on a plate, since the geometry would otherwise run through the
+text; titles in any script the system has a font for are drawn.  The
+selection gets a glowing screen-space ring; the hovered node and search hits
 get thinner rings.  Those rings are screen-space on purpose --- they
 read the same at any zoom, which a world-space marker does not.
 

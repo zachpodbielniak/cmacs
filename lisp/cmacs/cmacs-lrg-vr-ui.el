@@ -26,6 +26,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'cmacs-lrg-vr)
+(require 'cmacs-lrg-3d)
 
 (declare-function lrg-popup-menu "cmacs-lrgterm.c" (items &optional x y))
 (declare-function cmacs-lrg-3d-camera "cmacs-lrgterm.c" (op &optional amount frame))
@@ -62,7 +63,8 @@
   "Non-nil: show every workspace on the 3D carousel while in VR."
   :type 'boolean)
 
-(defcustom cmacs-lrg-vr-arrangements '("per-window" "single-panel" "free")
+(defcustom cmacs-lrg-vr-arrangements
+  '("per-window" "single-panel" "free" "carousel" "grid" "stack")
   "The panel arrangements \\[cmacs-lrg-vr-cycle-arrangement] steps through."
   :type '(repeat string))
 
@@ -366,7 +368,7 @@ Off a controller, a toggle like \\[cmacs-lrg-vr-workspace-overview]."
                    (cons (format "Room: %s" e)
                          (lambda () (interactive)
                            (cmacs-lrg-3d-set-environment e))))
-                 '("void" "workshop" "cockpit")))
+                 cmacs-lrg-3d-environments))
       nil
       ("Controller help" . cmacs-lrg-vr-controller-help)
       ("Voice commands" . cmacs-lrg-vr-voice-help))))

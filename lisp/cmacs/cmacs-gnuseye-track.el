@@ -34,8 +34,9 @@
                 (let ((vc (ignore-errors (cmacs-gnuseye-view-center buf))))
                   (ignore-errors
                     (cmacs-gnuseye-fly-to buf lat lon
+                                          ;; RANGE is above the surface.
                                           (if (and (consp vc) (numberp (nth 2 vc)))
-                                              (nth 2 vc) 7.5)
+                                              (max 0.5 (- (nth 2 vc) 6.371)) 7.5)
                                           t)))))))))))
 
 ;;;###autoload

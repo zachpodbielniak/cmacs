@@ -397,5 +397,61 @@ fails.  The pump asked again about thirty times a second."
           (should (= 1 (file-attribute-size (file-attributes count)))))
       (delete-directory dir t))))
 
+(defmacro cmacs-screensaver-tests--with-renderer (paused &rest body)
+  "Run BODY with a fake renderer; `calls' collects pauses and resumes.
+PAUSED is whether it starts out paused."
+  (declare (indent 1))
+  `(let ((calls nil) (is-paused ,paused)
+         (cmacs-screensaver--power-paused nil)
+         (cmacs-screensaver-pause-in-power-saver t))
+     (cl-letf (((symbol-function 'cmacs-screensaver-status)
+                (lambda (&rest _) (list :running t :paused is-paused)))
+               ((symbol-function 'cmacs-screensaver--pause)
+                (lambda (&rest _) (push 'pause calls) (setq is-paused t)))
+               ((symbol-function 'cmacs-screensaver--resume)
+                (lambda (&rest _) (push 'resume calls) (setq is-paused nil))))
+       ,@body)))
+
+(ert-deftest cmacs-screensaver-test-power-saver-freezes-and-frees ()
+  "Power saver pauses the renderer and leaving it resumes."
+  (cmacs-screensaver-tests--with-renderer nil
+    (should (memq #'cmacs-screensaver--on-power-hold
+                  cmacs-gowl-power-hold-functions))
+    (cmacs-screensaver--on-power-hold t)
+    (cmacs-screensaver--on-power-hold nil)
+    (should (equal (reverse calls) '(pause resume)))))
+
+(ert-deftest cmacs-screensaver-test-power-saver-keeps-user-pause ()
+  "A renderer the user paused stays paused after power saver."
+  (cmacs-screensaver-tests--with-renderer t
+    (cmacs-screensaver--on-power-hold t)
+    (cmacs-screensaver--on-power-hold nil)
+    (should-not calls)))
+
+(ert-deftest cmacs-screensaver-test-start-in-power-saver-draws-first ()
+  "A renderer started in power saver draws, then freezes."
+  (cmacs-screensaver-tests--with-renderer nil
+    (cl-letf (((symbol-function 'cmacs-gowl-power-holding-p) (lambda () t))
+              ((symbol-function 'run-at-time)
+               (lambda (secs _repeat fn &rest _)
+                 (should (> secs 0)) (should-not calls) (funcall fn))))
+      (cmacs-screensaver--freeze-soon)
+      (should (equal calls '(pause))))))
+
+(ert-deftest cmacs-screensaver-test-every-built-module-is-offered ()
+  "Each module built in deps/screensavers has a key and a config."
+  (let ((built (file-expand-wildcards
+                (expand-file-name "deps/screensavers/src/*/main.c"
+                                  (or (getenv "EMACS_TEST_SOURCE_DIR")
+                                      source-directory)))))
+    (skip-unless built)
+    (dolist (file built)
+      (let ((name (intern (file-name-nondirectory
+                           (directory-file-name (file-name-directory file))))))
+        (unless (memq name '(cycler common))
+          (should (assq name cmacs-screensaver-modules-alist))
+          (should (cl-some (lambda (c) (eq (plist-get (cdr c) :module) name))
+                           cmacs-screensaver-configs)))))))
+
 (provide 'cmacs-screensaver-tests)
 ;;; cmacs-screensaver-tests.el ends here

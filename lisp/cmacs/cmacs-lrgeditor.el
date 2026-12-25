@@ -34,6 +34,17 @@
 ;; map (default C-\), which holds the Emacs-side commands: switch
 ;; window or buffer, M-x, run an editor action by name, the libregnum.el
 ;; outline, kill the editor.
+;;
+;; Unsaved work: the shell asks in its own dialog when it is the shell
+;; that is told to go on (File > New, Open, Quit).  When Emacs does it --
+;; killing the buffer, leaving Emacs, opening another project from Lisp --
+;; this file asks, once, naming what would be lost
+;; (`cmacs-lrgeditor-unsaved').  It never asks where nobody can answer: a
+;; tool call, an RPC or batch gets an error instead.
+;;
+;; What the shell may not do here: make assets with a paid generator (its
+;; protocol's generate.start is refused in C; see cmacs-ai-media), and by
+;; default ray tracing, which can hold this thread for half a second.
 
 ;;; Code:
 
@@ -42,7 +53,18 @@
 (require 'cmacs-libregnum)
 
 (declare-function cmacs-lrgeditor--attach "cmacs-libregnum-lrgeditor-defuns.c"
-                  (buffer &optional settings))
+                  (buffer &optional settings ray-tracing))
+(declare-function cmacs-lrgeditor-unsaved "cmacs-libregnum-lrgeditor-defuns.c"
+                  (buffer &optional level-only))
+(declare-function cmacs-lrgeditor--open-replaces-p
+                  "cmacs-libregnum-lrgeditor-defuns.c" (buffer path))
+(declare-function cmacs-lrgeditor--needs-frame-p
+                  "cmacs-libregnum-lrgeditor-defuns.c" (buffer))
+(declare-function cmacs-lrgeditor--idle "cmacs-libregnum-lrgeditor-defuns.c"
+                  (buffer))
+(declare-function cmacs-lrgeditor--asset-cache
+                  "cmacs-libregnum-lrgeditor-defuns.c"
+                  (&optional directory max-bytes disabled))
 (declare-function cmacs-lrgeditor-attached-p "cmacs-libregnum-lrgeditor-defuns.c"
                   (buffer))
 (declare-function cmacs-lrgeditor--open "cmacs-libregnum-lrgeditor-defuns.c"
@@ -140,8 +162,46 @@ source tree (`source-directory')."
 
 (defcustom cmacs-lrgeditor-idle-seconds 2.0
   "Seconds without input after which the editor stops redrawing.
-Play mode keeps it drawing regardless.  Any input restarts the clock."
+Input is also a request over the editor protocol.  The editor goes on
+drawing while something needs it: play mode, a render or a bake, a voxel
+world that streams in, an animation.  Any input restarts the clock."
   :type 'number)
+
+(defcustom cmacs-lrgeditor-confirm-unsaved t
+  "Whether Emacs asks before it throws away unsaved work in the editor.
+That is when the editor's buffer is killed, when Emacs exits and when a
+command opens another project or level.  The editor's own File > New,
+Open and Quit ask in the editor, by its `confirm-on-close' preference."
+  :type 'boolean)
+
+(defcustom cmacs-lrgeditor-ray-tracing nil
+  "Whether levels that ask for ray traced reflections get them.
+The editor draws on Emacs's own thread, and the first picture with ray
+tracing waits up to half a second for what the rays can hit; under
+`emacs --gowl' that thread is the desktop.  Off, the viewports and the
+films drawn on the GPU use the level's quality without it.  The level
+file is not changed, and path traced renders are not affected.  Takes
+effect when the editor is opened."
+  :type 'boolean)
+
+(defcustom cmacs-lrgeditor-asset-cache-directory nil
+  "Where libregnum keeps assets it generated, or nil for its own place.
+Its own is $XDG_CACHE_HOME/libregnum/assets, shared with other libregnum
+programs.  There is one cache for the whole Emacs, and its place is
+fixed when a level is first loaded, so set this in your init file.  The
+environment variable LRG_ASSET_CACHE wins over it."
+  :type '(choice (const :tag "libregnum's own" nil) directory))
+
+(defcustom cmacs-lrgeditor-asset-cache-size nil
+  "Megabytes the cache of generated assets may take on the disk.
+nil leaves libregnum's limit, 2 GB.  What was not used for the longest
+time is deleted first."
+  :type '(choice (const :tag "libregnum's own (2 GB)" nil) natnum))
+
+(defcustom cmacs-lrgeditor-asset-cache t
+  "Whether generated assets (meshes, trees, coats) are kept on the disk.
+Off, a level that uses them makes them again whenever it is loaded."
+  :type 'boolean)
 
 (defcustom cmacs-lrgeditor-key-release-delay 0.4
   "Seconds after a key's last press before it is reported released.
@@ -303,20 +363,27 @@ This is the default binding of `cmacs-lrgeditor-mode-map'."
   "Timer that stops redrawing an idle editor and notices File > Quit.")
 
 (defun cmacs-lrgeditor--tick (buffer)
-  "Housekeeping for the editor in BUFFER, run twice a second."
+  "Housekeeping for the editor in BUFFER, run twice a second.
+An editor without input stops being drawn after
+`cmacs-lrgeditor-idle-seconds' unless it needs frames
+\(`cmacs-lrgeditor--needs-frame-p').  Its clock goes on, for autosave."
   (if (not (and (buffer-live-p buffer)
                 (cmacs-lrgeditor-attached-p buffer)))
       (when (buffer-live-p buffer)
         (with-current-buffer buffer (cmacs-lrgeditor--stop-timer)))
     (cond
      ((cmacs-lrgeditor-quit-requested-p buffer)
+      ;; The shell asked about unsaved work before it said so;
+      ;; `cmacs-lrgeditor--confirm-kill' does not ask again.
       (kill-buffer buffer))
-     ((and (not (cmacs-lrgeditor-playing-p buffer))
-           (> (cmacs-lrgeditor--idle-seconds buffer)
-              cmacs-lrgeditor-idle-seconds))
-      ;; Idle: stop the clock.  The C input path and every DEFUN that
-      ;; changes what the editor shows start it again.
-      (cmacs-libregnum-set-animated buffer nil))
+     ((and (> (cmacs-lrgeditor--idle-seconds buffer)
+              cmacs-lrgeditor-idle-seconds)
+           (not (cmacs-lrgeditor--needs-frame-p buffer)))
+      ;; Idle: stop drawing.  The C input path, every DEFUN that changes
+      ;; what the editor shows and a request over the protocol start it
+      ;; again.
+      (cmacs-libregnum-set-animated buffer nil)
+      (cmacs-lrgeditor--idle buffer))
      (t
       (cmacs-libregnum-set-animated buffer t cmacs-lrgeditor-fps)))))
 
@@ -325,6 +392,66 @@ This is the default binding of `cmacs-lrgeditor-mode-map'."
   (when (timerp cmacs-lrgeditor--timer)
     (cancel-timer cmacs-lrgeditor--timer))
   (setq cmacs-lrgeditor--timer nil))
+
+
+;;;; Unsaved work.
+
+(defun cmacs-lrgeditor--nobody-to-ask-p ()
+  "Return non-nil when a question would have nobody to answer it.
+That is in batch, and in a tool call or RPC: cmacs's dispatch binds
+`inhibit-interaction' there, and a prompt would hold up the desktop."
+  (or noninteractive
+      (bound-and-true-p inhibit-interaction)
+      (bound-and-true-p cmacs-brigade-current-call)))
+
+(defun cmacs-lrgeditor--may-discard-p (names doing)
+  "Return non-nil when the work called NAMES may be thrown away.
+Asks, naming them; DOING says what for, such as \"Close the editor\".
+Signals an error where nobody can answer."
+  (cond
+   ((or (null names) (not cmacs-lrgeditor-confirm-unsaved)) t)
+   ((cmacs-lrgeditor--nobody-to-ask-p)
+    (error "lrgeditor: unsaved changes in %s; save them first"
+           (string-join names ", ")))
+   (t (yes-or-no-p (format "%s and lose unsaved changes in %s? "
+                           doing (string-join names ", "))))))
+
+(defun cmacs-lrgeditor--unsaved (buffer &optional level-only)
+  "Return what the editor in BUFFER has not saved, nil without an editor.
+LEVEL-ONLY is as for `cmacs-lrgeditor-unsaved'."
+  (and (cmacs-lrgeditor-attached-p buffer)
+       (cmacs-lrgeditor-unsaved buffer level-only)))
+
+(defun cmacs-lrgeditor--confirm-kill ()
+  "Ask before the editor of this buffer goes with unsaved work.
+On `kill-buffer-query-functions'.  An editor that asked to quit has had
+its own question answered."
+  (or (not (cmacs-lrgeditor-attached-p (current-buffer)))
+      (cmacs-lrgeditor-quit-requested-p (current-buffer))
+      (cmacs-lrgeditor--may-discard-p
+       (cmacs-lrgeditor--unsaved (current-buffer)) "Close the editor")))
+
+(defun cmacs-lrgeditor--confirm-exit ()
+  "Ask before Emacs exits with unsaved work in an editor.
+On `kill-emacs-query-functions'.  Buffers are not killed one by one
+then, so this is the only question."
+  (cmacs-lrgeditor--may-discard-p
+   (cl-loop for buf in (buffer-list)
+            when (and (eq (buffer-local-value 'major-mode buf)
+                          'cmacs-lrgeditor-mode)
+                      (cmacs-lrgeditor-attached-p buf)
+                      (not (cmacs-lrgeditor-quit-requested-p buf)))
+            append (cmacs-lrgeditor--unsaved buf))
+   "Exit Emacs"))
+
+(defun cmacs-lrgeditor--open-asking (buffer path)
+  "Open PATH in the editor of BUFFER, asking when that discards its level."
+  (when (or (not (cmacs-lrgeditor--open-replaces-p buffer path))
+            (cmacs-lrgeditor--may-discard-p
+             (cmacs-lrgeditor--unsaved buffer t)
+             (format "Open %s" (file-name-nondirectory
+                                (directory-file-name path)))))
+    (cmacs-lrgeditor--open buffer path)))
 
 
 ;;;; Focus.
@@ -524,7 +651,7 @@ file the shell has no editor for."
 (defun cmacs-lrgeditor-open (path)
   "Open PATH, a project directory or a level file, in this editor."
   (interactive (list (read-file-name "Open project or level: ")))
-  (cmacs-lrgeditor--open (cmacs-lrgeditor--buffer) path))
+  (cmacs-lrgeditor--open-asking (cmacs-lrgeditor--buffer) path))
 
 (defun cmacs-lrgeditor-new-project (dir name)
   "Create a libregnum project in DIR named NAME and open it."
@@ -533,8 +660,11 @@ file the shell has no editor for."
      (list dir (read-string "Project name: "
                             (file-name-nondirectory
                              (directory-file-name dir))))))
-  (cmacs-lrgeditor--new-project (cmacs-lrgeditor--buffer) dir
-                                (and (not (string-empty-p name)) name)))
+  (let ((buffer (cmacs-lrgeditor--buffer)))
+    (when (cmacs-lrgeditor--may-discard-p
+           (cmacs-lrgeditor--unsaved buffer t) "Make a new project")
+      (cmacs-lrgeditor--new-project buffer dir
+                                    (and (not (string-empty-p name)) name)))))
 
 (defun cmacs-lrgeditor-show-socket ()
   "Show (and copy) the socket the editor serves its protocol on."
@@ -554,10 +684,9 @@ file the shell has no editor for."
     (libregnum-outline)))
 
 (defun cmacs-lrgeditor-quit ()
-  "Kill this editor (unsaved changes are the editor's to warn about)."
+  "Close this editor, asking only when something in it is not saved."
   (interactive)
-  (when (yes-or-no-p "Close the editor? ")
-    (kill-buffer (cmacs-lrgeditor--buffer))))
+  (kill-buffer (cmacs-lrgeditor--buffer)))
 
 (defvar cmacs-lrgeditor-prefix-map
   (let ((map (make-sparse-keymap)))
@@ -633,6 +762,8 @@ editor's own shortcuts (Ctrl+S, Ctrl+Z, F5 ...) therefore apply.
                          (let ((s (cmacs-lrgeditor-status (current-buffer))))
                            (and s (truncate-string-to-width s 60)))))))
   (setq cmacs-lrgeditor--held (make-hash-table :test #'eql))
+  (add-hook 'kill-buffer-query-functions #'cmacs-lrgeditor--confirm-kill nil t)
+  (add-hook 'kill-emacs-query-functions #'cmacs-lrgeditor--confirm-exit)
   (add-hook 'kill-buffer-hook #'cmacs-lrgeditor--on-kill nil t)
   (add-hook 'window-selection-change-functions
             #'cmacs-lrgeditor--on-selection-change))
@@ -657,6 +788,23 @@ editor's own shortcuts (Ctrl+S, Ctrl+Z, F5 ...) therefore apply.
     ;; Emacs state: every key, Escape included, belongs to the editor.
     (evil-set-initial-state 'cmacs-lrgeditor-mode 'emacs)))
 
+(defun cmacs-lrgeditor--set-up-asset-cache ()
+  "Apply the `cmacs-lrgeditor-asset-cache' options to libregnum's cache.
+Called before an editor is made, so before it can load a level."
+  (let ((used (car (cmacs-lrgeditor--asset-cache
+                    cmacs-lrgeditor-asset-cache-directory
+                    (and cmacs-lrgeditor-asset-cache-size
+                         (* 1024 1024
+                            (max 1 cmacs-lrgeditor-asset-cache-size)))
+                    (not cmacs-lrgeditor-asset-cache)))))
+    (when (and cmacs-lrgeditor-asset-cache-directory used
+               (not (getenv "LRG_ASSET_CACHE"))
+               (not (string= (directory-file-name
+                              (expand-file-name
+                               cmacs-lrgeditor-asset-cache-directory))
+                             (directory-file-name used))))
+      (message "lrgeditor: the asset cache is already in use at %s" used))))
+
 ;;;###autoload
 (defun cmacs-lrgeditor (&optional path)
   "Open libregnum's editor (lrgeditor) in this window.
@@ -678,14 +826,16 @@ when `cmacs-lrgeditor-connect-libregnum-el' is non-nil."
           (erase-buffer))
         (cmacs-lrgeditor-mode))
       (unless (cmacs-lrgeditor-attached-p buffer)
-        (cmacs-lrgeditor--attach buffer cmacs-lrgeditor-settings-file)
+        (cmacs-lrgeditor--set-up-asset-cache)
+        (cmacs-lrgeditor--attach buffer cmacs-lrgeditor-settings-file
+                                 cmacs-lrgeditor-ray-tracing)
         (when cmacs-lrgeditor-start-server
           (condition-case err
               (cmacs-lrgeditor--start-server buffer cmacs-lrgeditor-socket)
             (error (message "lrgeditor: no server: %s"
                             (error-message-string err))))))
       (when path
-        (cmacs-lrgeditor--open buffer path))
+        (cmacs-lrgeditor--open-asking buffer path))
       (cmacs-lrgeditor--stop-timer)
       (setq cmacs-lrgeditor--timer
             (run-at-time 0.5 0.5 #'cmacs-lrgeditor--tick buffer))

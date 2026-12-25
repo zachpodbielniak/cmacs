@@ -141,6 +141,50 @@ over the staged image."
                        (list 0 (buffer-string))))
         (should (string-match-p "clean for the" (buffer-string)))))))
 
+;; What GCC makes of target_clones passes, because its own resolver asks
+;; the CPU.  The same code without a resolver must not.
+(ert-deftest cmacs-whisper--isa-check-knows-target-clones ()
+  "The ISA check lets a `target_clones' version through and nothing else.
+libregnum 0.36 compiles its air and liquid solvers that way."
+  (let ((script (expand-file-name "admin/cmacs-isa-check.sh"
+                                  cmacs-whisper-tests--root))
+        (dir (make-temp-file "cmacs-isa-" t)))
+    (unwind-protect
+        (progn
+          (skip-unless (and (file-executable-p script)
+                            (executable-find "bash")
+                            (executable-find "objdump")
+                            (executable-find "gcc")
+                            (string-prefix-p "x86_64" system-configuration)))
+          (cl-labels ((check (attribute name &optional prototype)
+                      (let ((src (expand-file-name (concat name ".c") dir))
+                            (out (expand-file-name (concat name ".so") dir)))
+                        (write-region
+                         (concat (or prototype "")
+                                 "__attribute__ ((" attribute ")) void\n"
+                                 "add_row (float *a, const float *b, int n)\n"
+                                 "{ int i; for (i = 0; i < n; i++) a[i] += b[i]; }\n")
+                         nil src nil 'silent)
+                        (skip-unless
+                         (eq 0 (call-process "gcc" nil nil nil "-O3" "-fPIC"
+                                             "-shared" "-o" out src)))
+                        (with-temp-buffer
+                          (list (call-process script nil t nil out)
+                                (buffer-string))))))
+            (let ((clones (check "target_clones (\"arch=x86-64-v3\", \"default\")"
+                                 "clones"))
+                  (bare (check "target (\"avx2\")" "bare"))
+                  ;; A name that only looks like a version has no resolver.
+                  (fake (check "target (\"avx2\")" "fake"
+                               (concat "void add_row (float *, const float *, int)"
+                                       " __asm__ (\"add_row.arch_x86_64_v3\");\n"))))
+              (should (equal (list 0 (cadr clones)) clones))
+              (should (equal (car bare) 1))
+              (should (string-match-p "add_row" (cadr bare)))
+              (should (equal (car fake) 1))
+              (should (string-match-p "add_row\\.arch" (cadr fake))))))
+      (delete-directory dir t))))
+
 (defun cmacs-whisper-tests--wav (file rate channels seconds)
   "Write FILE: a 400 Hz square wave at RATE with CHANNELS, SECONDS long."
   (let* ((n (round (* rate seconds)))

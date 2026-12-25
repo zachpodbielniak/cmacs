@@ -199,9 +199,13 @@ The palette is fixed rather than derived from a hash of the directory name, so t
 
 Nodes with at least =cmacs-roamgraph-hub-degree= links (12) are labelled permanently and act as landmarks; everything else labels on hover, plus whatever is selected and its best-connected neighbours (capped by =cmacs-roamgraph-neighbour-labels=, default 8 — a hub can have a hundred links, and naming all of them buries the map).
 
-Edges are tinted with the average of the two notes they join, muted toward grey, so a link inside one PARA bucket reads as that bucket's colour and a cross-bucket link reads as neutral.
+A note is a lit ball whose /area/ goes by its number of links, so one with four times the links looks four times the size.
 
-Labels sit on a translucent plate, because over a dense graph the edges otherwise run straight through the text. The selection gets a wireframe halo in the scene plus a two-ring screen-space marker; the hovered node and search hits get thinner rings. Those rings are screen-space deliberately: they read the same whether you are zoomed right in or looking at the whole graph, which a fixed world-space marker does not.
+Each end of a link has the colour of its own note, muted, so a link inside one PARA bucket reads as that bucket's colour and a cross-bucket link runs from one to the other. Links are slightly bowed, which keeps two that would lie on one line apart; the selection's are drawn strongest and the pointer's next.
+
+The whole-graph view leaves out up to one note in fifty when it lies well clear of the rest: a stray pair of notes would otherwise decide the size of all the others.
+
+Labels sit on a plate, because over a dense graph the edges otherwise run straight through the text; titles in any script the system has a font for are drawn. The selection gets a glowing screen-space ring; the hovered node and search hits get thinner rings. Those rings are screen-space deliberately: they read the same whether you are zoomed right in or looking at the whole graph, which a fixed world-space marker does not.
 
 =?= opens a legend describing the active colour scheme and every key.
 

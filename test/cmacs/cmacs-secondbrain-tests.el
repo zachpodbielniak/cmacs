@@ -1466,9 +1466,9 @@ nothing left over."
       (cmacs-secondbrain-set-glow buf nil)
       (cmacs-secondbrain-set-shading buf t)
       (cmacs-secondbrain-set-graph buf nodes (vector) 3)
-      ;; Two round ones (the file and the hub).  The gem and the prism
-      ;; keep their own geometry: their shape is what they mean.
-      (should (= 2 (cmacs-libregnum-orb-count buf)))
+      ;; All four: the gem and the prism are lit in the same pass as the
+      ;; balls, with their own shapes.
+      (should (= 4 (cmacs-libregnum-orb-count buf)))
       (should (= 0 (cmacs-libregnum-billboard-count buf)))
       ;; Shading off drops back to plain unlit geometry for everything.
       (cmacs-secondbrain-set-shading buf nil)
@@ -2276,17 +2276,121 @@ corner of its own cloud."
         ;; In the PLANE, exactly the origin.
         (should (< (abs (nth 0 target)) 0.001))
         (should (< (abs (nth 2 target)) 0.001))
-        ;; The height axis has no such symmetry -- a saucer rises from
-        ;; its centre, so its mass sits above the plane and aiming at
-        ;; y = 0 would hang the whole map in the top of the frame.  That
-        ;; one axis is centred on the content.
-        (let ((zs (mapcar (lambda (n)
-                            (nth 1 (cmacs-secondbrain-node-position
-                                    buf (plist-get n :id))))
+        ;; The height axis has no such symmetry, and there what counts
+        ;; is the picture: as much room above it as below, give or take
+        ;; what is kept free for a label.  (Aiming at the middle of the
+        ;; content instead hung the dish low in the frame.)
+        (let ((ys (mapcar (lambda (n)
+                            (nth 1 (apply #'cmacs-libregnum-project buf
+                                          (append
+                                           (cmacs-secondbrain-node-position
+                                            buf (plist-get n :id))
+                                           '(400 300)))))
                           (append nodes nil))))
-          (should (< (abs (- (nth 1 target)
-                             (/ (+ (apply #'min zs) (apply #'max zs)) 2.0)))
-                     0.001)))))))
+          (should (cl-every #'numberp ys))
+          (should (> (apply #'min ys) 0))
+          (should (< (apply #'max ys) 300)))))))
+
+(ert-deftest cmacs-secondbrain-test-view-angle-is-used-by-fit ()
+  "`cmacs-secondbrain-set-view-angle' decides where a fit looks from."
+  (cmacs-secondbrain-tests--skip)
+  (skip-unless (fboundp 'cmacs-secondbrain-set-view-angle))
+  (cmacs-secondbrain-tests--with-view buf
+    (cmacs-secondbrain-set-graph
+     buf (vector (list :id "a" :title "A" :kind 'hub :ring 'memory)
+                 (list :id "b" :title "B" :kind 'app :ring 'applications))
+     (vector) 3)
+    (cmacs-secondbrain-set-layout buf 'rings 0)
+    (dolist (want '((0.0 . 20.0) (90.0 . 60.0)))
+      (cmacs-secondbrain-set-view-angle buf (car want) (cdr want))
+      (cmacs-secondbrain-fit buf)
+      (let* ((st (cmacs-libregnum-camera-state buf))
+             (d (cl-mapcar #'- (plist-get st :position)
+                           (plist-get st :target)))
+             (len (sqrt (apply #'+ (mapcar (lambda (x) (* x x)) d)))))
+        (should (< (abs (- (/ (nth 1 d) len)
+                           (sin (degrees-to-radians (cdr want)))))
+                   0.001))
+        (should (< (abs (- (atan (nth 0 d) (nth 2 d))
+                           (degrees-to-radians (car want))))
+                   0.001))))))
+
+(ert-deftest cmacs-secondbrain-test-the-picture-is-opaque ()
+  "Nothing translucent leaves the picture translucent.
+
+Blending leaves the target's alpha below 1, and the picture is painted
+over the frame, and written to a PNG, as ARGB: the frame shone through
+every link and ring.  cairo writes a PNG without an alpha channel (colour
+type 2, the 26th byte) exactly when every pixel is opaque.  The first
+frame of all is the one checked, since that is when GPU objects are made."
+  (cmacs-secondbrain-tests--skip)
+  (let ((f (make-temp-file "sb-opaque-" nil ".png")))
+    (unwind-protect
+        (cmacs-secondbrain-tests--with-view buf
+          (cmacs-secondbrain-set-dressing buf t)
+          (cmacs-secondbrain-set-graph
+           buf (vector (list :id "a" :title "A" :kind 'file :ring 'memory)
+                       (list :id "b" :title "B" :kind 'hub :ring 'memory))
+           (vector (list :from "a" :to "b")) 2)
+          (cmacs-libregnum-snapshot buf f)
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert-file-contents-literally f nil 0 32)
+            (should (= 2 (char-after (+ (point-min) 25))))))
+      (delete-file f))))
+
+(ert-deftest cmacs-secondbrain-test-antialiasing-reaches-the-frame ()
+  "Samples are used, reported, and change the picture."
+  (cmacs-secondbrain-tests--skip)
+  (skip-unless (fboundp 'cmacs-libregnum-set-antialiasing))
+  (let ((read (lambda (buf)
+                (let ((f (make-temp-file "sb-aa-" nil ".png")))
+                  (unwind-protect
+                      (progn
+                        (cmacs-libregnum-snapshot buf f)
+                        (with-temp-buffer
+                          (set-buffer-multibyte nil)
+                          (insert-file-contents-literally f)
+                          (buffer-string)))
+                    (delete-file f))))))
+    (unwind-protect
+        (cmacs-secondbrain-tests--with-view buf
+          (cmacs-secondbrain-set-graph
+           buf (vector (list :id "a" :title "A" :kind 'hub :ring 'memory))
+           (vector) 2)
+          (cmacs-libregnum-set-effect-time buf 1.0)
+          (cmacs-libregnum-set-antialiasing nil)
+          (let ((rough (funcall read buf)))
+            (should (= 0 (cmacs-libregnum-antialiasing buf)))
+            (cmacs-libregnum-set-antialiasing 4)
+            (let ((smooth (funcall read buf)))
+              (skip-unless (> (cmacs-libregnum-antialiasing buf) 1))
+              (should-not (equal rough smooth)))))
+      (cmacs-libregnum-set-antialiasing
+       (bound-and-true-p cmacs-libregnum-antialias)))))
+
+(ert-deftest cmacs-secondbrain-test-organic-layout-is-stable ()
+  "A loose layout differs from the lattice and is the same every time."
+  (cmacs-secondbrain-tests--skip)
+  (skip-unless (fboundp 'cmacs-secondbrain-set-organic))
+  (let ((nodes (vconcat
+                (vector (list :id "hub" :title "hub" :kind 'hub
+                              :ring 'memory))
+                (cl-loop for i below 60
+                         collect (list :id (format "m%d" i) :title ""
+                                       :kind 'file :parent "hub"
+                                       :ring 'memory)))))
+    (cl-flet ((places (amount)
+                (cmacs-secondbrain-tests--with-view buf
+                  (should (= amount
+                             (cmacs-secondbrain-set-organic buf amount)))
+                  (cmacs-secondbrain-set-graph buf nodes (vector) 2)
+                  (cmacs-secondbrain-set-layout buf 'rings 0)
+                  (cl-loop for i below 60
+                           collect (cmacs-secondbrain-node-position
+                                    buf (format "m%d" i))))))
+      (should (equal (places 0.7) (places 0.7)))
+      (should-not (equal (places 0.7) (places 0.0))))))
 
 (ert-deftest cmacs-secondbrain-test-3d-layout-is-in-the-ground-plane ()
   "In 3D the disc lies in XZ, with height on Y; in 2D it lies in XY.
@@ -2576,7 +2680,8 @@ for, or every other count in this file is off by the dressing."
       (setq off-ribbons (cmacs-libregnum-ribbon-count buf)
             off-glows (cmacs-libregnum-billboard-count buf))
       (should (= off-ribbons 0))
-      (should (= on-ribbons (+ (* 3 4) 1)))
+      ;; Per ring: a skirt of six steps on either side, and the fill.
+      (should (= on-ribbons (+ (* 13 4) 1)))
       ;; The three core glows, and nothing else, on top of the halos.
       (should (= (- on-glows off-glows) 3)))))
 

@@ -27,13 +27,17 @@ Each buffer owns a 3D scene that is rendered to an FBO and blitted over the wind
 
 Primitives: `cmacs-libregnum-set-animated BUFFER FLAG &optional FPS`, `cmacs-libregnum-load-game`, `-unload-game`, `-game-loaded-p`, `cmacs-libregnum-set-starfield BUFFER COUNT RADIUS &optional SEED`.
 
+Antialiasing: `cmacs-libregnum-antialias` (4 samples; nil = off; use `setopt`) covers every 3D view; `(cmacs-libregnum-antialiasing BUFFER)` is what a view got.
+
 ## lrgeditor (libregnum's full editor inside Emacs)
 
 `M-x cmacs-lrgeditor &optional PATH` opens the buffer `*lrgeditor*`. PATH is a project directory, a `project.ryaml` or a `.rlevel`. Mouse input goes to the editor from C. Keys are forwarded through `cmacs-lrgeditor-mode-map`, so the editor's own shortcuts work (Ctrl+S, F5 play, ...).
 
 - Emacs commands live behind `cmacs-lrgeditor-prefix` (`C-\`): `o` other window, `x` M-x, `a` run an action, `f` open, `n` new project, `s` show the socket, `k` close. `cmacs-lrgeditor-passthrough-keys` (`M-x`, `C-g`) always reach Emacs.
 - `C-x C-f` on `.rlevel`, `.rprefab`, `.rmat`, `project.ryaml`, ... opens the file in the shell (`cmacs-lrgeditor-visit-files`). Use `cmacs-lrgeditor-find-file-as-text` to get the text instead.
-- Protocol server: `cmacs-lrgeditor-start-server` (t) serves the editor protocol on `cmacs-lrgeditor-socket`, which `lrgeditorctl --socket` uses. Rendering: `cmacs-lrgeditor-fps` (30), going idle after `cmacs-lrgeditor-idle-seconds`.
+- Protocol server: `cmacs-lrgeditor-start-server` (t) serves the editor protocol on `cmacs-lrgeditor-socket`, which `lrgeditorctl --socket` uses. Rendering: `cmacs-lrgeditor-fps` (30), going idle after `cmacs-lrgeditor-idle-seconds` unless a job, play or streaming needs frames.
+- Unsaved work: Emacs asks once, by name, before killing the buffer, exiting or opening another level (`cmacs-lrgeditor-confirm-unsaved`). A tool call gets an error instead of a prompt: save first (`lrgeditor_save`). `(cmacs-lrgeditor-unsaved BUFFER)` lists the names.
+- Never generates assets: `generate.start` is refused in C. Use `media_submit`, which asks the user. Ray tracing is off unless `cmacs-lrgeditor-ray-tracing`. Disk cache: `cmacs-lrgeditor-asset-cache`, `-asset-cache-directory`, `-asset-cache-size` (MB).
 - Lisp: `cmacs-lrgeditor-open`, `-new-project`, `-run-action ID`, `-actions BUFFER`, `-socket BUFFER`.
 
 MCP tools `lrgeditor_*` (the old `lrg_editor_*` names are aliases). They act on `*lrgeditor*` when it is open, otherwise on the Emacs-panel editor (`M-x cmacs-libregnum-editor`). D-Bus mirror: `org.cmacs.Editor1.Lrg`.
@@ -50,6 +54,12 @@ MCP tools `lrgeditor_*` (the old `lrg_editor_*` names are aliases). They act on 
 | `lrgeditor_play` / `_stop` | none |
 | `lrgeditor_actions` / `_action` | none / `id*` (e.g. `file.save`, `edit.undo`, `play.start`) |
 | `lrgeditor_socket` | none |
+| `lrgeditor_methods` | none. Protocol methods allowed below, by class |
+| `lrgeditor_query` | `method*`, `params` (object). Read-only methods: `node.tree`, `level.serialize`, `mesh.info`, `pixel.info`, ... |
+| `lrgeditor_request` | `method*`, `params` (object). Meshes, sculpt, textures, pixel art, nodes, voxels, `render.still`, ... Long work returns a job |
+| `lrgeditor_jobs` / `_job_cancel` | `id` / `id*` |
+
+`lrgeditor_request` refuses what runs code (`script.*`, `play.start`, `run.start`, `export.run`, `action.run`), what loads projects or levels (use `lrgeditor_open`), `generate.start` and `editor.quit`. The allowlist is `cmacs-libregnum-tools-methods`. Level edits can be undone with `action_undo`.
 
 Always read `lrgeditor_object_tree` before using an `id`. The ids are valid only for the current document.
 
@@ -72,11 +82,13 @@ The `--with-cmacs-lrgscript` backend, `LRG_SCRIPT_LANGUAGE_ELISP` (`cmacs-lrgscr
 | `cmacs-lrgscript-eval CODE` / `-call NAME &rest ARGS` / `-get` / `-set` | Go through the real `LrgScripting` vtable (GValue marshalling). Signals `cmacs-lrgscript-error` |
 | `cmacs-lrgscript-attach BUFFER NODE-ID PATH` | Attach a `.el` to an editor node |
 | `cmacs-lrgscript-define-node-script` | Macro: `:start/:update/:detach` become the `lrg-script-*` hooks |
-| `cmacs-lrgscript-play &key buffer startup update fixed-update draw shutdown focus-gained focus-lost title width height` | Host a whole game. Returns the game id |
+| `cmacs-lrgscript-play &key buffer startup update fixed-update draw shutdown focus-gained focus-lost title width height fit level quality scripts` | Host a whole game in a buffer named after TITLE. Returns the game id. `:draw` has a WIDTHxHEIGHT canvas scaled to the window (`:fit nil`: the view itself). `:level FILE.rlevel` plays a 3D level under it: assets baked by a child process behind a loading screen, `:startup` when it is in, `:quality` default `low` (`cmacs-lrgscript-level-quality`), its scripts left out unless `:scripts t` |
+| `cmacs-lrgscript-game-world ID` / `-game-renderer ID` / `-game-view ID` / `-game-load-level ID FILE` | The level's `LrgWorld3D` / `LrgWorld3DRenderer` (for `gi-method`), `(W H SCALE X Y)`; ID in a hook is `cmacs-lrgscript-game` |
 | `cmacs-lrgscript-run-game BUFFER HOOKS ...` / `-stop-game BUFFER` | The primitives under `-play` |
-| `cmacs-lrgscript-clear RGBA`, `-draw-rect X Y W H RGBA`, `-draw-circle`, `-draw-text TEXT X Y SIZE RGBA` | Call these only inside `:draw` |
+| `cmacs-lrgscript-clear RGBA`, `-draw-rect X Y W H RGBA`, `-draw-circle X Y R RGBA`, `-draw-line X1 Y1 X2 Y2 RGBA`, `-draw-text TEXT X Y SIZE RGBA`, `-text-width TEXT SIZE` | Call these only inside `:draw` |
+| `cmacs-lrgscript-key-down-p KEY`, `-key-pressed-p KEY`, `-mouse-down-p`, `-mouse-pressed-p`, `-mouse-position` | KEY is `?a` or `'left`; `pressed` lasts one frame, ask in `:update`. raylib's own input functions see nothing here |
 
-Keep the simulation pure: put state in `:fixed-update`, input in `:update` and rendering in `:draw`. For everything else, `(cmacs-gi-call "Graylib" ...)` or `"Libregnum"` reaches the whole engine. For a demo, run `M-x cmacs-lrgscript-breakout`.
+Keep the simulation pure: put state in `:fixed-update`, input in `:update` and rendering in `:draw`. For everything else, `(gi-call "Graylib" "draw_ring" ...)` or `(gi-call "Libregnum" "Type.function" ...)` reaches the whole engine. A hook's error is shown in `*Messages*` once; never hide calls in `ignore-errors`. For a demo, run `M-x cmacs-lrgscript-breakout`.
 
 ```elisp
 ;;; -*- lexical-binding: t; -*-
@@ -84,8 +96,8 @@ Keep the simulation pure: put state in `:fixed-update`, input in `:update` and r
 (let ((x 40.0))
   (cmacs-lrgscript-play
    :title "box" :width 480 :height 320
-   :update (lambda (dt)                       ; raylib KEY_RIGHT = 262
-             (when (cmacs-gi-call "Graylib" "is_key_down" 262)
+   :update (lambda (dt)
+             (when (cmacs-lrgscript-key-down-p 'right)
                (setq x (+ x (* 200 dt)))))
    :draw (lambda ()
            (cmacs-lrgscript-clear '(10 10 16 255))
@@ -95,6 +107,8 @@ Keep the simulation pure: put state in `:fixed-update`, input in `:update` and r
 ## GNU's Eye (`--with-cmacs-gnuseye`)
 
 `M-x cmacs-gnuseye` opens the dashboard: a toggle pane, the entity list, the globe and an inspector. With a prefix argument it opens the globe only. **Every layer starts off.** A layer fetches data only after it is enabled, and opening the globe fetches nothing except the base maps. Globe keys: `l` layers, `s` search, `f` fly-to, `g r` refresh, `W` weather showcase, `R` animate radar, `P` point forecast, `q` quit.
+
+**Imagery:** day map, city lights, clouds, star sky, planets and Saturn's rings from Solar System Scope (CC BY 4.0: keep the credit), fetched in the background when a globe opens, in `~/.cache/cmacs/gnuseye/textures`. Options: `cmacs-gnuseye-texture-size` (2048/4096/8192), `cmacs-gnuseye-base-texture` (own equirectangular day map, e.g. NASA Blue Marble), `cmacs-gnuseye-night-legibility`, `cmacs-gnuseye-city-lights`, `cmacs-gnuseye-cloud-opacity`, `cmacs-gnuseye-atmosphere`, `cmacs-gnuseye-star-brightness`, `cmacs-gnuseye-map-detail`, `cmacs-gnuseye-label-size`, `cmacs-gnuseye-label-font`; `setopt` applies at once, after `setq` run `cmacs-gnuseye-maps-apply`. From Lisp: `(cmacs-gnuseye-set-map BUFFER 'day PATH)`, `(cmacs-gnuseye-set-appearance BUFFER PLIST)`. Maps load asynchronously: poll `(cmacs-gnuseye-maps-pending)` before a snapshot. The globe has no frame clock; marker changes show at the next main-loop frame, and a hidden globe is not drawn.
 
 | Tool | Args | Notes |
 |---|---|---|
@@ -125,7 +139,7 @@ emacsctl gnuseye fly-to 51.5 -0.12        # legacy positional verb
 
 ## Screensavers (`--with-cmacs-screensaver`)
 
-The modules in `deps/screensavers` (blackhole, helios, ...) can be shown four ways:
+The 17 modules in `deps/screensavers` (blackhole, helios, earth, saturn, aurora, ..., each with a config of its own name) can be shown four ways:
 - the gowl wallpaper or the lock-screen background, rendered by the out-of-process `cmacs-screensaver-render` (the lock background follows `cmacs-gowl-lock-changed-functions`, so every lock path shows it, and is never pushed while unlocked);
 - in a buffer (`cmacs-screensaver-play`);
 - as a libregnum scene background (`cmacs-screensaver-attach-background BUFFER CONFIG W H`, `-background-resize`, `-detach-background`).
@@ -134,7 +148,7 @@ The modules in `deps/screensavers` (blackhole, helios, ...) can be shown four wa
 |---|---|---|
 | `cmacs-screensaver-configs` | alist `NAME . (:module SYM-or-PATH :args (STR...))` | `:module` is a key of `cmacs-screensaver-modules-alist` |
 | `cmacs-screensaver-wallpaper-config` / `-lock-config` | nil | nil means the default config, or for lock the static lock screen |
-| `cmacs-screensaver-fps` | 30 | `cmacs-screensaver-pause-when-covered` t |
+| `cmacs-screensaver-fps` | 30 | `cmacs-screensaver-pause-when-covered` t; `cmacs-screensaver-pause-in-power-saver` t freezes the renderer through `cmacs-gowl-power-hold-functions` |
 | `cmacs-screensaver-start-timeout` | 3 | Seconds to wait for the child's load result |
 
 Tools: `screensaver_list_configs`, `screensaver_status` (`:running :pid :fps :paused :gave-up :targets :wallpaper :lock :last-error`), `screensaver_set_wallpaper` (`config`), `screensaver_stop_wallpaper`, `screensaver_pause`, `screensaver_resume`, `screensaver_restart`, `screensaver_set_fps` (`fps*`, 1-240). The legacy verbs are `emacsctl compositor screensaver[-stop|-status|-fps|...]`.

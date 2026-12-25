@@ -14,6 +14,8 @@
 
 (require 'ert)
 (require 'cl-lib)
+(require 'cmacs)
+(require 'cmacs-imgedit nil t)
 
 (defmacro cmacs-imgedit-tests--skip-unless ()
   "Skip the test unless the image editor is available."
@@ -702,6 +704,504 @@ Its stack was smaller than such a fill needs, and it wrote past it."
       (should (equal (cdr r)
                      (let ((box (format "(0 0 %d %d)" (car size) (cdr size))))
                        (concat box box box)))))))
+
+;; ── Undo of the whole document, onion skin, blend modes (0.35) ─────────
+
+(defun cmacs-imgedit-tests--tool (name &rest args)
+  "Call the tool NAME with the plist ARGS; return its text."
+  (cmacs-brigade-call-tool
+   name (cl-loop for (k v) on args by #'cddr
+                 collect (cons (substring (symbol-name k) 1) v))))
+
+(defun cmacs-imgedit-tests--two-layers ()
+  "A 6 x 4 document: red below, a half-covered blue layer above."
+  (let ((h (cmacs-imgedit-new 6 4)))
+    (cmacs-imgedit-fill h 255 0 0 255)
+    (cmacs-imgedit-add-layer h "top")
+    (cmacs-imgedit-set-color h 0 0 255 255)
+    (cmacs-imgedit-draw-rect h 0 0 3 4 t 1)
+    h))
+
+(ert-deftest cmacs-imgedit-tests-flatten-after-enlarging ()
+  "Flatten, enlarge, flatten: the composite follows the canvas.
+The cached picture kept its old size and was written past its end."
+  (let ((h (cmacs-imgedit-new 8 8)))
+    (unwind-protect
+        (progn
+          (cmacs-imgedit-fill h 10 20 30 255)
+          (should (equal (cmacs-imgedit-pixel-at h 7 7) '(10 20 30 255)))
+          (dolist (size '((512 . 300) (3 . 700) (640 . 640)))
+            (cmacs-imgedit-resize h (car size) (cdr size) t)
+            (should (equal (cmacs-imgedit-pixel-at
+                            h (1- (car size)) (1- (cdr size)))
+                           '(10 20 30 255)))
+            (should (> (length (cmacs-imgedit-export-png-bytes h)) 60))))
+      (cmacs-imgedit-free h))))
+
+(ert-deftest cmacs-imgedit-tests-tool-flatten-after-enlarging ()
+  "The same over the tools: save, resize larger, save."
+  (skip-unless (require 'cmacs-imgedit-tools nil t))
+  (let* ((dir (make-temp-file "cmacs-imgedit" t))
+         (call #'cmacs-imgedit-tests--tool)
+         (cmacs-brigade-auto-approve t)
+         (h (string-to-number
+             (substring (funcall call "imgedit_new" :width 8 :height 8) 7))))
+    (unwind-protect
+        (progn
+          (cmacs-imgedit-fill h 9 9 9 255)
+          (funcall call "imgedit_save" :handle h
+                   :path (expand-file-name "a.png" dir))
+          (funcall call "imgedit_transform" :handle h :kind "resize"
+                   :width 400 :height 300 :filter "nearest")
+          (should (equal (funcall call "imgedit_save" :handle h
+                                  :path (expand-file-name "b.png" dir))
+                         "saved"))
+          (should (string-prefix-p "400x300"
+                                   (funcall call "imgedit_info" :handle h)))
+          ;; One undo takes the whole transform back.
+          (should (equal (funcall call "imgedit_undo" :handle h) "undone"))
+          (should (string-prefix-p "8x8 "
+                                   (funcall call "imgedit_info" :handle h))))
+      (cmacs-imgedit-free h)
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-imgedit-tests-undo-after-layer-moves ()
+  "A step belongs to its layer after the stack changed."
+  (let ((h (cmacs-imgedit-tests--two-layers)))
+    (unwind-protect
+        (progn
+          ;; The step is of the upper layer, which then moves below.
+          (cmacs-imgedit-push-undo h)
+          (cmacs-imgedit-fill h 0 255 0 255)
+          (cmacs-imgedit-move-layer h 1 0)
+          (cmacs-imgedit-set-active-layer h 1)
+          (should (cmacs-imgedit-undo h))
+          (should (equal (cmacs-imgedit-layer-name h 0) "top"))
+          (cmacs-imgedit-set-layer-visible h 1 nil)
+          (should (equal (cmacs-imgedit-pixel-at h 0 0) '(0 0 255 255)))
+          (should (equal (cmacs-imgedit-pixel-at h 5 0) '(0 0 0 0)))
+          (cmacs-imgedit-set-layer-visible h 1 t)
+          (should (equal (cmacs-imgedit-pixel-at h 0 0) '(255 0 0 255)))
+          ;; A step of a layer that is gone touches no other layer.
+          (cmacs-imgedit-set-active-layer h 0)
+          (cmacs-imgedit-push-undo h)
+          (cmacs-imgedit-remove-layer h 0)
+          (should-not (cmacs-imgedit-can-undo-p h))
+          (should-not (cmacs-imgedit-undo h))
+          (should (equal (cmacs-imgedit-pixel-at h 0 0) '(255 0 0 255))))
+      (cmacs-imgedit-free h))))
+
+(ert-deftest cmacs-imgedit-tests-document-undo-transforms ()
+  "Undoing a resize, crop, rotation or flip restores every layer."
+  (dolist (change (list (lambda (h) (cmacs-imgedit-resize h 40 30 t))
+                        (lambda (h) (cmacs-imgedit-crop h 1 1 2 2))
+                        (lambda (h) (cmacs-imgedit-rotate h t))
+                        (lambda (h) (cmacs-imgedit-flip h t))
+                        (lambda (h) (cmacs-imgedit-slice-grid h 3 2))))
+    (let* ((h (cmacs-imgedit-tests--two-layers))
+           (before (cmacs-imgedit-export-png-bytes h)))
+      (unwind-protect
+          (let (after)
+            (cmacs-imgedit-push-document-undo h)
+            (funcall change h)
+            (setq after (cmacs-imgedit-export-png-bytes h))
+            (should-not (equal before after))
+            (should (cmacs-imgedit-undo h))
+            (should (equal (list (cmacs-imgedit-width h)
+                                 (cmacs-imgedit-height h)
+                                 (cmacs-imgedit-n-layers h))
+                           '(6 4 2)))
+            (should (equal before (cmacs-imgedit-export-png-bytes h)))
+            ;; The lower layer too, not only what shows.
+            (cmacs-imgedit-set-layer-visible h 1 nil)
+            (should (equal (cmacs-imgedit-pixel-at h 5 3) '(255 0 0 255)))
+            (cmacs-imgedit-set-layer-visible h 1 t)
+            (should (cmacs-imgedit-redo h))
+            (should (equal after (cmacs-imgedit-export-png-bytes h))))
+        (cmacs-imgedit-free h)))))
+
+(ert-deftest cmacs-imgedit-tests-layer-commands-undo ()
+  "Deleting, merging, moving and duplicating a layer can be undone."
+  (dolist (command (list (lambda ()
+                           (let ((cmacs-imgedit-confirm-layer-delete nil))
+                             (cmacs-imgedit-delete-layer 1)))
+                         #'cmacs-imgedit-remove-active-layer
+                         #'cmacs-imgedit-merge-layer-down
+                         #'cmacs-imgedit-move-layer-down
+                         #'cmacs-imgedit-duplicate-active-layer
+                         (lambda () (cmacs-imgedit-add-layer-cmd "new"))
+                         (lambda () (cmacs-imgedit-set-layer-blend-mode 13))
+                         (lambda () (cmacs-imgedit-set-layer-opacity-cmd 0.2))))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'cmacs-imgedit--render) #'ignore))
+        (let* ((h (cmacs-imgedit-tests--two-layers))
+               (state (lambda ()
+                        (list (cmacs-imgedit-export-png-bytes h)
+                              (mapcar (lambda (i)
+                                        (list (cmacs-imgedit-layer-name h i)
+                                              (cmacs-imgedit-layer-blend h i)
+                                              (cmacs-imgedit-layer-opacity h i)
+                                              (cmacs-imgedit-layer-visible-p
+                                               h i)))
+                                      (number-sequence
+                                       0 (1- (cmacs-imgedit-n-layers h)))))))
+               (before (funcall state)))
+          (setq-local cmacs-imgedit--handle h)
+          (unwind-protect
+              (progn
+                (funcall command)
+                (should-not (equal before (funcall state)))
+                (cmacs-imgedit-undo-cmd)
+                (should (equal before (funcall state)))
+                (should-not (cmacs-imgedit-can-undo-p h)))
+            (cmacs-imgedit-free h)))))))
+
+(ert-deftest cmacs-imgedit-tests-undo-memory-bound ()
+  "The number of undo steps follows from the size of the picture."
+  (let ((small (cmacs-imgedit-new 16 16))
+        (big (cmacs-imgedit-new 2048 1024))
+        (cmacs-imgedit-undo-memory 64))
+    (unwind-protect
+        (progn
+          (cmacs-imgedit-push-undo small)
+          (should (= (cmacs-imgedit-undo-limit small) 256))
+          (dotimes (_ 12) (cmacs-imgedit-push-undo big))
+          (should (= (cmacs-imgedit-undo-limit big) 8))
+          (let ((n 0))
+            (while (cmacs-imgedit-undo big) (setq n (1+ n)))
+            (should (= n 8)))
+          (let ((cmacs-imgedit-undo-memory 1))
+            (cmacs-imgedit-push-undo big)
+            (should (= (cmacs-imgedit-undo-limit big) 4))))
+      (cmacs-imgedit-free small)
+      (cmacs-imgedit-free big))))
+
+(ert-deftest cmacs-imgedit-tests-onion-skin-restores ()
+  "Onion skin gives every layer its own visibility and opacity back."
+  (let ((h (cmacs-imgedit-new 4 4))
+        (look (lambda (h)
+                (mapcar (lambda (i)
+                          (list (cmacs-imgedit-layer-visible-p h i)
+                                (round (* 100 (cmacs-imgedit-layer-opacity
+                                               h i)))))
+                        (number-sequence 0 (1- (cmacs-imgedit-n-layers h)))))))
+    (unwind-protect
+        (let (before)
+          (dotimes (_ 3) (cmacs-imgedit-add-layer h "f"))
+          (cmacs-imgedit-set-layer-opacity h 0 0.5)
+          (cmacs-imgedit-set-layer-visible h 1 nil)
+          (cmacs-imgedit-set-layer-opacity h 2 0.25)
+          (setq before (funcall look h))
+          (cmacs-imgedit-set-active-layer h 1)
+          (cmacs-imgedit-onion-skin h t 0.3 0.4)
+          (should (equal (funcall look h)
+                         '((t 30) (t 100) (t 40) (nil 40))))
+          ;; It follows the active frame, and turning it on twice is once.
+          (cmacs-imgedit-set-active-layer h 3)
+          (should (equal (mapcar #'car (funcall look h)) '(nil nil t t)))
+          (cmacs-imgedit-onion-skin h t 0.3 0.4)
+          ;; A step taken meanwhile does not remember the ghosts.
+          (cmacs-imgedit-push-document-undo h)
+          (cmacs-imgedit-remove-layer h 0)
+          (should (cmacs-imgedit-undo h))
+          (cmacs-imgedit-onion-skin h nil)
+          (should (equal (funcall look h) before)))
+      (cmacs-imgedit-free h))))
+
+(ert-deftest cmacs-imgedit-tests-more-blend-modes ()
+  "The ten modes from libregnum 0.34 mix as they are named."
+  (let ((h (cmacs-imgedit-new 2 2)))
+    (unwind-protect
+        (progn
+          (cmacs-imgedit-fill h 200 100 50 255)
+          (cmacs-imgedit-add-layer h "top")
+          (cmacs-imgedit-fill h 100 150 50 255)
+          (pcase-dolist (`(,name . ,rgb)
+                         '(("Darken" 100 100 50) ("Lighten" 200 150 50)
+                           ("Difference" 100 50 0)
+                           ("Exclusion" 144 133 81)
+                           ("Divide" 255 170 255)))
+            (cmacs-imgedit-set-layer-blend
+             h 1 (cdr (assoc name cmacs-imgedit--blend-modes)))
+            (cl-loop for got in (cmacs-imgedit-pixel-at h 0 0)
+                     for want in rgb
+                     do (should (<= (abs (- got want)) 1))))
+          ;; Luminosity of a grey keeps the hue below: red stays largest.
+          (cmacs-imgedit-fill h 60 60 60 255)
+          (cmacs-imgedit-set-layer-blend h 1 19)
+          (let ((px (cmacs-imgedit-pixel-at h 0 0)))
+            (should (> (nth 0 px) (nth 1 px) (nth 2 px)))
+            (should (<= (abs (- 60 (+ (* 0.3 (nth 0 px)) (* 0.59 (nth 1 px))
+                                      (* 0.11 (nth 2 px)))))
+                        2)))
+          (should (= (length cmacs-imgedit--blend-modes) 20))
+          (should (equal (cmacs-imgedit-blend-mode-name 7) "soft-light"))
+          (should (eql (cmacs-imgedit-blend-mode-code "Hard-Light") 12))
+          (should-error (cmacs-imgedit-set-layer-blend h 1 20)
+                        :type 'args-out-of-range))
+      (cmacs-imgedit-free h))))
+
+(ert-deftest cmacs-imgedit-tests-blend-over-clear ()
+  "Multiply over nothing shows only when asked for."
+  (let ((h (cmacs-imgedit-new 2 2)))
+    (unwind-protect
+        (progn
+          (cmacs-imgedit-add-layer h "top")
+          (cmacs-imgedit-fill h 100 150 50 255)
+          (cmacs-imgedit-set-layer-blend h 1 3)
+          (should-not (cmacs-imgedit-blend-over-clear-p h))
+          (should (= (nth 3 (cmacs-imgedit-pixel-at h 0 0)) 0))
+          (cmacs-imgedit-set-blend-over-clear h t)
+          (should (equal (cmacs-imgedit-pixel-at h 0 0) '(100 150 50 255))))
+      (cmacs-imgedit-free h))))
+
+(ert-deftest cmacs-imgedit-tests-set-layer-tool ()
+  "imgedit_set_layer sets mode and opacity in one undo step."
+  (skip-unless (require 'cmacs-imgedit-tools nil t))
+  (let ((h (cmacs-imgedit-tests--two-layers))
+        (cmacs-brigade-auto-approve t))
+    (unwind-protect
+        (progn
+          (should (equal (cmacs-imgedit-tests--tool
+                          "imgedit_set_layer" :handle h :layer 1
+                          :blend "difference" :opacity 0.5)
+                         "layer 1: blend=difference opacity=0.50"))
+          (should (string-match-p "blend=difference"
+                                  (cmacs-imgedit-tests--tool "imgedit_info"
+                                                             :handle h)))
+          (dolist (bad '((:blend "glow") (:layer 9 :blend "add")
+                         (:opacity 3) nil))
+            (should (string-prefix-p
+                     "Error" (apply #'cmacs-imgedit-tests--tool
+                                    "imgedit_set_layer" :handle h bad))))
+          (should (cmacs-imgedit-undo h))
+          (should (= (cmacs-imgedit-layer-blend h 1) 1))
+          (should-not (cmacs-imgedit-can-undo-p h)))
+      (cmacs-imgedit-free h))))
+
+(defun cmacs-imgedit-tests--wait (done)
+  "Run the main loop until DONE returns non-nil, a minute at most."
+  (let ((deadline (+ (float-time) 60)) got)
+    (while (and (not (setq got (funcall done))) (< (float-time) deadline))
+      (accept-process-output nil 0.02)
+      (when (fboundp 'cmacs-glib-iteration) (cmacs-glib-iteration)))
+    got))
+
+(defconst cmacs-imgedit-tests--sprite
+  '("....................."
+    "......kkkkkkk........"
+    ".....krrrrrrrk......."
+    "....krrwwrrrrrk......"
+    "....krwwrrrrrrk......"
+    "....krrrrrrrrrk......"
+    "....kkkkkkkkkkk......"
+    ".....kskskssk........"
+    ".....kssssssk........"
+    "......kkkkkk........."
+    ".....kbbbbbbk........"
+    "....kbbybbybbk......."
+    "....kbbbbbbbbk......."
+    "....kskbbbbksk......."
+    ".....kkbkkbkk........"
+    "......kbkkbk........."
+    ".....kgkk.kgkk......."
+    ".....kkkk.kkkk......."
+    ".....................")
+  "A small figure, one letter per pixel.")
+
+(defconst cmacs-imgedit-tests--sprite-colors
+  '((?. 236 232 220) (?k 32 24 44) (?r 204 52 52) (?w 250 240 230)
+    (?s 236 180 132) (?b 52 92 196) (?y 244 208 64) (?g 96 72 56)))
+
+(defun cmacs-imgedit-tests--fake-pixel-art (file size &optional rough)
+  "Write the sprite to FILE as a generator would: SIZE times as large,
+blurred, noisy, in thousands of colours; ROUGH makes that much worse.
+Return (WIDTH . HEIGHT) of the sprite."
+  (let* ((rows cmacs-imgedit-tests--sprite)
+         (w (length (car rows))) (ht (length rows))
+         (h (cmacs-imgedit-new w ht)))
+    (unwind-protect
+        (progn
+          (cl-loop for row in rows for y from 0 do
+                   (cl-loop for ch across row for x from 0
+                            do (apply #'cmacs-imgedit-set-pixel h x y
+                                      (append (cdr (assq ch cmacs-imgedit-tests--sprite-colors))
+                                              '(255)))))
+          (cmacs-imgedit-resize h (* size w) (* size ht) t)
+          (cmacs-imgedit-gaussian-blur h 2 1.0)
+          (cmacs-imgedit-noise h 0.12 9.0 7 'simplex)
+          (when rough
+            (cmacs-imgedit-gaussian-blur h 6 3.5)
+            (cmacs-imgedit-noise h 0.45 14.0 3 'simplex)
+            (cmacs-imgedit-noise h 0.25 1.0 5 'fbm))
+          (cmacs-imgedit-save h file))
+      (cmacs-imgedit-free h))
+    (cons w ht)))
+
+(ert-deftest cmacs-imgedit-tests-clean-up-pixel-art ()
+  "Enlarged, blurred, noisy pixel art comes back at its true size.
+The original is not changed and no file is ever written over."
+  (let* ((dir (make-temp-file "cmacs-imgedit" t))
+         (file (expand-file-name "fake.png" dir))
+         (true (cmacs-imgedit-tests--fake-pixel-art file 11))
+         (sum (lambda () (with-temp-buffer
+                           (set-buffer-multibyte nil)
+                           (insert-file-contents-literally file)
+                           (secure-hash 'sha256 (current-buffer)))))
+         (before (funcall sum)) answers)
+    (unwind-protect
+        (progn
+          (dotimes (_ 2)
+            (cmacs-imgedit-clean-up file (lambda (a) (push a answers)))
+            (let ((n (length answers)))
+              (cmacs-imgedit-tests--wait (lambda () (> (length answers) n)))))
+          (setq answers (nreverse answers))
+          (should-not (plist-get (car answers) :error))
+          (should (equal (mapcar (lambda (a) (file-name-nondirectory
+                                              (plist-get a :file)))
+                                 answers)
+                         '("fake-clean.png" "fake-clean-2.png")))
+          (let ((a (car answers)))
+            (should (= (plist-get a :source-width) (* 11 (car true))))
+            (should (< (abs (- (plist-get a :grid) 11)) 0.1))
+            (should (<= (plist-get a :colors) 32))
+            (should (equal (cons (plist-get a :width) (plist-get a :height))
+                           true))
+            ;; The figure is there, the ground is not.
+            (let ((h (cmacs-imgedit-open (plist-get a :file))))
+              (unwind-protect
+                  (progn
+                    (should (= (nth 3 (cmacs-imgedit-pixel-at h 0 0)) 0))
+                    (let ((px (cmacs-imgedit-pixel-at h 8 12)))
+                      (should (= (nth 3 px) 255))
+                      (should (> (nth 2 px) (nth 0 px)))))
+                (cmacs-imgedit-free h))))
+          (should (equal before (funcall sum)))
+          (should-error (cmacs-imgedit-clean-up
+                         file #'ignore :out (plist-get (car answers) :file)))
+          ;; Nothing of the work is left lying around.
+          (should (equal (directory-files dir nil "\\`[^.]\\|clean-")
+                         '("fake-clean-2.png" "fake-clean.png" "fake.png"))))
+      (delete-directory dir t))))
+
+(defun cmacs-imgedit-tests--sprite-errors (file)
+  "How the picture FILE differs from the sprite it should be.
+A list of (X Y WANTED GOT), one per wrong pixel: the ground must be
+transparent, everything else opaque and close to the colour drawn."
+  (let ((h (cmacs-imgedit-open file)) wrong)
+    (unwind-protect
+        (cl-loop
+         for row in cmacs-imgedit-tests--sprite for y from 0 do
+         (cl-loop
+          for ch across row for x from 0
+          for want = (cdr (assq ch cmacs-imgedit-tests--sprite-colors))
+          for got = (cmacs-imgedit-pixel-at h x y)
+          unless (if (eq ch ?.) (= 0 (nth 3 got))
+                   (and (= 255 (nth 3 got))
+                        (< (cl-loop for a in want for b in got
+                                    maximize (abs (- a b)))
+                           28)))
+          do (push (list x y ch got) wrong)))
+      (cmacs-imgedit-free h))
+    wrong))
+
+(ert-deftest cmacs-imgedit-tests-clean-up-gives-the-sprite-back ()
+  "The result is the sprite the picture was made from, pixel for pixel.
+Also when grain hides the grid, and when the size is given by hand."
+  (dolist (case '((11 nil nil) (22 t nil) (22 t 22)))
+    (pcase-let* ((`(,size ,rough ,grid) case)
+                 (dir (make-temp-file "cmacs-imgedit" t))
+                 (file (expand-file-name "fake.png" dir))
+                 (true (cmacs-imgedit-tests--fake-pixel-art file size rough))
+                 (answer nil))
+      (unwind-protect
+          (progn
+            (cmacs-imgedit-clean-up file (lambda (a) (setq answer a))
+                                    :grid grid)
+            (cmacs-imgedit-tests--wait (lambda () answer))
+            (ert-info ((format "%S: %S" case answer))
+              (should-not (plist-get answer :error))
+              (should (equal (cons (plist-get answer :width)
+                                   (plist-get answer :height))
+                             true))
+              (should (< (abs (- (plist-get answer :grid) size)) 0.2))
+              ;; Eight colours were drawn; grain must not leave dozens.
+              (should (<= (plist-get answer :colors) 12))
+              (should-not (cmacs-imgedit-tests--sprite-errors
+                           (plist-get answer :file)))))
+        (delete-directory dir t)))))
+
+(ert-deftest cmacs-imgedit-tests-clean-up-without-a-grid ()
+  "Pictures that are no pixel art are refused, and no file is written."
+  (let* ((dir (make-temp-file "cmacs-imgedit" t))
+         (file (expand-file-name "photo.png" dir)))
+    (unwind-protect
+        ;; Smooth shading, soft discs and grain: edges, but no grid.
+        (dotimes (k 8)
+          (let ((h (cmacs-imgedit-new (+ 200 (* 37 k)) (+ 180 (* 23 k))))
+                (answer nil))
+            (cmacs-imgedit-gradient h '(40 90 160 255) '(230 190 140 255)
+                                    (cl-oddp k))
+            (cmacs-imgedit-set-antialias h t)
+            (dotimes (j (1+ (* 2 k)))
+              (cmacs-imgedit-set-color
+               h (mod (* 71 (1+ j)) 256) (mod (* 113 (+ j k)) 256)
+               (mod (* 37 j) 256) 255)
+              (cmacs-imgedit-draw-circle h (mod (* 97 (1+ j)) 200)
+                                         (mod (* 61 (1+ j)) 180)
+                                         (+ 12 (* 5 j)) t 1))
+            (cmacs-imgedit-noise h (* 0.06 k) 9.0 5 'simplex)
+            (cmacs-imgedit-save h file)
+            (cmacs-imgedit-free h)
+            (cmacs-imgedit-clean-up file (lambda (a) (setq answer a)))
+            (cmacs-imgedit-tests--wait (lambda () answer))
+            (ert-info ((format "picture %d: %S" k answer))
+              (should (string-match-p "No pixel grid"
+                                      (or (plist-get answer :error) "")))
+              (should (equal (directory-files dir nil "[^.]")
+                             '("photo.png"))))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-imgedit-tests-clean-up-failure ()
+  "A file that is no picture is an answer, and leaves nothing behind."
+  (let* ((dir (make-temp-file "cmacs-imgedit" t))
+         (file (expand-file-name "not.png" dir)) answer)
+    (unwind-protect
+        (progn
+          (write-region "\211PNG\r\n\032\nnonsense" nil file nil 'silent)
+          (cmacs-imgedit-clean-up file (lambda (a) (setq answer a)))
+          (cmacs-imgedit-tests--wait (lambda () answer))
+          (should (stringp (plist-get answer :error)))
+          (should (equal (directory-files dir nil "[^.]") '("not.png"))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-imgedit-tests-check-asset ()
+  "A truncated download is reported and kept; a good one is not."
+  (let* ((dir (make-temp-file "cmacs-imgedit" t))
+         (good (expand-file-name "good.png" dir))
+         (cut (expand-file-name "cut.png" dir))
+         (model (expand-file-name "bad.glb" dir))
+         (said (make-hash-table :test 'equal)))
+    (unwind-protect
+        (progn
+          (cmacs-imgedit-tests--fake-pixel-art good 4)
+          (let ((coding-system-for-write 'binary))
+            (with-temp-file cut
+              (set-buffer-multibyte nil)
+              (insert-file-contents-literally good)
+              (delete-region (/ (point-max) 2) (point-max)))
+            (write-region "glTF but not really" nil model nil 'silent))
+          (dolist (f (list good cut model))
+            (should (cmacs-imgedit-check-asset
+                     f (lambda (wrong) (puthash f (list wrong) said)))))
+          (cmacs-imgedit-tests--wait
+           (lambda () (= (hash-table-count said) 3)))
+          (should (equal (gethash good said) '(nil)))
+          (should (stringp (car (gethash cut said))))
+          (should (stringp (car (gethash model said))))
+          (should (file-exists-p cut))
+          (should-not (cmacs-imgedit-check-asset "a.fbx" #'ignore)))
+      (delete-directory dir t))))
 
 (provide 'cmacs-imgedit-tests)
 ;;; cmacs-imgedit-tests.el ends here

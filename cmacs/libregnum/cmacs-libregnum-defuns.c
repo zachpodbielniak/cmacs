@@ -1006,6 +1006,44 @@ DEFUN ("cmacs-libregnum-starfield-count",
     (ctx ? (EMACS_INT) cmacs_libregnum_render_ctx_starfield_count (ctx) : 0);
 }
 
+DEFUN ("cmacs-libregnum-set-antialiasing",
+       Fcmacs_libregnum_set_antialiasing,
+       Scmacs_libregnum_set_antialiasing, 1, 1, 0,
+       doc: /* Draw every 3D view with SAMPLES samples per pixel.
+
+2, 4 and 8 are the usual numbers; nil, 0 or 1 turns multisampling off.
+More than the GPU can do is reduced to what it can, and without
+multisampling a view is drawn as it always was.  Applies to every view
+from its next frame on.  Returns the number asked for; see
+`cmacs-libregnum-antialiasing' for what a view got.  */)
+  (Lisp_Object samples)
+{
+  int n = 0;
+
+  if (!NILP (samples))
+    {
+      CHECK_FIXNAT (samples);
+      n = (int) min (XFIXNAT (samples), 16);
+    }
+  cmacs_libregnum_render_set_antialiasing (n);
+  return make_fixnum (cmacs_libregnum_render_get_antialiasing ());
+}
+
+DEFUN ("cmacs-libregnum-antialiasing", Fcmacs_libregnum_antialiasing,
+       Scmacs_libregnum_antialiasing, 1, 1, 0,
+       doc: /* Return the samples per pixel of BUFFER's last frame.
+0 means that it was drawn without multisampling.  */)
+  (Lisp_Object buffer)
+{
+  CmacsLibregnumView *v;
+
+  CHECK_BUFFER (buffer);
+  v = cmacs_libregnum_view_for_buffer (buffer);
+  if (!v) return Qnil;
+  return make_fixnum (cmacs_libregnum_render_ctx_samples
+                        (cmacs_libregnum_view_get_render_ctx (v)));
+}
+
 DEFUN ("cmacs-libregnum-set-glow-breath",
        Fcmacs_libregnum_set_glow_breath,
        Scmacs_libregnum_set_glow_breath, 2, 2, 0,
@@ -3350,6 +3388,8 @@ syms_of_cmacs_libregnum_defuns (void)
   defsubr (&Scmacs_libregnum_set_starfield);
   defsubr (&Scmacs_libregnum_starfield_count);
   defsubr (&Scmacs_libregnum_set_glow_breath);
+  defsubr (&Scmacs_libregnum_set_antialiasing);
+  defsubr (&Scmacs_libregnum_antialiasing);
   defsubr (&Scmacs_libregnum_set_effect_time);
   defsubr (&Scmacs_libregnum_set_focus_policy);
   defsubr (&Scmacs_libregnum_set_background);

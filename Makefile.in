@@ -787,6 +787,16 @@ ifeq (${ns_self_contained},no)
 			"$(DESTDIR)${libexecdir}/cmacs/cmacs-screensaver-render${EXEEXT}"; \
 		echo "Installed cmacs-screensaver-render in ${libexecdir}/cmacs"; \
 	fi
+	## The typelibs of what is inside the executable (src/Makefile.in,
+	## cmacs-gi-typelibs).  A directory of our own: in the system's they
+	## would stand in for a real libregnum's.
+	@set -e; for f in src/cmacs-typelibs/*.typelib; do \
+		if test -f "$$f"; then \
+			umask 022; ${MKDIR_P} "$(DESTDIR)${libdir}/cmacs/girepository-1.0"; \
+			${INSTALL_DATA} "$$f" \
+				"$(DESTDIR)${libdir}/cmacs/girepository-1.0/$$(basename $$f)"; \
+		fi; \
+	done
 	## ${libdir}, the directory configure compiled in as BACON_MODULEDIR
 	## (and podomation's below).  A lib/lib64 guess of our own put them
 	## where the installed Emacs does not look.

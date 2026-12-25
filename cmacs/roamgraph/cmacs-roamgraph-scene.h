@@ -26,13 +26,13 @@ G_BEGIN_DECLS
 
 /* Rebuild every drawable and node-table entry on R from G.
  *
- * Each graph node becomes one sphere plus one node-table entry whose
+ * Each graph node becomes one lit ball plus one node-table entry whose
  * `path' is the org-roam id -- the id, not the index, because scene
  * node ids are insertion order and churn on every rebuild, so the
  * string is what the pick dispatch can rely on.  Each edge becomes one
- * line.  Drawable references are retained internally so a later
- * position or colour change is an in-place mutation rather than
- * another full rebuild.
+ * link.  Their indices are retained internally so a later position or
+ * colour change is an in-place mutation rather than another full
+ * rebuild.
  *
  * Returns the number of nodes emitted. */
 extern guint cmacs_roamgraph_scene_build (CmacsLibregnumRenderCtx *r,

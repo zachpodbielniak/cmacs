@@ -341,13 +341,13 @@ libclawt (=deps/clawtilla/=) seals the messages between federated fleets with =n
 
 Clawtilla, libreclaw and ai-glib move together. libreclaw pins the ai-glib it was tested with, and libclawt calls ai-glib's media clients directly, so a newer clawtilla against an older ai-glib does not link.
 
-** Pinned dependency versions (2026-12-24)
+** Pinned dependency versions (2026-12-25)
 
 What each pin requires of the build. Bump them by checking out the tag in the submodule *after* =admin/cmacs-submodules.sh= (which resets pins), then update the nested submodules each parent pins by hand.
 
 | Dep | Pin | Build notes |
 |-----------+----------+-------------|
-| libregnum | v0.33.2 | graylib v0.33.0. Colour emoji in paint text =dlopen=s =libcairo.so.2=, =libharfbuzz.so.0= and =libfontconfig.so.1= at run time; nothing new is linked, and emoji simply stay monochrome when one is missing. |
+| libregnum | v0.36.0 (plus the commit on =feat/embedded-hosts=) | graylib v0.36.0. Calls =libwayland-client= directly since 0.35.4 (input methods, clipboard pictures) when =wayland-protocols= and =wayland-scanner= are installed; =configure= repeats the probe, because the screensaver renderer links libregnum without gowl. The asset cache keeps up to 2 GB in =~/.cache/libregnum/assets=. Colour emoji in paint text =dlopen=s =libcairo.so.2=, =libharfbuzz.so.0= and =libfontconfig.so.1= at run time; and emoji simply stay monochrome when one is missing. |
 | ai-glib | v0.26.0 | Links onnxruntime when =pkg-config libonnxruntime= finds it; =configure= repeats the probe. =jansson= is optional and only for one ai-glib test. |
 | clawtilla | v0.102.0 | Nests libreclaw v0.47.0. libreclaw's =deps/matrix-glib= is not cloned (see /Then stop cloning what nobody builds/). |
 | podomation | v1.2.2 | |
@@ -965,7 +965,10 @@ is chosen at run time --- ggml's per-level backends
 =admin/cmacs-isa-check.sh= enforces it.  It disassembles every ELF
 file it is given and refuses =%ymm=/=%zmm= (AVX, AVX2, AVX-512; SVE
 z-registers on aarch64) outside the =libggml-cpu-*.so= variants and a
-short allow list of functions whose callers check the CPU.  The
+short allow list of functions whose callers check the CPU.  A version of
+a GCC =target_clones= function passes too, when the symbol table shows
+the resolver and the =.default= version beside it (libregnum's air and
+liquid solvers, since 0.36); =.default= itself is held to the baseline.  The
 Containerfile runs it over =/build/stage/usr= after =make install=;
 A path that does not exist, or holds no ELF file at all, is an error
 (status 2) and not a clean result.

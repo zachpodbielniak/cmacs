@@ -1522,6 +1522,26 @@ $(CMACS_LIBREGNUM_STATIC_LIB): FORCE $(if $(CMACS_CAD_OBJ),$(CMACS_CAD_GLIB_STAT
 $(CMACS_LIBREGNUM_OBJ): $(CMACS_LIBREGNUM_STATIC_LIB)
 endif
 
+## Typelibs for what is linked into Emacs whole.  The ones libregnum and
+## graylib build name a shared library that is not there (or, worse, is:
+## a second libregnum in the process).  These name none, which GObject
+## Introspection reads as "the running program"; cmacs-gi.c looks for them
+## beside the executable, then in the directory `make install' puts them.
+## The script decides what is out of date, so this runs every time.
+ifneq ($(and $(CMACS_GI_OBJ),$(CMACS_LIBREGNUM_OBJ)),)
+libdir = @libdir@
+CMACS_LIBREGNUM_DIR = $(srcdir)/../deps/libregnum
+.PHONY: cmacs-gi-typelibs
+cmacs-gi-typelibs: $(CMACS_LIBREGNUM_STATIC_LIB)
+	@$(srcdir)/../admin/cmacs-gi-typelibs.sh \
+	  -I $(CMACS_LIBREGNUM_DIR)/deps/graylib/build/gir cmacs-typelibs \
+	  $(CMACS_LIBREGNUM_DIR)/deps/graylib/build/gir/Graylib-1.gir \
+	  $(CMACS_LIBREGNUM_DIR)/build/$(CMACS_LIBREGNUM_BUILDTYPE)/gir/Libregnum-1.gir
+all: cmacs-gi-typelibs
+cmacs-gi.o: CMACS_GI_CFLAGS += \
+  -DCMACS_GI_TYPELIBDIR=\"$(libdir)/cmacs/girepository-1.0\"
+endif
+
 ## gnuseye's render half (cmacs-gnuseye-globe.o) includes <libregnum.h>,
 ## which needs graylib's generated headers (grl-version.h) present.  Gate
 ## the gnuseye objects on the libregnum archive build so those headers

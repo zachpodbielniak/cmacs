@@ -45,9 +45,10 @@ Model DEFUNs. Layers are indexed bottom-up from 0, and colours are RGBA 0-255.
 | Drawing | `-set-color H R G B A`, `-fill`, `-draw-line`, `-draw-arrow`, `-draw-rect H X Y W H FILLED THICK`, `-draw-circle H CX CY R FILLED THICK`, `-draw-rounded-rect H X Y W H RADIUS &optional FILLED THICK` (always anti-aliased), `-draw-text H X Y TEXT &optional SIZE`, `-flood-fill` |
 | Anti-aliasing | `-set-antialias H ON`, `-antialias-p H`: rect/circle/ellipse as SDFs with a 1-px coverage ramp. Off by default, because edge blends add colours outside a pixel-art palette |
 | Filters (0.14) | `-gaussian-blur H RADIUS &optional SIGMA` (CPU `LrgBlur`), `-noise H &optional AMP FREQ SEED KIND OCTAVES` (KIND `value`, `simplex`, `fbm`), `-resize H W H &optional FILTER` (nil bilinear; `box`/`mitchell`/`lanczos3` shrink in linear light, enlarging stays bilinear; other non-nil nearest) |
-| Undo | `-push-undo` before an edit, then `-undo` / `-redo` |
+| Undo | `-push-undo` before an edit of the active layer, `-push-document-undo` before resize/crop/rotate/flip/slice or any layer change, then `-undo` / `-redo`. `cmacs-imgedit-undo-memory` (MiB) bounds the steps |
+| Clean-up | `cmacs-imgedit-clean-up FILE CALLBACK :kind :grid :colors` (worker thread), `M-x cmacs-imgedit-clean-up-file`, `cmacs-imgedit-check-asset FILE CALLBACK` |
 
-MCP tools. All need `handle*` except `imgedit_new` and `imgedit_open`.
+MCP tools. All need `handle*` except `imgedit_new`, `imgedit_open` and `imgedit_clean_up`.
 
 | Tool | Args |
 |---|---|
@@ -61,6 +62,8 @@ MCP tools. All need `handle*` except `imgedit_new` and `imgedit_open`.
 | `imgedit_filter` | `kind*` (blur, gaussian or pixelate with `radius`; gaussian `sigma`; noise with `noise` value/simplex/fbm, `amplitude`, `frequency`; sharpen, edge, emboss, bloom) |
 | `imgedit_transform` | `kind*` (flip-h, flip-v, rotate-cw, rotate-ccw, resize with `width height filter` lanczos3/mitchell/box/bilinear/nearest) |
 | `imgedit_add_layer` | `name` |
+| `imgedit_set_layer` | `layer`, `blend` (20 modes: normal, multiply, screen, difference, luminosity, ...), `opacity`, `visible` yes/no, `over_clear` yes/no. One undo step |
+| `imgedit_clean_up` | `path*` (a file, no handle), `kind` pixel/sprite/tile, `colors`, `grid`, `background`. Fake pixel art to its true resolution; always a new `NAME-clean.png`. No grid found is an error and leaves no file: pass `grid` if known |
 | `imgedit_undo` | none |
 | `imgedit_save` | `path*`. Flattens; the format follows the extension |
 

@@ -1,0 +1,63 @@
+#+title: Photoreal stills of levels and parts
+#+description: Path-traced pictures of libregnum levels and CAD parts, made by a child process on the CPU.
+#+startup: showall
+
+* Overview
+
+cmacs can make photoreal still pictures of a libregnum level (=.rlevel=) or of a CAD part, with libregnum's path tracer (=LrgPathTracer=). It follows light through the scene on the CPU: no window and no GPU are used, and it works over ssh.
+
+| Command | Makes |
+|---------+-------|
+| =M-x cmacs-libregnum-render-still= | a PNG of a level |
+| =M-x cmacs-libregnum-still-wallpaper= | the same at the size of the largest screen, set as the gowl wallpaper |
+| =C-c C-r= in a part (=cmacs-cad-render-still=) | a PNG of the part or assembly |
+| =M-x cmacs-libregnum-still-cancel= | stops the one being made; no picture is left |
+
+Agents have =cad_render_still=. It asks for confirmation like every tool that writes a file, and undo takes the picture away.
+
+* How it runs
+
+A picture takes from seconds to many minutes, so a child process makes it: this Emacs with =-Q --batch=, at low priority, without a display, on half of the processor's threads unless =cmacs-libregnum-still-threads= says otherwise. It ends when the Emacs that asked does. One picture is made at a time. The mode line shows =still:42%=, and the file appears under its name only when it is complete.
+
+| Option | Default | |
+|--------+---------+-|
+| =cmacs-libregnum-still-size= | 1920x1080 | |
+| =cmacs-libregnum-still-samples= | 128 | light paths per pixel; noise falls with the square root |
+| =cmacs-libregnum-still-time-limit= | 600 | seconds of rendering; then it finishes with the samples it has |
+| =cmacs-libregnum-still-threads= | half | |
+| =cmacs-libregnum-still-directory= | =~/.cache/cmacs/stills= | wallpapers |
+
+* Levels
+
+The camera is the level's active one, with its lens. =C-u= asks for the hour, the size and the samples. From Lisp, =cmacs-libregnum-still-start= takes a plist:
+
+#+begin_src elisp
+(cmacs-libregnum-still-start
+ (list :level "~/games/pond/levels/pond.rlevel"
+       :hour 19.5 :sky "sunset" :scenery "forest"
+       :camera "Camera" :samples 256)
+ "~/Pictures/pond.png"
+ (lambda (answer) (message "%S" answer)))
+#+end_src
+
+- =:hour=, =:sky= (=clear=, =cloudy=, =overcast=, =sunset=) and =:scenery= (=none=, =forest=, =meadow=, =mountains=, =city=, =waterside=, =studio=) go through =LrgBackdrop=. When the level's sky is a =.backdrop.yaml=, that file is the start and only what you give changes. The level's sun light turns with it.
+- Instead of =:camera=, =:position= and =:target= are lists of three numbers, with =:fov= in degrees. A level without a camera needs them.
+- The answer has =:file=, =:samples=, =:seconds=, =:triangles= and =:left-out=, what the path tracer cannot show; or =:error=.
+
+** Compiled scripts
+
+Building a level that names a native (=.so=) or crispy script would load that code with all of your rights. Such a level is refused unless =cmacs-libregnum-still-allow-native= is non-nil. Scripts in other languages are left out: a still needs none.
+
+* Parts
+
+The child evaluates the part itself. For a =.ccad= part, which is C, the same consent holds as everywhere: it runs only when you let that text run before, and the child cannot ask. Materials, sizes and glTF export are in =doc_org/cmacs/cmacs-cad.org=.
+
+* Files
+
+| Path | Role |
+|------+------|
+| =cmacs/libregnum/cmacs-libregnum-still.{c,h}= | scenes, studio, rendering, glTF; sees libregnum, never =lisp.h= |
+| =cmacs/libregnum/cmacs-libregnum-still-defuns.c= | the primitives; the one that renders refuses outside batch |
+| =lisp/cmacs/cmacs-libregnum-still.el= | the child process, progress, commands |
+| =lisp/cmacs/cmacs-cad-render.el= | parts, materials, glTF |
+| =test/cmacs/cmacs-libregnum-still-tests.el= | tiny pictures through the real child process |

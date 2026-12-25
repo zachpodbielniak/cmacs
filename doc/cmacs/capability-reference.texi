@@ -2,7 +2,7 @@
 @c   admin/cmacs-capability-audit.sh --write-docs
 @c test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-341 tools.  Each is reachable by its wire name over MCP and
+349 tools.  Each is reachable by its wire name over MCP and
 @code{org.cmacs.Editor1.Tools.Call}, and by the CLI words shown, on the
 surfaces listed.
 
@@ -726,7 +726,7 @@ Re-evaluate a part; report ok+parts/error.
 @end multitable
 
 @item cad_export
-Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges).
+Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges/glb).
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool cad export}
@@ -739,7 +739,7 @@ Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges).
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{path} @tab string @tab yes @tab The part file
 @item @code{out} @tab string @tab yes @tab Destination file
-@item @code{format} @tab string @tab no @tab stl (the default), stl-ascii, obj, step or iges
+@item @code{format} @tab string @tab no @tab stl (the default), stl-ascii, obj, step, iges or glb
 @end multitable
 
 @item cad_feature_tree
@@ -863,6 +863,31 @@ List configured printers.
 @end itemize
 
 Takes no arguments.
+
+@item cad_render_still
+Make a photoreal PNG of a part or assembly: path-traced on the CPU, in a studio with a ground shadow. Works in a separate process and does not touch the user's windows; takes from half a minute to some minutes. Returns the file.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool cad render-still}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive, confirm=ask, async (timeout 900s)
+@item Example: @code{emacsctl tool cad render-still --path ~/cad/bracket.cad}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{path} @tab string @tab yes @tab The part file
+@item @code{out} @tab string @tab no @tab PNG to write (default: NAME-still.png beside the part)
+@item @code{part} @tab string @tab no @tab Show only this part
+@item @code{assembly} @tab string @tab no @tab Show this assembly
+@item @code{material} @tab string @tab no @tab Material for every part without one: steel, aluminium, black steel, brass, copper, gold, pla, abs, red plastic, orange plastic, blue plastic, rubber or glass
+@item @code{width} @tab integer @tab no @tab Pixels, 64 to 4096 (default 1024)
+@item @code{height} @tab integer @tab no @tab Pixels, 64 to 4096 (default 768)
+@item @code{samples} @tab integer @tab no @tab Light paths per pixel, 1 to 1024 (default 96)
+@item @code{azimuth} @tab number @tab no @tab Camera around the part, degrees, 0 is the front (default 35)
+@item @code{elevation} @tab number @tab no @tab Camera above the ground, degrees (default 25)
+@end multitable
 
 @item cad_section
 Section the part by an X/Y/Z plane at OFFSET; report segments + perimeter.
@@ -3108,6 +3133,26 @@ Adjust the active layer. KIND: brightness|contrast|saturation|threshold|posteriz
 @item @code{amount} @tab number @tab no @tab Strength, for the kinds that take one (default 0)
 @end multitable
 
+@item imgedit_clean_up
+Turn a generated picture into an asset: always a new file NAME-clean.png beside it, the original is not changed. KIND pixel (default): enlarged, blurred pixel art to its true resolution, one pixel per art pixel, with a small palette and a transparent background; sprite: background removed, cropped; tile: made to repeat. Returns the new file with the grid size and confidence found, or an error and no file when there is no grid.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool imgedit clean-up}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive, async (timeout 120s)
+@item Example: @code{emacsctl tool imgedit clean-up --path ~/sprites/knight.png}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{path} @tab string @tab yes @tab The picture: png, jpg, bmp or gif
+@item @code{kind} @tab string @tab no @tab pixel, sprite or tile
+@item @code{colors} @tab integer @tab no @tab Most colours for pixel, 0 for all (default 32)
+@item @code{grid} @tab number @tab no @tab Size of an art pixel when known (default: find it)
+@item @code{background} @tab string @tab no @tab yes or no: make the ground transparent (pixel; default yes)
+@end multitable
+
 @item imgedit_describe
 Describe the image the user currently has open.
 
@@ -3284,6 +3329,27 @@ Set the draw colour (RGBA 0..255) used by the shape/text tools.
 @item @code{a} @tab integer @tab no @tab Alpha, 0-255 (default 255)
 @end multitable
 
+@item imgedit_set_layer
+Set how a layer is composited (one undo step): BLEND mode, OPACITY, VISIBLE. Modes: replace, normal, add, multiply, subtract, screen, overlay, soft-light, color-dodge, color-burn, darken, lighten, hard-light, difference, exclusion, divide, hue, saturation, color, luminosity. OVER_CLEAR is of the whole document: whether a layer with a mode shows where nothing lies below it.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool imgedit set-layer}
+@item Surfaces: mcp, menu, agents
+@item Returns: string
+@item Flags: destructive
+@item Example: @code{emacsctl tool imgedit set-layer --handle 1 --layer 1 --blend multiply --opacity 0.6}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{handle} @tab integer @tab yes @tab Document handle
+@item @code{layer} @tab integer @tab no @tab Layer index, 0 is the bottom (default: the active one)
+@item @code{blend} @tab string @tab no @tab Blend mode
+@item @code{opacity} @tab number @tab no @tab 0 to 1
+@item @code{visible} @tab string @tab no @tab yes or no
+@item @code{over_clear} @tab string @tab no @tab yes or no
+@end multitable
+
 @item imgedit_transform
 Transform the whole document. KIND: flip-h|flip-v|rotate-cw|rotate-ccw, or resize to WIDTH x HEIGHT with FILTER lanczos3 (default)|mitchell|box|bilinear|nearest.
 
@@ -3407,6 +3473,48 @@ Delete node ID from the level.
 @item @code{id} @tab integer @tab yes @tab Node id
 @end multitable
 
+@item lrgeditor_job_cancel
+Cancel a running job of the embedded lrgeditor.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool lrgeditor job-cancel}
+@item Surfaces: mcp, menu, agents
+@item Returns: json
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab yes @tab Job id, from lrgeditor_jobs
+@end multitable
+
+@item lrgeditor_jobs
+Show the embedded lrgeditor's jobs (renders, bakes, mesh builds): state, progress and, when done, the result. With ID only that job.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool lrgeditor jobs}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: json
+@item Example: @code{emacsctl tool lrgeditor jobs}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{id} @tab integer @tab no @tab Job id; all jobs without it
+@end multitable
+
+@item lrgeditor_methods
+List the methods of libregnum's editor protocol that lrgeditor_query (class read) and lrgeditor_request (all) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; a wrong call answers with what is missing.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool lrgeditor methods}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: json
+@item Example: @code{emacsctl tool lrgeditor methods}
+@end itemize
+
+Takes no arguments.
+
 @item lrgeditor_move
 Set node ID's position to (X Y Z) as one undoable edit.
 
@@ -3470,6 +3578,38 @@ Play-in-editor: instantiate the level into a runtime world and run it.
 @end itemize
 
 Takes no arguments.
+
+@item lrgeditor_query
+Ask the embedded lrgeditor something with a read-only METHOD of its protocol (node.tree, node.get, level.serialize, mesh.info, pixel.info, project.info, ui.state, ...). Returns the result as JSON. lrgeditor_methods lists them.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool lrgeditor query}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: json
+@item Example: @code{emacsctl tool lrgeditor query --method node.tree}
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{method} @tab string @tab yes @tab Method name, e.g. node.get
+@item @code{params} @tab object @tab no @tab Its parameters
+@end multitable
+
+@item lrgeditor_request
+Do something in the embedded lrgeditor with a METHOD of its protocol: build and boolean meshes, sculpt, bake textures and sprites, draw pixel art, edit nodes, timelines, tilemaps and voxels, render path traced stills. Returns the result as JSON; long work returns a job, see lrgeditor_jobs. lrgeditor_methods lists the methods. Methods that run code, open other projects or cost money are refused.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool lrgeditor request}
+@item Surfaces: mcp, menu, agents
+@item Returns: json
+@item Flags: destructive
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{method} @tab string @tab yes @tab Method name, e.g. mesh.boolean
+@item @code{params} @tab object @tab no @tab Its parameters
+@end multitable
 
 @item lrgeditor_save
 Save the level to a .rlevel PATH.
@@ -3550,7 +3690,7 @@ Orbit the 3D camera around the panels (use lrgterm_dump_screen to see it).
 Takes no arguments.
 
 @item lrgterm_3d_cycle_arrangement
-Cycle the 3D panel arrangement (single-panel -> per-window -> free).
+Cycle the 3D panel arrangement (single-panel -> per-window -> free -> carousel -> grid -> stack).
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool lrgterm 3d-cycle-arrangement}
@@ -3563,7 +3703,7 @@ Cycle the 3D panel arrangement (single-panel -> per-window -> free).
 Takes no arguments.
 
 @item lrgterm_3d_cycle_environment
-Cycle the 3D ambient environment (void -> workshop -> cockpit).
+Cycle the 3D ambient environment (void -> workshop -> cockpit -> sky -> studio).
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool lrgterm 3d-cycle-environment}

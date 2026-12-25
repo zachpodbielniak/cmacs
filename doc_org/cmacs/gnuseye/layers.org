@@ -18,11 +18,7 @@ Earth.
 
 ** solar-system
 
-Bodies render as *textured spheres* with real surface maps (Solar System
-Scope, CC BY 4.0; auto-fetched + cached, JPEG→PNG via gdk-pixbuf), sun-lit
-like the Earth (the Sun unlit).  Flat-coloured fallback when uncached;
-~cmacs-gnuseye-celestial-textures~ / ~-celestial-texture-url~ configure it.
-The Earth daymap becomes the globe's default base texture.
+Bodies render as *textured spheres* with real surface maps (Solar System Scope, CC BY 4.0; fetched once), lit from where the Sun is drawn; Saturn has its rings.  Plain coloured spheres until a map is there; ~cmacs-gnuseye-celestial-textures~, ~cmacs-gnuseye-texture-size~ and ~cmacs-gnuseye-celestial-texture-url~ configure it.
 Sun + Moon + Mercury…Neptune from local ephemerides
 (~cmacs-gnuseye-ephem.el~: Standish planetary elements + low-precision Moon;
 no key, no network, validated against Horizons fixtures).  Positions
@@ -103,9 +99,10 @@ Refresh 6 h.
 
 Live weather, all keyless by default.  The raster layers (radar, clouds,
 Earth-today) drape through the C overlay channels
-(~cmacs-gnuseye-overlay.c~) — frames are warped through the globe's own
-mesh-UV transform and composited into the albedo, so they register
-exactly with the markers and inherit the day/night terminator.  ~W~ runs
+(~cmacs-gnuseye-overlay.c~) --- one equirectangular map laid over the
+imagery by the globe's shader, so they register exactly with the markers
+and inherit the day/night terminator.  The decorative cloud layer steps
+aside while one of them shows.  ~W~ runs
 the full showcase.
 
 ** cyclones

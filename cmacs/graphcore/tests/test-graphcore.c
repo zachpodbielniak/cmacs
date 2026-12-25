@@ -570,6 +570,143 @@ test_place_rings_members_stay_in_their_wedge (void)
   cmacs_graph_free (g);
 }
 
+/* Two departments of 60 and 30 in one band, laid at ORGANIC. */
+static CmacsGraph *
+mk_two_departments (CmacsGraphLayout *l, double organic)
+{
+  CmacsGraph *g = mk_nodes (92);
+  guint i;
+
+  for (i = 0; i < 92; i++) cmacs_graph_node (g, i)->ring = 1;
+  for (i = 2;  i < 62; i++) cmacs_graph_set_parent (g, i, 0);
+  for (i = 62; i < 92; i++) cmacs_graph_set_parent (g, i, 1);
+  cmacs_graph_layout_set_organic (l, organic);
+  cmacs_graph_layout_place (l, g, CMACS_GRAPH_LAYOUT_RINGS, 2);
+  return g;
+}
+
+static void
+test_place_rings_organic_keeps_order (void)
+{
+  /* Loose, but no node on top of another, none inside its hub's circle,
+     and every node exactly where the last session had it. */
+  CmacsGraphLayout *l = cmacs_graph_layout_new ();
+  CmacsGraph *g = mk_two_departments (l, 1.0);
+  CmacsGraph *again = mk_two_departments (l, 1.0);
+  double r = cmacs_graph_layout_band_radius (l, 1), closest = 1e9;
+  guint i, j, off = 0;
+  CmacsGraph *strict;
+
+  assert_placed_sanely (g);
+  for (i = 2; i < 92; i++)
+    {
+      const CmacsGraphNode *a = cmacs_graph_node (g, i);
+
+      g_assert_cmpfloat (a->tx, ==, cmacs_graph_node (again, i)->tx);
+      g_assert_cmpfloat (a->ty, ==, cmacs_graph_node (again, i)->ty);
+      g_assert_cmpfloat (hypot ((double) a->tx, (double) a->ty), >, r);
+      for (j = 2; j < i; j++)
+        {
+          const CmacsGraphNode *b = cmacs_graph_node (g, j);
+          closest = MIN (closest, hypot ((double) (a->tx - b->tx),
+                                         (double) (a->ty - b->ty)));
+        }
+    }
+  /* A leaf's radius is 0.26: two of them must not touch. */
+  g_assert_cmpfloat (closest, >, 0.52);
+
+  /* And 0 is the lattice, not a small amount of this. */
+  strict = mk_two_departments (l, 0.0);
+  for (i = 2; i < 92; i++)
+    if (cmacs_graph_node (g, i)->tx != cmacs_graph_node (strict, i)->tx)
+      off++;
+  g_assert_cmpuint (off, >, 80);
+
+  cmacs_graph_free (strict);
+  cmacs_graph_free (again);
+  cmacs_graph_free (g);
+  cmacs_graph_layout_free (l);
+}
+
+/* Project every visible node through the framing camera and return the
+   extent of the picture, in half-frames: 1 is the edge. */
+static void
+framed_extent (CmacsGraph *g, const CmacsGraphFrame *f,
+               const double pos[3], const double at[3],
+               double *left, double *right, double *bottom, double *top)
+{
+  double d[3], len, u[3], v[3], ty = tan (0.5 * f->fov);
+  guint i;
+  int k;
+
+  *left = *bottom = 1e9;
+  *right = *top = -1e9;
+  for (k = 0; k < 3; k++) d[k] = pos[k] - at[k];
+  len = sqrt (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+  for (k = 0; k < 3; k++) d[k] /= len;
+  /* right = Y x d, up = d x right; good for any view not straight down */
+  len = hypot (d[2], d[0]);
+  u[0] = d[2] / len; u[1] = 0.0; u[2] = -d[0] / len;
+  v[0] = d[1] * u[2]; v[1] = d[2] * u[0] - d[0] * u[2]; v[2] = -d[1] * u[0];
+
+  for (i = 0; i < cmacs_graph_n_nodes (g); i++)
+    {
+      const CmacsGraphNode *nd = cmacs_graph_node (g, i);
+      double q[3] = { nd->x - pos[0], nd->y - pos[1], nd->z - pos[2] };
+      double z = -(q[0] * d[0] + q[1] * d[1] + q[2] * d[2]);
+      double x = (q[0] * u[0] + q[1] * u[1] + q[2] * u[2])
+                 / (z * ty * f->aspect);
+      double y = (q[0] * v[0] + q[1] * v[1] + q[2] * v[2]) / (z * ty);
+      g_assert_cmpfloat (z, >, 0.0);
+      *left = MIN (*left, x);     *right = MAX (*right, x);
+      *bottom = MIN (*bottom, y); *top = MAX (*top, y);
+    }
+}
+
+static void
+test_frame_centres_what_it_shows (void)
+{
+  /* The dish used to hang low in the frame: the camera aimed at the
+     middle of the box and backed off by a multiple of its size. */
+  CmacsGraphLayout *l = cmacs_graph_layout_new ();
+  CmacsGraph *g;
+  CmacsGraphFrame f = { 0 };
+  double pos[3], at[3], x0, x1, y0, y1;
+
+  cmacs_graph_layout_set_galaxy_tilt (l, 0.5);
+  g = mk_two_departments (l, 0.7);
+  cmacs_graph_layout_place (l, g, CMACS_GRAPH_LAYOUT_RINGS, 3);
+  cmacs_graph_layout_snap (g);
+  f.azimuth = 0.4; f.elevation = 0.6; f.fov = 0.7; f.aspect = 1.6;
+  f.margin = 1.0;
+  g_assert_true (cmacs_graph_layout_frame (l, g, &f, pos, at));
+  framed_extent (g, &f, pos, at, &x0, &x1, &y0, &y1);
+
+  /* All of it inside, filling the tighter axis, as much room above as
+     below -- and still turning about its own axis. */
+  g_assert_cmpfloat (MAX (MAX (-x0, x1), MAX (-y0, y1)), <=, 1.0001);
+  g_assert_cmpfloat (MAX (MAX (-x0, x1), MAX (-y0, y1)), >, 0.85);
+  g_assert_cmpfloat (fabs (y0 + y1), <, 0.15);
+  g_assert_cmpfloat (at[0], ==, 0.0);
+  g_assert_cmpfloat (at[2], ==, 0.0);
+
+  /* A cloud with no axis is centred in both. */
+  cmacs_graph_layout_place (l, g, CMACS_GRAPH_LAYOUT_FORCE, 3);
+  cmacs_graph_node (g, 5)->x += 40.0f;
+  g_assert_true (cmacs_graph_layout_frame (l, g, &f, pos, at));
+  framed_extent (g, &f, pos, at, &x0, &x1, &y0, &y1);
+  g_assert_cmpfloat (fabs (x0 + x1), <, 0.05);
+  g_assert_cmpfloat (fabs (y0 + y1), <, 0.05);
+  g_assert_cmpfloat (MAX (x1, y1), <=, 1.0001);
+
+  cmacs_graph_free (g);
+  cmacs_graph_layout_free (l);
+
+  g = mk_nodes (0);
+  g_assert_false (cmacs_graph_layout_frame (NULL, g, &f, pos, at));
+  cmacs_graph_free (g);
+}
+
 static void
 test_place_rings_grandchildren_join_their_department (void)
 {
@@ -949,6 +1086,10 @@ main (int argc, char **argv)
                    test_place_rings_wedge_scales_with_size);
   g_test_add_func ("/graphcore/place/rings-members-stay-in-wedge",
                    test_place_rings_members_stay_in_their_wedge);
+  g_test_add_func ("/graphcore/place/rings-organic-keeps-order",
+                   test_place_rings_organic_keeps_order);
+  g_test_add_func ("/graphcore/frame/centres-what-it-shows",
+                   test_frame_centres_what_it_shows);
   g_test_add_func ("/graphcore/place/rings-grandchildren-join-department",
                    test_place_rings_grandchildren_join_their_department);
   g_test_add_func ("/graphcore/place/children-fan-around-parent",

@@ -152,11 +152,15 @@ Token-economical edits.  Errors if OLD is absent or ambiguous."
 
 (defun cmacs-cad-mcp-export (path out format)
   "Export PATH to OUT in FORMAT (a string like \"stl\"); report."
-  (cmacs-cad-export path (expand-file-name out) (intern format))
+  (if (member format '("glb" "gltf"))
+      (progn (require 'cmacs-cad-render)
+             (cmacs-cad-export-gltf path (expand-file-name out)))
+    (cmacs-cad-export path (expand-file-name out) (intern format)))
   (format "exported %s (%s)" out format))
 
 (defun cmacs-cad-mcp-snapshot (path &optional png width height)
   "Render PATH in a workbench and snapshot to PNG; return the PNG path.
+The windows of the selected frame are as before afterwards.
 WIDTH/HEIGHT size the offscreen view.  Returns a string starting with
 \"error:\" on failure so the C layer reports text instead of an image."
   (if (not (display-graphic-p))
@@ -164,19 +168,23 @@ WIDTH/HEIGHT size the offscreen view.  Returns a string starting with
     (require 'cmacs-cad-editor)
     (let ((out (or png (make-temp-file "cmacs-cad-mcp" nil ".png")))
           (buf (find-file-noselect path)))
-      (with-current-buffer buf
-        (cmacs-cad-eval path)
-        (when (fboundp 'cmacs-cad-workbench)
-          (cmacs-cad-workbench))
-        (let ((editor (and (boundp 'cmacs-cad-editor--workbench)
-                           cmacs-cad-editor--workbench)))
-          (if (and editor (buffer-live-p editor)
-                   (fboundp 'cmacs-libregnum-snapshot))
-              (progn
-                (ignore width height)
-                (cmacs-libregnum-snapshot editor out)
-                out)
-            "error: could not open a workbench viewport"))))))
+      ;; The workbench lays out the whole frame.  That is what a person
+      ;; who opens it wants, not one whose agent looks at a part: put the
+      ;; windows back as they were.
+      (save-window-excursion
+        (with-current-buffer buf
+          (cmacs-cad-eval path)
+          (when (fboundp 'cmacs-cad-workbench)
+            (cmacs-cad-workbench))
+          (let ((editor (and (boundp 'cmacs-cad-editor--workbench)
+                             cmacs-cad-editor--workbench)))
+            (if (and editor (buffer-live-p editor)
+                     (fboundp 'cmacs-libregnum-snapshot))
+                (progn
+                  (ignore width height)
+                  (cmacs-libregnum-snapshot editor out)
+                  out)
+              "error: could not open a workbench viewport")))))))
 
 (defun cmacs-cad-mcp-slice (path &optional timeout)
   "Export PATH to STL, slice it synchronously (waiting up to TIMEOUT

@@ -56,6 +56,33 @@ primitive).  Static scenes render on demand and ignore this value."
   :type 'integer
   :group 'cmacs-libregnum)
 
+(declare-function cmacs-libregnum-set-antialiasing
+                  "cmacs-libregnum-defuns.c" (samples))
+(declare-function cmacs-libregnum-antialiasing
+                  "cmacs-libregnum-defuns.c" (buffer))
+
+(defcustom cmacs-libregnum-antialias 4
+  "Samples per pixel of every 3D view, or nil for no antialiasing.
+
+The scene is drawn into a multisampled target and resolved; labels are
+drawn after that and stay sharp.  4 costs next to nothing on any GPU made
+for a desktop.  More than the GPU has is reduced to what it has, and where
+there is no multisampling a view is drawn without.
+
+Applies to every libregnum view (trees, maps, the globe, CAD) from its
+next frame on; games and the lrgeditor shell draw themselves.  Setting it
+with `setopt\=' or in Customize takes effect at once."
+  :type '(choice (const :tag "Off" nil)
+                 (const :tag "2 samples" 2)
+                 (const :tag "4 samples" 4)
+                 (const :tag "8 samples" 8)
+                 (natnum :tag "Other number"))
+  :set (lambda (sym val)
+         (set-default-toplevel-value sym val)
+         (when (fboundp 'cmacs-libregnum-set-antialiasing)
+           (cmacs-libregnum-set-antialiasing val)))
+  :group 'cmacs-libregnum)
+
 (declare-function cmacs-libregnum-supported-p "cmacs-libregnum-defuns.c" ())
 (declare-function cmacs-libregnum-attach "cmacs-libregnum-defuns.c"
                   (buffer &optional width height))

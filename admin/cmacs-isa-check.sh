@@ -20,8 +20,12 @@
 #           (AVX, AVX2, AVX-512) on x86_64, SVE z-registers on aarch64
 #           -- unless the file is a runtime-selected ggml CPU variant
 #           (libggml-cpu-*.so: only ever loaded on a CPU that has what
-#           it was built for) or the function is on the allow list
-#           below (it checks the CPU itself before running).
+#           it was built for), the function is on the allow list
+#           below (it checks the CPU itself before running), or it is
+#           one version of a GCC target_clones function, which the
+#           compiler's own resolver picks by cpuid (libregnum's air
+#           and liquid solvers).  That is read off the symbol table,
+#           never off the name alone: see isa_scan_file.
 #   --qemu  Run Emacs under qemu user emulation with old CPU models and
 #           have it load the ggml CPU backend.  Catches what a grep
 #           cannot: an instruction on baseline registers that is still
@@ -121,6 +125,12 @@ isa_list_elf () {
 
 # Report the functions of one ELF file that use registers matching the
 # regexp in $2, minus the allow list.  Prints FILE<TAB>FUNC<TAB>COUNT.
+#
+# NAME.VERSION passes when the file also has NAME as an indirect
+# function (nm type `i'), NAME.resolver and NAME.default: what GCC emits
+# for __attribute__ ((target_clones (...))).  Only the resolver can hand
+# VERSION out, after asking the CPU, and .default runs everywhere else --
+# so .default and .resolver themselves are held to the baseline.
 isa_scan_file () {
 	if [[ $# -ne 2 ]]
 	then
@@ -133,15 +143,38 @@ isa_scan_file () {
 	local file="${1}"
 	local regs="${2}"
 	local allow
+	local symbols
 
 	allow="$(printf '%s\n' "${CMACS_ISA_ALLOW_FUNCTIONS[@]}")"
+	# A stripped file has no symbols, so nothing in it passes as a clone.
+	symbols="$(nm -- "${file}" 2>/dev/null \
+		| awk '$2 == "i" || $3 ~ /\.(default|resolver)$/ { print $2 ":" $3 }' \
+		|| true)"
 	objdump -d --no-show-raw-insn -- "${file}" 2>/dev/null \
-	| awk -v FILE="${file}" -v REGS="${regs}" -v ALLOW="${allow}" '
+	| awk -v FILE="${file}" -v REGS="${regs}" -v ALLOW="${allow}" \
+		-v SYMS="${symbols}" '
+		# Whether FN is a version that a target_clones resolver picks.
+		function is_clone (name,    dot, root, version) {
+			dot = index(name, ".")
+			if (dot == 0)
+				return 0
+			root = substr(name, 1, dot - 1)
+			version = substr(name, dot + 1)
+			if (version == "default" || version == "resolver")
+				return 0
+			return (("i:" root) in sym) \
+				&& (("t:" root ".default") in sym || ("T:" root ".default") in sym) \
+				&& (("t:" root ".resolver") in sym || ("T:" root ".resolver") in sym \
+				    || ("W:" root ".resolver") in sym)
+		}
 		BEGIN {
 			n = split(ALLOW, a, "\n")
 			for (i = 1; i <= n; i++)
 				if (a[i] != "")
 					ok[a[i]] = 1
+			n = split(SYMS, a, "\n")
+			for (i = 1; i <= n; i++)
+				sym[a[i]] = 1
 		}
 		/^[0-9a-f]+ <.*>:$/ {
 			fn = $2
@@ -153,7 +186,7 @@ isa_scan_file () {
 			base = fn
 			sub(/\.(constprop|isra|part|cold|lto_priv)\..*$/, "", base)
 			sub(/\.(cold)$/, "", base)
-			if (!(base in ok))
+			if (!(base in ok) && !is_clone(base))
 				hits[fn]++
 		}
 		END {

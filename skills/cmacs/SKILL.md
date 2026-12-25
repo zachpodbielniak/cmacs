@@ -91,7 +91,7 @@ Read the reference for the area before acting; each ends with the `doc_org` file
 | `calculator`, `lsp`, `cad` | GNU Calc wrapper, in-binary LSP servers, CAD | [calculator-lsp-cad.md](references/calculator-lsp-cad.md) |
 | `cintrospect`, `cpatch`, `print` | C self-introspection, hot-patching, print-to-cmacs | [introspection.md](references/introspection.md) |
 | `org-ex` | live widgets in Org (`#+ORGEX: t`), channels, JS bridge, tablet ink (`cmacs-ink-mode`) | [org-ex.md](references/org-ex.md) |
-| `libregnum`, `lrgscript`, `gnuseye`, `screensaver` | 3D scene buffers, lrgeditor, Elisp game scripting, globe, animated wallpapers | [libregnum-family.md](references/libregnum-family.md) |
+| `libregnum`, `lrgscript`, `gnuseye`, `screensaver` | 3D scene buffers, lrgeditor (`lrgeditor_query`/`_request`), Elisp games and 3D levels, globe, animated wallpapers, path-traced stills | [libregnum-family.md](references/libregnum-family.md) |
 | `lrgterm`, `lrgvr` | `emacs --lrg` display backend, 3D workspace, OpenXR headset | [lrgterm-vr.md](references/lrgterm-vr.md) |
 | `imgedit`, `vidstudio`, `transcode`, `transcribe`, `video` | Image/video editors, batch transcoding and transcription, video overlay | [media.md](references/media.md) |
 | `lattice` | Matrix client (`M-x cmacs-lattice`) over the lattice daemon | [matrix.md](references/matrix.md) |

@@ -83,7 +83,8 @@ Open any =.cad= or =.ccad= file.  Both modes share one eval loop:
 | =C-c C-M-i= | =cmacs-cad-show-mass-properties= | full props in a help buffer (+ COM, dims) |
 | =C-c C-m= | =cmacs-cad-measure=      | distance + per-axis Δ between two points |
 | =C-c C-s= | =cmacs-cad-section-at=   | section by an X/Y/Z plane (segments + perimeter) |
-| =C-c C-e= | =cmacs-cad-export-part=  | export STL/OBJ/STEP/IGES (format prompt) |
+| =C-c C-e= | =cmacs-cad-export-part=  | export STL/OBJ/STEP/IGES/GLB (format prompt) |
+| =C-c C-r= | =cmacs-cad-render-still= | photoreal picture of the part or assembly |
 
 Evaluation is single-flight and debounced
 (=cmacs-cad-eval-debounce=); failures land in *flymake* at the source
@@ -506,8 +507,9 @@ with its source location.  Around it:
 | =cad_inspect=      | mass properties (volume/area/COM/bbox/…)         |
 | =cad_feature_tree= | the CSG tree as indented text                    |
 | =cad_section=      | section by an X/Y/Z plane (segments + perimeter) |
-| =cad_export=       | write STL/OBJ/STEP/IGES                           |
-| =cad_snapshot=     | render a workbench view, return an inline PNG     |
+| =cad_export=       | write STL/OBJ/STEP/IGES/GLB                       |
+| =cad_render_still= | photoreal PNG, made by a child process; touches no window |
+| =cad_snapshot=     | render a workbench view, return an inline PNG; the windows are put back afterwards |
 | =cad_slice=        | export + slice to G-code (waits)                 |
 | =cad_printers=     | list configured printers                         |
 | =cad_print=        | upload G-code; a print STARTS only with both =start= and =confirm= |
@@ -595,6 +597,16 @@ over-constrained), and per-instance part rendering in the 3-D assembly
 workbench.  Face-click→source-span highlighting in the 3D viewport rides
 the editor overlay work.
 
+* Photoreal pictures and glTF
+
+=C-c C-r= (=cmacs-cad-render-still=) photographs the part or an assembly: path-traced on the CPU, on a studio sweep with soft lights and a ground shadow. The text of the buffer counts, saved or not. A child process evaluates and renders it, so nothing waits and no window changes; the mode line shows how far it is. How that works, and what a =.ccad= part needs, is in =doc_org/cmacs/cmacs-stills.org=.
+
+- =C-u= asks for a material and the camera's angles (0 degrees is the front, -Y).
+- =cmacs-cad-render-part-materials= says which part is what, =cmacs-cad-render-materials= what there is (steel, aluminium, black steel, brass, copper, gold, pla, abs, coloured plastics, rubber, glass), =cmacs-cad-render-default-materials= what the rest get by turns. In an assembly an instance's own material counts when it is called like one of these.
+- =cmacs-cad-render-size= (1600x1200) and =cmacs-cad-render-samples= (192).
+
+*glTF*: the =glb= format of =C-c C-e= and =cad_export= writes every part as a mesh of its own with its material, y up and in metres (=cmacs-cad-render-units-per-meter=, 1000 for millimetres), for Blender, a web page or a game. =cmacs-cad-export-gltf= also takes one part or an assembly, whose parts stay where they are placed.
+
 * Files
 
 | Path                            | Role                              |
@@ -611,5 +623,6 @@ the editor overlay work.
 | =lisp/cmacs/cmacs-cad-assembly.el= | assembly UI (BOM, clash, joints) |
 | =lisp/cmacs/cmacs-cad-slicer.el= , =-printer.el= | slice + print     |
 | =lisp/cmacs/cmacs-cad-mcp.el= , =-org-block.el=  | MCP + org-babel    |
+| =lisp/cmacs/cmacs-cad-render.el= | photoreal pictures, glTF         |
 | =lisp/cmacs/cmacs-cad-project.el= | scaffolds, browser, diff         |
 | =test/cmacs/cmacs-cad-tests.el= | ERT suite (3 tiers)               |

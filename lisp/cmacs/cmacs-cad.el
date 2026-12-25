@@ -545,6 +545,7 @@ languages; fall back to the first line otherwise."
     (define-key map (kbd "C-c C-i") #'cmacs-cad-show-inspect)
     (define-key map (kbd "C-c C-M-i") #'cmacs-cad-show-mass-properties)
     (define-key map (kbd "C-c C-e") #'cmacs-cad-export-part)
+    (define-key map (kbd "C-c C-r") #'cmacs-cad-render-still)
     (define-key map (kbd "C-c C-m") #'cmacs-cad-measure)
     (define-key map (kbd "C-c C-s") #'cmacs-cad-section-at)
     (define-key map (kbd "C-c C-k") #'cmacs-cad-sketch)
@@ -730,7 +731,7 @@ perimeter, and returns the segment list."
   (interactive
    (let* ((format (intern (completing-read
                            "Format: " '("stl" "stl-ascii" "obj"
-                                        "step" "iges")
+                                        "step" "iges" "glb")
                            nil t nil nil
                            (symbol-name cmacs-cad-default-export-format))))
           (default (concat (file-name-sans-extension
@@ -740,8 +741,12 @@ perimeter, and returns the segment list."
      (list (read-file-name "Export to: " nil nil nil
                            (file-name-nondirectory default))
            format)))
-  (cmacs-cad-export (cmacs-cad--buffer-path)
-                    (expand-file-name out-path) format)
+  (if (memq format '(glb gltf))
+      (progn (require 'cmacs-cad-render)
+             (cmacs-cad-export-gltf (cmacs-cad--buffer-path)
+                                    (expand-file-name out-path)))
+    (cmacs-cad-export (cmacs-cad--buffer-path)
+                      (expand-file-name out-path) format))
   (message "Exported %s" out-path))
 
 (cmacs-cad--code-load)

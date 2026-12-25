@@ -459,6 +459,35 @@ Without FORCE the rule asks only whether the file exists."
                                       (line-end-position))))
           (should (string-match-p "\\`\\s-*#\\|\\$(subst " line)))))))
 
+(ert-deftest cmacs-packaging-libregnum-probes-are-linked ()
+  "Every library libregnum found for itself is on cmacs's link line.
+libregnum's config.mk turns features on by probing the machine, and its
+archive then needs libraries configure.ac has to name as well.  temacs
+often gets them from another subsystem by luck; the screensaver
+renderer, which links libregnum alone, does not."
+  (skip-unless (executable-find "nm"))
+  (let ((archive (car (file-expand-wildcards
+                       (cmacs-packaging-tests--file
+                        "deps/libregnum/build/release/lib/liblibregnum.a"))))
+        (mk (cmacs-packaging-tests--file "src/Makefile")))
+    (skip-unless (and archive (file-exists-p mk)))
+    (let ((undefined (cdr (cmacs-packaging-tests--run
+                           '("LC_ALL=C") "nm" "-u" archive)))
+          (libs (with-temp-buffer
+                  (insert-file-contents mk)
+                  (re-search-forward "^CMACS_LIBREGNUM_LIBS = \\(.*\\)$")
+                  (match-string 1))))
+      (pcase-dolist (`(,symbol . ,lib)
+                     '((" U wl_proxy_" . "-lwayland-client")
+                       (" U fribidi_" . "-lfribidi")
+                       (" U lua_" . "-lluajit")
+                       (" U gjs_" . "-lgjs")
+                       (" U xrCreate" . "-lopenxr_loader")
+                       (" U gi_repository_" . "-lgirepository-2.0")))
+        (when (string-match-p symbol undefined)
+          (ert-info ((format "libregnum needs %s" lib))
+            (should (string-match-p (regexp-quote lib) libs))))))))
+
 (ert-deftest cmacs-packaging-dedup-archives-hold-no-duplicates ()
   "crispy and yaml-glib are each defined by one archive of the link."
   (skip-unless (executable-find "nm"))

@@ -1,0 +1,48 @@
+@c Included from cmacs.texi, chapter CMacs CAD.
+@c Copyright (C) 2026 Zach Podbielniak.
+
+@section Photoreal pictures of parts and levels
+
+@findex cmacs-cad-render-still
+@findex cmacs-libregnum-render-still
+@findex cmacs-libregnum-still-wallpaper
+@findex cmacs-libregnum-still-cancel
+@kbd{C-c C-r} in a part photographs it, or an assembly, on a studio sweep
+with a ground shadow.  @kbd{M-x cmacs-libregnum-render-still} does the
+same for a libregnum level, and @kbd{M-x
+cmacs-libregnum-still-wallpaper} makes the picture the gowl wallpaper.
+The pictures are path-traced on the CPU by a child process at low
+priority, so nothing waits; the mode line shows how far it is and
+@kbd{M-x cmacs-libregnum-still-cancel} stops it.  The file appears only
+when it is complete.
+
+@vtable @code
+@item cmacs-libregnum-still-size
+@itemx cmacs-cad-render-size
+Width and height in pixels.
+@item cmacs-libregnum-still-samples
+@itemx cmacs-cad-render-samples
+Light paths per pixel.
+@item cmacs-libregnum-still-time-limit
+Seconds after which it finishes with the samples it has.
+@item cmacs-libregnum-still-threads
+Processor threads; nil is half of them.
+@item cmacs-libregnum-still-allow-native
+Whether a level that names compiled scripts may be built, which loads
+them.  Off by default; other scripts are never run.
+@item cmacs-cad-render-part-materials
+@itemx cmacs-cad-render-materials
+@itemx cmacs-cad-render-default-materials
+Which part is made of what, what there is, and what the rest get.
+@end vtable
+
+With a prefix argument the level command asks for the hour of the day,
+the size and the samples.  @code{cmacs-libregnum-still-start} takes
+these and more (@code{:sky}, @code{:scenery}, @code{:camera},
+@code{:position}) from Lisp.  The agent tool for parts is
+@code{cad_render_still}; it touches no window.
+
+@findex cmacs-cad-export-gltf
+The format @code{glb} of @kbd{C-c C-e} and of the tool
+@code{cad_export} writes a part as glTF with its materials, y up and in
+metres.

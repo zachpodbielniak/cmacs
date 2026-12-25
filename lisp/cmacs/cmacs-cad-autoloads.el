@@ -38,6 +38,8 @@
   "Open the libregnum workbench for the current part." t)
 (autoload 'cmacs-cad-sketch "cmacs-cad-sketch"
   "Open the interactive 2D constraint sketcher." t)
+(autoload 'cmacs-cad-render-still "cmacs-cad-render"
+  "Make a photoreal picture of the current part." t)
 (autoload 'cmacs-cad-new-part "cmacs-cad-project"
   "Scaffold a new .cad part." t)
 (autoload 'cmacs-cad-new-project "cmacs-cad-project"

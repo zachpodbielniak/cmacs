@@ -1,13 +1,21 @@
-/* cmacs-gnuseye-globe.c --- GNU's Eye render half (the only TU that
- * includes <libregnum.h>).
+/* cmacs-gnuseye-globe.c --- GNU's Eye render half: the globe itself.
  *
  * Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * Builds and updates the live globe: a persistent textured Earth sphere
  * (installed as the render context's background model so it survives the
- * per-tick marker rebuilds), heading-oriented surface markers, polyline
- * arcs (orbits / tracks / wakes), and the live-tile region texture.
+ * per-tick marker rebuilds) with its atmosphere and star sky, the
+ * textured celestial bodies, heading-oriented surface markers, and
+ * polyline arcs (orbits / tracks / wakes).
+ *
+ * Every map is a plain equirectangular image and is sampled as one: the
+ * fragment shaders turn the MODEL-SPACE position of the pixel into
+ * latitude and longitude with the inverse of gnuseye_latlon_to_xyz.  The
+ * mesh's own texture coordinates are not used at all.  (They are
+ * par_shapes's -- poles on +-Z, axes swapped -- and maps used to be
+ * resampled into them on the CPU, once, at 640x1280.)  Registration with
+ * the markers and the coastlines is therefore exact at any map size.
  *
  * Translation-unit firewall: includes <libregnum.h> + the plain-C render
  * API (cmacs-libregnum-render.h), but NEVER lisp.h/frame.h/buffer.h, just
@@ -22,93 +30,308 @@
 #include "cmacs-gnuseye-globe.h"
 #include "cmacs-gnuseye-geomath.h"
 #include "cmacs-libregnum-render.h"
-#include <gdk-pixbuf/gdk-pixbuf.h>
 
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <libregnum.h>
+#include <raylib.h>
 #include <glib.h>
 #include <math.h>
 #include <string.h>
 
 #include "cmacs-gnuseye-render-internal.h"
 
-#define GLOBE_TEX_W 2048
-#define GLOBE_TEX_H 1024
+/* ── Shaders ────────────────────────────────────────────────────────── */
 
-/* Sun-lit globe shader: a soft day/night terminator from a fixed world sun
- * direction, with the night side kept partly visible (so markers anywhere
- * stay readable) and a cool tint.  Needs no per-frame uniforms beyond the
- * matrices raylib sets automatically -- sunDir is a constant -- so it is
- * built entirely here at globe-build time.  Uniform/attribute names match
- * raylib's auto-detected defaults (mvp/matModel/matNormal/texture0/...).
- * The vertex shader is exported (render-internal.h) -- the weather-overlay
- * shells reuse it with their own alpha-preserving fragment shader. */
-const char *cmacs_gnuseye_globe_vs_src =
+#define ATMOS_THICK 0.13f       /* halo reach, in globe radii */
+
+/* Shared by the globe, the bodies, the sky, the halo and the rings.  The
+ * camera position comes out of the view matrix raylib uploads anyway, so
+ * nothing needs a per-frame uniform.  Uniform and attribute names match
+ * raylib's auto-detected defaults. */
+static const char *s_vs =
   "#version 330\n"
   "in vec3 vertexPosition;\n"
-  "in vec2 vertexTexCoord;\n"
-  "in vec3 vertexNormal;\n"
-  "in vec4 vertexColor;\n"
   "uniform mat4 mvp;\n"
   "uniform mat4 matModel;\n"
-  "uniform mat4 matNormal;\n"
-  "out vec2 fragTexCoord;\n"
-  "out vec4 fragColor;\n"
-  "out vec3 fragNormal;\n"
+  "uniform mat4 matView;\n"
+  "out vec3 mPos;\n"
+  "out vec3 wPos;\n"
+  "flat out vec3 center;\n"
+  "flat out vec3 camPos;\n"
   "void main(){\n"
-  "  fragTexCoord = vertexTexCoord;\n"
-  "  fragColor = vertexColor;\n"
-  "  fragNormal = normalize(vec3(matNormal*vec4(vertexNormal,1.0)));\n"
+  "  mPos = vertexPosition;\n"
+  "  wPos = (matModel*vec4(vertexPosition,1.0)).xyz;\n"
+  "  center = matModel[3].xyz;\n"
+  "  camPos = -transpose(mat3(matView))*matView[3].xyz;\n"
   "  gl_Position = mvp*vec4(vertexPosition,1.0);\n"
   "}\n";
+
+/* P is a unit model-space position.  The derivatives are worked out from
+ * those of P, not of the angle: the angle jumps at the antimeridian, and
+ * a derivative across that jump picks the smallest mip for one column of
+ * pixels -- the classic seam. */
+#define FS_EQUIRECT \
+  "const float PI = 3.14159265358979;\n" \
+  "void equirect(vec3 p, out vec2 uv, out vec2 dx, out vec2 dy){\n" \
+  "  vec2 q = vec2(p.x,-p.z);\n" \
+  "  float r2 = max(dot(q,q),1e-7), c = sqrt(r2);\n" \
+  "  vec3 px = dFdx(p), py = dFdy(p);\n" \
+  "  uv = vec2(atan(q.y,q.x)/(2.0*PI)+0.5, 0.5-asin(clamp(p.y,-1.0,1.0))/PI);\n" \
+  "  dx = vec2((-q.x*px.z-q.y*px.x)/r2/(2.0*PI), -px.y/c/PI);\n" \
+  "  dy = vec2((-q.x*py.z-q.y*py.x)/r2/(2.0*PI), -py.y/c/PI);\n" \
+  "  dx = clamp(dx,-0.5,0.5); dy = clamp(dy,-0.5,0.5);\n" \
+  "}\n"
+
+/* Sky-blue by day, orange where the sun is low, nothing at night. */
+#define FS_ATMOS \
+  "vec3 atmosphere(float ndl){\n" \
+  "  vec3 c = mix(vec3(1.0,0.42,0.16), vec3(0.34,0.60,1.0),\n" \
+  "               smoothstep(-0.08,0.24,ndl));\n" \
+  "  return c*smoothstep(-0.26,0.32,ndl);\n" \
+  "}\n"
+
 static const char *s_globe_fs =
   "#version 330\n"
-  "in vec2 fragTexCoord;\n"
-  "in vec4 fragColor;\n"
-  "in vec3 fragNormal;\n"
-  "uniform sampler2D texture0;\n"
-  "uniform vec4 colDiffuse;\n"
+  "in vec3 mPos;\n"
+  "in vec3 wPos;\n"
+  "flat in vec3 camPos;\n"
+  "uniform mat4 matModel;\n"
+  "uniform sampler2D texture0;\n"       /* day; alpha = open water */
+  "uniform sampler2D texture1;\n"       /* city lights */
+  "uniform sampler2D texture2;\n"       /* clouds */
+  "uniform sampler2D texture3;\n"       /* weather, premultiplied */
+  "uniform vec3 have;\n"                /* opacity of 1, 2, 3; 0 = absent */
   "uniform vec3 sunDir;\n"
+  "uniform float nightFloor;\n"
+  "uniform float atmos;\n"
+  "uniform vec2 flatSize;\n"            /* > 0: the 2D map, that many units */
   "out vec4 finalColor;\n"
+  FS_EQUIRECT FS_ATMOS
   "void main(){\n"
-  "  vec3 N = normalize(fragNormal);\n"
-  "  vec3 base = (texture(texture0,fragTexCoord)*colDiffuse*fragColor).rgb;\n"
-  "  float ndl = dot(N, normalize(sunDir));\n"
-  "  float day = smoothstep(-0.35, 0.45, ndl);\n"   /* soft wide terminator */
-  "  float shade = 0.40 + 0.60*day;\n"              /* 0.40 night .. 1.0 day */
-  "  vec3 c = base*shade;\n"
-  "  c = mix(c*vec3(0.55,0.68,1.10), c, day);\n"     /* cool night tint */
+  "  vec2 uv, dx, dy;\n"
+  "  vec3 N, V;\n"
+  "  bool plane = flatSize.x > 0.0;\n"
+  "  if (plane) {\n"
+  "    uv = mPos.xz/flatSize+0.5;\n"
+  "    dx = dFdx(uv); dy = dFdy(uv);\n"
+  "    float lat = (0.5-uv.y)*PI, lon = (uv.x-0.5)*2.0*PI;\n"
+  "    N = vec3(cos(lat)*cos(lon), sin(lat), -cos(lat)*sin(lon));\n"
+  "    V = N;\n"
+  "  } else {\n"
+  "    vec3 p = normalize(mPos);\n"
+  "    equirect(p, uv, dx, dy);\n"
+  "    N = normalize(mat3(matModel)*p);\n"
+  "    V = normalize(camPos-wPos);\n"
+  "  }\n"
+  "  vec3 S = normalize(sunDir);\n"
+  "  float ndl = dot(N,S);\n"
+  "  float lit = smoothstep(-0.12,0.26,ndl);\n"
+  "  float dusk = exp(-pow((ndl-0.02)/0.11,2.0));\n"
+
+  "  vec4 day = textureGrad(texture0,uv,dx,dy);\n"
+  "  float water = day.a;\n"
+  /* The day map's ocean is one flat, light blue; make it water. */
+  "  vec3 base = mix(day.rgb, day.rgb*vec3(0.33,0.58,0.70), water);\n"
+  "  vec3 sunny = base*(0.80+0.30*max(ndl,0.0));\n"
+  /* Moonlight: cool, less colour, and the sea less black than by day. */
+  "  vec3 m = mix(day.rgb,base,0.55);\n"
+  "  vec3 dark = mix(vec3(dot(m,vec3(0.30,0.59,0.11))),m,0.6)\n"
+  "              *vec3(0.64,0.78,1.12)*nightFloor;\n"
+  "  vec3 c = mix(dark,sunny,lit);\n"
+  "  c *= mix(vec3(1.0), vec3(1.22,0.90,0.68), dusk*0.55*atmos);\n"
+
+  "  float cloud = 0.0;\n"
+  "  if (have.y > 0.0)\n"
+  "    cloud = smoothstep(0.10,0.95,textureGrad(texture2,uv,dx,dy).r)*have.y;\n"
+  "  if (have.x > 0.0) {\n"
+  "    vec3 l = max(textureGrad(texture1,uv,dx,dy).rgb-vec3(0.11,0.11,0.13),0.0);\n"
+  "    float dim = 1.0-smoothstep(-0.20,0.06,ndl);\n"
+  "    c += l*vec3(1.55,1.30,1.0)*have.x*dim*(1.0-0.6*cloud);\n"
+  "  }\n"
+  "  if (!plane) {\n"
+  "    float h = max(dot(N,normalize(S+V)),0.0);\n"
+  "    float s = pow(h,420.0)*0.42+pow(h,50.0)*0.13;\n"
+  "    c += vec3(1.0,0.93,0.80)*s*water*lit*(1.0-cloud);\n"
+  "  }\n"
+  "  vec3 cc = mix(vec3(0.27,0.34,0.48)*nightFloor, vec3(0.78+0.26*max(ndl,0.0)), lit);\n"
+  "  cc *= mix(vec3(1.0), vec3(1.25,0.84,0.62), dusk*0.6);\n"
+  "  c = mix(c, cc, cloud*mix(0.55,1.0,lit));\n"
+
+  "  if (have.z > 0.0) {\n"
+  /* A cubic B-spline from four linear samples.  Radar is coarse, and
+   * linear filtering alone turns its cells into visible stairs. */
+  "    vec2 ts = vec2(textureSize(texture3,0)), at = uv*ts-0.5;\n"
+  "    vec2 f = fract(at), i = at-f, g = 1.0-f;\n"
+  "    vec2 w0 = g*g*g/6.0, w1 = 2.0/3.0-0.5*f*f*(2.0-f);\n"
+  "    vec2 w3 = f*f*f/6.0, w2 = 1.0-w0-w1-w3;\n"
+  "    vec2 a = w0+w1, b = w2+w3;\n"
+  "    vec2 lo = (i-0.5+w1/a)/ts, hi = (i+1.5+w3/b)/ts;\n"
+  "    vec4 w = (textureLod(texture3,lo,0.0)*a.x*a.y\n"
+  "              +textureLod(texture3,vec2(hi.x,lo.y),0.0)*b.x*a.y\n"
+  "              +textureLod(texture3,vec2(lo.x,hi.y),0.0)*a.x*b.y\n"
+  "              +textureLod(texture3,hi,0.0)*b.x*b.y)*have.z;\n"
+  "    c = c*(1.0-w.a)+w.rgb*mix(0.70,1.0,lit);\n"
+  "  }\n"
+  "  if (!plane) {\n"
+  "    float f = pow(1.0-clamp(dot(N,V),0.0,1.0),2.6)*atmos;\n"
+  "    c = mix(c, atmosphere(ndl), min(f*0.62,0.78)*smoothstep(-0.26,0.2,ndl));\n"
+  /* A trace on the dark limb, or the night side has no edge. */
+  "    c += vec3(0.035,0.065,0.13)*f;\n"
+  "  }\n"
   "  finalColor = vec4(min(c,vec3(1.0)),1.0);\n"
   "}\n";
 
-/* Unlit body shader (the Sun's own texture must not be sun-shaded). */
-static const char *s_body_fs_unlit =
+/* The Moon, the planets and the Sun. */
+static const char *s_body_fs =
   "#version 330\n"
-  "in vec2 fragTexCoord;\n"
-  "in vec4 fragColor;\n"
-  "in vec3 fragNormal;\n"
+  "in vec3 mPos;\n"
+  "in vec3 wPos;\n"
+  "flat in vec3 center;\n"
+  "flat in vec3 camPos;\n"
   "uniform sampler2D texture0;\n"
-  "uniform vec4 colDiffuse;\n"
+  "uniform vec4 plain;\n"               /* colour without a map; a = use it */
+  "uniform vec3 sunPos;\n"
+  "uniform vec4 rim;\n"                 /* haze colour, strength */
+  "uniform float star;\n"               /* 1 for the Sun: shines itself */
+  "uniform float nightFloor;\n"
   "out vec4 finalColor;\n"
+  FS_EQUIRECT
   "void main(){\n"
-  "  finalColor = texture(texture0,fragTexCoord)*colDiffuse*fragColor;\n"
+  "  vec2 uv, dx, dy;\n"
+  "  vec3 N = normalize(mPos);\n"
+  "  equirect(N, uv, dx, dy);\n"
+  "  vec3 V = normalize(camPos-wPos);\n"
+  "  float mu = clamp(dot(N,V),0.0,1.0);\n"
+  "  vec3 c = mix(textureGrad(texture0,uv,dx,dy).rgb, plain.rgb, plain.a);\n"
+  "  if (star > 0.5) {\n"
+  "    c = c*mix(0.72,1.22,sqrt(mu))+vec3(0.16,0.09,0.0)*mu;\n"
+  "  } else {\n"
+  "    float ndl = dot(N,normalize(sunPos-center));\n"
+  "    float lit = smoothstep(-0.05,0.10,ndl)*(0.30+0.78*pow(max(ndl,0.0),0.7));\n"
+  "    float f = pow(1.0-mu,3.0)*rim.a;\n"
+  "    c = c*(nightFloor+lit*(1.0-0.6*nightFloor));\n"
+  "    c = mix(c, rim.rgb*(0.5*nightFloor+lit), f);\n"
+  "  }\n"
+  "  finalColor = vec4(min(c,vec3(1.0)),1.0);\n"
   "}\n";
 
-/* Last sun unit direction, shared with the textured celestial bodies so
- * planets get the same day/night terminator as the Earth. */
-static float s_sun_dir[3] = { 0.90f, 0.25f, -0.35f };
+/* The glow outside a sphere's edge.  The shell is only something to
+ * rasterise: what a pixel gets depends on how near its ray passes the
+ * sphere.  Back faces, so it is still there with the camera inside, and
+ * the sphere itself covers the middle through the depth test. */
+static const char *s_halo_fs =
+  "#version 330\n"
+  "in vec3 wPos;\n"
+  "flat in vec3 center;\n"
+  "flat in vec3 camPos;\n"
+  "uniform vec3 sunDir;\n"
+  "uniform vec2 size;\n"                /* radius, reach in radii */
+  "uniform vec4 glow;\n"                /* a > 0: this colour, no day/night */
+  "uniform float atmos;\n"
+  "out vec4 finalColor;\n"
+  FS_ATMOS
+  "void main(){\n"
+  "  if (gl_FrontFacing) discard;\n"
+  "  vec3 o = camPos-center, d = normalize(wPos-camPos);\n"
+  "  float t = -dot(o,d);\n"
+  "  if (t < 0.0) discard;\n"
+  "  vec3 q = o+d*t;\n"
+  "  float h = (length(q)-size.x)/(size.x*size.y);\n"
+  "  if (h > 1.0 || h < -0.12) discard;\n"
+  "  h = max(h,0.0);\n"
+  "  vec3 c;\n"
+  "  if (glow.a > 0.0)\n"
+  "    c = glow.rgb*glow.a*(exp(-h*5.0)*0.75+exp(-h*16.0)*0.6);\n"
+  "  else {\n"
+  "    float ndl = dot(normalize(q),normalize(sunDir));\n"
+  "    c = (atmosphere(ndl)*(exp(-h*13.0)*0.46+exp(-h*3.8)*0.20)\n"
+  "         + vec3(0.03,0.06,0.13)*exp(-h*9.0))*atmos;\n"
+  "  }\n"
+  "  finalColor = vec4(c*(1.0-h)*(1.0-h),1.0);\n"
+  "}\n";
 
-/* Per-globe state attached to the sphere model via g_object_set_data_full,
- * so it is freed when the render ctx releases the background model. */
+/* The star map is in galactic coordinates, printed mirrored in latitude
+ * (checked against Orion and the Magellanic Clouds).  gal? are the
+ * galactic axes in world space, so the sky stands where it does now over
+ * the turning Earth. */
+static const char *s_sky_fs =
+  "#version 330\n"
+  "in vec3 mPos;\n"
+  "uniform sampler2D texture0;\n"
+  "uniform vec3 galX;\n"
+  "uniform vec3 galY;\n"
+  "uniform vec3 galZ;\n"
+  "uniform float gain;\n"
+  "out vec4 finalColor;\n"
+  FS_EQUIRECT
+  "void main(){\n"
+  "  vec3 d = normalize(mPos);\n"
+  "  vec3 g = vec3(dot(d,galX),dot(d,galZ),-dot(d,galY));\n"
+  "  vec2 uv, dx, dy;\n"
+  "  equirect(g, uv, dx, dy);\n"
+  "  vec3 c = textureGrad(texture0,1.0-uv,-dx,-dy).rgb;\n"
+  "  c = c*gain*(1.0+1.2*c)+vec3(0.010,0.012,0.022);\n"
+  "  finalColor = vec4(min(c,vec3(1.0)),1.0);\n"
+  "}\n";
+
+/* Saturn's rings, and the planet's shadow across them. */
+static const char *s_ring_fs =
+  "#version 330\n"
+  "in vec3 mPos;\n"
+  "in vec3 wPos;\n"
+  "flat in vec3 center;\n"
+  "uniform sampler2D texture0;\n"
+  "uniform vec3 sunPos;\n"
+  "uniform vec3 span;\n"                /* planet, inner, outer radius */
+  "out vec4 finalColor;\n"
+  "void main(){\n"
+  "  float u = (length(mPos)-span.y)/(span.z-span.y);\n"
+  "  vec4 c = texture(texture0,vec2(clamp(u,0.0,1.0),0.5));\n"
+  "  vec3 S = normalize(sunPos-center), q = wPos-center;\n"
+  "  float along = dot(q,S), off = length(q-S*along);\n"
+  "  float shade = along < 0.0 ? smoothstep(span.x*0.97,span.x*1.03,off) : 1.0;\n"
+  "  finalColor = vec4(c.rgb*mix(0.10,1.12,shade),c.a);\n"
+  "}\n";
+
+/* ── State ──────────────────────────────────────────────────────────── */
+
+/* Last sun unit direction, and sidereal angle, shared by the globe, the
+ * celestial bodies and the sky. */
+static float s_sun_dir[3] = { 0.90f, 0.25f, -0.35f };
+static double s_gmst_deg = 0.0;
+
+/* The Sun marker's distance: the chart is linear at 290 units per AU
+ * (cmacs-gnuseye-celestial-shell-alt). */
+#define SUN_DISTANCE 290.0f
+
+static CmacsGnuseyeAppearance s_look =
+  { 0.34f, 1.0f, 0.38f, 1.0f, 1.5f, 4096 };
+
+/* The process-wide redraw request, set by the lisp.h side. */
+static void (*s_request_redraw) (CmacsLibregnumRenderCtx *r);
+
+static gchar *s_ring_path;
+
 typedef struct
 {
-  GrlImage   *img;     /* CPU master (owned) for region recompositing */
-  GrlTexture *tex;     /* GPU albedo texture (owned ref) */
-  GrlShader  *shader;  /* owned ref, or NULL (unlit fallback) */
-  gint        sun_loc; /* cached "sunDir" uniform location, or -1 */
-  int         tw, th;  /* texture dimensions */
-  double      spin;    /* current spin (degrees) */
-  gboolean    flat;    /* TRUE = 2D flat-map projection (XZ plane) */
+  CmacsLibregnumRenderCtx *r;   /* borrowed: it owns the model that owns us */
+  GrlModel  *model;             /* borrowed, likewise */
+  GrlShader *shader, *sky_shader, *halo_shader;
+  GrlModel  *sky_model;         /* borrowed from the ctx */
+  CmacsGnuseyeTex *map[CMACS_GNUSEYE_N_MAPS];
+  float      weather_alpha;     /* 0 = no weather */
+  double     spin;              /* current spin (degrees) */
+  gboolean   flat;              /* 2D flat-map projection (XZ plane) */
 } GnuseyeGlobe;
+
+/* A textured celestial body, qdata of its model. */
+typedef struct
+{
+  CmacsLibregnumRenderCtx *r;
+  GrlModel  *model;             /* borrowed: it owns us */
+  GrlShader *shader;
+  CmacsGnuseyeTex *tex;
+} GnuseyeBody;
 
 /* Process-level flat-map flag.  gnuseye drives a single globe (the
  * `cmacs-gnuseye-buffer' singleton), so a file static is sufficient and lets
@@ -129,286 +352,316 @@ static void
 gnuseye_globe_free (gpointer p)
 {
   GnuseyeGlobe *g = p;
+  int i;
+
   if (!g) return;
+  for (i = 0; i < CMACS_GNUSEYE_N_MAPS; i++)
+    {
+      /* The next globe may have taken it over already. */
+      cmacs_gnuseye_tex_forget (g->map[i], g);
+      cmacs_gnuseye_tex_unref (g->map[i]);
+    }
   g_clear_object (&g->shader);
-  g_clear_object (&g->tex);
-  g_clear_object (&g->img);
+  g_clear_object (&g->sky_shader);
+  g_clear_object (&g->halo_shader);
   g_free (g);
 }
 
 static GnuseyeGlobe *
 globe_state (CmacsLibregnumRenderCtx *r)
 {
-  GrlModel *m = cmacs_libregnum_render_ctx_get_background_model (r);
+  GrlModel *m = r ? cmacs_libregnum_render_ctx_get_background_model (r)
+                  : NULL;
   return m ? g_object_get_data (G_OBJECT (m), "gnuseye-globe") : NULL;
 }
 
-/* ── Real-texture warp ───────────────────────────────────────────────
- * graylib's sphere mesh (raylib GenMeshSphere -> par_shapes) has poles on
- * +-Z and its texcoords transposed vs a standard equirectangular image, so
- * a plain Earth texture does NOT line up with our Y-up lat/lon markers.
- * Rather than rewrite the (intuitive, working) marker convention, we warp
- * the source image ONCE into the mesh's UV space: for each output texel we
- * take the mesh position par_shapes would put there, convert it to our
- * Y-up lat/lon, and sample the source equirectangular Earth.  The result,
- * sampled by the mesh, shows real geography exactly where our markers sit.
- *
- *   par_shapes position(phi,theta) = (cos t sin p, sin t sin p, cos p)
- *   texcoord = (phi/PI, theta/2PI)
- *   our Y-up: lat = asin(y), lon = atan2(z, x) */
-#define GLOBE_WARP_W 640
-#define GLOBE_WARP_H 1280
-
-GrlImage *
-cmacs_gnuseye_warp_equirect_to_mesh (GrlImage *src, int out_w, int out_h)
+void
+cmacs_gnuseye_set_redraw_func (void (*fn) (CmacsLibregnumRenderCtx *r))
 {
-  if (!src || out_w <= 0 || out_h <= 0) return NULL;
-  int sw = grl_image_get_width (src), sh = grl_image_get_height (src);
-  if (sw <= 0 || sh <= 0) return NULL;
-  /* Raw-pointer resample: grl_image_get_pixels converts SRC to RGBA8 in
-   * place and hands back the tight buffer.  The per-texel math is exactly
-   * the historical GObject-call version's (nearest neighbour, identical
-   * clamping), so the output bytes are unchanged -- only ~100x faster,
-   * which the animated weather overlays need. */
-  gsize ssz = 0;
-  guint8 *spx = grl_image_get_pixels (src, &ssz);
-  if (!spx || ssz < (gsize) sw * (gsize) sh * 4) return NULL;
-  guint8 *out = g_malloc ((gsize) out_w * (gsize) out_h * 4);
-  for (int oy = 0; oy < out_h; oy++)
-    {
-      double theta = ((double) oy + 0.5) / out_h * (2.0 * M_PI);
-      double st = sin (theta), ct = cos (theta);
-      guint8 *orow = out + (gsize) oy * out_w * 4;
-      for (int ox = 0; ox < out_w; ox++)
-        {
-          double phi = ((double) ox + 0.5) / out_w * M_PI;
-          double sp = sin (phi), cp = cos (phi);
-          double px = ct * sp, py = st * sp, pz = cp;   /* mesh unit pos */
-          /* Our marker frame winds longitude toward -Z (east right on a
-           * standard globe), so the matching source lon is atan2(-z, x);
-           * latitude maps directly (lat = asin(y)).  Verified numerically
-           * with a lat/lon-encoding gradient texture -- earlier sign
-           * "fixes" here were calibrated against snapshot PNGs that were
-           * themselves vertically flipped (see snapshot_png). */
-          double lat = asin (py < -1 ? -1 : (py > 1 ? 1 : py));
-          double lon = atan2 (-pz, px);
-          double u = (lon / (2.0 * M_PI)) + 0.5;         /* 0..1 (lon) */
-          double v = 0.5 - (lat / M_PI);                 /* 0 top=north */
-          int sx = (int) (u * sw), sy = (int) (v * sh);
-          if (sx < 0) sx = 0; else if (sx >= sw) sx = sw - 1;
-          if (sy < 0) sy = 0; else if (sy >= sh) sy = sh - 1;
-          memcpy (orow + (gsize) ox * 4,
-                  spx + ((gsize) sy * sw + sx) * 4, 4);
-        }
-    }
-  GrlImage *img = grl_image_new_from_pixels
-    (out_w, out_h, GRL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, out);
-  g_free (out);
-  return img;
+  s_request_redraw = fn;
 }
 
-static GrlImage *
-warp_equirect_to_mesh (GrlImage *src)
+static void
+request_redraw (CmacsLibregnumRenderCtx *r)
 {
-  return cmacs_gnuseye_warp_equirect_to_mesh (src, GLOBE_WARP_W, GLOBE_WARP_H);
+  if (s_request_redraw) s_request_redraw (r);
 }
 
-/* Decode ANY gdk-pixbuf-readable image file (JPEG world imagery, PNG,
- * GIF, ...) into an RGBA8 GrlImage -- the bundled raylib has no JPEG
- * support, and the weather overlays feed on JPEG map tiles. */
-GrlImage *
-cmacs_gnuseye_image_load_any (const char *path)
+/* ── Uniforms ───────────────────────────────────────────────────────── */
+
+static void
+set_f (GrlShader *sh, const char *name, float a)
 {
-  if (!path || !*path) return NULL;
-  g_autoptr (GError) err = NULL;
-  GdkPixbuf *pb = gdk_pixbuf_new_from_file (path, &err);
-  if (!pb)
-    {
-      g_warning ("gnuseye: cannot decode %s: %s", path,
-                 err ? err->message : "?");
-      return NULL;
-    }
-  if (!gdk_pixbuf_get_has_alpha (pb))
-    {
-      GdkPixbuf *a = gdk_pixbuf_add_alpha (pb, FALSE, 0, 0, 0);
-      g_object_unref (pb);
-      if (!a) return NULL;
-      pb = a;
-    }
-  int w = gdk_pixbuf_get_width (pb), h = gdk_pixbuf_get_height (pb);
-  int rs = gdk_pixbuf_get_rowstride (pb);
-  const guint8 *px = gdk_pixbuf_read_pixels (pb);
-  GrlImage *img = NULL;
-  if (w > 0 && h > 0 && px)
-    {
-      /* Repack the pixbuf's padded rows into the tight RGBA8 buffer
-       * grl_image_new_from_pixels expects. */
-      guint8 *tight = g_malloc ((gsize) w * (gsize) h * 4);
-      for (int y = 0; y < h; y++)
-        memcpy (tight + (gsize) y * w * 4, px + (gsize) y * rs,
-                (gsize) w * 4);
-      img = grl_image_new_from_pixels
-        (w, h, GRL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, tight);
-      g_free (tight);
-    }
-  g_object_unref (pb);
-  return img;
+  gint loc = sh ? grl_shader_get_location (sh, name) : -1;
+  if (loc >= 0) grl_shader_set_value_float (sh, loc, a);
 }
 
-/* Load an equirectangular Earth image from PATH and warp it for the mesh.
- * raylib decodes PNG/BMP/GIF; anything else (notably JPEG satellite
- * imagery) falls back to the gdk-pixbuf decoder.  Returns NULL on failure
- * (caller falls back to the procedural globe). */
-static GrlImage *
-load_earth_texture (const char *path)
+static void
+set_2f (GrlShader *sh, const char *name, float a, float b)
 {
-  if (!path || !*path) return NULL;
-  g_autoptr (GrlImage) src = grl_image_new_from_file (path);
-  if (!src) src = cmacs_gnuseye_image_load_any (path);
-  if (!src) return NULL;
-  return warp_equirect_to_mesh (src);
+  gint loc = sh ? grl_shader_get_location (sh, name) : -1;
+  if (loc >= 0) grl_shader_set_value_vec2 (sh, loc, a, b);
+}
+
+static void
+set_3f (GrlShader *sh, const char *name, float a, float b, float c)
+{
+  gint loc = sh ? grl_shader_get_location (sh, name) : -1;
+  if (loc >= 0) grl_shader_set_value_vec3 (sh, loc, a, b, c);
+}
+
+static void
+set_4f (GrlShader *sh, const char *name, float a, float b, float c, float d)
+{
+  gint loc = sh ? grl_shader_get_location (sh, name) : -1;
+  if (loc >= 0) grl_shader_set_value_vec4 (sh, loc, a, b, c, d);
+}
+
+/* Everything about G that is not a texture.  On Emacs's thread, where the
+ * shared raylib GL context is current; the values stay in the programs. */
+static void
+globe_uniforms (GnuseyeGlobe *g)
+{
+  /* The bundled clouds are a picture; radar and satellite cloud layers
+   * are data.  Data wins. */
+  gboolean weather = g->weather_alpha > 0.0f
+    && cmacs_gnuseye_tex_id (g->map[CMACS_GNUSEYE_MAP_WEATHER]) != 0;
+
+  set_3f (g->shader, "have",
+          cmacs_gnuseye_tex_id (g->map[CMACS_GNUSEYE_MAP_NIGHT])
+            ? s_look.city_lights : 0.0f,
+          !weather && cmacs_gnuseye_tex_id (g->map[CMACS_GNUSEYE_MAP_CLOUDS])
+            ? s_look.clouds : 0.0f,
+          weather ? g->weather_alpha : 0.0f);
+  set_3f (g->shader, "sunDir", s_sun_dir[0], s_sun_dir[1], s_sun_dir[2]);
+  set_f (g->shader, "nightFloor", s_look.night_floor);
+  set_f (g->shader, "atmos", s_look.atmosphere);
+  if (g->flat)
+    set_2f (g->shader, "flatSize", (float) (2.0 * M_PI * GNUSEYE_GLOBE_RADIUS),
+            (float) (M_PI * GNUSEYE_GLOBE_RADIUS));
+
+  set_3f (g->halo_shader, "sunDir", s_sun_dir[0], s_sun_dir[1], s_sun_dir[2]);
+  set_2f (g->halo_shader, "size", (float) GNUSEYE_GLOBE_RADIUS, ATMOS_THICK);
+  set_f (g->halo_shader, "atmos", s_look.atmosphere);
+
+  if (g->sky_shader)
+    {
+      /* Rows of the J2000 equatorial -> galactic rotation. */
+      static const double gal[3][3] = {
+        { -0.0548755604, -0.8734370902, -0.4838350155 },
+        {  0.4941094279, -0.4448296300,  0.7469822445 },
+        { -0.8676661490, -0.1980763734,  0.4559837762 } };
+      static const char *const name[3] = { "galX", "galY", "galZ" };
+      double c = cos (s_gmst_deg * GNUSEYE_DEG2RAD);
+      double s = sin (s_gmst_deg * GNUSEYE_DEG2RAD);
+      int i;
+
+      /* World -> Earth-fixed is (x, -z, y); Earth-fixed -> equatorial
+       * turns by the sidereal angle about the pole. */
+      for (i = 0; i < 3; i++)
+        set_3f (g->sky_shader, name[i],
+                (float) (gal[i][0] * c + gal[i][1] * s),
+                (float) gal[i][2],
+                (float) (gal[i][0] * s - gal[i][1] * c));
+      /* Without a map raylib samples its own white texel. */
+      set_f (g->sky_shader, "gain",
+             cmacs_gnuseye_tex_id (g->map[CMACS_GNUSEYE_MAP_SKY])
+               ? s_look.stars : 0.0f);
+    }
+}
+
+/* A map of globe DATA got a new GL texture. */
+static void
+globe_map_changed (CmacsGnuseyeTex *t, gpointer data)
+{
+  static const int slot[CMACS_GNUSEYE_N_MAPS] =
+    { MATERIAL_MAP_ALBEDO, MATERIAL_MAP_METALNESS, MATERIAL_MAP_NORMAL,
+      MATERIAL_MAP_ROUGHNESS, MATERIAL_MAP_ALBEDO };
+  GnuseyeGlobe *g = data;
+  int i;
+
+  for (i = 0; i < CMACS_GNUSEYE_N_MAPS; i++)
+    if (g->map[i] == t)
+      cmacs_gnuseye_tex_bind_map
+        (t, i == CMACS_GNUSEYE_MAP_SKY ? g->sky_model : g->model, slot[i]);
+  globe_uniforms (g);
+  request_redraw (g->r);
+}
+
+/* MODEL draws with SHADER from now on; the shader must outlive it (raylib
+ * copies the struct). */
+static void
+model_use_shader (GrlModel *model, GrlShader *shader)
+{
+  GrlMaterial *mat = grl_material_new_default ();
+
+  if (shader)
+    {
+      Shader *sh = (Shader *) grl_shader_get_handle (shader);
+      grl_material_set_shader (mat, shader);
+      /* texture0..2 are raylib's own names; the fourth is ours. */
+      if (sh && sh->locs)
+        sh->locs[SHADER_LOC_MAP_ROUGHNESS] =
+          grl_shader_get_location (shader, "texture3");
+    }
+  grl_model_set_material (model, 0, mat);
+  /* grl_model_set_material copies the raw raylib struct WITHOUT taking a
+   * reference, so the material has to live as long as the model. */
+  g_object_set_data_full (G_OBJECT (model), "gnuseye-mat", mat,
+                          g_object_unref);
+}
+
+static GrlModel *
+sphere_model (double radius, int rings, int slices)
+{
+  GrlMesh *mesh = grl_mesh_new_sphere ((gfloat) radius, rings, slices);
+  GrlModel *model;
+
+  if (!mesh) return NULL;
+  model = grl_model_new_from_mesh (mesh);
+  g_object_unref (mesh);
+  return model;
 }
 
 /* ── Procedural fallback texture ─────────────────────────────────────
- * An equirectangular ocean with a lat/lon graticule and polar caps -- a
- * recognisable, orientation-bearing globe when no Blue-Marble image is
- * supplied.  Pixel mapping: x = (lon+180)/360*W, y = (90-lat)/180*H. */
-static GrlImage *
-make_procedural_earth (int w, int h)
+ * An equirectangular ocean with a lat/lon graticule: a recognisable,
+ * orientation-bearing globe while there is no map, or none yet. */
+static void
+upload_procedural_earth (CmacsGnuseyeTex *t)
 {
-  g_autoptr (GrlColor) seed = grl_color_new (16, 36, 70, 255);
-  GrlImage *img = grl_image_new_color (w, h, seed);
-  if (!img) return NULL;
+  enum { W = 1024, H = 512 };
+  guint8 *px = g_malloc ((gsize) W * H * 4);
+  int x, y;
 
-  /* Smooth ocean gradient: deep navy at the poles -> brighter teal toward
-   * the equator (a per-row fill, cheap and soft). */
-  for (int y = 0; y < h; y++)
+  for (y = 0; y < H; y++)
     {
-      double lat = 90.0 - (double) y / h * 180.0;
-      double t = cos (lat * GNUSEYE_DEG2RAD);   /* 1 equator .. 0 poles */
-      guint8 rr = (guint8) (13 + 16 * t);
-      guint8 gg = (guint8) (30 + 44 * t);
-      guint8 bb = (guint8) (62 + 52 * t);
-      g_autoptr (GrlColor) oc = grl_color_new (rr, gg, bb, 255);
-      grl_image_draw_line (img, 0, y, w - 1, y, oc);
+      double lat = 90.0 - (y + 0.5) / H * 180.0;
+      double k = cos (lat * GNUSEYE_DEG2RAD);   /* 1 equator .. 0 poles */
+      double dlat = fabs (remainder (lat, 15.0));
+      for (x = 0; x < W; x++)
+        {
+          guint8 *p = px + ((gsize) y * W + x) * 4;
+          double lon = (x + 0.5) / W * 360.0 - 180.0;
+          double dlon = fabs (remainder (lon, 15.0)) * k;
+          double line = MAX (0.0, 1.0 - MIN (dlat, dlon) / 0.28);
+          if (fabs (lat) > 82.0) line = 0.0;
+          p[0] = (guint8) (13 + 16 * k + 22 * line);
+          p[1] = (guint8) (30 + 44 * k + 30 * line);
+          p[2] = (guint8) (62 + 52 * k + 34 * line);
+          p[3] = 0;                     /* not water: no glint, no tint */
+        }
     }
-
-  /* Faint graticule -- a reference grid, not a wireframe. */
-  g_autoptr (GrlColor) minor = grl_color_new (30, 58, 96, 255);
-  g_autoptr (GrlColor) major = grl_color_new (46, 84, 124, 255);
-  for (int lat = -80; lat <= 80; lat += 10)
-    {
-      int y = (int) ((90.0 - lat) / 180.0 * h);
-      grl_image_draw_line (img, 0, y, w - 1, y, minor);
-    }
-  for (int lon = -180; lon <= 180; lon += 15)
-    {
-      int x = (int) ((lon + 180.0) / 360.0 * w);
-      if (x >= w) x = w - 1;
-      grl_image_draw_line (img, x, 0, x, h - 1, minor);
-    }
-  /* Equator + prime/antimeridian a touch brighter (1 px). */
-  { int y = h / 2;
-    grl_image_draw_line (img, 0, y, w - 1, y, major); }
-  for (int lon = -180; lon <= 180; lon += 90)
-    {
-      int x = (int) ((lon + 180.0) / 360.0 * w);
-      if (x >= w) x = w - 1;
-      grl_image_draw_line (img, x, 0, x, h - 1, major);
-    }
-
-  /* No distinct polar ice band: a UV sphere's pole singularity smears the
-   * topmost texture rows into a wide fan, so any bright cap colour shows as
-   * an ugly band.  The latitude gradient already darkens the poles, which
-   * the pole singularity hides cleanly. */
-  return img;
+  cmacs_gnuseye_tex_upload_rgba (t, px, W, H);
+  g_free (px);
 }
 
 /* ── Build / teardown ───────────────────────────────────────────────── */
 
-/* Build the background as either the textured Earth sphere or a flat
- * equirectangular ocean plane (vector geography drapes onto both via gxyz). */
+/* Load PATH into map WHICH of G; NULL drops the map. */
+static gboolean
+globe_load_map (GnuseyeGlobe *g, CmacsGnuseyeMap which, const char *path)
+{
+  CmacsGnuseyeTexKind kind =
+    which == CMACS_GNUSEYE_MAP_DAY ? CMACS_GNUSEYE_TEX_EARTH
+    : which == CMACS_GNUSEYE_MAP_CLOUDS ? CMACS_GNUSEYE_TEX_GRAY
+    : CMACS_GNUSEYE_TEX_COLOR;
+
+  if ((int) which < 0 || which >= CMACS_GNUSEYE_N_MAPS
+      || which == CMACS_GNUSEYE_MAP_WEATHER)
+    return FALSE;
+  if (!path)
+    {
+      CmacsGnuseyeTex *old = g->map[which];
+      if (!cmacs_gnuseye_tex_path (old)) return TRUE;
+      cmacs_gnuseye_tex_forget (old, g);
+      g->map[which] = cmacs_gnuseye_tex_new ();
+      cmacs_gnuseye_tex_set_changed (g->map[which], globe_map_changed, g);
+      if (which == CMACS_GNUSEYE_MAP_DAY)
+        upload_procedural_earth (g->map[which]);
+      globe_map_changed (g->map[which], g);
+      cmacs_gnuseye_tex_unref (old);
+      return TRUE;
+    }
+  if (g_strcmp0 (path, cmacs_gnuseye_tex_path (g->map[which])) == 0)
+    return TRUE;
+  return cmacs_gnuseye_tex_load (g->map[which], path, s_look.max_texture,
+                                 kind);
+}
+
+/* Build the background as either the textured Earth sphere or the flat
+ * equirectangular map (vector geography drapes onto both via gxyz).  The
+ * maps of a globe already there move over to the new one. */
 static gboolean
 build_globe (CmacsLibregnumRenderCtx *r, const char *base_texture_path,
              gboolean flat)
 {
+  GnuseyeGlobe *g, *old = globe_state (r);
+  GrlModel *model = NULL, *halo = NULL;
+  int i;
+
   if (!r) return FALSE;
-
-  GrlMesh *mesh = flat
-    ? grl_mesh_new_plane ((gfloat) (2.0 * M_PI * GNUSEYE_GLOBE_RADIUS),
-                          (gfloat) (M_PI * GNUSEYE_GLOBE_RADIUS), 1, 1)
-    : grl_mesh_new_sphere (GNUSEYE_GLOBE_RADIUS, 48, 96);
-  if (!mesh) return FALSE;
-  GrlModel *model = grl_model_new_from_mesh (mesh);
-  g_object_unref (mesh);
-  if (!model) return FALSE;
-
-  GnuseyeGlobe *g = g_new0 (GnuseyeGlobe, 1);
-  g->sun_loc = -1;
-  g->spin = 0.0;
-  g->flat = flat;
-
   if (flat)
     {
-      /* Flat map: a solid dark-ocean plane; the vector coastlines/borders
-       * carry the geography, so no texture or day/night shader. */
-      GrlMaterial *mat = grl_material_new_default ();
-      g_autoptr (GrlColor) sea = grl_color_new (16, 36, 70, 255);
-      grl_material_set_map_color (mat, GRL_MATERIAL_MAP_ALBEDO, sea);
-      grl_model_set_material (model, 0, mat);
+      GrlMesh *mesh =
+        grl_mesh_new_plane ((gfloat) (2.0 * M_PI * GNUSEYE_GLOBE_RADIUS),
+                            (gfloat) (M_PI * GNUSEYE_GLOBE_RADIUS), 1, 1);
+      if (!mesh) return FALSE;
+      model = grl_model_new_from_mesh (mesh);
+      g_object_unref (mesh);
     }
   else
+    /* Fine enough that the limb is a curve at any zoom. */
+    model = sphere_model (GNUSEYE_GLOBE_RADIUS, 96, 192);
+  if (!model) return FALSE;
+
+  g = g_new0 (GnuseyeGlobe, 1);
+  g->r = r;
+  g->model = model;
+  g->flat = flat;
+  g->shader = grl_shader_new_from_memory (s_vs, s_globe_fs, NULL);
+  model_use_shader (model, g->shader);
+
+  if (!flat)
     {
-      if (base_texture_path && *base_texture_path)
-        g->img = load_earth_texture (base_texture_path);
-      if (!g->img)
-        {
-          /* Warp the procedural equirectangular ocean into the mesh's UV
-           * space, exactly as a real texture is, so its graticule + polar
-           * gradient land at the geometric poles -- the par_shapes sphere's
-           * own UV poles sit on the equator at lon +-90 (off Ecuador), which
-           * is where the unwarped texture's poles used to show. */
-          g_autoptr (GrlImage) proc =
-            make_procedural_earth (GLOBE_TEX_W, GLOBE_TEX_H);
-          if (proc) g->img = warp_equirect_to_mesh (proc);
-          if (!g->img)               /* warp failed: unwarped fallback */
-            g->img = make_procedural_earth (GLOBE_TEX_W, GLOBE_TEX_H);
-        }
-      if (!g->img)
-        { g_free (g); g_object_unref (model); return FALSE; }
-      g->tw = grl_image_get_width (g->img);
-      g->th = grl_image_get_height (g->img);
-      g->tex = grl_texture_new_from_image (g->img);
-      if (g->tex)
-        {
-          GrlMaterial *mat = grl_material_new_default ();
-          grl_material_set_texture (mat, GRL_MATERIAL_MAP_ALBEDO, g->tex);
-          g->shader = grl_shader_new_from_memory (cmacs_gnuseye_globe_vs_src,
-                                                  s_globe_fs, NULL);
-          if (g->shader)
-            {
-              grl_material_set_shader (mat, g->shader);
-              g->sun_loc = grl_shader_get_location (g->shader, "sunDir");
-              if (g->sun_loc >= 0)
-                grl_shader_set_value_vec3 (g->shader, g->sun_loc,
-                                           0.90f, 0.25f, -0.35f);
-            }
-          grl_model_set_material (model, 0, mat);
-        }
+      g->sky_shader = grl_shader_new_from_memory (s_vs, s_sky_fs, NULL);
+      g->sky_model = sphere_model (100.0, 24, 48);
+      if (g->sky_model) model_use_shader (g->sky_model, g->sky_shader);
+      g->halo_shader = grl_shader_new_from_memory (s_vs, s_halo_fs, NULL);
+      halo = sphere_model (GNUSEYE_GLOBE_RADIUS * (1.0 + (double) ATMOS_THICK) * 1.01,
+                           48, 96);
+      if (halo) model_use_shader (halo, g->halo_shader);
     }
 
+  for (i = 0; i < CMACS_GNUSEYE_N_MAPS; i++)
+    {
+      g->map[i] = (old && i != CMACS_GNUSEYE_MAP_WEATHER)
+        ? cmacs_gnuseye_tex_ref (old->map[i]) : cmacs_gnuseye_tex_new ();
+      cmacs_gnuseye_tex_set_changed (g->map[i], globe_map_changed, g);
+    }
   g_object_set_data_full (G_OBJECT (model), "gnuseye-globe", g,
                           gnuseye_globe_free);
-  /* Weather-overlay shells ride the OLD background model (their channel
-   * state is its qdata) -- drop their render-slot models first so nothing
-   * keeps drawing textures whose channels die with the model swap below.
-   * The Elisp raster layers re-create their channels on the next tick. */
-  cmacs_libregnum_render_ctx_clear_overlay_models (r);
+
+  if (!cmacs_gnuseye_tex_id (g->map[CMACS_GNUSEYE_MAP_DAY]))
+    upload_procedural_earth (g->map[CMACS_GNUSEYE_MAP_DAY]);
+  for (i = 0; i < CMACS_GNUSEYE_N_MAPS; i++)
+    if (cmacs_gnuseye_tex_id (g->map[i]))
+      globe_map_changed (g->map[i], g);
+  globe_uniforms (g);
+
+  /* The weather channels are qdata of the OLD background model and die
+   * with the swap below.  The Elisp raster layers re-create theirs on the
+   * next tick. */
+  cmacs_libregnum_render_ctx_shell_set (r, "atmosphere", halo,
+                                        0.0, 0.0, 0.0, TRUE, TRUE);
+  cmacs_libregnum_render_ctx_set_sky_model (r, g->sky_model);
   cmacs_libregnum_render_ctx_set_background_model (r, model);
   cmacs_libregnum_render_ctx_set_background_spin (r, 0.0);
   /* The sphere occludes far-side labels/flags; the flat map does not. */
   cmacs_libregnum_render_ctx_set_occluder_radius (r,
     flat ? 0.0 : GNUSEYE_GLOBE_RADIUS);
+
+  if (base_texture_path && *base_texture_path)
+    globe_load_map (g, CMACS_GNUSEYE_MAP_DAY, base_texture_path);
   return TRUE;
 }
 
@@ -418,6 +671,20 @@ cmacs_gnuseye_build (CmacsLibregnumRenderCtx *r, const char *base_texture_path)
   return build_globe (r, base_texture_path, s_flat_mode);
 }
 
+/* The flat map from right above LAT/LON, HEIGHT up.  A slight lean keeps
+ * the default +Y up well-defined and north (-Z) upward on the screen -- a
+ * straight-down view would have a degenerate up vector. */
+static void
+flat_camera (CmacsLibregnumRenderCtx *r, double lat, double lon,
+             double height, double fov)
+{
+  double x, y, z;
+
+  gnuseye_latlon_to_flat (lat, lon, 0.0, &x, &y, &z);
+  cmacs_libregnum_render_ctx_set_camera_state (r, x, height, z + height * 0.12,
+                                               x, 0.0, z, fov);
+}
+
 gboolean
 cmacs_gnuseye_set_projection (CmacsLibregnumRenderCtx *r, gboolean flat)
 {
@@ -425,12 +692,9 @@ cmacs_gnuseye_set_projection (CmacsLibregnumRenderCtx *r, gboolean flat)
   s_flat_mode = flat;
   if (!build_globe (r, NULL, flat)) return FALSE;
   /* Reposition the camera via set_camera_state (which the orbit controller
-   * honours).  The flat map uses a near-overhead view with a slight Z lean so
-   * the default +Y up stays well-defined and north (−Z) reads upward — a
-   * perfectly straight-down view would be a degenerate up vector. */
+   * honours). */
   if (flat)
-    cmacs_libregnum_render_ctx_set_camera_state (r, 0.0, 34.0, 5.0,
-                                                 0.0, 0.0, 0.0, 55.0);
+    flat_camera (r, 0.0, 0.0, 30.0, 45.0);
   else
     {
       double cx, cy, cz;
@@ -465,69 +729,65 @@ cmacs_gnuseye_built_p (CmacsLibregnumRenderCtx *r)
 }
 
 gboolean
-cmacs_gnuseye_globe_set_base_texture (CmacsLibregnumRenderCtx *r,
-                                      const char *path)
+cmacs_gnuseye_globe_set_map (CmacsLibregnumRenderCtx *r,
+                             CmacsGnuseyeMap which, const char *path)
 {
   GnuseyeGlobe *g = globe_state (r);
-  GrlModel *m = cmacs_libregnum_render_ctx_get_background_model (r);
-  if (!g || !m || !path) return FALSE;
-  GrlImage *img = load_earth_texture (path);
-  if (!img) return FALSE;
-  g_clear_object (&g->img);
-  g_clear_object (&g->tex);
-  g->img = img;
-  g->tw = grl_image_get_width (img);
-  g->th = grl_image_get_height (img);
-  g->tex = grl_texture_new_from_image (img);
-  if (g->tex)
-    grl_model_set_texture (m, 0, GRL_MATERIAL_MAP_ALBEDO, g->tex);
-  /* Weather overlays composite over a pristine copy of the albedo; give
-   * them the new base so radar/clouds re-drape over today's imagery. */
-  cmacs_gnuseye_overlay_base_changed (r);
-  return TRUE;
+
+  if (which == CMACS_GNUSEYE_MAP_RING)
+    {
+      g_free (s_ring_path);
+      s_ring_path = g_strdup (path);
+      return TRUE;
+    }
+  return g && globe_load_map (g, which, path);
 }
 
-/* Borrowed access to the CPU master + GPU albedo for the weather
- * overlays (render-internal.h). */
-gboolean
-cmacs_gnuseye_globe_master (CmacsLibregnumRenderCtx *r,
-                            GrlImage **img, GrlTexture **tex)
+const char *
+cmacs_gnuseye_globe_get_map (CmacsLibregnumRenderCtx *r,
+                             CmacsGnuseyeMap which)
 {
   GnuseyeGlobe *g = globe_state (r);
-  if (!g || !g->img || !g->tex) return FALSE;
-  if (img) *img = g->img;
-  if (tex) *tex = g->tex;
-  return TRUE;
+
+  if (which == CMACS_GNUSEYE_MAP_RING) return s_ring_path;
+  if (!g || (int) which < 0 || which >= CMACS_GNUSEYE_N_MAPS) return NULL;
+  return cmacs_gnuseye_tex_path (g->map[which]);
 }
 
-/* DEPRECATED: superseded by the weather-overlay channels
- * (cmacs-gnuseye-overlay-render.c).  This blit maps lat/lon with a plain
- * equirect formula that ignores the mesh-UV warp the base texture went
- * through, so anything pushed here MISREGISTERS against the markers, and
- * it destructively overwrites the albedo.  Kept only until the last
- * caller is confirmed gone; do not wire a DEFUN to it. */
-gboolean
-cmacs_gnuseye_globe_update_region (CmacsLibregnumRenderCtx *r,
-                                   const unsigned char *rgba, int w, int h,
-                                   double lat0, double lon0,
-                                   double lat1, double lon1)
+void
+cmacs_gnuseye_get_appearance (CmacsGnuseyeAppearance *out)
+{
+  *out = s_look;
+}
+
+void
+cmacs_gnuseye_set_appearance (CmacsLibregnumRenderCtx *r,
+                              const CmacsGnuseyeAppearance *look)
 {
   GnuseyeGlobe *g = globe_state (r);
-  if (!g || !g->tex || !rgba || w <= 0 || h <= 0) return FALSE;
 
-  double latmax = lat0 > lat1 ? lat0 : lat1;
-  double lonmin = lon0 < lon1 ? lon0 : lon1;
-  double px = (lonmin + 180.0) / 360.0 * g->tw;
-  double py = (90.0 - latmax) / 180.0 * g->th;
-  if (px < 0) px = 0;
-  if (py < 0) py = 0;
-  if (px > g->tw - 1) px = g->tw - 1;
-  if (py > g->th - 1) py = g->th - 1;
+  s_look = *look;
+  if (g) globe_uniforms (g);
+}
 
-  g_autoptr (GrlRectangle) rect =
-    grl_rectangle_new ((gfloat) px, (gfloat) py, (gfloat) w, (gfloat) h);
-  grl_texture_update_rec (g->tex, rect, rgba);
-  return TRUE;
+void
+cmacs_gnuseye_globe_set_weather (CmacsLibregnumRenderCtx *r,
+                                 CmacsGnuseyeTex *t, float alpha)
+{
+  GnuseyeGlobe *g = globe_state (r);
+
+  if (!g) return;
+  g->weather_alpha = t ? alpha : 0.0f;
+  if (t && g->map[CMACS_GNUSEYE_MAP_WEATHER] != t)
+    {
+      CmacsGnuseyeTex *old = g->map[CMACS_GNUSEYE_MAP_WEATHER];
+      g->map[CMACS_GNUSEYE_MAP_WEATHER] = cmacs_gnuseye_tex_ref (t);
+      cmacs_gnuseye_tex_forget (old, g);
+      cmacs_gnuseye_tex_unref (old);
+      cmacs_gnuseye_tex_set_changed (t, globe_map_changed, g);
+      cmacs_gnuseye_tex_bind_map (t, g->model, MATERIAL_MAP_ROUGHNESS);
+    }
+  globe_uniforms (g);
 }
 
 void
@@ -548,26 +808,21 @@ cmacs_gnuseye_globe_get_spin (CmacsLibregnumRenderCtx *r)
 /* ── Day/night terminator (dynamic sun direction) ───────────────────── */
 
 void
-cmacs_gnuseye_get_sun_dir (float out[3])
-{
-  out[0] = s_sun_dir[0]; out[1] = s_sun_dir[1]; out[2] = s_sun_dir[2];
-}
-
-void
 cmacs_gnuseye_set_sun_direction (CmacsLibregnumRenderCtx *r,
                                  double x, double y, double z)
 {
+  GnuseyeGlobe *g = globe_state (r);
+
   s_sun_dir[0] = (float) x; s_sun_dir[1] = (float) y;
   s_sun_dir[2] = (float) z;
-  /* The weather-overlay shells carry the same terminator. */
-  cmacs_gnuseye_overlay_update_sun (r, (float) x, (float) y, (float) z);
-  GnuseyeGlobe *g = globe_state (r);
-  if (!g || !g->shader || g->sun_loc < 0) return;
-  /* Runs on the main thread, where the shared raylib GL context is current
-   * (the same place cmacs_gnuseye_build sets this uniform), so the immediate
-   * glUniform issued by grl_shader_set_value_vec3 takes effect. */
-  grl_shader_set_value_vec3 (g->shader, g->sun_loc,
-                             (gfloat) x, (gfloat) y, (gfloat) z);
+  if (g) globe_uniforms (g);
+}
+
+void
+cmacs_gnuseye_sun_position (double out[3])
+{
+  int i;
+  for (i = 0; i < 3; i++) out[i] = (double) (s_sun_dir[i] * SUN_DISTANCE);
 }
 
 void
@@ -575,6 +830,9 @@ cmacs_gnuseye_set_sun_time (CmacsLibregnumRenderCtx *r, double unix_s)
 {
   double x, y, z;
   gnuseye_sun_unit (unix_s, &x, &y, &z);
+  /* Greenwich sidereal time, low precision. */
+  s_gmst_deg = fmod (280.46061837
+                     + 360.98564736629 * (unix_s / 86400.0 - 10957.5), 360.0);
   cmacs_gnuseye_set_sun_direction (r, x, y, z);
 }
 
@@ -616,6 +874,16 @@ cmacs_gnuseye_screen_to_globe (CmacsLibregnumRenderCtx *r,
   double dn = sqrt (dx*dx + dy*dy + dz*dz);
   if (dn < 1e-9) return FALSE;
   dx /= dn; dy /= dn; dz /= dn;
+
+  if (s_flat_mode)
+    {
+      double t, alt;
+      if (dy > -1e-9 || py <= 0.0) return FALSE;    /* looking up */
+      t = -py / dy;
+      gnuseye_flat_to_latlon (px + t*dx, 0.0, pz + t*dz,
+                              out_lat, out_lon, &alt);
+      return fabs (*out_lat) <= 90.0 && fabs (*out_lon) <= 180.0;
+    }
 
   /* Ray (origin = camera, dir D) ∩ sphere (centre origin, radius R). */
   double rad = GNUSEYE_GLOBE_RADIUS;
@@ -755,7 +1023,7 @@ cmacs_gnuseye_add_marker (CmacsLibregnumRenderCtx *r, int kind,
   if (s_flat_mode)
     {
       up[0]=0; up[1]=1; up[2]=0;  east[0]=1; east[1]=0; east[2]=0;
-      north[0]=0; north[1]=0; north[2]=1;
+      north[0]=0; north[1]=0; north[2]=-1;
     }
   else
     gnuseye_enu_basis (lat, lon, up, east, north);
@@ -884,12 +1152,10 @@ cmacs_gnuseye_add_marker (CmacsLibregnumRenderCtx *r, int kind,
    * drag a giant line to their subpoint. */
   if (render_alt > 0.0 && render_alt <= 2.0e6)
     {
-      LrgLine3D *drop = lrg_line3d_new_from_to (
-        (gfloat) P[0], (gfloat) P[1], (gfloat) P[2],
-        (gfloat) P0[0], (gfloat) P0[1], (gfloat) P0[2]);
-      g_autoptr (GrlColor) dc = grl_color_new (cr, cg, cb, 70);
-      lrg_shape_set_color (LRG_SHAPE (drop), dc);
-      cmacs_libregnum_render_ctx_add_drawable (r, drop);
+      cmacs_gnuseye_line (r, FALSE, P[0], P[1], P[2], P0[0], P0[1], P0[2],
+                          ((guint32) cr << 24) | ((guint32) cg << 16)
+                          | ((guint32) cb << 8) | 80u, 1.0f, 0.0f,
+                          CMACS_GNUSEYE_LINE_PLAIN);
     }
 
   /* Pickable node at the icon centre, AABB sized to the icon. */
@@ -907,50 +1173,44 @@ cmacs_gnuseye_add_arc (CmacsLibregnumRenderCtx *r,
                        const double *alts, int n, unsigned int rgba)
 {
   if (!r || !lats || !lons || n < 2) return;
-  guint8 cr = (rgba >> 24) & 0xff, cg = (rgba >> 16) & 0xff;
-  guint8 cb = (rgba >> 8) & 0xff,  ca = rgba & 0xff;
-  if (ca == 0) ca = 160;
+  if ((rgba & 0xff) == 0) rgba |= 160;
   for (int i = 0; i + 1 < n; i++)
     {
       double x0, y0, z0, x1, y1, z1;
-      gxyz (lats[i], lons[i], alts ? alts[i] : 0.0,
-                             &x0, &y0, &z0);
-      gxyz (lats[i+1], lons[i+1], alts ? alts[i+1] : 0.0,
-                             &x1, &y1, &z1);
-      LrgLine3D *seg =
-        lrg_line3d_new_from_to ((gfloat) x0, (gfloat) y0, (gfloat) z0,
-                                (gfloat) x1, (gfloat) y1, (gfloat) z1);
-      g_autoptr (GrlColor) col = grl_color_new (cr, cg, cb, ca);
-      lrg_shape_set_color (LRG_SHAPE (seg), col);
-      cmacs_libregnum_render_ctx_add_drawable (r, seg);
+      double a0 = alts ? alts[i] : 0.0, a1 = alts ? alts[i+1] : 0.0;
+      gxyz (lats[i], lons[i], a0, &x0, &y0, &z0);
+      gxyz (lats[i+1], lons[i+1], a1, &x1, &y1, &z1);
+      /* A long way round the flat map's edge is not a line across it. */
+      if (s_flat_mode && fabs (lons[i+1] - lons[i]) > 180.0) continue;
+      cmacs_gnuseye_line (r, FALSE, x0, y0, z0, x1, y1, z1, rgba,
+                          1.8f, 0.0f, s_flat_mode ? CMACS_GNUSEYE_LINE_PLAIN
+                                                  : CMACS_GNUSEYE_LINE_TRAIL);
     }
 }
 
-/* ── Coastline overlay (vector continents, our convention) ──────────── */
+/* ── Coastline overlay (vector geography, our convention) ───────────── */
 
-#define COAST_LIFT_M 9000.0   /* lift coastlines just above the ocean skin */
+#define COAST_LIFT_M 9000.0   /* lift the lines just above the skin */
 
 void
 cmacs_gnuseye_add_coastline (CmacsLibregnumRenderCtx *r,
                              const double *lats, const double *lons,
-                             int n, unsigned int rgba)
+                             int n, unsigned int rgba, double width,
+                             double fade)
 {
   if (!r || !lats || !lons || n < 2) return;
-  guint8 cr = (rgba >> 24) & 0xff, cg = (rgba >> 16) & 0xff;
-  guint8 cb = (rgba >> 8) & 0xff,  ca = rgba & 0xff;
-  if (ca == 0) ca = 255;
+  if ((rgba & 0xff) == 0) rgba |= 255;
   for (int i = 0; i + 1 < n; i++)
     {
       double x0, y0, z0, x1, y1, z1;
+      if (s_flat_mode && fabs (lons[i+1] - lons[i]) > 180.0) continue;
       gxyz (lats[i], lons[i], COAST_LIFT_M, &x0, &y0, &z0);
-      gxyz (lats[i+1], lons[i+1], COAST_LIFT_M,
-                             &x1, &y1, &z1);
-      LrgLine3D *seg =
-        lrg_line3d_new_from_to ((gfloat) x0, (gfloat) y0, (gfloat) z0,
-                                (gfloat) x1, (gfloat) y1, (gfloat) z1);
-      g_autoptr (GrlColor) col = grl_color_new (cr, cg, cb, ca);
-      lrg_shape_set_color (LRG_SHAPE (seg), col);
-      cmacs_libregnum_render_ctx_add_static_drawable (r, seg);
+      gxyz (lats[i+1], lons[i+1], COAST_LIFT_M, &x1, &y1, &z1);
+      cmacs_gnuseye_line (r, TRUE, x0, y0, z0, x1, y1, z1, rgba,
+                          (float) (width > 0.0 ? width : 1.2),
+                          (float) fade,
+                          s_flat_mode ? CMACS_GNUSEYE_LINE_PLAIN
+                                      : CMACS_GNUSEYE_LINE_SURFACE);
     }
 }
 
@@ -996,7 +1256,10 @@ build_polygon_model (const double *lats, const double *lons, int n,
       cx += x; cy += y; cz += z;
     }
   double clat, clon, cdummy;
-  gnuseye_xyz_to_latlon (cx, cy, cz, &clat, &clon, &cdummy);
+  if (s_flat_mode)
+    gnuseye_flat_to_latlon (cx / m, 0.0, cz / m, &clat, &clon, &cdummy);
+  else
+    gnuseye_xyz_to_latlon (cx, cy, cz, &clat, &clon, &cdummy);
 
   /* Densified perimeter as lat/lon (great-circle samples along each edge). */
   GArray *plat = g_array_new (FALSE, FALSE, sizeof (double));
@@ -1127,6 +1390,9 @@ cmacs_gnuseye_add_flag (CmacsLibregnumRenderCtx *r, double lat, double lon,
   if (!r || !flag_path) return -1;
   GrlTexture *tex = grl_texture_new_from_file (flag_path);
   if (!tex) return -1;
+  /* 80 pixels wide and drawn at about twenty. */
+  grl_texture_gen_mipmaps (tex);
+  grl_texture_set_filter (tex, GRL_TEXTURE_FILTER_TRILINEAR);
   double x, y, z;
   gxyz (lat, lon, FLAG_LIFT_M, &x, &y, &z);
   cmacs_libregnum_render_ctx_add_billboard (r, (float) x, (float) y, (float) z,
@@ -1145,14 +1411,21 @@ cmacs_gnuseye_clear_flags (CmacsLibregnumRenderCtx *r)
 
 void
 cmacs_gnuseye_camera_goto (CmacsLibregnumRenderCtx *r,
-                           double lat, double lon, double range,
-                           gboolean animate)
+                           double lat, double lon, double range)
 {
-  (void) animate;   /* v1: snap; smooth fly-to is a later refinement */
   if (!r) return;
   /* Re-aiming at the globe ends any off-origin body orbit (zoom returns to
    * globe-relative); home / deselect / every fly-to route through here. */
   cmacs_libregnum_render_ctx_set_focus_min (r, 0.0);
+  if (s_flat_mode)
+    {
+      double q, fv;
+      cmacs_libregnum_render_ctx_get_camera_state (r, &q, &q, &q, &q, &q, &q,
+                                                   &fv);
+      flat_camera (r, lat, lon, 1.6 * (range > 0 ? range : 12.0),
+                   fv > 0 ? fv : 45.0);
+      return;
+    }
   double dx, dy, dz;
   gxyz (lat, lon, 0.0, &dx, &dy, &dz);
   double len = sqrt (dx*dx + dy*dy + dz*dz);
@@ -1170,66 +1443,217 @@ cmacs_gnuseye_camera_goto (CmacsLibregnumRenderCtx *r,
 }
 
 /* ── Textured celestial bodies ─────────────────────────────────────────────
- * Each body is a small textured sphere (the same equirect-warp pipeline as
- * the Earth) registered in the render ctx's persistent body-model list and
- * positioned per tick.  The flat marker sphere stays underneath (slightly
- * smaller) as the pick target and keyless fallback. */
+ * Each body is a textured sphere, mapped like the Earth, in the render
+ * ctx's persistent body-model list and positioned per tick.  The flat
+ * marker sphere stays underneath (slightly smaller) as the pick target and
+ * keyless fallback. */
+
+/* What haze shows at a body's edge: r, g, b, strength. */
+static const struct { const char *name; float rim[4]; } s_body_rim[] = {
+  { "venus",   { 1.00f, 0.92f, 0.72f, 0.80f } },
+  { "mars",    { 0.95f, 0.66f, 0.50f, 0.45f } },
+  { "jupiter", { 0.86f, 0.80f, 0.74f, 0.35f } },
+  { "saturn",  { 0.95f, 0.88f, 0.68f, 0.40f } },
+  { "uranus",  { 0.66f, 0.95f, 1.00f, 0.75f } },
+  { "neptune", { 0.42f, 0.62f, 1.00f, 0.75f } } };
+
+/* Saturn's rings in planet radii: the C ring's inner edge to just past the
+ * F ring, which is what the ring map covers. */
+#define RING_INNER 1.236f
+#define RING_OUTER 2.327f
+
+static void
+gnuseye_body_free (gpointer p)
+{
+  GnuseyeBody *b = p;
+
+  cmacs_gnuseye_tex_forget (b->tex, b);
+  cmacs_gnuseye_tex_unref (b->tex);
+  g_clear_object (&b->shader);
+  g_free (b);
+}
+
+static void
+body_map_changed (CmacsGnuseyeTex *t, gpointer data)
+{
+  GnuseyeBody *b = data;
+
+  cmacs_gnuseye_tex_bind_map (t, b->model, MATERIAL_MAP_ALBEDO);
+  if (cmacs_gnuseye_tex_id (t))
+    set_4f (b->shader, "plain", 0.0f, 0.0f, 0.0f, 0.0f);
+  request_redraw (b->r);
+}
+
+static void
+body_sun (GrlShader *sh)
+{
+  /* Data has to be readable on a planet's night side as well. */
+  set_f (sh, "nightFloor", s_look.night_floor);
+  set_3f (sh, "sunPos", s_sun_dir[0] * SUN_DISTANCE,
+          s_sun_dir[1] * SUN_DISTANCE, s_sun_dir[2] * SUN_DISTANCE);
+}
+
+/* The rings round a Saturn of RADIUS at X,Y,Z.  Kept as a shell: seen from
+ * both sides, blended, hidden by the planet where it is in front. */
+static void
+build_ring (CmacsLibregnumRenderCtx *r, double radius,
+            double x, double y, double z)
+{
+  enum { SEG = 128 };
+  gfloat verts[(SEG + 1) * 2 * 3];
+  guint16 idx[SEG * 6];
+  double pole[3], u[3], v[3], ra, dec;
+  GnuseyeBody *b;
+  GrlMesh *mesh;
+  GrlModel *model;
+  int i, k;
+
+  if (!s_ring_path) return;
+  /* Saturn's pole, RA 40.6 Dec 83.5, turned with the Earth.  It is close
+   * enough to ours that the turning does not show afterwards. */
+  ra = (40.59 - s_gmst_deg) * GNUSEYE_DEG2RAD;
+  dec = 83.54 * GNUSEYE_DEG2RAD;
+  pole[0] = cos (dec) * cos (ra);
+  pole[1] = sin (dec);
+  pole[2] = -cos (dec) * sin (ra);
+  u[0] = pole[1]; u[1] = -pole[0]; u[2] = 0.0;   /* pole x Z */
+  v_norm (u);
+  v_cross (pole, u, v);
+  for (i = 0; i <= SEG; i++)
+    {
+      double t = 2.0 * M_PI * i / SEG, c = cos (t), s = sin (t);
+      for (k = 0; k < 3; k++)
+        {
+          double d = c * u[k] + s * v[k];
+          verts[i * 6 + k] = (gfloat) (d * radius * (double) RING_INNER);
+          /* The chord of the outer edge must still cover the circle. */
+          verts[i * 6 + 3 + k] =
+            (gfloat) (d * radius * (double) RING_OUTER / cos (M_PI / SEG));
+        }
+    }
+  for (i = 0; i < SEG; i++)
+    {
+      guint16 a = (guint16) (i * 2);
+      guint16 *q = idx + i * 6;
+      q[0] = a; q[1] = (guint16) (a + 1); q[2] = (guint16) (a + 3);
+      q[3] = a; q[4] = (guint16) (a + 3); q[5] = (guint16) (a + 2);
+    }
+  mesh = grl_mesh_new_custom (verts, (SEG + 1) * 2, NULL, idx, SEG * 6);
+  if (!mesh) return;
+  model = grl_model_new_from_mesh (mesh);
+  g_object_unref (mesh);
+  if (!model) return;
+  b = g_new0 (GnuseyeBody, 1);
+  b->r = r;
+  b->model = model;
+  b->shader = grl_shader_new_from_memory (s_vs, s_ring_fs, NULL);
+  model_use_shader (model, b->shader);
+  set_3f (b->shader, "span", (float) radius, (float) radius * RING_INNER,
+          (float) radius * RING_OUTER);
+  body_sun (b->shader);
+  b->tex = cmacs_gnuseye_tex_new ();
+  cmacs_gnuseye_tex_set_changed (b->tex, body_map_changed, b);
+  g_object_set_data_full (G_OBJECT (model), "gnuseye-body", b,
+                          gnuseye_body_free);
+  if (!cmacs_gnuseye_tex_load (b->tex, s_ring_path, s_look.max_texture,
+                               CMACS_GNUSEYE_TEX_RING))
+    {
+      g_object_unref (model);
+      return;
+    }
+  cmacs_libregnum_render_ctx_shell_set (r, "ring", model, x, y, z,
+                                        FALSE, TRUE);
+}
+
+/* The Sun's glow. */
+static void
+build_glow (CmacsLibregnumRenderCtx *r, double radius,
+            double x, double y, double z)
+{
+  GrlModel *model = sphere_model (radius * 2.05, 32, 64);
+  GrlShader *sh;
+
+  if (!model) return;
+  sh = grl_shader_new_from_memory (s_vs, s_halo_fs, NULL);
+  model_use_shader (model, sh);
+  set_2f (sh, "size", (float) radius, 1.0f);
+  set_4f (sh, "glow", 1.0f, 0.62f, 0.24f, 0.85f);
+  if (sh)
+    g_object_set_data_full (G_OBJECT (model), "gnuseye-shader", sh,
+                            g_object_unref);
+  cmacs_libregnum_render_ctx_shell_set (r, "glow", model, x, y, z,
+                                        TRUE, TRUE);
+}
 
 gboolean
 cmacs_gnuseye_set_body (CmacsLibregnumRenderCtx *r, const char *key,
                         double lat, double lon, double alt_m,
-                        double radius, const char *texture_path)
+                        double radius, unsigned int rgba,
+                        const char *texture_path)
 {
-  if (!r || !key || radius <= 0.0) return FALSE;
+  GnuseyeBody *b;
+  GrlModel *model;
   double x, y, z;
+  gboolean is_sun;
+  guint i;
+
+  if (!r || !key || radius <= 0.0) return FALSE;
   gxyz (lat, lon, alt_m, &x, &y, &z);
-  /* Cheap path: the model exists, only the position moves. */
+  is_sun = strstr (key, "sun") != NULL;
+
+  /* The model exists: it moved, and may have a better map. */
   if (cmacs_libregnum_render_ctx_body_model_update (r, key, x, y, z))
-    return TRUE;
+    {
+      model = cmacs_libregnum_render_ctx_body_model_get (r, key);
+      b = model ? g_object_get_data (G_OBJECT (model), "gnuseye-body") : NULL;
+      if (b)
+        {
+          body_sun (b->shader);
+          if (texture_path
+              && g_strcmp0 (texture_path, cmacs_gnuseye_tex_path (b->tex)))
+            cmacs_gnuseye_tex_load (b->tex, texture_path, s_look.max_texture,
+                                    CMACS_GNUSEYE_TEX_COLOR);
+        }
+      if (is_sun)
+        cmacs_libregnum_render_ctx_shell_move (r, "glow", x, y, z);
+      else if (strstr (key, "saturn")
+               && !cmacs_libregnum_render_ctx_shell_move (r, "ring", x, y, z))
+        build_ring (r, radius, x, y, z);
+      return TRUE;
+    }
+
   if (!texture_path || !*texture_path) return FALSE;
-  g_autoptr (GrlImage) img = load_earth_texture (texture_path);
-  if (!img) return FALSE;
-  GrlMesh *mesh = grl_mesh_new_sphere ((gfloat) radius, 24, 48);
-  if (!mesh) return FALSE;
-  GrlModel *model = grl_model_new_from_mesh (mesh);
-  g_object_unref (mesh);
+  model = sphere_model (radius, 64, 128);
   if (!model) return FALSE;
-  GrlTexture *tex = grl_texture_new_from_image (img);
-  if (!tex) { g_object_unref (model); return FALSE; }
-  GrlMaterial *mat = grl_material_new_default ();
-  grl_material_set_texture (mat, GRL_MATERIAL_MAP_ALBEDO, tex);
-  /* Same shader pipeline as the Earth sphere (the proven textured path):
-   * sun-lit day/night for planets and the Moon, unlit for the Sun. */
-  {
-    gboolean is_sun = strstr (key, "sun") != NULL;
-    GrlShader *sh = grl_shader_new_from_memory
-      (cmacs_gnuseye_globe_vs_src, is_sun ? s_body_fs_unlit : s_globe_fs, NULL);
-    if (sh)
-      {
-        grl_material_set_shader (mat, sh);
-        if (!is_sun)
-          {
-            gint loc = grl_shader_get_location (sh, "sunDir");
-            if (loc >= 0)
-              grl_shader_set_value_vec3 (sh, loc, s_sun_dir[0],
-                                         s_sun_dir[1], s_sun_dir[2]);
-          }
-        g_object_unref (sh);
-      }
-  }
-  grl_model_set_material (model, 0, mat);
-  /* grl_model_set_material copies the raw raylib struct WITHOUT taking a
-   * reference: unreffing the material here would finalize it and delete
-   * the GL texture (black bodies).  Park the refs on the model so they
-   * live exactly as long as it does -- the same reason build_globe keeps
-   * g->tex/g->shader alive. */
-  g_object_set_data_full (G_OBJECT (model), "gnuseye-body-mat", mat,
-                          g_object_unref);
-  g_object_set_data_full (G_OBJECT (model), "gnuseye-body-tex", tex,
-                          g_object_unref);
+  b = g_new0 (GnuseyeBody, 1);
+  b->r = r;
+  b->model = model;
+  b->shader = grl_shader_new_from_memory (s_vs, s_body_fs, NULL);
+  model_use_shader (model, b->shader);
+  /* Its own colour, lit, until the map is there. */
+  set_4f (b->shader, "plain", (float) ((rgba >> 24) & 0xff) / 255.0f,
+          (float) ((rgba >> 16) & 0xff) / 255.0f,
+          (float) ((rgba >> 8) & 0xff) / 255.0f, 1.0f);
+  set_f (b->shader, "star", is_sun ? 1.0f : 0.0f);
+  body_sun (b->shader);
+  for (i = 0; i < G_N_ELEMENTS (s_body_rim); i++)
+    if (strstr (key, s_body_rim[i].name))
+      set_4f (b->shader, "rim", s_body_rim[i].rim[0], s_body_rim[i].rim[1],
+              s_body_rim[i].rim[2], s_body_rim[i].rim[3]);
+  b->tex = cmacs_gnuseye_tex_new ();
+  cmacs_gnuseye_tex_set_changed (b->tex, body_map_changed, b);
+  g_object_set_data_full (G_OBJECT (model), "gnuseye-body", b,
+                          gnuseye_body_free);
+  if (!cmacs_gnuseye_tex_load (b->tex, texture_path, s_look.max_texture,
+                               CMACS_GNUSEYE_TEX_COLOR))
+    {
+      g_object_unref (model);
+      return FALSE;
+    }
   cmacs_libregnum_render_ctx_body_model_add (r, key, model, x, y, z);
-  g_debug ("gnuseye: body %s built (radius %.1f, %s)", key, radius,
-           texture_path);
+  cmacs_libregnum_render_ctx_body_model_set_radius (r, key, radius);
+  if (is_sun) build_glow (r, radius, x, y, z);
+  else if (strstr (key, "saturn")) build_ring (r, radius, x, y, z);
   return TRUE;
 }
 
@@ -1237,6 +1661,15 @@ void
 cmacs_gnuseye_clear_bodies (CmacsLibregnumRenderCtx *r)
 {
   cmacs_libregnum_render_ctx_clear_body_models (r);
+  cmacs_libregnum_render_ctx_shell_set (r, "glow", NULL, 0, 0, 0, TRUE, TRUE);
+  cmacs_libregnum_render_ctx_shell_set (r, "ring", NULL, 0, 0, 0, FALSE, TRUE);
+}
+
+/* Maps still being decoded or uploaded. */
+int
+cmacs_gnuseye_maps_pending (void)
+{
+  return cmacs_gnuseye_tex_loads_pending ();
 }
 
 /* Convert any gdk-pixbuf-readable image (notably JPEG planet maps -- the

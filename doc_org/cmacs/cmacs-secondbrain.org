@@ -159,7 +159,7 @@ Clicking a department expands it because that is the whole interaction: the ring
 
 ** Background
 
-=b= picks what fills the viewport behind the graph: =nebula= (the default — layered value noise plus a star field over a vertical gradient), =starfield=, =gradient=, =solid=, =none=, or =image=, which draws a wallpaper file cover-fit so any aspect ratio fills the viewport without being squashed.
+=b= picks what fills the viewport behind the graph: =nebula= (the default — clouds of domain-warped noise with dust lanes and faint stars, drawn once on the GPU; in 3D it is a whole sphere of sky, so it turns with the view), =starfield=, =gradient=, =solid=, =none=, or =image=, which draws a wallpaper file cover-fit so any aspect ratio fills the viewport without being squashed.
 
 Picking =image= offers whatever it finds under =cmacs-secondbrain-wallpaper-dirs= and still accepts any path you type. An unreadable path is refused and reported rather than blanking the viewport.
 
@@ -204,11 +204,19 @@ It is a fixed pool of beads repositioned every frame, not one drawable per link 
 
 =cmacs-secondbrain-link-pulse= turns it off; =-link-pulse-speed= sets how fast. Note the pattern repeats every bead-span: identical, evenly spaced beads advancing by exactly one span give a pixel-identical frame.
 
-*The linked notes show their names.* A lit rope running off to an unlabelled dot says something is connected without saying what. Selecting a note flags everything it links to, and a flagged node gets a label priority tier of its own — eligibility alone is not enough, because labels are capped and the cap ranks by node size, so a small linked note loses to every hub in the scene.
+*The linked notes show their names.* A lit rope running off to an unlabelled dot says something is connected without saying what. Selecting a note flags everything it links to (for a department with hundreds of links, the eight best connected, whose names do not cover the rest of the map), and a flagged node gets a label priority tier of its own — eligibility alone is not enough, because labels are capped and the cap ranks by node size, so a small linked note loses to every hub in the scene.
 
 *Selecting a department lights what the department connects to.* A hub carries no org-roam links of its own — only its members do — so matching the selected node alone lit nothing at all. Membership walks the parent chain, so a note nested below a folder below a hub still counts.
 
-Selecting from Lisp — keyboard navigation, search, the inspector — tells the scene too, so those get the halo and the lit links exactly as a click does.
+Selecting from Lisp — keyboard navigation, search, the inspector — tells the scene too, so those get the ring and the lit links exactly as a click does.
+
+** Links
+
+A link is a ribbon along a curve, a little over a pixel wide at any zoom, tapering and fading toward its middle, with each end in the colour of its own node. How strong it is at rest depends on how many there are. The renderer draws links after the solid geometry, tests them against its depth and writes none of their own: they pass behind the nodes in front of them. (They used to be raylib lines, drawn first and writing depth, so every one that crossed in front of a node cut a dark scratch through it.)
+
+=cmacs-secondbrain-link-bundling= (0.45) bends long links toward the centre by way of the two departments they join. All the links from one department to another share the point between their hubs, so they gather on the way and part near their ends, and a thousand of them read as a few streams. 0 draws straight lines.
+
+The links of the node under the pointer, and of the keyboard cursor, are drawn stronger than the rest. A selected department's thousand links share the light that a note's five get to themselves.
 
 ** Dragging and rotation
 
@@ -220,9 +228,7 @@ Left-drag a node to move it. It is *pinned* where you drop it, so the layout lea
 
 raylib draws an unlit sphere in a single colour, and the renderer's real lighting reaches only =MESH_ASSET= models inside the editor build — so a graph of a few thousand spheres has no shading available to it at all, and every node is a flat disc with size as its only depth cue.
 
-Round nodes are therefore drawn by the renderer's *orb pass*: real sphere geometry, shaded per vertex, with correct silhouettes, correct occlusion and correct depth.
-
-*This replaced an impostor*, and the reason is worth writing down because the impostor was the obvious answer and looked right in every screenshot. An impostor is a camera-facing quad carrying a picture of a lit sphere — cheap, round from every angle, and with its highlight baked into *screen space*. Orbiting therefore never changes how anything is lit, nodes never occlude each other properly, and a field of them reads as stickers on a sheet rather than as objects in a space. That is exactly the complaint the 3D view drew.
+Every node is therefore drawn by the renderer's *orb pass*: real geometry, instanced and shaded per pixel, with correct silhouettes, correct occlusion and correct depth. A round node is a ball, an application a hexagonal plate and a skill a cut stone — the shape is the kind.
 
 The lighting is a world-fixed *key* plus a camera-following *fill*, and having both is the point:
 
@@ -231,22 +237,25 @@ The lighting is a world-fixed *key* plus a camera-following *fill*, and having b
 
 Key for form, fill for legibility, plus a rim term so a small node's unlit limb does not fade into the sky, and a specular taken off the key alone so there is one highlight that visibly travels as the scene turns.
 
-*Why this is affordable.* Every orb is the same unit sphere translated and scaled, so every orb's vertex normals are identical and the lighting depends only on the normal and the camera. The shading is therefore computed *once per frame per level of detail* and thousands of orbs cost a multiply per vertex rather than a lighting equation per vertex. On top of that the tessellation is chosen per node: a department hub is a landmark worth triangles, a leaf a few pixels across is not, and past ~1200 visible nodes the leaves drop another tier because at that density you are reading structure, not looking at one ball. Measured at 1200×900 on a 1400-node map: 12.1 ms a frame at the middle tier, 7.0 ms at the low one.
+*Why this is affordable.* A node costs the CPU thirty-two bytes of instance data; all the nodes of one shape are one draw call, and the lighting is worked out on the GPU. Measured at 1500×900 with links, lanes, sky and 4× antialiasing, a frame takes about half the time it did when the nodes were lit per vertex on the CPU, without antialiasing (the numbers are under /What costs something/). The level of detail only decides how round the outline is.
 
-Two details that are load-bearing rather than cosmetic:
+*A department has a ring round it*, wider the more it holds: the size of a ball says "large" and "small", and a container should not look like a large note. In 3D the ring lies on the disc. A routine has a tight one.
 
-- *Winding.* Backface culling is on, and a reversed winding shows the /inside/ of every sphere: still round, lit from the wrong side, and not obviously a bug. The orb mesh is wound exactly as raylib winds =DrawSphereEx=.
-- *Orbs are not cleared by =clear-drawables=* — the same trap billboards fall into. The scene clears them itself on rebuild, or every refresh leaves another copy behind at the position each node used to be in, which a screenshot hides because the stale ones sit under the live ones.
+*Dimmed nodes are translucent*, and are drawn after the links, farthest first, so what is behind them shows through.
 
-Skills and applications keep their own geometry: a gem must show facets and a prism must show edges, and a sphere shows neither. Those get a small offset highlight instead, which is adequate because there are tens of them rather than thousands.
+*Orbs are not cleared by =clear-drawables=* — the same trap billboards fall into, and links and rings with them. The scene clears them itself on rebuild, or every refresh leaves another copy behind at the position each node used to be in, which a screenshot hides because the stale ones sit under the live ones.
 
-=cmacs-secondbrain-node-shading= turns the whole thing off, and round nodes fall back to raylib's flat unlit spheres.
+=cmacs-secondbrain-node-shading= turns the whole thing off, and nodes fall back to raylib's flat unlit shapes; so does a GPU without the pass.
+
+** Labels
+
+Labels are drawn last, in one pass of their own over the finished picture, so nothing can cut into a plate and antialiasing does not soften the text. They use the editor's font as distance fields; a script it does not cover — a Japanese, Arabic or Cyrillic title — comes from the system font that has it. A label that does not fit above its node goes below it or to one side before it is dropped, and one at the edge of the view is moved in. The number after a department's name is set in a quieter colour.
 
 ** Glow
 
 Every node also carries a soft additive halo in its own colour, drawn by a dedicated renderer pass after everything else: additive blending, depth writes off, depth testing on. Each of those three is load-bearing. /Additive/ means a halo can only brighten what is under it, overlapping halos sum instead of occluding, and draw order stops mattering — which is why the pass needs no sorting. /Depth writes off/ is the particle lesson: a translucent quad that writes depth punches an invisible hole nothing behind it can draw through. /Depth testing on/ is what anchors a halo to its node — a glow behind real geometry is hidden, so it reads as light bleeding off the node rather than as a sprite pasted over the scene.
 
-The halo is what seats the map in a dark background: against the nebula a flat-lit glyph reads as a sticker, a glowing one as a light source. It also carries state, in intensity rather than in colour — hubs and the centre glow wider and brighter (they are the wayfinding), search matches glow gold, dimmed nodes barely at all, and the /selection breathes/: its halo swells and settles on the same clock as the travelling link light, which is what makes "this one" unmistakable in a field of steady lights.
+The halo is what seats the map in a dark background: against the nebula a flat-lit glyph reads as a sticker, a glowing one as a light source. It also carries state, in intensity rather than in colour — hubs and the centre glow (they are the wayfinding) and ordinary notes hardly do, because with every note shining the notes are a haze; search matches glow gold, dimmed nodes not at all, and the /selection breathes/: its halo swells and settles on the same clock as the travelling link light, which is what makes "this one" unmistakable in a field of steady lights.
 
 The same change fixed a latent artefact in the billboard pass itself: alpha-blended camera-facing quads were drawn in insertion order, and a quad's translucent texels still write depth — so once the camera orbited and two nodes overlapped, the nearer quad's soft edge clipped the farther one into a rectangle. The normal billboard layer is now depth-sorted back-to-front every frame.
 
@@ -294,7 +303,7 @@ Everything in this section is decoration. None of it changes what the map means,
 
 *** Band lanes
 
-Each ARMS band gets three soft additive fills in its own colour: a skirt rising to the hub circle, a fill across the rows the members sit in, and a skirt falling away outside. The peak is on the hub circle, where the crisp guide line runs (drawn a little brighter over a lane than it needed to be alone, because the sharp line is what the eye locks onto in the soft fill). They follow the layout's own band radii — the same rule the guides follow, for the same reason — and the galaxy warp, so they bend with the disc. Widths are fractions of the ring gap and intensities are low on purpose: a lane is a place, not a light, and the nodes have to stay the brightest thing on it. Together they turn four thin hoops into four bands of light the nodes lie /in/, which is what makes the disc read as a galaxy's dust lanes.
+Each ARMS band gets soft additive fills in its own colour: a skirt easing up to the hub circle, a fill across the rows the members sit in, and a skirt easing away outside. The renderer breaks them up into dust that trails round the centre. The peak is on the hub circle, where the crisp guide line runs (drawn a little brighter over a lane than it needed to be alone, because the sharp line is what the eye locks onto in the soft fill). They follow the layout's own band radii — the same rule the guides follow, for the same reason — and the galaxy warp, so they bend with the disc. Widths are fractions of the ring gap and intensities are low on purpose: a lane is a place, not a light, and the nodes have to stay the brightest thing on it. Together they turn four thin hoops into four bands of light the nodes lie /in/, which is what makes the disc read as a galaxy's dust lanes.
 
 *** The galactic core
 
@@ -314,7 +323,7 @@ Opening the map (=cmacs-secondbrain-intro=, =cmacs-secondbrain-intro-seconds= 1.
 
 *** Why these are counts in the tests, and frames only when they must be
 
-A lane at rest alpha barely moves a frame mean, so the tests count ribbons and glows — four bands × three lanes + one disc = thirteen ribbons, three core glows — and prove the renderer drew them with one frame comparison against an empty scene. The sky is asserted by frame *bytes* across a quarter turn, because a shell is roughly isotropic and its mean barely moves; the breath by pinning the effect clock (=cmacs-libregnum-set-effect-time=) and requiring two instants to differ and one instant to agree.
+A lane at rest alpha barely moves a frame mean, so the tests count ribbons and glows — four bands × thirteen fills + one disc = fifty-three ribbons, three core glows — and prove the renderer drew them with one frame comparison against an empty scene. The sky is asserted by frame *bytes* across a quarter turn, because a shell is roughly isotropic and its mean barely moves; the breath by pinning the effect clock (=cmacs-libregnum-set-effect-time=) and requiring two instants to differ and one instant to agree.
 
 * The 3D view is a galaxy
 
@@ -338,7 +347,7 @@ Two terms, and the split is the design:
 - The *bend* is whichever of the two shapes is selected.
 - The *thickness* is a per-node offset so one department's members are not perfectly coplanar. Without it the map is a bent sheet; with it the disc has substance. Unlike the warp it does /not/ vary with azimuth — a real disc is thick everywhere, not only where it bends — and it is a fraction of the same =r·tan(tilt)= amplitude the warp uses, so the two stay in proportion at any tilt and any scale.
 
-=cmacs-secondbrain-galaxy-tilt= (32°) is the warp's crest: there a node sits exactly that far above the plane. The thickness rides on top, so an individual node can sit beyond it — but by a stated amount, never past =atan(1.34 · tan TILT)=. The number describes the shape of the disc, not a ceiling on any one node. =T= cycles flat → gentle → default → steep.
+=cmacs-secondbrain-galaxy-tilt= (32°) is the warp's crest: there a node sits exactly that far above the plane. The thickness rides on top, so an individual node can sit beyond it — but by a stated amount, never past =atan(1.15 · tan TILT)=. The number describes the shape of the disc, not a ceiling on any one node. =T= cycles flat → gentle → default → steep.
 
 The height is computed from the node's *final* azimuth, spin included, so the warp is fixed in world space and a spinning ring flows through it the way stars orbit through a real warped disc, rather than the whole sheet rotating rigidly.
 
@@ -356,13 +365,19 @@ A ring guide is drawn at the radius the *layout* placed that band at, read back 
 
 Computing it from the index instead — which is what the guides did at first, and which produces a perfectly plausible number — put them at 6/12/18/24 while the bands sat at 6/29/41/45. Four small hoops adrift in the middle of a map five times their size, which is what "why are the rings off to one side?" looks like. =cmacs-secondbrain-band-radius= exposes the real number, and a test asserts the guide passes through the hubs of the ring it names.
 
-Each guide is a *polyline*, not an =LrgCircle3D=, because the band it names is not flat: it samples the layout's own warp so the two stay in step at any tilt. (A flat circle would also need turning a quarter turn about X, since raylib draws a 3D circle in XY — with the polyline the plane is just where the points are put.)
+Each guide is a run of *curved pieces*, not a circle, because the band it names is not flat: it samples the layout's own warp so the two stay in step at any tilt.
+
+*** Members are laid loosely
+
+=cmacs-secondbrain-organic= (0.7) keeps a department from looking like perforated tape bent round a circle. Rows are filled in proportion to their length, alternate rows are offset, each node is nudged by a hash of its id, and the wedges trail back into arms. Members keep their order, and the same map comes up the same way every time. 0 is the strict lattice.
 
 *** Framing is on the origin, not on the bounding box
 
 A closed-form layout is built around the origin *in the plane*, so that is what the camera aims at there. The two are not the same point: a department's members fan outward from wherever its wedge happens to be, and the outermost ring may hold four nodes at four arbitrary angles, so the bounding box is lopsided — and framing it slides the concentric structure the whole map is built around off into a corner of its own cloud.
 
-The *height* axis is the exception, and is centred on the content: the layout has no symmetry there, and a saucer rises from its centre, so aiming at =y = 0= would hang the whole map in the top of the frame.
+The *height* axis is the exception: the layout has no symmetry there, and what counts is the picture. The target slides along the axis to where there is as much room above the map as below, and stays on the axis, so that turning the view turns the disc about its own centre. The distance is worked out rather than guessed — the least from which everything is inside the frame — for the shape the window has, and for where a running animation is going.
+
+=cmacs-secondbrain-view-angle= (24° round, 38° up) is where the 3D view looks from. From lower down the near side of the dish hides its middle.
 
 Only the *force* layout, which puts the graph wherever it settles, is framed by its box on all three axes.
 
@@ -654,8 +669,18 @@ get on =M-x cmacs-secondbrain=.
 ;; link -- on load instead.
 (setq cmacs-secondbrain-start-collapsed t)
 
-;; Background.  `nebula' is the default: value noise and a star field
-;; over a vertical gradient, generated once into a texture and cached.
+;; Shape.  How loosely the rings are laid out (0 is a strict lattice),
+;; how far long links bend to the centre, and where the 3D view looks
+;; from, in degrees round and up.
+(setq cmacs-secondbrain-organic 0.7
+      cmacs-secondbrain-link-bundling 0.45
+      cmacs-secondbrain-view-angle '(24.0 . 38.0))
+
+;; Samples per pixel, for every 3D view and not only this one.
+(setopt cmacs-libregnum-antialias 4)
+
+;; Background.  `nebula' is the default: clouds and dust in these two
+;; colours, drawn once on the GPU and cached.
 (setq cmacs-secondbrain-background 'nebula
       cmacs-secondbrain-background-colors '(#x2A3A6BFF . #x05050AFF))
 
@@ -715,7 +740,8 @@ why each is off or conservative by default:
 =cmacs-secondbrain-link-pulse= costs a recolour pass over the edges per
 frame, but only while something is selected.
 
-- *The dressing* is thirteen ribbons of 96 stations and three glows — nothing. *The sky* is 1600 quads in one batch, also nothing; set =cmacs-secondbrain-starfield= to 0 if you would rather the parallax were not there. *Breathing* is one sine per halo per frame, and only costs anything at all because it wants the particle clock running.
+- *A frame* of the whole thing at 1500×900, 4× antialiased and read back, on a busy laptop with an integrated GPU: about 4.3 ms with 700 notes and 10 ms with 4000. The same machine at the same moment took 7.3 and 21 ms for the earlier renderer, which lit the nodes on the CPU and had no antialiasing.
+- *The dressing* is one draw call and three glows — nothing. *The sky* is 1600 stars in one draw call, also nothing; set =cmacs-secondbrain-starfield= to 0 if you would rather the parallax were not there. *Breathing* is one sine per halo per frame, and only costs anything at all because it wants the particle clock running.
 
 ** Turning the whole thing down
 

@@ -252,5 +252,17 @@ C DEFUN with the wrong arity only fails under `make check-cmacs'."
       (cmacs-gowl-power--update "balanced")
       (should-not cmacs-gowl-power-tests--calls))))
 
+(ert-deftest cmacs-gowl-power-test-hold-functions-run-once-each-way ()
+  "The hold hook runs when a hold starts and ends, not in between."
+  (cmacs-gowl-power-tests--with-fake 'rain nil nil
+    (let* ((seen nil)
+           (cmacs-gowl-power-hold-functions
+            (list (lambda (_) (error "Broken hook"))
+                  (lambda (holding) (push holding seen)))))
+      (cmacs-gowl-power--update "power-saver")
+      (cmacs-gowl-power-apply 'storm nil)
+      (cmacs-gowl-power--update "balanced")
+      (should (equal (nreverse seen) '(t nil))))))
+
 (provide 'cmacs-gowl-power-tests)
 ;;; cmacs-gowl-power-tests.el ends here

@@ -84,7 +84,7 @@
    It is also azimuth-independent, unlike the warp: a real disc is thick
    everywhere, not only where it happens to bend.  Big enough to read as
    volume from any angle, small enough that the bands stay bands. */
-#define GRAPHCORE_GALAXY_THICKNESS (0.34)
+#define GRAPHCORE_GALAXY_THICKNESS (0.15)
 /* How sharply the warp turns up toward the rim.
  *
  * This exponent is the whole difference between a warp and a tilt, and
@@ -144,6 +144,7 @@ struct CmacsGraphLayout
   double   ring_gap;    /* radial distance between bands */
   double   galaxy_tilt; /* max out-of-plane angle, radians; 0 = flat */
   CmacsGraphGalaxyShape galaxy_shape;
+  double   organic;     /* 0 = members on a strict lattice, 1 = loose */
   int      tween_frame; /* frames elapsed in the current tween */
   int      tween_frames;/* 0 = not tweening */
 
@@ -1290,6 +1291,85 @@ graphcore_galaxy_z (CmacsGraphLayout *l, CmacsGraphNode *nd,
   return warp + thick;
 }
 
+/* Members of one department, laid loosely.
+ *
+ * The lattice below puts every row on the same columns, which reads as a
+ * sheet of perforated tape bent round a circle.  Here each row holds a
+ * share in proportion to its length, so the spacing is even; alternate
+ * rows are offset by half a step, as anything packed is; a small offset
+ * hashed from the node's id takes the ruled look off; and the whole band
+ * trails back as it goes outward, which turns wedges into arms.
+ *
+ * Still ordered, and still stable: members fill row by row in ORDER's
+ * sequence, the offsets are a function of the id alone, and the trail is
+ * the same function of radius for every wedge, so two neighbours can no
+ * more overlap than their straight versions could.  ORGANIC scales all
+ * four. */
+static void
+place_wedge (CmacsGraphLayout *l, CmacsGraph *g, GArray *order,
+             guint start, guint end, guint root, GHashTable *root_of,
+             guint kids, guint rows, double r, double thickness,
+             double a0, double span, int dims)
+{
+  double o = l->organic;
+  double margin = span * 0.08, usable = span - 2.0 * margin;
+  double sum = 0.0, before = 0.0;
+  guint row = 0, col = 0, row_n = 0, done = 0, i;
+
+#define WEDGE_ROW_R(k) \
+  (r + GRAPHCORE_ROW_GAP * 0.9 \
+     + thickness * (((double) (k) + 0.5) / (double) rows))
+
+  for (i = 0; i < rows; i++) sum += WEDGE_ROW_R (i);
+
+  for (i = start; i < end; i++)
+    {
+      guint idx = g_array_index (order, guint, i);
+      CmacsGraphNode *nd;
+      double a, rr, step, ja, jr;
+      gchar *salted;
+
+      if (idx == root) continue;
+      if ((guint) GPOINTER_TO_INT
+            (g_hash_table_lookup (root_of, GUINT_TO_POINTER (idx))) != root)
+        continue;
+
+      /* Next row that holds anything.  Shares are rounded from the
+         running total, so they always add up to KIDS. */
+      while (col >= row_n && row < rows)
+        {
+          guint upto;
+          before += WEDGE_ROW_R (row);
+          upto = (row + 1 == rows)
+                   ? kids : (guint) floor (kids * before / sum + 0.5);
+          row_n = (upto > done) ? upto - done : 0;
+          done += row_n;
+          col = 0;
+          row++;
+        }
+      if (row_n == 0) row_n = 1;
+
+      nd = &g_array_index (g->nodes, CmacsGraphNode, idx);
+      salted = g_strconcat ("a", nd->id, NULL);
+      ja = graphcore_id_jitter (salted);
+      salted[0] = 'r';
+      jr = graphcore_id_jitter (salted);
+      g_free (salted);
+
+      step = usable / (double) row_n;
+      a = a0 + margin
+            + ((double) col + 0.5 + ((row & 1) ? 0.25 : -0.25) * o
+               + 0.20 * ja * o) * step;
+      rr = WEDGE_ROW_R (row - 1) + 0.20 * jr * o * GRAPHCORE_ROW_GAP;
+      a -= 0.42 * o * (rr - r) / rr;
+      col++;
+
+      place_plane (nd, rr * cos (a), rr * sin (a),
+                   graphcore_galaxy_z (l, nd, rr, a), dims);
+    }
+#undef WEDGE_ROW_R
+}
+
 static void
 place_rings (CmacsGraphLayout *l, CmacsGraph *g, GArray *order, int dims)
 {
@@ -1482,6 +1562,13 @@ place_rings (CmacsGraphLayout *l, CmacsGraph *g, GArray *order, int dims)
           rows = MAX (1u, MIN (band_row_n, kids));
           cols = (kids + rows - 1) / rows;
 
+          if (l->organic > 0.0)
+            {
+              place_wedge (l, g, order, start, end, root, root_of,
+                           kids, rows, r, thickness, a0, span, dims);
+              continue;
+            }
+
           {
             guint seen = 0;
             /* Keep a margin at both edges so neighbouring departments
@@ -1628,6 +1715,223 @@ double
 cmacs_graph_layout_get_ring_gap (CmacsGraphLayout *l)
 {
   return l ? l->ring_gap : GRAPHCORE_RING_GAP;
+}
+
+void
+cmacs_graph_layout_set_organic (CmacsGraphLayout *l, double amount)
+{
+  g_return_if_fail (l != NULL);
+  l->organic = CLAMP (amount, 0.0, 1.0);
+}
+
+double
+cmacs_graph_layout_get_organic (CmacsGraphLayout *l)
+{
+  return l ? l->organic : 0.0;
+}
+
+/* ── Framing ─────────────────────────────────────────────────────── */
+
+/* A point of the picture in the camera's axes: right, up, toward the eye,
+   and how far it reaches round itself. */
+typedef struct { double x, y, z, rad; } FramePoint;
+
+typedef struct
+{
+  double right[3], up[3], dir[3], c[3];
+  GArray *points;          /* FramePoint */
+} FrameFit;
+
+static void
+frame_point (FrameFit *f, double px, double py, double pz, double rad)
+{
+  double q[3] = { px - f->c[0], py - f->c[1], pz - f->c[2] };
+  FramePoint p;
+
+  p.x = q[0] * f->right[0] + q[1] * f->right[1] + q[2] * f->right[2];
+  p.y = q[0] * f->up[0] + q[1] * f->up[1] + q[2] * f->up[2];
+  p.z = q[0] * f->dir[0] + q[1] * f->dir[1] + q[2] * f->dir[2];
+  p.rad = rad;
+  g_array_append_val (f->points, p);
+}
+
+static int
+double_cmp (const void *pa, const void *pb)
+{
+  double a = *(const double *) pa, b = *(const double *) pb;
+  return (a > b) - (a < b);
+}
+
+/* Drop the points of a cloud that lie well clear of all but a fraction
+   TRIM of it.  Well clear, because a cloud's edge thins out by itself and
+   cutting into that would crop the picture for nothing. */
+static void
+frame_trim (FrameFit *f, double trim)
+{
+  guint n = f->points->len, i, kept = 0;
+  double cx = 0.0, cy = 0.0, cz = 0.0, limit;
+  double *dist;
+
+  if (trim <= 0.0 || n < 50) return;
+  for (i = 0; i < n; i++)
+    {
+      const FramePoint *p = &g_array_index (f->points, FramePoint, i);
+      cx += p->x / n; cy += p->y / n; cz += p->z / n;
+    }
+  dist = g_new (double, (gsize) n * 2);
+  for (i = 0; i < n; i++)
+    {
+      const FramePoint *p = &g_array_index (f->points, FramePoint, i);
+      double dx = p->x - cx, dy = p->y - cy, dz = p->z - cz;
+      dist[i] = dist[n + i] = sqrt (dx * dx + dy * dy + dz * dz);
+    }
+  qsort (dist, n, sizeof *dist, double_cmp);
+  limit = 1.12 * dist[(guint) ((1.0 - MIN (trim, 0.5)) * (n - 1))];
+  for (i = 0; i < n; i++)
+    if (dist[n + i] <= limit)
+      g_array_index (f->points, FramePoint, kept++)
+        = g_array_index (f->points, FramePoint, i);
+  g_array_set_size (f->points, kept);
+  g_free (dist);
+}
+
+gboolean
+cmacs_graph_layout_frame (CmacsGraphLayout *l, CmacsGraph *g,
+                          const CmacsGraphFrame *want,
+                          double pos[3], double target[3])
+{
+  FrameFit f = { 0 };
+  guint n, i, seen = 0;
+  double ce = cos (want->elevation), se = sin (want->elevation);
+  double ca = cos (want->azimuth), sa = sin (want->azimuth);
+  double tx, ty, tt, d = 0.0, sx = 0.0, sy = 0.0;
+  gboolean aim = l != NULL && cmacs_graph_layout_tweening (l);
+  gboolean concentric = (l != NULL && l->kind != CMACS_GRAPH_LAYOUT_FORCE);
+  int k;
+
+  g_return_val_if_fail (g != NULL, FALSE);
+
+  if (want->flat)
+    { f.right[0] = 1.0; f.up[1] = 1.0; f.dir[2] = 1.0; }
+  else
+    {
+      f.dir[0] = ce * sa;  f.dir[1] = se;  f.dir[2] = ce * ca;
+      f.right[0] = ca;     f.right[2] = -sa;
+      f.up[0] = -se * sa;  f.up[1] = ce;   f.up[2] = -se * ca;
+    }
+  /* Half the frame, as tangents: the sides, the bottom, and the top less
+     what is kept free for labels. */
+  ty = tan (0.5 * want->fov);
+  tx = ty * MAX (want->aspect, 0.05);
+  tt = ty * (1.0 - 2.0 * CLAMP (want->headroom, 0.0, 0.4));
+
+  n = cmacs_graph_n_nodes (g);
+  if (!concentric)
+    {
+      float lo[3], hi[3];
+      if (!cmacs_graph_layout_bounds (g, lo, hi)) return FALSE;
+      for (k = 0; k < 3; k++)
+        f.c[k] = 0.5 * ((double) lo[k] + (double) hi[k]);
+    }
+
+  f.points = g_array_new (FALSE, FALSE, sizeof (FramePoint));
+  for (i = 0; i < n; i++)
+    {
+      const CmacsGraphNode *nd = &g_array_index (g->nodes,
+                                                 CmacsGraphNode, i);
+      if (!nd->visible) continue;
+      if (aim) frame_point (&f, (double) nd->tx, (double) nd->ty,
+                            (double) nd->tz, (double) nd->radius);
+      else     frame_point (&f, (double) nd->x, (double) nd->y,
+                            (double) nd->z, (double) nd->radius);
+      seen++;
+    }
+  if (seen == 0)
+    {
+      g_array_free (f.points, TRUE);
+      return FALSE;
+    }
+
+  if (!concentric)
+    frame_trim (&f, want->trim);
+
+  /* The rim of the outermost band as well: the ring is there to be seen
+     whether or not a node happens to stand at each side of it. */
+  if (concentric && l->kind == CMACS_GRAPH_LAYOUT_RINGS)
+    {
+      double r = 0.0;
+      for (i = 0; i < GRAPHCORE_MAX_BANDS; i++) r = MAX (r, l->band_r[i]);
+      for (i = 0; r > 0.0 && i < 64; i++)
+        {
+          double a = 2.0 * G_PI * (double) i / 64.0;
+          if (want->flat)
+            frame_point (&f, r * cos (a), r * sin (a), 0.0, 0.0);
+          else
+            frame_point (&f, r * cos (a), graphcore_galaxy_warp (l, r, a),
+                         r * sin (a), 0.0);
+        }
+    }
+
+  /* The least distance from which everything is inside, for a camera moved
+     aside by (SX, SY); then move it to where the picture's margins are
+     equal, and again.  Perspective makes the two depend on each other,
+     and a few rounds settle them.
+
+     A concentric layout is not moved sideways, nor at all when flat: it
+     is symmetric about its axis whatever its rim happens to hold, and
+     moving it to use up a gap would only look crooked. */
+  for (k = 0; k < 16; k++)
+    {
+      double xr = -G_MAXDOUBLE, xl = -G_MAXDOUBLE;
+      double yt = -G_MAXDOUBLE, yb = -G_MAXDOUBLE;
+
+      d = 0.0;
+      for (i = 0; i < f.points->len; i++)
+        {
+          const FramePoint *p = &g_array_index (f.points, FramePoint, i);
+          double x = p->x - sx, y = p->y - sy;
+          double need = MAX (fabs (x) + p->rad, 0.0) / tx;
+          need = MAX (need, (y + p->rad) / tt);
+          need = MAX (need, (p->rad - y) / ty);
+          d = MAX (d, need + p->z);
+        }
+      for (i = 0; i < f.points->len; i++)
+        {
+          const FramePoint *p = &g_array_index (f.points, FramePoint, i);
+          double x = p->x - sx, y = p->y - sy, z = MAX (d - p->z, 1e-6);
+          xr = MAX (xr, (x + p->rad) / z);
+          xl = MAX (xl, (p->rad - x) / z);
+          yt = MAX (yt, (y + p->rad) / z);
+          yb = MAX (yb, (p->rad - y) / z);
+        }
+      if (!concentric)
+        sx += 0.45 * (xr - xl) * d;
+      if (!concentric || !want->flat)
+        sy += 0.45 * (yt * ty / tt - yb) * d;
+    }
+  g_array_free (f.points, TRUE);
+
+  if (concentric && !want->flat)
+    {
+      /* Turning the view turns about the target, so the target stays ON
+         the axis: slide along it to where the picture is centred, and
+         take back what that moved the camera nearer. */
+      double h = (ce > 0.15) ? sy / ce : 0.0;
+      f.c[1] += h;
+      d -= h * se;
+    }
+  else
+    for (k = 0; k < 3; k++)
+      f.c[k] += f.right[k] * sx + f.up[k] * sy;
+
+  /* Not nearer than this: a map of one note is a note on a map. */
+  d = MAX (d * MAX (want->margin, 1.0), 6.0);
+  for (k = 0; k < 3; k++)
+    {
+      target[k] = f.c[k];
+      pos[k] = f.c[k] + f.dir[k] * d;
+    }
+  return TRUE;
 }
 
 void

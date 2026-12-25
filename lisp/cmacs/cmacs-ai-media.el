@@ -70,6 +70,8 @@
 (declare-function cmacs-evil-setup-mode-map "cmacs-evil" (map &optional mode states))
 (declare-function cmacs-imgedit-add-layer-from-file "cmacs-imgedit-defuns.c" (handle path &optional name))
 (declare-function cmacs-imgedit--render "cmacs-imgedit" ())
+(declare-function cmacs-imgedit-check-asset "cmacs-imgedit-cleanup" (file callback))
+(declare-function cmacs-imgedit-clean-up-file "cmacs-imgedit-cleanup" (file &optional kind grid))
 (declare-function cmacs-video-open-file "cmacs-video" (file))
 (declare-function dired-goto-file "dired" (file))
 (defvar cmacs-imgedit--handle)
@@ -921,7 +923,8 @@ two Emacsen that share the list think its state is."
                           (push (format "%s: %s" (car r) (plist-get answer :error)) failed)
                         (setf (alist-get (car r) (cmacs-ai-media-job-files job)
                                          nil nil #'equal)
-                              (plist-get answer :file)))
+                              (plist-get answer :file))
+                        (cmacs-ai-media--check-file job (plist-get answer :file)))
                       (when (zerop (cl-decf left))
                         (when failed
                           (setf (cmacs-ai-media-job-message job)
@@ -935,6 +938,25 @@ two Emacsen that share the list think its state is."
                (cmacs-ai-media--client-for (cmacs-ai-media-job-service job))
                (cdr r) file done)
             (error (funcall done (list :error (error-message-string err))))))))))
+
+(defun cmacs-ai-media--check-file (job file)
+  "Look whether FILE, a result of JOB, can be used, and only say when not.
+A broken picture or model stays where it is: it was paid for, and
+another program may still read it."
+  (when (and file (require 'cmacs-imgedit-cleanup nil t))
+    (cmacs-imgedit-check-asset
+     file
+     (lambda (wrong)
+       (when wrong
+         (let ((warning (format "%s may be damaged: %s"
+                                (file-name-nondirectory file) wrong))
+               (old (cmacs-ai-media-job-message job)))
+           (setf (cmacs-ai-media-job-message job)
+                 (if (and old (not (equal old ""))) (concat old "; " warning) warning))
+           (cmacs-ai-media--save)
+           (cmacs-ai-media--redraw)
+           (message "cmacs-ai-media: %s: %s (kept)" (cmacs-ai-media-job-id job)
+                    warning)))))))
 
 (defun cmacs-ai-media-announce (job)
   "Say that JOB is finished."
@@ -1172,6 +1194,7 @@ never what it is.  Nothing is submitted."
   "o"   #'cmacs-ai-media-open
   "i"   #'cmacs-ai-media-insert
   "I"   #'cmacs-ai-media-to-imgedit
+  "C"   #'cmacs-ai-media-clean-up
   "D"   #'cmacs-ai-media-drop
   "g r" #'cmacs-ai-media-refresh)
 
@@ -1364,6 +1387,22 @@ the libregnum editor imports a GLB from there."
       (undo-boundary)
       (when (fboundp 'cmacs-imgedit--render) (cmacs-imgedit--render)))
     (message "Added to %s" buffer)))
+
+(defun cmacs-ai-media-clean-up (&optional kind)
+  "Clean up a picture of the job at point into a new file beside it.
+Enlarged, blurred pixel art becomes a sprite at its true resolution; a
+prefix argument asks for the KIND (see `cmacs-imgedit-clean-up-file').
+The result of the job is not changed."
+  (interactive
+   (list (and current-prefix-arg
+              (intern (completing-read "Kind: " '("pixel" "sprite" "tile") nil t)))))
+  (unless (fboundp 'cmacs-imgedit--clean-picture)
+    (user-error "This cmacs was built without imgedit"))
+  (require 'cmacs-imgedit-cleanup)
+  (cmacs-imgedit-clean-up-file
+   (cmacs-ai-media--read-file (cmacs-ai-media--at-point)
+                              "\\.\\(png\\|jpe?g\\|gif\\)\\'")
+   (or kind 'pixel)))
 
 (provide 'cmacs-ai-media)
 

@@ -5,7 +5,7 @@
 #   admin/cmacs-capability-audit.sh --write-docs
 # test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-341 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
+349 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
 
 * action
 
@@ -633,7 +633,7 @@ Re-evaluate a part; report ok+parts/error.
 
 ** cad_export
 
-Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges).
+Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges/glb).
 
 - CLI :: =emacsctl tool cad export=
 - Surfaces :: mcp, menu, agents
@@ -644,7 +644,7 @@ Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges).
 |----------+------+----------+-------------|
 | =path= | string | yes | The part file |
 | =out= | string | yes | Destination file |
-| =format= | string | no | stl (the default), stl-ascii, obj, step or iges |
+| =format= | string | no | stl (the default), stl-ascii, obj, step, iges or glb |
 
 ** cad_feature_tree
 
@@ -752,6 +752,29 @@ List configured printers.
 - Example :: =emacsctl tool cad printers=
 
 Takes no arguments.
+
+** cad_render_still
+
+Make a photoreal PNG of a part or assembly: path-traced on the CPU, in a studio with a ground shadow. Works in a separate process and does not touch the user's windows; takes from half a minute to some minutes. Returns the file.
+
+- CLI :: =emacsctl tool cad render-still=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive, confirm=ask, async (timeout 900s)
+- Example :: =emacsctl tool cad render-still --path ~/cad/bracket.cad=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =path= | string | yes | The part file |
+| =out= | string | no | PNG to write (default: NAME-still.png beside the part) |
+| =part= | string | no | Show only this part |
+| =assembly= | string | no | Show this assembly |
+| =material= | string | no | Material for every part without one: steel, aluminium, black steel, brass, copper, gold, pla, abs, red plastic, orange plastic, blue plastic, rubber or glass |
+| =width= | integer | no | Pixels, 64 to 4096 (default 1024) |
+| =height= | integer | no | Pixels, 64 to 4096 (default 768) |
+| =samples= | integer | no | Light paths per pixel, 1 to 1024 (default 96) |
+| =azimuth= | number | no | Camera around the part, degrees, 0 is the front (default 35) |
+| =elevation= | number | no | Camera above the ground, degrees (default 25) |
 
 ** cad_section
 
@@ -2705,6 +2728,24 @@ Adjust the active layer. KIND: brightness|contrast|saturation|threshold|posteriz
 | =kind= | string | yes | Which adjustment |
 | =amount= | number | no | Strength, for the kinds that take one (default 0) |
 
+** imgedit_clean_up
+
+Turn a generated picture into an asset: always a new file NAME-clean.png beside it, the original is not changed. KIND pixel (default): enlarged, blurred pixel art to its true resolution, one pixel per art pixel, with a small palette and a transparent background; sprite: background removed, cropped; tile: made to repeat. Returns the new file with the grid size and confidence found, or an error and no file when there is no grid.
+
+- CLI :: =emacsctl tool imgedit clean-up=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive, async (timeout 120s)
+- Example :: =emacsctl tool imgedit clean-up --path ~/sprites/knight.png=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =path= | string | yes | The picture: png, jpg, bmp or gif |
+| =kind= | string | no | pixel, sprite or tile |
+| =colors= | integer | no | Most colours for pixel, 0 for all (default 32) |
+| =grid= | number | no | Size of an art pixel when known (default: find it) |
+| =background= | string | no | yes or no: make the ground transparent (pixel; default yes) |
+
 ** imgedit_describe
 
 Describe the image the user currently has open.
@@ -2862,6 +2903,25 @@ Set the draw colour (RGBA 0..255) used by the shape/text tools.
 | =b= | integer | yes | Blue, 0-255 |
 | =a= | integer | no | Alpha, 0-255 (default 255) |
 
+** imgedit_set_layer
+
+Set how a layer is composited (one undo step): BLEND mode, OPACITY, VISIBLE. Modes: replace, normal, add, multiply, subtract, screen, overlay, soft-light, color-dodge, color-burn, darken, lighten, hard-light, difference, exclusion, divide, hue, saturation, color, luminosity. OVER_CLEAR is of the whole document: whether a layer with a mode shows where nothing lies below it.
+
+- CLI :: =emacsctl tool imgedit set-layer=
+- Surfaces :: mcp, menu, agents
+- Returns :: string
+- Flags :: destructive
+- Example :: =emacsctl tool imgedit set-layer --handle 1 --layer 1 --blend multiply --opacity 0.6=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =handle= | integer | yes | Document handle |
+| =layer= | integer | no | Layer index, 0 is the bottom (default: the active one) |
+| =blend= | string | no | Blend mode |
+| =opacity= | number | no | 0 to 1 |
+| =visible= | string | no | yes or no |
+| =over_clear= | string | no | yes or no |
+
 ** imgedit_transform
 
 Transform the whole document. KIND: flip-h|flip-v|rotate-cw|rotate-ccw, or resize to WIDTH x HEIGHT with FILTER lanczos3 (default)|mitchell|box|bilinear|nearest.
@@ -2969,6 +3029,43 @@ Delete node ID from the level.
 |----------+------+----------+-------------|
 | =id= | integer | yes | Node id |
 
+** lrgeditor_job_cancel
+
+Cancel a running job of the embedded lrgeditor.
+
+- CLI :: =emacsctl tool lrgeditor job-cancel=
+- Surfaces :: mcp, menu, agents
+- Returns :: json
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | yes | Job id, from lrgeditor_jobs |
+
+** lrgeditor_jobs
+
+Show the embedded lrgeditor's jobs (renders, bakes, mesh builds): state, progress and, when done, the result. With ID only that job.
+
+- CLI :: =emacsctl tool lrgeditor jobs=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: json
+- Example :: =emacsctl tool lrgeditor jobs=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =id= | integer | no | Job id; all jobs without it |
+
+** lrgeditor_methods
+
+List the methods of libregnum's editor protocol that lrgeditor_query (class read) and lrgeditor_request (all) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; a wrong call answers with what is missing.
+
+- CLI :: =emacsctl tool lrgeditor methods=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: json
+- Example :: =emacsctl tool lrgeditor methods=
+
+Takes no arguments.
+
 ** lrgeditor_move
 
 Set node ID's position to (X Y Z) as one undoable edit.
@@ -3026,6 +3123,34 @@ Play-in-editor: instantiate the level into a runtime world and run it.
 - Example :: =emacsctl tool lrgeditor play=
 
 Takes no arguments.
+
+** lrgeditor_query
+
+Ask the embedded lrgeditor something with a read-only METHOD of its protocol (node.tree, node.get, level.serialize, mesh.info, pixel.info, project.info, ui.state, ...). Returns the result as JSON. lrgeditor_methods lists them.
+
+- CLI :: =emacsctl tool lrgeditor query=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: json
+- Example :: =emacsctl tool lrgeditor query --method node.tree=
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =method= | string | yes | Method name, e.g. node.get |
+| =params= | object | no | Its parameters |
+
+** lrgeditor_request
+
+Do something in the embedded lrgeditor with a METHOD of its protocol: build and boolean meshes, sculpt, bake textures and sprites, draw pixel art, edit nodes, timelines, tilemaps and voxels, render path traced stills. Returns the result as JSON; long work returns a job, see lrgeditor_jobs. lrgeditor_methods lists the methods. Methods that run code, open other projects or cost money are refused.
+
+- CLI :: =emacsctl tool lrgeditor request=
+- Surfaces :: mcp, menu, agents
+- Returns :: json
+- Flags :: destructive
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =method= | string | yes | Method name, e.g. mesh.boolean |
+| =params= | object | no | Its parameters |
 
 ** lrgeditor_save
 
@@ -3097,7 +3222,7 @@ Takes no arguments.
 
 ** lrgterm_3d_cycle_arrangement
 
-Cycle the 3D panel arrangement (single-panel -> per-window -> free).
+Cycle the 3D panel arrangement (single-panel -> per-window -> free -> carousel -> grid -> stack).
 
 - CLI :: =emacsctl tool lrgterm 3d-cycle-arrangement=
 - Surfaces :: mcp, menu, agents
@@ -3109,7 +3234,7 @@ Takes no arguments.
 
 ** lrgterm_3d_cycle_environment
 
-Cycle the 3D ambient environment (void -> workshop -> cockpit).
+Cycle the 3D ambient environment (void -> workshop -> cockpit -> sky -> studio).
 
 - CLI :: =emacsctl tool lrgterm 3d-cycle-environment=
 - Surfaces :: mcp, menu, agents

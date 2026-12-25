@@ -58,6 +58,7 @@ typedef struct
   double            ring_gap;
   double            galaxy_tilt;   /* radians; 0 = coplanar rings */
   CmacsGraphGalaxyShape galaxy_shape;
+  double            organic;       /* 0 = strict lattice, 1 = loose */
   gboolean          band_guides;
   CmacsGraphLayoutKind kind;
 } SbState;
@@ -248,6 +249,7 @@ sb_relayout (SbState *st, CmacsLibregnumRenderCtx *ctx, int frames)
      layout switch cannot quietly flatten the disc. */
   cmacs_graph_layout_set_galaxy_tilt (st->layout, st->galaxy_tilt);
   cmacs_graph_layout_set_galaxy_shape (st->layout, st->galaxy_shape);
+  cmacs_graph_layout_set_organic (st->layout, st->organic);
 
   if (st->kind == CMACS_GRAPH_LAYOUT_FORCE)
     {
@@ -1672,6 +1674,86 @@ rather than as depth.  */)
   return shape;
 }
 
+static double
+sb_number (Lisp_Object x)
+{
+  CHECK_NUMBER (x);
+  return XFLOATINT (x);
+}
+
+DEFUN ("cmacs-secondbrain-set-organic", Fcmacs_secondbrain_set_organic,
+       Scmacs_secondbrain_set_organic, 2, 3, 0,
+       doc: /* Set how loosely BUFFER's rings are laid out.  Returns AMOUNT.
+
+0 puts a department's members on a strict lattice of rows and columns.
+Up to 1, rows are evenly filled and staggered, each node is nudged by an
+offset that depends on its id alone, and the departments trail back into
+arms.  The order is the same, and so is the place of every node each time
+the map is opened.
+
+Only the `rings' layout responds.  With FRAMES, animate the change.  */)
+  (Lisp_Object buffer, Lisp_Object amount, Lisp_Object frames)
+{
+  CmacsLibregnumView *v;
+  CmacsLibregnumRenderCtx *ctx;
+  SbState *st;
+  double a = sb_number (amount);
+
+  CHECK_BUFFER (buffer);
+  st = state_for_buffer (buffer, &v, &ctx);
+  if (!st || !ctx) return Qnil;
+
+  st->organic = CLAMP (a, 0.0, 1.0);
+  sb_relayout (st, ctx, FIXNUMP (frames) ? (int) XFIXNUM (frames) : 0);
+  cmacs_libregnum_view_request_redraw (v);
+  return make_float (st->organic);
+}
+
+DEFUN ("cmacs-secondbrain-set-link-bundling",
+       Fcmacs_secondbrain_set_link_bundling,
+       Scmacs_secondbrain_set_link_bundling, 2, 2, 0,
+       doc: /* Set how far BUFFER's long links bend to the centre.
+
+AMOUNT is 0 (straight) to 1.  Links that cross the map are then drawn
+together in the middle and part near their ends, so that many of them
+read as a few streams.  Returns t.  */)
+  (Lisp_Object buffer, Lisp_Object amount)
+{
+  CmacsLibregnumView *v;
+  CmacsLibregnumRenderCtx *ctx;
+  SbState *st;
+  double a = sb_number (amount);
+
+  CHECK_BUFFER (buffer);
+  st = state_for_buffer (buffer, &v, &ctx);
+  if (!st || !ctx) return Qnil;
+
+  cmacs_secondbrain_scene_set_bundling (ctx, a);
+  cmacs_secondbrain_scene_sync_positions (ctx, st->graph);
+  cmacs_libregnum_view_request_redraw (v);
+  return Qt;
+}
+
+DEFUN ("cmacs-secondbrain-set-view-angle",
+       Fcmacs_secondbrain_set_view_angle,
+       Scmacs_secondbrain_set_view_angle, 3, 3, 0,
+       doc: /* Set where `cmacs-secondbrain-fit' looks from in BUFFER's 3D view.
+
+AZIMUTH turns round the vertical and ELEVATION is the height above the
+disc's plane, both in degrees.  The camera does not move until the next
+fit.  Returns t.  */)
+  (Lisp_Object buffer, Lisp_Object azimuth, Lisp_Object elevation)
+{
+  CmacsLibregnumRenderCtx *ctx;
+  double az = sb_number (azimuth), el = sb_number (elevation);
+
+  CHECK_BUFFER (buffer);
+  if (!state_for_buffer (buffer, NULL, &ctx) || !ctx) return Qnil;
+  cmacs_secondbrain_scene_set_view (ctx, az * G_PI / 180.0,
+                                    el * G_PI / 180.0);
+  return Qt;
+}
+
 DEFUN ("cmacs-secondbrain-band-radius", Fcmacs_secondbrain_band_radius,
        Scmacs_secondbrain_band_radius, 2, 2, 0,
        doc: /* Return the world radius BUFFER's RING band was placed at.
@@ -1837,6 +1919,9 @@ syms_of_cmacs_secondbrain_defuns (void)
   defsubr (&Scmacs_secondbrain_clear_icons);
   defsubr (&Scmacs_secondbrain_apply_flags);
   defsubr (&Scmacs_secondbrain_set_galaxy_shape);
+  defsubr (&Scmacs_secondbrain_set_organic);
+  defsubr (&Scmacs_secondbrain_set_link_bundling);
+  defsubr (&Scmacs_secondbrain_set_view_angle);
   defsubr (&Scmacs_secondbrain_band_radius);
   defsubr (&Scmacs_secondbrain_fit);
   defsubr (&Scmacs_secondbrain_ring_names);

@@ -84,8 +84,8 @@ extern void cmacs_secondbrain_scene_reset (CmacsLibregnumRenderCtx *r);
 extern void cmacs_secondbrain_scene_apply_flags
                         (CmacsLibregnumRenderCtx *r, CmacsGraph *g);
 
-/* Draw a specular highlight on each node (default on).  Read at build
- * time, so a change takes effect on the next scene build. */
+/* Draw the nodes lit (default on); off is plain unlit geometry.  Read at
+ * build time, so a change takes effect on the next scene build. */
 extern void cmacs_secondbrain_scene_set_shading
                         (CmacsLibregnumRenderCtx *r, gboolean on);
 
@@ -156,6 +156,18 @@ extern gboolean cmacs_secondbrain_scene_focus_node
 extern void     cmacs_secondbrain_scene_set_projection
                         (CmacsLibregnumRenderCtx *r, gboolean flat);
 extern gboolean cmacs_secondbrain_scene_flat_p (CmacsLibregnumRenderCtx *r);
+
+/* Where the 3D view starts, in radians: AZIMUTH round the vertical, 0
+ * looking along -Z, and ELEVATION above the disc's plane.  Used by the
+ * next fit. */
+extern void     cmacs_secondbrain_scene_set_view
+                        (CmacsLibregnumRenderCtx *r,
+                         double azimuth, double elevation);
+
+/* How far a long link bends toward the centre of the map, 0 (straight)
+ * to 1.  Takes effect on the next build. */
+extern void     cmacs_secondbrain_scene_set_bundling
+                        (CmacsLibregnumRenderCtx *r, double amount);
 
 /* Frame the whole graph, respecting the current projection.
  *

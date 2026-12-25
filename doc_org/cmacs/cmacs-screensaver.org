@@ -21,7 +21,7 @@ which hands them to gowl; buffer mode renders in-process and blits into an Emacs
 buffer.
 
 Enable with =--with-cmacs-screensaver= (requires =--with-cmacs-libregnum=;
-wallpaper and lock additionally need =--with-cmacs-gowl=).  Off by default.
+wallpaper and lock additionally need =--with-cmacs-gowl=).  Part of the default flag set.
 
 ** Architecture: an out-of-process renderer
 
@@ -117,6 +117,10 @@ variants of the same module and pick between them.
   to a =.so= base name), or an absolute path to a =.so=.
 - =:args= is a list of strings forming the module's argument vector.
 
+All 17 shipped modules have a key and a config of their own name, so the picker lists them: blackhole, singularity, helios, aurora, bhmerger, earth, einsteinrosen, fractal, galaxy, nebula, neutronstar, plasma, reaction, saturn, sun, supernova and wormhole.
+
+In power saver the renderer is paused through =cmacs-gowl-power-hold-functions=: the last picture stays and the GPU rests. One started while power saver holds draws for three seconds first, because a renderer paused before its first frame leaves an empty wallpaper. The lock background and a scene background share the renderer and freeze with it. A pause made by hand is not undone when power saver ends.
+
 Other options:
 
 | Variable                                | Default     | Meaning                                                       |
@@ -124,6 +128,7 @@ Other options:
 | =cmacs-screensaver-default-config=      | ='default=  | Config the picker pre-selects.                               |
 | =cmacs-screensaver-fps=                 | =30=        | Frame-pump rate for wallpaper / lock.                        |
 | =cmacs-screensaver-pause-when-covered=  | =t=         | Stop rendering a monitor fully hidden by a fullscreen window.|
+| =cmacs-screensaver-pause-in-power-saver= | =t=        | Freeze the wallpaper on its last picture while in power saver. |
 | =cmacs-screensaver-wallpaper-config=    | =nil=       | Config used by the wallpaper command (nil = default).        |
 | =cmacs-screensaver-lock-config=         | =nil=       | When set, =gowl-lock= shows it as an animated background.     |
 | =cmacs-screensaver-start-timeout=       | =3=         | Seconds the start command waits for the child's load result. |

@@ -20,6 +20,8 @@
 #include "buffer.h"             /* CHECK_BUFFER for viewport-bind */
 #include "cmacs-imgedit-doc.h"
 #include "cmacs-imgedit-clip.h"
+#include "cmacs-imgedit-cleanup.h"
+#include "../glib/cmacs-eval-dispatch.h"
 #ifdef HAVE_CMACS_LIBREGNUM
 /* Firewall-safe (raylib-free, opaque-ctx) headers for the live viewport. */
 #include "cmacs-libregnum.h"
@@ -85,6 +87,13 @@ static double
 ie_dbl (Lisp_Object v, double dflt)
 {
   return NUMBERP (v) ? XFLOATINT (v) : dflt;
+}
+
+/* `cmacs-imgedit-undo-memory' in bytes. */
+static gsize
+ie_undo_budget (void)
+{
+  return (gsize) CLAMP (cmacs_imgedit_undo_memory, 1, 65536) << 20;
 }
 
 static const char *
@@ -380,6 +389,8 @@ DEFUN ("cmacs-imgedit-set-layer-blend", Fcmacs_imgedit_set_layer_blend,
 {
   CHECK_FIXNUM (index);
   CHECK_FIXNUM (mode);
+  if (XFIXNUM (mode) < 0 || XFIXNUM (mode) > CMACS_IMGEDIT_BLEND_LAST)
+    args_out_of_range (mode, make_fixnum (CMACS_IMGEDIT_BLEND_LAST));
   cmacs_imgedit_doc_set_layer_blend (ie_lookup (handle),
                                      (guint) XFIXNUM (index),
                                      (gint) XFIXNUM (mode));
@@ -1201,8 +1212,57 @@ DEFUN ("cmacs-imgedit-push-undo", Fcmacs_imgedit_push_undo,
        doc: /* Snapshot the active layer for undo before an edit.  */)
   (Lisp_Object handle)
 {
-  cmacs_imgedit_doc_push_undo (ie_lookup (handle));
+  cmacs_imgedit_doc_push_undo (ie_lookup (handle), ie_undo_budget ());
   return Qnil;
+}
+
+DEFUN ("cmacs-imgedit-push-document-undo", Fcmacs_imgedit_push_document_undo,
+       Scmacs_imgedit_push_document_undo, 1, 1, 0,
+       doc: /* Snapshot the whole document of HANDLE for undo.
+Use it before a change that is more than an edit of the active layer:
+resizing, cropping, rotating or flipping, and adding, removing, moving,
+merging or changing layers.  Undoing the step restores the canvas size
+and every layer with its picture, name, opacity, blend mode, visibility,
+lock and offset.  */)
+  (Lisp_Object handle)
+{
+  cmacs_imgedit_doc_push_document_undo (ie_lookup (handle),
+                                        ie_undo_budget ());
+  return Qnil;
+}
+
+DEFUN ("cmacs-imgedit-undo-limit", Fcmacs_imgedit_undo_limit,
+       Scmacs_imgedit_undo_limit, 1, 1, 0,
+       doc: /* Most layer snapshots the undo of HANDLE keeps.
+It follows from `cmacs-imgedit-undo-memory' and the size of the picture
+when a step is pushed.  A step of the whole document counts as one
+snapshot per layer; the newest step is always kept.  */)
+  (Lisp_Object handle)
+{
+  return make_fixnum (cmacs_imgedit_doc_undo_limit (ie_lookup (handle)));
+}
+
+DEFUN ("cmacs-imgedit-set-blend-over-clear",
+       Fcmacs_imgedit_set_blend_over_clear,
+       Scmacs_imgedit_set_blend_over_clear, 2, 2, 0,
+       doc: /* Choose what blend modes do over transparency in HANDLE.
+With ON nil (the default) a layer with a blend mode such as multiply only
+changes the colours below it and shows nothing where there are none.
+Otherwise it shows as with the normal mode there, as in Photoshop,
+Aseprite and web browsers.  */)
+  (Lisp_Object handle, Lisp_Object on)
+{
+  cmacs_imgedit_doc_set_blend_over_clear (ie_lookup (handle), !NILP (on));
+  return Qnil;
+}
+
+DEFUN ("cmacs-imgedit-blend-over-clear-p", Fcmacs_imgedit_blend_over_clear_p,
+       Scmacs_imgedit_blend_over_clear_p, 1, 1, 0,
+       doc: /* Non-nil if blend modes of HANDLE show over transparency.
+See `cmacs-imgedit-set-blend-over-clear'.  */)
+  (Lisp_Object handle)
+{
+  return cmacs_imgedit_doc_blend_over_clear (ie_lookup (handle)) ? Qt : Qnil;
 }
 
 DEFUN ("cmacs-imgedit-undo", Fcmacs_imgedit_undo, Scmacs_imgedit_undo, 1, 1, 0,
@@ -1233,6 +1293,121 @@ DEFUN ("cmacs-imgedit-can-redo-p", Fcmacs_imgedit_can_redo_p,
   return cmacs_imgedit_doc_can_redo (ie_lookup (handle)) ? Qt : Qnil;
 }
 
+/* ── Generated pictures (cmacs-imgedit-cleanup.c) ─────────────────────── */
+
+/* The cookie of the Lisp callback travels through the worker job; the
+   callback itself stays rooted in the dispatch registry. */
+static void
+ie_cleanup_done (const CmacsImgeditCleanupResult *r, gpointer data)
+{
+  uint64_t *cookie = data;
+  Lisp_Object answer;
+
+  if (r->error != NULL)
+    answer = list2 (intern_c_string (":error"), build_string (r->error));
+  else
+    answer
+      = CALLN (Flist, intern_c_string (":width"), make_fixnum (r->width),
+               intern_c_string (":height"), make_fixnum (r->height),
+               intern_c_string (":source-width"), make_fixnum (r->in_width),
+               intern_c_string (":source-height"), make_fixnum (r->in_height),
+               intern_c_string (":grid"),
+               r->grid > 0.0 ? make_float (r->grid) : Qnil,
+               intern_c_string (":confidence"), make_float (r->confidence),
+               intern_c_string (":colors"), make_fixnum (r->colors));
+  cmacs_dispatch_callback_invoke1 (*cookie, answer);
+  g_free (cookie);
+}
+
+static uint64_t *
+ie_cookie (Lisp_Object callback)
+{
+  uint64_t *cookie = g_new (uint64_t, 1);
+
+  *cookie = cmacs_dispatch_callback_register (callback);
+  return cookie;
+}
+
+DEFUN ("cmacs-imgedit--clean-picture", Fcmacs_imgedit__clean_picture,
+       Scmacs_imgedit__clean_picture, 8, 8, 0,
+       doc: /* Clean up the generated picture INPUT into the PNG file OUTPUT.
+KIND is `pixel' (enlarged, blurred pixel art to its true size), `sprite'
+or `tile'.  For `pixel', COLORS is the most colours to keep (0 for all),
+STEPS a list out of `background', `alpha', `orphans' and `jaggies', and
+GRID the edge of an art pixel in pixels, nil to find it.  SCALE enlarges
+the result by a whole factor.
+
+This returns at once.  The work happens on another thread, and CALLBACK
+is then called with a plist: (:error MESSAGE), or :width :height
+:source-width :source-height :grid :confidence :colors.  INPUT is only
+read; OUTPUT is replaced, so give a name that is free.  Use
+`cmacs-imgedit-clean-up-file'.  */)
+  (Lisp_Object input, Lisp_Object output, Lisp_Object kind,
+   Lisp_Object colors, Lisp_Object steps, Lisp_Object grid,
+   Lisp_Object scale, Lisp_Object callback)
+{
+  CmacsImgeditCleanupOptions o = { 0 };
+  char *in, *out;
+
+  CHECK_STRING (input);
+  CHECK_STRING (output);
+  CHECK_SYMBOL (kind);
+  CHECK_FIXNAT (colors);
+  CHECK_LIST (steps);
+  if (!NILP (grid))
+    CHECK_NUMBER (grid);
+  CHECK_FIXNAT (scale);
+
+  if (EQ (kind, intern_c_string ("sprite")))
+    o.kind = CMACS_IMGEDIT_CLEANUP_SPRITE;
+  else if (EQ (kind, intern_c_string ("tile")))
+    o.kind = CMACS_IMGEDIT_CLEANUP_TILE;
+  else if (EQ (kind, intern_c_string ("pixel")))
+    o.kind = CMACS_IMGEDIT_CLEANUP_PIXEL;
+  else
+    xsignal2 (Qcmacs_imgedit_error, build_string ("unknown clean-up"), kind);
+  o.colors = (guint) min (XFIXNAT (colors), 256);
+  if (!NILP (Fmemq (intern_c_string ("background"), steps)))
+    o.steps |= CMACS_IMGEDIT_CLEANUP_BACKGROUND;
+  if (!NILP (Fmemq (intern_c_string ("alpha"), steps)))
+    o.steps |= CMACS_IMGEDIT_CLEANUP_ALPHA;
+  if (!NILP (Fmemq (intern_c_string ("orphans"), steps)))
+    o.steps |= CMACS_IMGEDIT_CLEANUP_ORPHANS;
+  if (!NILP (Fmemq (intern_c_string ("jaggies"), steps)))
+    o.steps |= CMACS_IMGEDIT_CLEANUP_JAGGIES;
+  if (!NILP (grid))
+    {
+      o.grid = XFLOATINT (grid);
+      if (!(o.grid >= 1.0 && o.grid <= 4096.0))
+        xsignal2 (Qcmacs_imgedit_error,
+                  build_string ("the grid must be 1 or more pixels"), grid);
+    }
+  o.scale = (int) clip_to_bounds (1, XFIXNAT (scale), 32);
+
+  input = ENCODE_FILE (Fexpand_file_name (input, Qnil));
+  output = ENCODE_FILE (Fexpand_file_name (output, Qnil));
+  in = SSDATA (input);
+  out = SSDATA (output);
+  cmacs_imgedit_cleanup_async (in, out, &o, ie_cleanup_done,
+                               ie_cookie (callback));
+  return Qt;
+}
+
+DEFUN ("cmacs-imgedit--check-asset", Fcmacs_imgedit__check_asset,
+       Scmacs_imgedit__check_asset, 2, 2, 0,
+       doc: /* Check the downloaded PNG, JPEG or GLB file PATH.
+CALLBACK is called later with (:error MESSAGE) when the file is broken,
+truncated or too large to be used, else with a plist without :error.
+Nothing is changed.  */)
+  (Lisp_Object path, Lisp_Object callback)
+{
+  CHECK_STRING (path);
+  path = ENCODE_FILE (Fexpand_file_name (path, Qnil));
+  cmacs_imgedit_check_asset_async (SSDATA (path), ie_cleanup_done,
+                                   ie_cookie (callback));
+  return Qt;
+}
+
 void
 syms_of_cmacs_imgedit_defuns (void)
 {
@@ -1241,6 +1416,13 @@ syms_of_cmacs_imgedit_defuns (void)
         list2 (Qcmacs_imgedit_error, Qerror));
   Fput (Qcmacs_imgedit_error, Qerror_message,
         build_string ("CMacs image-editor error"));
+
+  DEFVAR_INT ("cmacs-imgedit-undo-memory", cmacs_imgedit_undo_memory,
+    doc: /* Memory the undo steps of one image document may take, in MiB.
+A step holds an uncompressed copy of a layer (4 bytes per pixel), or of
+every layer after a change to the whole document.  The number of steps
+follows from the size of the picture, between 4 and 256.  */);
+  cmacs_imgedit_undo_memory = 512;
 
   defsubr (&Scmacs_imgedit_supported_p);
   defsubr (&Scmacs_imgedit_new);
@@ -1328,10 +1510,16 @@ syms_of_cmacs_imgedit_defuns (void)
   defsubr (&Scmacs_imgedit_clipboard_get_png);
   defsubr (&Scmacs_imgedit_pixel_at);
   defsubr (&Scmacs_imgedit_push_undo);
+  defsubr (&Scmacs_imgedit_push_document_undo);
+  defsubr (&Scmacs_imgedit_undo_limit);
+  defsubr (&Scmacs_imgedit_set_blend_over_clear);
+  defsubr (&Scmacs_imgedit_blend_over_clear_p);
   defsubr (&Scmacs_imgedit_undo);
   defsubr (&Scmacs_imgedit_redo);
   defsubr (&Scmacs_imgedit_can_undo_p);
   defsubr (&Scmacs_imgedit_can_redo_p);
+  defsubr (&Scmacs_imgedit__clean_picture);
+  defsubr (&Scmacs_imgedit__check_asset);
 }
 
 #endif /* HAVE_CMACS_IMGEDIT */

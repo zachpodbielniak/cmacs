@@ -80,6 +80,10 @@ path (`window-system-initialization') and the on-demand path
     (when (require 'cmacs-lrg-3d nil t)
       (cmacs-lrg-3d-mode 1))
 
+    ;; The desktop's input method and the clipboard.
+    (when (require 'cmacs-lrg-input nil t)
+      (cmacs-lrg-input-setup))
+
     ;; VR (`--lrg=3dvr'): controller button bindings, the in-world keyboard,
     ;; recenter.  Its keys only arrive from controllers, so enabling it on
     ;; any lrg frame costs nothing.
@@ -156,19 +160,22 @@ to host the lrg window"))
   (cl-letf (((symbol-function 'x-create-frame) #'lrg-create-frame))
     (x-create-frame-with-faces params)))
 
-;; Clipboard/selection.  graylib (raylib/GLFW) exposes a single system
-;; clipboard, which maps to Emacs's CLIPBOARD selection; PRIMARY and non-text
-;; targets are not supported by the windowing layer, so they are no-ops.
-(declare-function lrg-get-clipboard "cmacs-lrgterm.c" ())
-(declare-function lrg-set-clipboard "cmacs-lrgterm.c" (text))
+;; Clipboard/selection.  graylib (raylib/GLFW) can put text on the system
+;; clipboard, which maps to Emacs's CLIPBOARD selection; reading it, pictures
+;; included, is cmacs-lrgwindow.c's and lisp/cmacs/cmacs-lrg-input.el's, with a
+;; limit on how long the owner may take.  PRIMARY is not supported by the
+;; windowing layer, so it is a no-op.
+(declare-function lrg-set-clipboard "cmacs-lrgwindow.c" (text))
+(declare-function lrg-clipboard-owned-p "cmacs-lrgwindow.c" ())
+(declare-function cmacs-lrg-input-setup "cmacs-lrg-input" ())
+(declare-function cmacs-lrg-input-get-selection "cmacs-lrg-input" (target))
+(declare-function cmacs-lrg-input-selection-exists-p "cmacs-lrg-input" ())
 
 (cl-defmethod gui-backend-get-selection (selection-symbol target-type
                                          &context (window-system lrg))
   (when (and (eq selection-symbol 'CLIPBOARD)
-             (memq target-type '(STRING UTF8_STRING TEXT text/plain
-                                 text/plain\;charset=utf-8)))
-    (let ((s (lrg-get-clipboard)))
-      (and s (> (length s) 0) s))))
+             (require 'cmacs-lrg-input nil t))
+    (cmacs-lrg-input-get-selection target-type)))
 
 (cl-defmethod gui-backend-set-selection (selection value
                                          &context (window-system lrg))
@@ -179,15 +186,14 @@ to host the lrg window"))
 
 (cl-defmethod gui-backend-selection-owner-p (selection
                                              &context (window-system lrg))
-  ;; GLFW cannot report clipboard ownership; assume we own CLIPBOARD if it
-  ;; currently holds text.
-  (and (eq selection 'CLIPBOARD)
-       (let ((s (lrg-get-clipboard))) (and s (> (length s) 0) t))))
+  (and (eq selection 'CLIPBOARD) (lrg-clipboard-owned-p)))
 
 (cl-defmethod gui-backend-selection-exists-p (selection
                                               &context (window-system lrg))
   (and (eq selection 'CLIPBOARD)
-       (let ((s (lrg-get-clipboard))) (and s (> (length s) 0) t))))
+       (require 'cmacs-lrg-input nil t)
+       (cmacs-lrg-input-selection-exists-p)
+       t))
 
 ;;; Frame geometry --------------------------------------------------
 ;;

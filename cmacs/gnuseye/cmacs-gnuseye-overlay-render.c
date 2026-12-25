@@ -6,22 +6,21 @@
  * Draped raster weather for the GNU's Eye globe: named channels (radar,
  * clouds, ...) whose frames are composed on the CPU -- decode tiles
  * (gdk-pixbuf), paste onto an equirect (or web-mercator, reprojected)
- * canvas, optional luminance->alpha for opaque IR imagery, then the SAME
- * mesh-UV warp the base globe texture went through, so rasters register
- * exactly with the lat/lon marker convention -- and cached as raw RGBA
- * frames under a tag.
+ * canvas, optional luminance->alpha for opaque IR imagery -- and cached
+ * as premultiplied equirect RGBA frames under a tag.
  *
- * Display model: the enabled channels are alpha-COMPOSITED (in CPU, in
- * ascending z-order) over a pristine copy of the base globe texture, and
- * the result replaces the globe's albedo via grl_texture_update_rec.
- * There is NO second sphere and NO GPU blending: the albedo stays fully
- * opaque, the day/night shader applies to the weather automatically, the
- * drape rotates with the globe by construction, and markers/polygons/
- * labels draw over it exactly as they do over geography.  (A translucent
- * shell prototype hit alpha-blend sampling artifacts in the par_shapes
- * pole zones; compositing into the proven base-texture path eliminates
- * that entire class.)  Animation stepping = re-composite + one texture
- * upload, a few milliseconds at the 640x1280 globe-texture size.
+ * Display model: the enabled channels are composited in ascending z-order
+ * into ONE equirect map, which the globe's fragment shader lays over the
+ * day/night imagery.  The base imagery is never touched, the terminator
+ * applies to the weather, the drape turns with the globe by construction,
+ * and markers/polygons/labels draw over it exactly as they do over
+ * geography.  With one channel showing -- the usual case, and the animated
+ * one -- its frame IS the map: a step of the radar loop is one texture
+ * upload, and its opacity a uniform.
+ *
+ * Premultiplied, because the map is filtered: between a green echo and
+ * the nothing beside it (transparent BLACK) a straight-alpha map
+ * interpolates to dark green, a dirty outline round every shower.
  *
  * Translation-unit firewall: a render-half TU like cmacs-gnuseye-globe.c
  * -- includes <libregnum.h>, NEVER lisp.h.  All GL work happens in DEFUN
@@ -50,32 +49,34 @@
 #include "cmacs-gnuseye-render-internal.h"
 
 #define WX_QDATA_KEY        "gnuseye-wx-overlays"
-#define WX_DEFAULT_CACHE    (64 * 1024 * 1024)
+#define WX_DEFAULT_CACHE    (160 * 1024 * 1024)   /* 20 frames */
 #define WX_MAX_CANVAS       8192
 #define WX_MERC_MAX_LAT     85.05112878
 
-/* Per-channel state: cached warped frames + display parameters.  Frames
- * are stored in the base texture's mesh-UV layout, ready to composite. */
+/* The map: as wide as the radar's zoom-3 tiles. */
+#define WX_W 2048
+#define WX_H 1024
+#define WX_BYTES ((gsize) WX_W * WX_H * 4)
+
+/* Per-channel state: cached frames + display parameters. */
 typedef struct
 {
   gchar      *name;
   double      z_order;           /* higher composites over lower */
   double      alpha;             /* 0..1 opacity multiplier */
   gboolean    enabled;
-  GHashTable *frames;            /* gchar* tag -> GBytes (tw*th*4) */
+  GHashTable *frames;            /* gchar* tag -> GBytes (WX_BYTES) */
   GQueue      lru;               /* gchar* tags, most recent at head */
   gsize       cache_bytes;
   gsize       cache_cap;
   gchar      *current_tag;       /* frame being displayed, or NULL */
 } GnuseyeWxChannel;
 
-/* Per-globe holder: the pristine base pixels + the channel list. */
+/* Per-globe holder. */
 typedef struct
 {
-  GBytes    *pristine;           /* base albedo before any weather */
-  int        tw, th;             /* base texture dims */
-  guint32   *lut;                /* canvas -> mesh-UV warp gather table */
-  int        lut_sw, lut_sh;     /* canvas dims the LUT was built for */
+  CmacsGnuseyeTex *tex;          /* what the globe shader samples */
+  GBytes    *shown;              /* the frame TEX holds, if it holds one */
   GPtrArray *channels;           /* GnuseyeWxChannel*, owned */
 } GnuseyeWxState;
 
@@ -96,9 +97,9 @@ wx_state_free (gpointer p)
 {
   GnuseyeWxState *s = p;
   if (!s) return;
-  if (s->pristine) g_bytes_unref (s->pristine);
-  g_free (s->lut);
+  if (s->shown) g_bytes_unref (s->shown);
   if (s->channels) g_ptr_array_unref (s->channels);
+  cmacs_gnuseye_tex_unref (s->tex);
   g_free (s);
 }
 
@@ -113,20 +114,8 @@ wx_state (CmacsLibregnumRenderCtx *r, gboolean create)
   GnuseyeWxState *s = g_object_get_data (G_OBJECT (m), WX_QDATA_KEY);
   if (!s && create)
     {
-      GrlImage *img = NULL;
-      GrlTexture *tex = NULL;
-      if (!cmacs_gnuseye_globe_master (r, &img, &tex) || !img || !tex)
-        return NULL;
-      gsize isz = 0;
-      guint8 *px = grl_image_get_pixels (img, &isz);
-      int tw = grl_image_get_width (img), th = grl_image_get_height (img);
-      if (!px || tw <= 0 || th <= 0
-          || isz < (gsize) tw * (gsize) th * 4)
-        return NULL;
       s = g_new0 (GnuseyeWxState, 1);
-      s->pristine = g_bytes_new (px, (gsize) tw * (gsize) th * 4);
-      s->tw = tw;
-      s->th = th;
+      s->tex = cmacs_gnuseye_tex_new ();
       s->channels = g_ptr_array_new_with_free_func (wx_channel_free);
       g_object_set_data_full (G_OBJECT (m), WX_QDATA_KEY, s, wx_state_free);
     }
@@ -148,29 +137,52 @@ wx_find (CmacsLibregnumRenderCtx *r, const char *name)
 
 /* ── Composite + upload ─────────────────────────────────────────────── */
 
-/* Rebuild the globe albedo = pristine base with every enabled channel's
- * current frame srcOver-composited in ascending z-order, and upload it.
- * A few ms at 640x1280; called from DEFUN context (GL current). */
+/* C's frame, if it is to be seen. */
+static GBytes *
+wx_visible (GnuseyeWxChannel *c)
+{
+  if (!c->enabled || c->alpha <= 0.0 || !c->current_tag) return NULL;
+  return g_hash_table_lookup (c->frames, c->current_tag);
+}
+
+/* Bring the globe's weather map up to date with the channels. */
 static void
 wx_recomposite (CmacsLibregnumRenderCtx *r)
 {
   GnuseyeWxState *s = wx_state (r, FALSE);
-  if (!s || !s->pristine) return;
-  GrlImage *img = NULL;
-  GrlTexture *tex = NULL;
-  if (!cmacs_gnuseye_globe_master (r, &img, &tex) || !tex) return;
+  GnuseyeWxChannel *only = NULL;
+  guint n, i, j, seen = 0;
+  guint8 *out;
 
-  gsize bsz = 0;
-  const guint8 *base = g_bytes_get_data (s->pristine, &bsz);
-  gsize need = (gsize) s->tw * (gsize) s->th * 4;
-  if (!base || bsz < need) return;
-  guint8 *out = g_malloc (need);
-  memcpy (out, base, need);
+  if (!s) return;
+  n = s->channels->len;
+  for (i = 0; i < n; i++)
+    {
+      GnuseyeWxChannel *c = g_ptr_array_index (s->channels, i);
+      if (wx_visible (c)) { seen++; only = c; }
+    }
+  if (seen == 0)
+    {
+      cmacs_gnuseye_globe_set_weather (r, NULL, 0.0f);
+      return;
+    }
+  if (seen == 1)
+    {
+      GBytes *fb = wx_visible (only);
+      if (s->shown != fb)
+        {
+          cmacs_gnuseye_tex_upload_rgba (s->tex, g_bytes_get_data (fb, NULL),
+                                         WX_W, WX_H);
+          if (s->shown) g_bytes_unref (s->shown);
+          s->shown = g_bytes_ref (fb);
+        }
+      cmacs_gnuseye_globe_set_weather (r, s->tex, (float) only->alpha);
+      return;
+    }
 
   /* Ascending z-order (stable insertion sort over a handful). */
-  guint n = s->channels->len;
-  for (guint i = 1; i < n; i++)
-    for (guint j = i; j > 0; j--)
+  for (i = 1; i < n; i++)
+    for (j = i; j > 0; j--)
       {
         GnuseyeWxChannel *a = g_ptr_array_index (s->channels, j - 1);
         GnuseyeWxChannel *b = g_ptr_array_index (s->channels, j);
@@ -179,88 +191,34 @@ wx_recomposite (CmacsLibregnumRenderCtx *r)
         s->channels->pdata[j] = a;
       }
 
-  for (guint ci = 0; ci < n; ci++)
+  out = g_malloc0 (WX_BYTES);
+  for (i = 0; i < n; i++)
     {
-      GnuseyeWxChannel *c = g_ptr_array_index (s->channels, ci);
-      if (!c->enabled || c->alpha <= 0.0 || !c->current_tag) continue;
-      GBytes *fb = g_hash_table_lookup (c->frames, c->current_tag);
+      GnuseyeWxChannel *c = g_ptr_array_index (s->channels, i);
+      GBytes *fb = wx_visible (c);
+      const guint8 *sp;
+      guint8 *dp = out;
+      int al;
+      gsize k;
+
       if (!fb) continue;
-      gsize fsz = 0;
-      const guint8 *fr = g_bytes_get_data (fb, &fsz);
-      if (!fr || fsz < need) continue;
-      int chalpha = (int) (c->alpha * 255.0 + 0.5);
-      gsize texels = (gsize) s->tw * (gsize) s->th;
-      for (gsize i = 0; i < texels; i++)
+      sp = g_bytes_get_data (fb, NULL);
+      al = (int) (c->alpha * 256.0 + 0.5);
+      for (k = 0; k < WX_BYTES; k += 4, sp += 4, dp += 4)
         {
-          const guint8 *sp = fr + i * 4;
-          int a = (sp[3] * chalpha) / 255;
-          if (a <= 0) continue;
-          guint8 *dp = out + i * 4;
-          if (a >= 255)
-            {
-              dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
-            }
-          else
-            {
-              int ia = 255 - a;
-              dp[0] = (guint8) ((sp[0] * a + dp[0] * ia) / 255);
-              dp[1] = (guint8) ((sp[1] * a + dp[1] * ia) / 255);
-              dp[2] = (guint8) ((sp[2] * a + dp[2] * ia) / 255);
-            }
+          int keep;
+          if (sp[3] == 0) continue;
+          keep = 256 - ((sp[3] * al) >> 8);
+          dp[0] = (guint8) MIN (255, (sp[0] * al + dp[0] * keep) >> 8);
+          dp[1] = (guint8) MIN (255, (sp[1] * al + dp[1] * keep) >> 8);
+          dp[2] = (guint8) MIN (255, (sp[2] * al + dp[2] * keep) >> 8);
+          dp[3] = (guint8) MIN (255, (sp[3] * al + dp[3] * keep) >> 8);
         }
     }
-
-  g_autoptr (GrlRectangle) rect =
-    grl_rectangle_new (0.0f, 0.0f, (gfloat) s->tw, (gfloat) s->th);
-  grl_texture_update_rec (tex, rect, out);
+  cmacs_gnuseye_tex_upload_rgba (s->tex, out, WX_W, WX_H);
+  g_clear_pointer (&s->shown, g_bytes_unref);
   g_free (out);
-}
-
-/* The base texture was swapped ("Earth today"): recapture the pristine
- * copy and re-drape the enabled channels over the new imagery. */
-void
-cmacs_gnuseye_overlay_base_changed (CmacsLibregnumRenderCtx *r)
-{
-  GnuseyeWxState *s = wx_state (r, FALSE);
-  if (!s) return;
-  GrlImage *img = NULL;
-  GrlTexture *tex = NULL;
-  if (!cmacs_gnuseye_globe_master (r, &img, &tex) || !img) return;
-  gsize isz = 0;
-  guint8 *px = grl_image_get_pixels (img, &isz);
-  int tw = grl_image_get_width (img), th = grl_image_get_height (img);
-  if (!px || tw <= 0 || th <= 0 || isz < (gsize) tw * (gsize) th * 4)
-    return;
-  if (s->pristine) g_bytes_unref (s->pristine);
-  s->pristine = g_bytes_new (px, (gsize) tw * (gsize) th * 4);
-  if (tw != s->tw || th != s->th)
-    {
-      /* Dims changed: cached frames no longer fit; drop them. */
-      s->tw = tw;
-      s->th = th;
-      g_free (s->lut);
-      s->lut = NULL;
-      for (guint i = 0; i < s->channels->len; i++)
-        {
-          GnuseyeWxChannel *c = g_ptr_array_index (s->channels, i);
-          g_hash_table_remove_all (c->frames);
-          g_queue_clear_full (&c->lru, g_free);
-          g_queue_init (&c->lru);
-          c->cache_bytes = 0;
-          g_clear_pointer (&c->current_tag, g_free);
-        }
-    }
-  wx_recomposite (r);
-}
-
-/* Sun updates are the base globe shader's business now (the weather is
- * IN the albedo); kept as an entry point for the set_sun_direction
- * fan-out call in globe.c. */
-void
-cmacs_gnuseye_overlay_update_sun (CmacsLibregnumRenderCtx *r,
-                                  float x, float y, float z)
-{
-  (void) r; (void) x; (void) y; (void) z;
+  cmacs_gnuseye_globe_set_weather (r, s->tex, 1.0f);
 }
 
 /* ── Channel lifecycle ──────────────────────────────────────────────── */
@@ -270,11 +228,10 @@ cmacs_gnuseye_overlay_ensure (CmacsLibregnumRenderCtx *r, const char *name,
                               double radius_scale, int tex_w, int tex_h,
                               gint64 cache_bytes)
 {
-  (void) tex_w; (void) tex_h;   /* frame size follows the globe texture */
+  (void) tex_w; (void) tex_h;   /* every frame is WX_W x WX_H */
   if (!r || !name || !*name) return FALSE;
   if (!cmacs_gnuseye_built_p (r)) return FALSE;
-  /* Draped rasters need the sphere's warped texture; the flat map has
-   * neither. */
+  /* Draped rasters are for the globe; the flat map is a quick look. */
   if (cmacs_gnuseye_flat_p (r)) return FALSE;
 
   GnuseyeWxState *s = wx_state (r, TRUE);
@@ -425,26 +382,66 @@ wx_paste (guint8 *canvas, int cw, int ch,
     }
 }
 
-/* Reproject a web-mercator canvas (rows spanning +-85.0511 deg) into a
- * fresh equirect canvas of the same dimensions (rows spanning +-90);
- * polar bands beyond mercator coverage stay transparent. */
+/* CANVAS (CW x CH, straight alpha) as a frame: equirect, WX_W x WX_H,
+ * premultiplied, and smoothly resampled.  A MERCATOR canvas spans
+ * +-85.0511 degrees; the polar bands beyond stay transparent. */
 static guint8 *
-wx_mercator_to_equirect (const guint8 *merc, int cw, int ch)
+wx_canvas_to_frame (const guint8 *canvas, int cw, int ch, gboolean mercator)
 {
-  guint8 *eq = g_malloc0 ((gsize) cw * (gsize) ch * 4);
-  for (int y = 0; y < ch; y++)
+  guint8 *out = g_malloc0 (WX_BYTES);
+  int x, y, k;
+  int *cx = g_new (int, WX_W);          /* source column, 24.8 fixed */
+
+  for (x = 0; x < WX_W; x++)
+    cx[x] = (int) (((x + 0.5) / WX_W * cw - 0.5) * 256.0 + 256.0) - 256;
+  for (y = 0; y < WX_H; y++)
     {
-      double lat = 90.0 - ((double) y + 0.5) / ch * 180.0;
-      if (fabs (lat) > WX_MERC_MAX_LAT) continue;
-      double lr = lat * GNUSEYE_DEG2RAD;
-      double my01 = (1.0 - log (tan (M_PI / 4.0 + lr / 2.0)) / M_PI) / 2.0;
-      int sy = (int) (my01 * ch);
-      if (sy < 0) sy = 0;
-      if (sy >= ch) sy = ch - 1;
-      memcpy (eq + (gsize) y * cw * 4, merc + (gsize) sy * cw * 4,
-              (gsize) cw * 4);
+      double v = (y + 0.5) / WX_H, sy;
+      const guint8 *r0, *r1;
+      guint8 *d = out + (gsize) y * WX_W * 4;
+      int y0, y1, fy;
+
+      if (mercator)
+        {
+          double lat = 90.0 - v * 180.0, lr = lat * GNUSEYE_DEG2RAD;
+          if (fabs (lat) > WX_MERC_MAX_LAT) continue;
+          v = (1.0 - log (tan (M_PI / 4.0 + lr / 2.0)) / M_PI) / 2.0;
+        }
+      sy = CLAMP (v * ch - 0.5, 0.0, ch - 1.0);
+      y0 = (int) sy;
+      y1 = MIN (y0 + 1, ch - 1);
+      fy = (int) ((sy - y0) * 256.0);
+      r0 = canvas + (gsize) y0 * cw * 4;
+      r1 = canvas + (gsize) y1 * cw * 4;
+      for (x = 0; x < WX_W; x++, d += 4)
+        {
+          int fx = cx[x] & 255, a = 0;
+          /* Round the world in longitude. */
+          int x0 = ((cx[x] >> 8) + cw) % cw, x1 = (x0 + 1) % cw;
+          const guint8 *p[4];
+          int w[4], c[3] = { 0, 0, 0 };
+
+          p[0] = r0 + (gsize) x0 * 4; w[0] = (256 - fx) * (256 - fy);
+          p[1] = r0 + (gsize) x1 * 4; w[1] = fx * (256 - fy);
+          p[2] = r1 + (gsize) x0 * 4; w[2] = (256 - fx) * fy;
+          p[3] = r1 + (gsize) x1 * 4; w[3] = fx * fy;
+          if (!(p[0][3] | p[1][3] | p[2][3] | p[3][3])) continue;
+          for (k = 0; k < 4; k++)
+            {
+              int wa = ((w[k] + 128) >> 8) * p[k][3];
+              a += wa;
+              c[0] += (wa * p[k][0]) / 255;
+              c[1] += (wa * p[k][1]) / 255;
+              c[2] += (wa * p[k][2]) / 255;
+            }
+          d[0] = (guint8) MIN (255, c[0] >> 8);
+          d[1] = (guint8) MIN (255, c[1] >> 8);
+          d[2] = (guint8) MIN (255, c[2] >> 8);
+          d[3] = (guint8) MIN (255, a >> 8);
+        }
     }
-  return eq;
+  g_free (cx);
+  return out;
 }
 
 /* Map luminance to alpha in place: opaque grayscale IR imagery becomes a
@@ -471,41 +468,6 @@ wx_luma_alpha (guint8 *canvas, int cw, int ch,
       p[1] = (guint8) (tg * luma);
       p[2] = (guint8) (tb * luma);
       p[3] = (guint8) (a01 * (p[3] / 255.0) * ta);
-    }
-}
-
-/* Build (or reuse) the warp LUT: for each texel of the mesh-UV globe
- * texture, the source index on a CW x CH equirect canvas.  Same math as
- * cmacs_gnuseye_warp_equirect_to_mesh, hoisted to a gather table so
- * per-frame warps are a single pass of memcpys. */
-static void
-wx_ensure_lut (GnuseyeWxState *s, int cw, int ch)
-{
-  if (s->lut && s->lut_sw == cw && s->lut_sh == ch) return;
-  g_free (s->lut);
-  s->lut = g_malloc ((gsize) s->tw * (gsize) s->th * sizeof (guint32));
-  s->lut_sw = cw;
-  s->lut_sh = ch;
-  int W = s->tw, H = s->th;
-  for (int oy = 0; oy < H; oy++)
-    {
-      double theta = ((double) oy + 0.5) / H * (2.0 * M_PI);
-      double st = sin (theta), ct = cos (theta);
-      guint32 *lrow = s->lut + (gsize) oy * W;
-      for (int ox = 0; ox < W; ox++)
-        {
-          double phi = ((double) ox + 0.5) / W * M_PI;
-          double sp = sin (phi), cp = cos (phi);
-          double px = ct * sp, py = st * sp, pz = cp;
-          double lat = asin (py < -1 ? -1 : (py > 1 ? 1 : py));
-          double lon = atan2 (-pz, px);
-          double u = (lon / (2.0 * M_PI)) + 0.5;
-          double v = 0.5 - (lat / M_PI);
-          int sx = (int) (u * cw), sy = (int) (v * ch);
-          if (sx < 0) sx = 0; else if (sx >= cw) sx = cw - 1;
-          if (sy < 0) sy = 0; else if (sy >= ch) sy = ch - 1;
-          lrow[ox] = (guint32) sy * (guint32) cw + (guint32) sx;
-        }
     }
 }
 
@@ -589,22 +551,14 @@ cmacs_gnuseye_overlay_compose_frame (CmacsLibregnumRenderCtx *r,
       return 0;
     }
 
-  if (projection == CMACS_GNUSEYE_OVERLAY_MERCATOR)
-    {
-      guint8 *eq = wx_mercator_to_equirect (canvas, canvas_w, canvas_h);
-      g_free (canvas);
-      canvas = eq;
-    }
   if (luma_lo >= 0.0)
     wx_luma_alpha (canvas, canvas_w, canvas_h, luma_lo,
                    luma_gain > 0.0 ? luma_gain : 1.0, tint_rgba);
 
-  wx_ensure_lut (s, canvas_w, canvas_h);
-  gsize fsz = (gsize) s->tw * (gsize) s->th * 4;
-  guint8 *frame = g_malloc (fsz);
-  gsize n = (gsize) s->tw * (gsize) s->th;
-  for (gsize i = 0; i < n; i++)
-    memcpy (frame + i * 4, canvas + (gsize) s->lut[i] * 4, 4);
+  gsize fsz = WX_BYTES;
+  guint8 *frame = wx_canvas_to_frame
+    (canvas, canvas_w, canvas_h,
+     projection == CMACS_GNUSEYE_OVERLAY_MERCATOR);
   g_free (canvas);
 
   GBytes *fb = g_bytes_new_take (frame, fsz);

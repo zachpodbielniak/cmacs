@@ -95,6 +95,7 @@ The URL is the one thing to watch: like ComfyUI's, =cmacs-ai-media-acestep-url= 
 | =o=   | Open a result: a picture, a video, or where a 3D model is               |
 | =i=   | Link a result in an Org buffer                                          |
 | =I=   | Add a picture as a layer of an imgedit buffer                           |
+| =C=   | Clean up a picture into a new file: fake pixel art to a true sprite     |
 | =D=   | Take a finished job off the list; its files stay                        |
 
 | State        | Means                                                                              |
@@ -109,6 +110,10 @@ The URL is the one thing to watch: like ComfyUI's, =cmacs-ai-media-acestep-url= 
 | =UNKNOWN=    | The answer to the submit never came. It may exist, and may have been charged       |
 
 Results are downloaded the moment a job finishes, into =cmacs-ai-media-directory= (a directory per job), because the services delete them in days. The list is kept in =cmacs-ai-media-state-file=, mode 0600, and survives a restart: a job that was running is asked about again. A list that cannot be read is set aside, never written over.
+
+A downloaded PNG, JPEG or GLB is checked on another thread. When it is truncated or broken, the job says so in its message and the file stays: it was paid for, and another program may still read it.
+
+=C= writes the cleaned-up picture beside the result, never over it. What it does is in =doc_org/cmacs/cmacs-imgedit.org=, /Cleaning up generated art/.
 
 * Nothing is spent without you
 

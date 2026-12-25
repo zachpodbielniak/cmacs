@@ -44,10 +44,26 @@ typedef struct CmacsLrgeditorHost CmacsLrgeditorHost;
 
 /* Lifetime.  _new needs a current GL context (the canvas loads fonts), so
  * it is called once the view's render context exists.  SETTINGS_PATH NULL
- * shares the standalone editor's $XDG_CONFIG_HOME/libregnum/editor.yaml. */
+ * shares the standalone editor's $XDG_CONFIG_HOME/libregnum/editor.yaml.
+ * RAY_TRACING FALSE draws levels that ask for ray tracing without it: its
+ * first picture waits up to half a second on this thread.
+ *
+ * _free does not wait for running jobs (a render can take minutes): it
+ * cancels them, and what their threads worked with is freed from cmacs's
+ * main context when they end. */
 extern CmacsLrgeditorHost *cmacs_lrgeditor_host_new (const char *settings_path,
+                                                     gboolean ray_tracing,
                                                      char **error_msg);
 extern void cmacs_lrgeditor_host_free (CmacsLrgeditorHost *self);
+
+/* WAKE (DATA) is called from cmacs's main context, never from inside the
+ * event, when something other than input asks for a new picture: a request
+ * over the editor protocol was handled, or the document changed.  It may
+ * draw. */
+typedef void (*CmacsLrgeditorWakeFunc) (gpointer data);
+extern void cmacs_lrgeditor_host_set_wake (CmacsLrgeditorHost *self,
+                                           CmacsLrgeditorWakeFunc wake,
+                                           gpointer data);
 
 /* The LrgEditor the shell edits (an LrgEditor *, typed as a pointer so
  * this header stays libregnum-free).  Borrowed. */
@@ -63,6 +79,9 @@ extern gboolean cmacs_lrgeditor_host_open (CmacsLrgeditorHost *self,
                                            const char *path,
                                            char **error_msg);
 extern gboolean cmacs_lrgeditor_host_can_open (const char *path);
+/* TRUE if _open of PATH would replace the level being edited. */
+extern gboolean cmacs_lrgeditor_host_open_replaces (CmacsLrgeditorHost *self,
+                                                    const char *path);
 extern gboolean cmacs_lrgeditor_host_new_project (CmacsLrgeditorHost *self,
                                                   const char *dir,
                                                   const char *name,
@@ -75,6 +94,11 @@ extern gboolean cmacs_lrgeditor_host_start_server (CmacsLrgeditorHost *self,
                                                    const char *socket_path,
                                                    char **error_msg);
 extern const char *cmacs_lrgeditor_host_socket_path (CmacsLrgeditorHost *self);
+
+/* One request line of the editor protocol, handled in-process; the reply
+ * line (g_free), or NULL.  Works without a socket. */
+extern char *cmacs_lrgeditor_host_dispatch (CmacsLrgeditorHost *self,
+                                            const char *line);
 
 /* Input, in view (framebuffer) pixels.  Everything accumulates into the
  * next frame's LrgCanvasInput, so a press and release faster than a frame
@@ -109,6 +133,27 @@ extern gboolean cmacs_lrgeditor_host_take_level_changed (CmacsLrgeditorHost *sel
 /* State and actions. */
 extern gboolean cmacs_lrgeditor_host_is_playing (CmacsLrgeditorHost *self);
 extern gboolean cmacs_lrgeditor_host_should_quit (CmacsLrgeditorHost *self);
+
+/* What is in no file: the level and its sculpts, with TABS also pictures,
+ * data files, scripts and the sequence.  (transfer full), never NULL for
+ * a host. */
+extern char **cmacs_lrgeditor_host_list_unsaved (CmacsLrgeditorHost *self,
+                                                 gboolean tabs);
+
+/* TRUE while something only frames carry forward goes on (a job, a film
+ * drawn on the GPU, play, a voxel world streaming in, an animation). */
+extern gboolean cmacs_lrgeditor_host_needs_frame (CmacsLrgeditorHost *self);
+
+/* The clock while nothing is drawn: autosave and validation, no GL. */
+extern void cmacs_lrgeditor_host_idle (CmacsLrgeditorHost *self);
+
+/* libregnum's cache of generated assets, one for the whole process.
+ * DIRECTORY (nullable) can only be chosen before the first use; MAX_BYTES 0
+ * leaves the limit.  Returns the directory in use (borrowed). */
+extern const char *cmacs_lrgeditor_asset_cache_configure (const char *directory,
+                                                          gboolean enabled,
+                                                          guint64 max_bytes);
+extern gboolean cmacs_lrgeditor_asset_cache_get (guint64 *max_bytes);
 extern gint64 cmacs_lrgeditor_host_last_input_us (CmacsLrgeditorHost *self);
 extern const char *cmacs_lrgeditor_host_status (CmacsLrgeditorHost *self);
 extern gboolean cmacs_lrgeditor_host_activate_action (CmacsLrgeditorHost *self,

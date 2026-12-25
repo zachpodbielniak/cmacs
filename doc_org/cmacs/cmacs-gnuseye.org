@@ -46,11 +46,7 @@ inspector).  Keys: ~e~ entity list, ~i~ inspector, ~l~ layers, ~s~ search,
 ~F~ filter by kind, ~c~ clear filters, ~g~ refresh, ~f~ fly-to lat/lon, ~?~
 legend, ~q~ quit.
 
-The globe is a sun-lit 3D sphere (soft day/night terminator; the night
-side stays partly lit so markers everywhere remain readable) drawn as a
-real *political map* from Natural Earth + flagcdn data (downloaded +
-cached once), all in the globe's own lat/lon convention so it always lines
-up with the markers --- a plane over France is over France:
+The globe is a satellite view of the Earth, lit by the Sun where it is right now, with city lights on the night side, clouds, an atmosphere and the real star sky behind it (see [[*Imagery and appearance]]).  On top of that lies a real *political map* from Natural Earth + flagcdn data (downloaded + cached once), in the globe's own lat/lon convention so it always lines up with the markers --- a plane over France is over France:
 
 - coastlines (~cmacs-gnuseye-coastlines~)
 - country borders (~cmacs-gnuseye-borders~)
@@ -63,10 +59,7 @@ up with the markers --- a plane over France is over France:
 Colours are configurable (~cmacs-gnuseye-coastline-color~,
 ~-border-color~, ~-admin1-color~, ~-label-color~).
 
-(A raster ~cmacs-gnuseye-base-texture~ is also supported but experimental:
-the sphere mesh's UV layout does not match the marker convention, so a
-photographic texture will not align with the markers --- prefer the
-coastlines for an accurate, aligned Earth.)
+Colours may carry an alpha (~#rrggbbaa~); the defaults are thin and see-through, because the imagery already shows the land.  ~cmacs-gnuseye-map-detail~ picks the 1:50 million coastlines and borders (the default) or the coarser 1:110 million ones.  Lakes and admin-1 borders fade out with distance.  A country's name and flag come and go together: large countries first, small ones once you are near enough, none where the label of a marker or of a larger country already is.
 
 Markers are recognisable, heading-oriented 3D icons: aircraft are little
 planes (tapered nose, wings, engines, tail) floating at
@@ -109,6 +102,45 @@ every category starts collapsed*, so the globe opens clean (map only) and you
 opt into exactly the feeds you want.  Order and titles are configurable via
 ~cmacs-gnuseye-group-order~ and ~cmacs-gnuseye-group-titles~.
 
+* Imagery and appearance
+
+| Map | Shown |
+|-----+-------|
+| Earth by day | the lit side; the sea, found by its colour, has a sun glint |
+| city lights | the dark side, fading in over the terminator |
+| clouds | everywhere; off by itself while a radar or cloud-imagery layer shows |
+| stars and Milky Way | behind the globe, where they are over the Earth at that moment |
+| Sun, Moon, seven planets, Saturn's rings | the ~solar-system~ layer |
+
+The maps are by [[https://www.solarsystemscope.com/textures/][Solar System Scope]], *CC BY 4.0* (the legend, ~?~, and the inspector of a body say so too).  They are fetched when a globe is first opened, one after the other in the background, and kept in =~/.cache/cmacs/gnuseye/textures/= as =4k_earth_daymap.jpg= and so on.  A file appears there only when it arrived completely and decodes.  Until then, and without a network, the globe uses whatever smaller file there is (the 2k PNGs of earlier versions, for instance) or a plain ocean with a graticule.  ~M-x cmacs-gnuseye-maps-fetch~ tries again.
+
+| Option | Default | Meaning |
+|--------+---------+---------|
+| ~cmacs-gnuseye-texture-size~ | 4096 | width kept on disk and on the GPU: 2048, 4096 or 8192.  A 4096 map is about 45 MB of video memory, an 8192 one four times that |
+| ~cmacs-gnuseye-base-texture~ | nil | your own day map: any equirectangular image |
+| ~cmacs-gnuseye-night-legibility~ | 0.34 | brightness of the unlit side, of the Earth and of the planets |
+| ~cmacs-gnuseye-city-lights~ | 1.0 | 0 turns them off |
+| ~cmacs-gnuseye-cloud-opacity~ | 0.38 | 0 turns them off |
+| ~cmacs-gnuseye-atmosphere~ | 1.0 | haze at the limb and the warm band at the terminator |
+| ~cmacs-gnuseye-star-brightness~ | 1.5 | 0 turns the sky off |
+| ~cmacs-gnuseye-label-size~, ~-label-font~ | nil, sans-serif | labels |
+
+Set through Customize (or ~setopt~) they take effect on an open globe at once; after ~setq~, call ~M-x cmacs-gnuseye-maps-apply~.
+
+*NASA Blue Marble* is a good alternative day map: cloud-free, one picture for each month, public domain.  Get one of the 5400x2700 files from [[https://visibleearth.nasa.gov/collection/1484/blue-marble]] and
+
+#+begin_src elisp
+(setopt cmacs-gnuseye-base-texture "~/Pictures/world.topo.bathy.200407.3x5400x2700.jpg")
+#+end_src
+
+** How it is drawn
+
+Every map is a plain equirectangular image and is sampled as one.  The fragment shader turns the /model-space position/ of a pixel into latitude and longitude --- ~lat = asin(y)~, ~lon = atan2(-z, x)~, the inverse of the markers' formula --- so registration is exact at any size, and the texture coordinates of the sphere mesh (whose poles are on the Z axis) do not matter.  The derivatives for mip selection come from the position too, not from the angle, which jumps at 180 degrees; that is why there is no seam there.
+
+Decoding a map, scaling it and building its mip levels happens on a worker thread (=cmacs-gnuseye-texture.c=).  Emacs's thread only copies the result to the GPU, a few megabytes at a time, and swaps it in when it is complete.
+
+The globe has no frame clock.  It is drawn when something changed: input, a layer, a map that arrived, a flight of the camera, the sun.  However many layers a tick pushes, the markers are rebuilt once, just before the frame that shows them, and not at all while no window shows the globe.
+
 * Globe visualization
 
 Beyond markers and trails the globe supports:
@@ -117,7 +149,7 @@ Beyond markers and trails the globe supports:
   point is computed for the current time and fed to the globe shader, so the
   lit hemisphere tracks the actual time of day (refreshed every
   ~cmacs-gnuseye-sun-interval~ seconds; toggle with ~cmacs-gnuseye-day-night~).
-  The night side stays partly lit with a cool tint so markers remain readable.
+  The night side keeps a floor of ~cmacs-gnuseye-night-legibility~ so that markers remain readable.
 - *Filled polygons.*  Translucent regions draped on the sphere — weather
   *alert zones* (US NWS), aurora bands, country *choropleth* fills, and any
   AOI.  An entity may carry a ~:polygon~ ring (drawn per-tick, cleared with
@@ -259,20 +291,12 @@ light-time.
   (geocentric observer ephemerides), refreshed every 6 h.  Configure the
   body lists with ~cmacs-gnuseye-probes~ and ~cmacs-gnuseye-asteroids~.
 
-*Realistic surface maps*: each body renders as a textured sphere — real
-equirectangular maps (Solar System Scope, CC BY 4.0) fetched once into
-~~/.cache/cmacs/gnuseye/textures/~ and converted in-process to PNG via
-gdk-pixbuf.  Planets and the Moon get the same sun-lit day/night terminator
-as the Earth; the Sun renders unlit (self-luminous).  The Earth daymap
-doubles as the globe's default base texture (Blue-Marble style geography)
-when no ~cmacs-gnuseye-base-texture~ is configured.  Without the cache the
-bodies fall back to flat-coloured spheres (~cmacs-gnuseye-celestial-textures~
-toggles the whole feature).
+*Realistic surface maps*: each body renders as a textured sphere with its real map (see [[*Imagery and appearance]]), lit from where the Sun is drawn, so the phases are right.  The Sun shines by itself and has a glow; Saturn has its rings, tilted as they are, with the planet's shadow on them.  Until its map is there a body is a lit sphere of its own colour; ~cmacs-gnuseye-celestial-textures~ nil goes back to flat markers.
 
 *Nothing is fetched until a globe is open.* The maps, and the Natural Earth countries file behind click-a-country, are fetched (asynchronously) when ~M-x cmacs-gnuseye~ opens the globe, never when a GNU's Eye file is loaded. Loading is what a read-only caller does -- the =gnuseye_list_layers= tool, D-Bus =GnusEye.ListLayers= -- and it used to start ten downloads from solarsystemscope.com. A layer file with a one-time asset to fetch calls ~(cmacs-gnuseye-when-open FUNCTION)~ at top level in place of fetching there; the functions run from ~cmacs-gnuseye-open-hook~ at the end of ~cmacs-gnuseye~. =test/cmacs/cmacs-load-quiet-tests.el= loads every GNU's Eye file, and every subsystem a tool family requires, in a child Emacs with the network and process primitives replaced by recorders, and fails on any call.
 
-Click a body to fly out and frame it (the camera moves just outside its
-shell, with Earth behind it); ~.~ tracks it as it moves.  *~0~ (or Home) is
+Click a body to fly out and frame it (the camera stops on the side the Sun
+shines on); ~.~ tracks it as it moves.  *~0~ (or Home) is
 the "go back to Earth" button*: it clears the selection and returns to the
 standard Earth orbit view from anywhere in the system.
 
@@ -462,7 +486,7 @@ all keyless by default, one key (~W~) for the full showcase:
 - *Precipitation radar* — the RainViewer world composite draped onto the
   sphere; ~R~ animates the ~13 recent frames (plus nowcast) as a loop.
   Frames are composed once (tiles → mercator→equirect reprojection →
-  the globe's mesh-UV warp) and cached, so stepping is one cheap texture
+  an equirectangular frame) and cached, so stepping is one cheap texture
   upload.  The optional OpenWeatherMap provider adds keyed tile styles.
 - *Cloud imagery* — one NASA GIBS WMS world image per refresh, draped
   translucently with luminance→opacity; ~E~ (*Earth today*) instead
@@ -479,10 +503,7 @@ all keyless by default, one key (~W~) for the full showcase:
   with current conditions, 48-h sparklines, and WMO weather glyphs;
   also inspector action ~p~ on any entity.
 
-The raster drapes composite into the globe's own albedo (through the
-same mesh-UV warp as the base texture), so they register exactly with
-the markers, rotate with the globe, and get the day/night terminator
-for free; markers, cones, coastlines, and labels always draw on top.
+The raster drapes are composited into one equirectangular map that the globe's shader lays over the imagery, which stays untouched.  They register exactly with the markers, rotate with the globe, and get the day/night terminator for free; markers, cones, coastlines, and labels always draw on top.  Frames are cached with premultiplied alpha, so a shower has no dark outline where it is filtered.
 US alert-zone polygons (~nws-alerts~, in the natural group) complete
 the severe-weather picture.
 
@@ -525,7 +546,7 @@ DEFUN; these are convenience wrappers.)
 
 * libregnum additions
 
-gnuseye needed three small, generic (gnuseye-agnostic) additions to
+gnuseye needed a few small, generic (gnuseye-agnostic) additions to
 libregnum:
 
 - A *persistent background-model slot* on the render context, drawn first
@@ -537,6 +558,9 @@ libregnum:
 - A single *click router* (~cmacs-libregnum--node-clicked~) so each scene
   mode decides what a node click means; the globe routes it to the entity
   detail view, the tree keeps drilling/visiting files.
+- A *sky model*, *shells* (see-through models: the atmosphere, the rings),
+  map labels inside the picture, and a *prepare hook* that runs before each
+  frame, where the globe rebuilds its markers if they changed.
 
 * Coordinate system
 
@@ -560,8 +584,8 @@ reference (Vallado/CelesTrak) and validate against its test vectors.
 
 * Performance notes
 
-Markers and arcs are individual drawables with per-marker pick, capped
-around a few thousand at 60 FPS through the FBO.  Layers bound their marker
+Markers are individual drawables with per-marker pick, capped
+around a few thousand.  All lines --- the map's hundred thousand segments, trails, drop-lines --- are one vertex buffer and one draw per kind (=cmacs-gnuseye-lines.c=), a constant width in pixels.  Layers bound their marker
 count (e.g. ~cmacs-gnuseye-air-max~) and should scope fetches to the area of
 interest.  A batched dynamic mesh (one draw call, no per-marker pick) is the
 escalation path for tens of thousands of contacts.
@@ -585,7 +609,7 @@ layers, more panels, a disk history store with long replay + backtesting, and
 the LLM analytics engines.
 
 v4 added (see *Meteorology*): the draped raster overlay channels (compose /
-warp / composite into the albedo, with a per-channel frame cache for
+composite over the imagery, with a per-channel frame cache for
 animation), tropical cyclones with full advisory anatomy, animated
 RainViewer radar, GIBS cloud imagery + the live *Earth today* re-skin,
 wind-flow particles (~:transient~ layers), view-following METARs, the
@@ -605,13 +629,16 @@ strongly-concave country fills, and full SGP4/SDP4.
 | Path                                   | Role                              |
 |----------------------------------------+-----------------------------------|
 | ~cmacs/gnuseye/cmacs-gnuseye-globe.c~  | render half (textured globe etc.) |
+| ~cmacs/gnuseye/cmacs-gnuseye-texture.c~ | map loading on worker threads (render half) |
+| ~cmacs/gnuseye/cmacs-gnuseye-lines.c~  | coastlines, borders, trails (render half) |
 | ~cmacs/gnuseye/cmacs-gnuseye-geo.c~    | geodesy DEFUNs                    |
 | ~cmacs/gnuseye/cmacs-gnuseye-sgp4.c~   | TLE parse + propagation           |
 | ~cmacs/gnuseye/cmacs-gnuseye-http.c~   | async HTTP                        |
 | ~cmacs/gnuseye/cmacs-gnuseye-defuns.c~ | Elisp ↔ globe boundary            |
-| ~cmacs/gnuseye/cmacs-gnuseye-overlay-render.c~ | weather drapes: compose/warp/composite (render half) |
+| ~cmacs/gnuseye/cmacs-gnuseye-overlay-render.c~ | weather drapes: compose/composite (render half) |
 | ~cmacs/gnuseye/cmacs-gnuseye-overlay.c~ | weather-overlay DEFUNs (lisp half) |
 | ~lisp/cmacs/cmacs-gnuseye.el~          | layer model, mode, UI, viz, motion |
+| ~lisp/cmacs/cmacs-gnuseye-maps.el~     | which maps, fetching them, appearance options |
 | ~lisp/cmacs/cmacs-gnuseye-{astro,air,marine,weather}.el~ | core layers |
 | ~lisp/cmacs/cmacs-gnuseye-meteo.el~    | meteorology: cyclones/radar/clouds/wind/METAR/forecast |
 | ~lisp/cmacs/cmacs-gnuseye-overlay.el~  | raster/tile engine (downloads, slippy math, frame driver) |

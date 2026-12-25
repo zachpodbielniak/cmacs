@@ -24,6 +24,7 @@
 #include "cmacs-lrgscript-game.h"
 #include "cmacs-libregnum.h"
 #include "cmacs-eval-dispatch.h"
+#include "cmacs-gobject.h"
 #include <glib.h>
 
 /* game-id (fixnum) -> hook plist (:startup :update :fixed-update :draw
@@ -32,7 +33,7 @@ static Lisp_Object Vcmacs_lrgscript__games;
 
 /* Cached hook keyword symbols. */
 static Lisp_Object QCg_startup, QCg_update, QCg_fixed_update, QCg_draw,
-  QCg_shutdown, QCg_focus_gained, QCg_focus_lost;
+  QCg_shutdown, QCg_focus_gained, QCg_focus_lost, QCg_level_ready, QCg_fit;
 
 static guint64 cmacs_lrgscript__next_game_id = 1;
 
@@ -57,6 +58,18 @@ hook_keyword (CmacsLrgScriptHook hook)
     case CMACS_LRGSCRIPT_HOOK_FOCUS_LOST:   return QCg_focus_lost;
     default:                                return Qnil;
     }
+}
+
+/* Call FN, a hook of game GAME_ID, with NARGS (0 or 1) arguments.  Nothing
+   gets out of it: see cmacs_dispatch_safe_callN_value.  */
+static void
+call_hook (guint64 game_id, Lisp_Object fn, int nargs, Lisp_Object arg)
+{
+  specpdl_ref count = SPECPDL_INDEX ();
+
+  specbind (Qcmacs_lrgscript_game, make_uint (game_id));
+  cmacs_dispatch_safe_callN_value (fn, nargs, nargs > 0 ? &arg : NULL);
+  unbind_to (count, Qnil);
 }
 
 /* Called by the C game template each frame (from the FBO drive loop, a GLib
@@ -85,14 +98,32 @@ cmacs_lrgscript_game_dispatch (guint64 game_id, CmacsLrgScriptHook hook,
 
   if (hook == CMACS_LRGSCRIPT_HOOK_UPDATE
       || hook == CMACS_LRGSCRIPT_HOOK_FIXED_UPDATE)
-    {
-      Lisp_Object arg = make_float (delta);
-      cmacs_dispatch_safe_callN_value (fn, 1, &arg);
-    }
+    call_hook (game_id, fn, 1, make_float (delta));
   else
-    cmacs_dispatch_safe_callN_value (fn, 0, NULL);
+    call_hook (game_id, fn, 0, Qnil);
 
   return TRUE;
+}
+
+/* The level a game asked for is in, or is not.  Called from its frame.  */
+void
+cmacs_lrgscript_game_level_ready (guint64 game_id, const gchar *error)
+{
+  Lisp_Object plist, fn;
+
+  if (NILP (Vcmacs_lrgscript__games))
+    return;
+  plist = Fgethash (make_uint (game_id), Vcmacs_lrgscript__games, Qnil);
+  fn = Fplist_get (plist, QCg_level_ready, Qnil);
+  if (!NILP (fn))
+    call_hook (game_id, fn, 1, error != NULL ? build_string (error) : Qnil);
+}
+
+void
+cmacs_lrgscript_game_forget (guint64 game_id)
+{
+  if (!NILP (Vcmacs_lrgscript__games))
+    Fremhash (make_uint (game_id), Vcmacs_lrgscript__games);
 }
 
 DEFUN ("cmacs-lrgscript-run-game", Fcmacs_lrgscript_run_game,
@@ -107,6 +138,13 @@ HOOKS is a plist of loop callbacks:
   :shutdown      (lambda ())        once, on teardown
   :focus-gained  (lambda ())        window/buffer gained focus
   :focus-lost    (lambda ())        window/buffer lost focus
+  :level-ready   (lambda (error))   the level asked for with
+                                    `cmacs-lrgscript-game-load-level' is in,
+                                    or ERROR, a string, says why not
+
+and, when `:fit' is non-nil, what `:draw' draws in WIDTH x HEIGHT is scaled to
+the size of the view, which follows its window; otherwise `:draw' has the view
+itself.  During a hook `cmacs-lrgscript-game' is the game's id.
 
 TITLE is the game/window title; WIDTH and HEIGHT default to 640x480.  Returns
 an integer game id.  The game renders into BUFFER's libregnum view and is
@@ -150,7 +188,10 @@ usage: (cmacs-lrgscript-run-game BUFFER HOOKS &optional TITLE WIDTH HEIGHT)  */)
       ctitle = SSDATA (keep_title);
     }
 
-  if (!cmacs_lrgscript_game_run_in_ctx (ctx, id, ctitle, w, h, &err))
+  if (!cmacs_lrgscript_game_run_in_ctx (ctx, id, ctitle, w, h,
+                                        !NILP (Fplist_get (hooks, QCg_fit,
+                                                           Qnil)),
+                                        &err))
     {
       Fremhash (make_uint (id), Vcmacs_lrgscript__games);
       Lisp_Object m = build_string (err ? err : "game startup failed");
@@ -178,8 +219,105 @@ DEFUN ("cmacs-lrgscript-stop-game", Fcmacs_lrgscript_stop_game,
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (v)
     cmacs_libregnum_view_destroy (v);
-  /* The per-game hook entries are left to GC with the buffer's view; a new run
-   * allocates a fresh id.  (Games are few and short-lived; no leak of note.) */
+  return Qt;
+}
+
+static guint64
+check_game (Lisp_Object id)
+{
+  CHECK_FIXNAT (id);
+  return (guint64) XFIXNAT (id);
+}
+
+DEFUN ("cmacs-lrgscript-game-view", Fcmacs_lrgscript_game_view,
+       Scmacs_lrgscript_game_view, 1, 1, 0,
+       doc: /* Return (WIDTH HEIGHT SCALE X Y) for the game with ID.
+WIDTH and HEIGHT are the size of its view in pixels.  A point (PX PY) of its
+`:draw' hook is at (PX*SCALE+X PY*SCALE+Y) in the view.
+Return nil when there is no such game any more.  */)
+  (Lisp_Object id)
+{
+  gint w = 0, h = 0;
+  gdouble scale, ox, oy;
+
+  if (!cmacs_lrgscript_game_get_view (check_game (id), &w, &h, &scale,
+                                      &ox, &oy))
+    return Qnil;
+  return list5 (make_fixnum (w), make_fixnum (h), make_float (scale),
+                make_float (ox), make_float (oy));
+}
+
+DEFUN ("cmacs-lrgscript-game-load-level", Fcmacs_lrgscript_game_load_level,
+       Scmacs_lrgscript_game_load_level, 2, 4, 0,
+       doc: /* Load the libregnum level FILE into the game with ID.
+FILE becomes a world that is stepped and drawn under what the game's `:draw'
+hook draws.  It is loaded before the game's next frame, and the game's
+`:level-ready' hook is then called.  Loading blocks Emacs for as long as FILE
+names things that are not in libregnum's asset cache yet;
+`cmacs-lrgscript-play' has them made by another process first.
+
+QUALITY is the name of an `LrgRenderQuality' level ("low"), or nil for what
+FILE says.  The scripts of the level, which can be native code, are left out
+unless SCRIPTS is non-nil.  A game takes one level.  */)
+  (Lisp_Object id, Lisp_Object file, Lisp_Object quality, Lisp_Object scripts)
+{
+  guint64 game = check_game (id);
+  Lisp_Object path;
+
+  CHECK_STRING (file);
+  if (!NILP (quality))
+    CHECK_STRING (quality);
+  path = ENCODE_FILE (Fexpand_file_name (file, Qnil));
+  if (!cmacs_lrgscript_game_set_level (game, SSDATA (path),
+                                       NILP (quality) ? NULL
+                                       : SSDATA (quality),
+                                       !NILP (scripts)))
+    xsignal1 (Qcmacs_lrgscript_error,
+              build_string ("no such game or render quality, or the game"
+                            " has a level already"));
+  return Qt;
+}
+
+DEFUN ("cmacs-lrgscript-game-world", Fcmacs_lrgscript_game_world,
+       Scmacs_lrgscript_game_world, 1, 1, 0,
+       doc: /* Return the LrgWorld3D of the game with ID, a GObject.
+nil without a level, or before it is loaded.  Use it with `gi-method'.  */)
+  (Lisp_Object id)
+{
+  gpointer world = cmacs_lrgscript_game_get_world (check_game (id));
+  return world != NULL ? cmacs_gobject_wrap (G_OBJECT (world)) : Qnil;
+}
+
+DEFUN ("cmacs-lrgscript-game-renderer", Fcmacs_lrgscript_game_renderer,
+       Scmacs_lrgscript_game_renderer, 1, 1, 0,
+       doc: /* Return the LrgWorld3DRenderer of the game with ID, a GObject.
+nil without a level, or before it is loaded.  Use it with `gi-method'.  */)
+  (Lisp_Object id)
+{
+  gpointer renderer = cmacs_lrgscript_game_get_renderer (check_game (id));
+  return renderer != NULL ? cmacs_gobject_wrap (G_OBJECT (renderer)) : Qnil;
+}
+
+DEFUN ("cmacs-lrgscript--bake-level", Fcmacs_lrgscript__bake_level,
+       Scmacs_lrgscript__bake_level, 1, 1, 0,
+       doc: /* Make what the level FILE names, into libregnum's asset cache.
+This can take minutes and blocks, so it refuses to run in an Emacs that
+somebody uses: only with --batch.  Prints lines of "PERCENT NAME".  */)
+  (Lisp_Object file)
+{
+  Lisp_Object path;
+  gchar *err = NULL;
+
+  CHECK_STRING (file);
+  if (!noninteractive)
+    error ("Only for a batch Emacs");
+  path = ENCODE_FILE (Fexpand_file_name (file, Qnil));
+  if (!cmacs_lrgscript_bake_level (SSDATA (path), &err))
+    {
+      Lisp_Object msg = build_string (err);
+      g_free (err);
+      xsignal1 (Qcmacs_lrgscript_error, msg);
+    }
   return Qt;
 }
 
@@ -193,6 +331,10 @@ syms_of_cmacs_lrgscript_game_defuns (void)
   QCg_shutdown     = intern_c_string (":shutdown");
   QCg_focus_gained = intern_c_string (":focus-gained");
   QCg_focus_lost   = intern_c_string (":focus-lost");
+  QCg_level_ready  = intern_c_string (":level-ready");
+  QCg_fit          = intern_c_string (":fit");
+  staticpro (&QCg_level_ready);
+  staticpro (&QCg_fit);
   staticpro (&QCg_startup);
   staticpro (&QCg_update);
   staticpro (&QCg_fixed_update);
@@ -206,6 +348,16 @@ syms_of_cmacs_lrgscript_game_defuns (void)
 
   defsubr (&Scmacs_lrgscript_run_game);
   defsubr (&Scmacs_lrgscript_stop_game);
+  defsubr (&Scmacs_lrgscript_game_view);
+  defsubr (&Scmacs_lrgscript_game_load_level);
+  defsubr (&Scmacs_lrgscript_game_world);
+  defsubr (&Scmacs_lrgscript_game_renderer);
+  defsubr (&Scmacs_lrgscript__bake_level);
+
+  DEFSYM (Qcmacs_lrgscript_game, "cmacs-lrgscript-game");
+  DEFVAR_LISP ("cmacs-lrgscript-game", Vcmacs_lrgscript_game,
+               doc: /* The id of the game whose hook is running, else nil.  */);
+  Vcmacs_lrgscript_game = Qnil;
 }
 
 #endif /* HAVE_CMACS_LRGSCRIPT */

@@ -39,27 +39,25 @@
 #define SB_MAX_NODE_DRAWABLES 12000
 #define SB_MAX_EDGE_DRAWABLES 24000
 
-/* Edge alpha at rest.  Very low, and it has to be: with every
- * department open this graph draws well over a thousand links, and at
- * any alpha you would pick by looking at ONE edge, a thousand of them
- * overlap into a solid white mat across the middle of the map that
- * hides the nodes they exist to relate. */
-#define SB_EDGE_ALPHA 26
-/* ...and even that is only right up to a point.  The real notes graph
-   draws 4700 links, and at 26 each they sum into a solid haze that
-   hides the disc.  So the rest alpha is HELD to 26 up to SB_EDGE_FULL
-   edges and scaled down as 1/m past it, to a floor that keeps the
-   structure faintly present.  One function, used by the build pass and
-   the flag pass both, because the two must agree or a recolour
-   flattens every edge. */
-#define SB_EDGE_FULL  700
-#define SB_EDGE_FLOOR 5
+/* A link at rest.  Drawn with ordinary blending, so a thousand of them on
+ * one spot settle at their own colour instead of adding up to white --
+ * but they still settle at SOLID, and a solid mat hides the nodes it is
+ * there to relate.  So the more links there are the fainter each is:
+ * SB_EDGE_ALPHA for the first SB_EDGE_FULL, then falling as a power a
+ * little gentler than 1/m, to a floor that keeps the structure present.
+ * One function, used by the build pass and the flag pass both, because
+ * the two must agree or a recolour flattens every edge. */
+#define SB_EDGE_ALPHA 140
+#define SB_EDGE_FULL  60
+#define SB_EDGE_FLOOR 16
+#define SB_EDGE_WIDTH 1.3f
 
 static guint8
 edge_rest_alpha (guint m)
 {
   double a = (double) SB_EDGE_ALPHA;
-  if (m > SB_EDGE_FULL) a = a * (double) SB_EDGE_FULL / (double) m;
+  if (m > SB_EDGE_FULL)
+    a *= pow ((double) SB_EDGE_FULL / (double) m, 0.36);
   return (guint8) CLAMP (a, (double) SB_EDGE_FLOOR, (double) SB_EDGE_ALPHA);
 }
 
@@ -67,9 +65,16 @@ edge_rest_alpha (guint m)
  * here are perspective (see set_projection). */
 #define SB_FOV 40.0
 
-/* Vertices in a band guide.  High enough that a large ring reads as a
- * circle rather than a polygon. */
-#define SB_BAND_VERTICES 96
+/* Where the 3D view starts from, in radians.  High enough to look INTO
+   the dish -- from lower down the near side hides the middle -- and low
+   enough that it still is one. */
+#define SB_VIEW_AZIMUTH   0.42
+#define SB_VIEW_ELEVATION 0.66
+
+/* Stations round a lane, and curved pieces in a band guide -- each of
+ * which is a smooth arc in itself. */
+#define SB_BAND_VERTICES 128
+#define SB_GUIDE_ARCS    24
 
 /* The dressing: luminous band LANES and a galactic CORE.
  *
@@ -82,10 +87,11 @@ edge_rest_alpha (guint m)
  * a place, not a light, and the nodes have to stay the brightest thing
  * on it.  Widths are fractions of the ring gap so they scale with the
  * layout. */
-#define SB_LANE_IN      0.30   /* inner skirt width, ring gaps */
-#define SB_LANE_OUT     0.45   /* outer skirt width, ring gaps */
-#define SB_LANE_PEAK    118    /* additive alpha on the hub circle */
-#define SB_LANE_MID     66     /* additive alpha at the members' outer row */
+#define SB_LANE_IN      0.42   /* inner skirt width, ring gaps */
+#define SB_LANE_OUT     0.70   /* outer skirt width, ring gaps */
+#define SB_LANE_PEAK    54     /* additive alpha on the hub circle */
+#define SB_LANE_MID     30     /* additive alpha at the members' outer row */
+#define SB_LANE_STEPS   6      /* stations across a skirt */
 
 /* The core is three additive glows and a fading disc on the origin:
    white-hot, then warm, then a cool corona, each wider than the last.
@@ -95,9 +101,9 @@ edge_rest_alpha (guint m)
    pinprick under the centre label.  The DISC is sized from the
    innermost band, so the flat bright part stays inside the Skills ring
    and does not paint over it. */
-#define SB_CORE_HOT_SIZE   0.11   /* x outer radius */
-#define SB_CORE_WARM_SIZE  0.21
-#define SB_CORE_COOL_SIZE  0.34   /* any wider and the corona paints the
+#define SB_CORE_HOT_SIZE   0.10   /* x outer radius */
+#define SB_CORE_WARM_SIZE  0.22
+#define SB_CORE_COOL_SIZE  0.40   /* any wider and the corona paints the
                                      inner lanes blue */
 #define SB_CORE_DISC       0.85   /* x innermost band radius */
 
@@ -110,7 +116,6 @@ edge_rest_alpha (guint m)
 typedef struct
 {
   GPtrArray *node_shapes;   /* LrgShape3D*, borrowed, emission order */
-  GPtrArray *edge_shapes;   /* LrgLine3D*,  borrowed, emission order */
 
   /* Graph index -> emission index, or -1 when not emitted.  The shape
      arrays and the render context's node table are in EMISSION order
@@ -119,12 +124,19 @@ typedef struct
      department hides its whole subtree.  Reading node flags with a
      graph index would recolour the wrong nodes. */
   GArray    *node_emit;     /* gint32, one per graph node */
-  GArray    *edge_emit;     /* gint32, one per graph edge */
+  GArray    *edge_link;     /* gint32, one per graph edge: its link in the
+                               render context, or -1 */
+  GArray    *edge_flip;     /* guint8, one per graph edge: drawn from b to
+                               a, so that its lights run outward from the
+                               selection */
 
   gboolean   flat;
+  gboolean   concentric;   /* bands about the origin, not a force cloud */
+  double     reach;        /* the disc's outer radius */
+  double     bundle;       /* how far a long link bends to the centre */
+  double     azimuth, elevation;   /* where the 3D view starts, radians */
   double     link_phase;   /* travelling-light phase, radians */
-  GPtrArray *spark_shapes; /* LrgLine3D pool, repositioned each frame */
-  GPtrArray *node_hilite;  /* LrgSphere3D*, one per emitted node */
+  GArray    *node_ring;    /* gint32 ring index, or -1, per node */
   GArray    *node_orb;     /* gint32 billboard index, or -1, per node */
   GArray    *node_glow;    /* gint32 glow billboard index, or -1 */
   gboolean   shading;      /* light the nodes */
@@ -142,63 +154,32 @@ typedef struct
                               bug. */
 } SceneState;
 
-/* A node is a flat disc without one.  raylib draws an unlit sphere in a
-   single colour, so size is the only depth cue the glyphs have; a small
-   bright sphere set toward a fixed light gives the specular that makes
-   the eye read a ball.  Cheaper and far more robust than a shader: the
-   lighting path in this renderer only applies to MESH_ASSET models and
-   only inside the editor build.
-
-   Spheres do not use that trick any more -- they are drawn as real, lit
-   geometry by the renderer's orb pass (see orb_lod_for).  The offset
-   highlight is still what shades the glyphs that are NOT spheres, whose
-   shape carries meaning an orb cannot. */
-#define SB_LIGHT_X (-0.45)
-#define SB_LIGHT_Y ( 0.60)
-#define SB_LIGHT_Z ( 0.65)
-/* The highlight has to break the SURFACE to be seen at all: at offset
-   O and radius R (both fractions of the node radius) it reaches O + R,
-   so anything under 1.0 leaves it buried inside an opaque sphere,
-   perfectly computed and completely invisible.  These put its cap just
-   proud of the surface, which is what reads as a specular rather than
-   as a bump. */
-/* Which glyphs are spheres, and may therefore be drawn by the orb pass
-   without losing anything.  A skill is a faceted gem and an application
-   is a hex prism; their shape carries meaning a sphere cannot. */
-static gboolean
-orb_kind_p (CmacsSbKind kind)
+/* What each role is drawn as.  An application is a hexagonal plate and a
+   skill a cut stone; everything else is a ball. */
+static int
+orb_shape_for (CmacsSbKind kind)
 {
   switch (kind)
     {
-    case CMACS_SB_KIND_SKILL:
-    case CMACS_SB_KIND_APP:
-      return FALSE;
-    default:
-      return TRUE;
+    case CMACS_SB_KIND_SKILL: return CMACS_LIBREGNUM_ORB_GEM;
+    case CMACS_SB_KIND_APP:   return CMACS_LIBREGNUM_ORB_PRISM;
+    default:                  return -1;
     }
 }
 
 /* How many triangles a node is worth.
  *
- * Real geometry costs vertices, and this map routinely draws well over a
- * thousand nodes at once, so the LOD is the whole reason the change from
- * flat impostors to lit spheres is affordable.  A department hub is a
- * landmark you fly to and look at; a leaf is a few pixels across, where
- * the difference between twenty facets and two hundred is invisible and
- * the difference in cost is not.
- *
- * The floor drops one step further once the map is busy: past
- * SB_ORB_CROWD nodes no individual leaf is being examined -- you are
- * reading structure, not looking at one ball -- and the cheapest sphere
- * still reads as round at that size.  Measured at 1200x900 on the real
- * notes graph, 1400 nodes cost 12.1 ms a frame at the middle tier and
- * 7.0 ms at the low one; a threshold above the map's own node count
- * would therefore have made the ladder decorative. */
+ * Shading is per pixel, so this only decides how round the outline is.  A
+ * hub is a landmark you fly to and look at; a leaf is a few pixels
+ * across, and past SB_ORB_CROWD nodes no single leaf is being examined
+ * at all. */
 #define SB_ORB_CROWD 1200
 
 static int
 orb_lod_for (CmacsSbKind kind, guint n_visible)
 {
+  if (orb_shape_for (kind) >= 0)
+    return orb_shape_for (kind);
   if (kind == CMACS_SB_KIND_HUB || kind == CMACS_SB_KIND_CENTRE)
     return CMACS_LIBREGNUM_ORB_LOD_HIGH;
   if (n_visible > SB_ORB_CROWD)
@@ -206,27 +187,17 @@ orb_lod_for (CmacsSbKind kind, guint n_visible)
   return CMACS_LIBREGNUM_ORB_LOD_MED;
 }
 
-#define SB_HILITE_R    0.34   /* highlight radius, as a fraction */
-#define SB_HILITE_OFF  0.78   /* how far toward the light, as a fraction */
-
-/* Beads are a fixed pool, not one drawable per lit edge: a note with a
-   hundred links would otherwise add a hundred drawables on every
-   selection change, and removing them again means a rebuild. */
-#define SB_N_SPARKS 1024
-/* Beads per lit edge, and how much of the gap between two of them one
-   bead fills.  Evenly spaced and marching together, which is what makes
-   a line of them read as a rope light rather than as dashes: the eye
-   picks up the direction from the whole run, not from one segment. */
-#define SB_BEADS_MAX 6
-#define SB_BEAD_FILL 0.30
+/* Lights along a lit link: about one for every this many ring gaps of its
+   length, so a long rope has more of them and they all travel at one
+   speed. */
+#define SB_BEAD_GAPS 0.75
+#define SB_BEADS_MAX 9
 
 /* Defined below, used by apply_flags which appears first. */
 static gboolean node_in_selection (CmacsGraph *g, gint sel, guint i);
 static void     scene_dress (CmacsLibregnumRenderCtx *r,
                              CmacsGraphLayout *layout, int dims,
                              double ring_gap);
-static void     scene_step_sparks (CmacsLibregnumRenderCtx *r, SceneState *st,
-                                   CmacsGraph *g, gint sel_graph);
 
 static GHashTable *s_states;    /* CmacsLibregnumRenderCtx* -> SceneState* */
 
@@ -237,13 +208,12 @@ scene_state_free (gpointer p)
 
   if (!st) return;
   if (st->node_shapes) g_ptr_array_free (st->node_shapes, TRUE);
-  if (st->edge_shapes) g_ptr_array_free (st->edge_shapes, TRUE);
-  if (st->spark_shapes) g_ptr_array_free (st->spark_shapes, TRUE);
-  if (st->node_hilite) g_ptr_array_free (st->node_hilite, TRUE);
+  if (st->node_ring) g_array_free (st->node_ring, TRUE);
   if (st->node_orb) g_array_free (st->node_orb, TRUE);
   if (st->node_glow) g_array_free (st->node_glow, TRUE);
   if (st->node_emit)   g_array_free (st->node_emit, TRUE);
-  if (st->edge_emit)   g_array_free (st->edge_emit, TRUE);
+  if (st->edge_link)   g_array_free (st->edge_link, TRUE);
+  if (st->edge_flip)   g_array_free (st->edge_flip, TRUE);
   if (st->keep)        g_hash_table_unref (st->keep);
   g_free (st);
 }
@@ -265,16 +235,18 @@ scene_state (CmacsLibregnumRenderCtx *r, gboolean create)
       st = g_new0 (SceneState, 1);
       /* No element free func: the entries are borrowed. */
       st->node_shapes = g_ptr_array_new ();
-      st->edge_shapes = g_ptr_array_new ();
-      st->spark_shapes = g_ptr_array_new ();
-      st->node_hilite = g_ptr_array_new ();
+      st->node_ring = g_array_new (FALSE, FALSE, sizeof (gint32));
       st->node_orb = g_array_new (FALSE, FALSE, sizeof (gint32));
       st->node_glow = g_array_new (FALSE, FALSE, sizeof (gint32));
       st->shading = TRUE;
       st->glow = TRUE;
       st->ring_filter = -1;
       st->node_emit   = g_array_new (FALSE, FALSE, sizeof (gint32));
-      st->edge_emit   = g_array_new (FALSE, FALSE, sizeof (gint32));
+      st->edge_link   = g_array_new (FALSE, FALSE, sizeof (gint32));
+      st->edge_flip   = g_array_new (FALSE, TRUE, sizeof (guint8));
+      st->bundle      = 0.45;
+      st->azimuth     = SB_VIEW_AZIMUTH;
+      st->elevation   = SB_VIEW_ELEVATION;
       g_hash_table_insert (s_states, r, st);
     }
   return st;
@@ -308,39 +280,121 @@ unpack_rgba (guint32 rgba, guint8 *cr, guint8 *cg, guint8 *cb, guint8 *ca)
   if (*ca == 0) *ca = 0xFF;
 }
 
-/* Mute an edge toward its endpoints' own colour, lifted slightly.  The
+/* An endpoint's own colour, muted and lifted slightly.  The
    lift keeps a link between two dark nodes visible; keeping most of the
    hue is what makes a bundle of links read as belonging to the
    departments it joins rather than as generic white noise laid over
    them.  Same single-source-of-truth rule as roamgraph: the build pass
    and the flag pass must agree or recolouring flattens every edge. */
-static guint8
-edge_tint (guint8 x, guint8 y)
+static guint32
+edge_tint (guint32 rgba, guint8 alpha)
 {
-  int avg = ((int) x + (int) y) / 2;
-  return (guint8) ((avg * 2 + 110) / 3);
+  guint8 cr, cg, cb, ca;
+
+  unpack_rgba (rgba ? rgba : 0x7FA8D8FFu, &cr, &cg, &cb, &ca);
+  cr = (guint8) (((int) cr * 5 + 170) / 6);
+  cg = (guint8) (((int) cg * 5 + 180) / 6);
+  cb = (guint8) (((int) cb * 5 + 215) / 6);
+  return ((guint32) cr << 24) | ((guint32) cg << 16) | ((guint32) cb << 8)
+         | alpha;
 }
 
-static GrlColor *
-edge_base_color (CmacsGraphEdge *e, CmacsGraphNode *a, CmacsGraphNode *b,
-                 guint8 alpha)
+/* The colours of edge E at its ends: each end in its own node's colour,
+   so a link between departments runs from one to the other. */
+static void
+edge_colors (CmacsGraphEdge *e, CmacsGraphNode *a, CmacsGraphNode *b,
+             guint8 alpha, guint32 *ca, guint32 *cb)
 {
-  guint8 ar, ag, ab, aa, br, bg, bb, ba;
-
   /* Similarity edges keep their own violet so they are never mistaken
      for a connection the user actually made. */
   if (e->kind == CMACS_GRAPH_EDGE_SIM)
-    return grl_color_new (150, 110, 210, alpha);
+    {
+      *ca = *cb = 0x966ED200u | alpha;
+      return;
+    }
+  *ca = edge_tint (a->rgba, alpha);
+  *cb = edge_tint (b->rgba, alpha);
+}
 
-  unpack_rgba (a->rgba ? a->rgba : 0x7FA8D8FFu, &ar, &ag, &ab, &aa);
-  unpack_rgba (b->rgba ? b->rgba : 0x7FA8D8FFu, &br, &bg, &bb, &ba);
-  return grl_color_new (edge_tint (ar, br), edge_tint (ag, bg),
-                        edge_tint (ab, bb), alpha);
+/* Where the curve from A to B bends toward.
+ *
+ * In a map of bands it is the centre, by way of the two departments: all
+ * the links from one to another share the point between their hubs, so
+ * they gather on the way and part again near their ends, and a thousand
+ * of them are a few streams rather than a hatching.  The pull grows with
+ * the length, and a link to a neighbour stays all but straight.  In a cloud
+ * there is no centre to speak of, and a slight bow -- always to the same
+ * side, seen from the first end -- keeps two links apart that would
+ * otherwise lie on one line. */
+static void
+link_control (SceneState *st, CmacsGraph *g, CmacsGraphNode *a,
+              CmacsGraphNode *b, float c[3])
+{
+  double dx = (double) b->x - (double) a->x;
+  double dy = (double) b->y - (double) a->y;
+  double dz = (double) b->z - (double) a->z;
+  double len = sqrt (dx * dx + dy * dy + dz * dz);
+
+  c[0] = 0.5f * (a->x + b->x);
+  c[1] = 0.5f * (a->y + b->y);
+  c[2] = 0.5f * (a->z + b->z);
+  if (len < 1e-6 || st->bundle <= 0.0) return;
+
+  if (st->concentric)
+    {
+      double pull = st->bundle * MIN (1.0, len / MAX (st->reach, 1.0));
+      CmacsGraphNode *ha = (a->parent >= 0 && a->parent != b->parent)
+                             ? cmacs_graph_node (g, (guint) a->parent) : NULL;
+      CmacsGraphNode *hb = (b->parent >= 0 && a->parent != b->parent)
+                             ? cmacs_graph_node (g, (guint) b->parent) : NULL;
+
+      if (ha && hb && ha->visible && hb->visible)
+        {
+          float k = (float) MIN (1.0, 2.0 * st->bundle);
+          c[0] += k * (0.5f * (ha->x + hb->x) - c[0]);
+          c[1] += k * (0.5f * (ha->y + hb->y) - c[1]);
+          c[2] += k * (0.5f * (ha->z + hb->z) - c[2]);
+        }
+      c[0] *= (float) (1.0 - pull);
+      c[2] *= (float) (1.0 - pull);
+      /* In 3D the height is not part of the distance to the axis: the
+         link stays above the dish it crosses. */
+      if (st->flat) c[1] *= (float) (1.0 - pull);
+    }
+  else if (st->flat)
+    {
+      c[0] += (float) (-dy * 0.16 * st->bundle);
+      c[1] += (float) ( dx * 0.16 * st->bundle);
+    }
+  else
+    c[1] += (float) (len * 0.16 * st->bundle);
+}
+
+/* Put edge I's link where its nodes are. */
+static void
+place_link (CmacsLibregnumRenderCtx *r, SceneState *st, CmacsGraph *g,
+            guint i)
+{
+  CmacsGraphEdge *e = cmacs_graph_edge (g, i);
+  gint32 link = g_array_index (st->edge_link, gint32, i);
+  CmacsGraphNode *a, *b;
+  float pa[3], pb[3], pc[3];
+
+  if (!e || link < 0) return;
+  a = cmacs_graph_node (g, e->a);
+  b = cmacs_graph_node (g, e->b);
+  if (!a || !b) return;
+  if (g_array_index (st->edge_flip, guint8, i))
+    { CmacsGraphNode *t = a; a = b; b = t; }
+  pa[0] = a->x; pa[1] = a->y; pa[2] = a->z;
+  pb[0] = b->x; pb[1] = b->y; pb[2] = b->z;
+  link_control (st, g, a, b, pc);
+  cmacs_libregnum_render_ctx_move_link (r, link, pa, pb, pc);
 }
 
 /* ── Glyphs ───────────────────────────────────────────────────────── */
 
-/* One drawable per node, shaped by its ARMS role.
+/* Plain geometry for a node, for when the lit pass is off or refused it.
  *
  * A 6-slice cylinder is a hex prism -- libregnum has no hex primitive,
  * and this is the same thing with no new geometry code.  A skill is a
@@ -461,6 +515,7 @@ scene_dress (CmacsLibregnumRenderCtx *r, CmacsGraphLayout *layout,
       double rad = cmacs_graph_layout_band_radius (layout, (guint) band);
       double dep = cmacs_graph_layout_band_depth (layout, (guint) band);
       guint8 cr, cg, cb, ca;
+      int k;
 
       if (rad <= 0.0)
         {
@@ -474,14 +529,30 @@ scene_dress (CmacsLibregnumRenderCtx *r, CmacsGraphLayout *layout,
       unpack_rgba (cmacs_sb_ring_color ((CmacsSbRing) band),
                    &cr, &cg, &cb, &ca);
       /* Skirt in, fill across the members, skirt out.  The peak is on
-         the hub circle, where the guide line runs. */
-      dress_annulus (r, layout, dims, MAX (0.0, rad - SB_LANE_IN * ring_gap),
-                     rad, cr, cg, cb, 0, SB_LANE_PEAK);
+         the hub circle, where the guide line runs.  The skirts ease in
+         and out over several stations: a straight ramp has a visible
+         crease at each end. */
+      for (k = 0; k < SB_LANE_STEPS; k++)
+        {
+          double t0 = (double) k / SB_LANE_STEPS;
+          double t1 = (double) (k + 1) / SB_LANE_STEPS;
+          double e0 = t0 * t0 * (3.0 - 2.0 * t0);
+          double e1 = t1 * t1 * (3.0 - 2.0 * t1);
+          double in = SB_LANE_IN * ring_gap, out = SB_LANE_OUT * ring_gap;
+
+          dress_annulus (r, layout, dims,
+                         MAX (0.0, rad - in * (1.0 - t0)),
+                         MAX (0.0, rad - in * (1.0 - t1)), cr, cg, cb,
+                         (guint8) (SB_LANE_PEAK * e0),
+                         (guint8) (SB_LANE_PEAK * e1));
+          dress_annulus (r, layout, dims,
+                         rad + dep + out * t0, rad + dep + out * t1,
+                         cr, cg, cb,
+                         (guint8) (SB_LANE_MID * (1.0 - e0)),
+                         (guint8) (SB_LANE_MID * (1.0 - e1)));
+        }
       dress_annulus (r, layout, dims, rad, rad + dep,
                      cr, cg, cb, SB_LANE_PEAK, SB_LANE_MID);
-      dress_annulus (r, layout, dims, rad + dep,
-                     rad + dep + SB_LANE_OUT * ring_gap,
-                     cr, cg, cb, SB_LANE_MID, 0);
     }
 
   /* The core.  A disc fading out toward the innermost band, and three
@@ -493,13 +564,45 @@ scene_dress (CmacsLibregnumRenderCtx *r, CmacsGraphLayout *layout,
   if (r0 <= 0.0) r0 = ring_gap;
   if (rout <= 0.0) rout = ring_gap * 4.0;
   dress_annulus (r, layout, dims, 0.0, r0 * SB_CORE_DISC,
-                 255, 236, 200, 96, 0);
+                 255, 236, 200, 58, 0);
   cmacs_libregnum_render_ctx_add_billboard_glow
-    (r, 0.0f, 0.0f, 0.0f, (float) (rout * SB_CORE_HOT_SIZE),  0xFFF4D6A0u);
+    (r, 0.0f, 0.0f, 0.0f, (float) (rout * SB_CORE_HOT_SIZE),  0xFFF4D690u);
   cmacs_libregnum_render_ctx_add_billboard_glow
-    (r, 0.0f, 0.0f, 0.0f, (float) (rout * SB_CORE_WARM_SIZE), 0xFFB86E5Au);
+    (r, 0.0f, 0.0f, 0.0f, (float) (rout * SB_CORE_WARM_SIZE), 0xFFB86E48u);
   cmacs_libregnum_render_ctx_add_billboard_glow
-    (r, 0.0f, 0.0f, 0.0f, (float) (rout * SB_CORE_COOL_SIZE), 0x6E8CFF1Cu);
+    (r, 0.0f, 0.0f, 0.0f, (float) (rout * SB_CORE_COOL_SIZE), 0x6E8CFF16u);
+}
+
+/* A department's ring and the disc inside it, at rest. */
+#define SB_HUB_RING 150u
+#define SB_HUB_FILL 34u
+
+/* Glow at rest, as additive alpha.  Light is for what stands out: with
+   every note shining the notes are a haze. */
+#define SB_GLOW_HUB  58
+#define SB_GLOW_LEAF 10
+
+/* The direction the disc faces where ND stands, so that a ring round it
+   lies on the disc. */
+static void
+ring_normal (CmacsGraphLayout *layout, int dims, CmacsGraphNode *nd,
+             float out[3])
+{
+  double u = (double) nd->tx, v = (double) nd->tz;
+  double rad = sqrt (u * u + v * v), a, d, slope, len;
+
+  out[0] = 0.0f; out[1] = 0.0f; out[2] = 1.0f;
+  if (dims == 2) return;
+  out[1] = 1.0f; out[2] = 0.0f;
+  if (rad < 1e-3 || !layout) return;
+  a = atan2 (v, u);
+  d = rad * 0.02;
+  slope = (cmacs_graph_layout_warp_height (layout, rad + d, a)
+           - cmacs_graph_layout_warp_height (layout, rad - d, a)) / (2.0 * d);
+  len = sqrt (1.0 + slope * slope);
+  out[0] = (float) (-slope * u / rad / len);
+  out[1] = (float) (1.0 / len);
+  out[2] = (float) (-slope * v / rad / len);
 }
 
 /* ── Build ────────────────────────────────────────────────────────── */
@@ -528,10 +631,10 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
   cmacs_libregnum_render_ctx_clear_billboards (r);
   cmacs_libregnum_render_ctx_clear_orbs (r);
   cmacs_libregnum_render_ctx_clear_ribbons (r);
+  cmacs_libregnum_render_ctx_clear_links (r);
+  cmacs_libregnum_render_ctx_clear_rings (r);
   g_ptr_array_set_size (st->node_shapes, 0);
-  g_ptr_array_set_size (st->edge_shapes, 0);
-  g_ptr_array_set_size (st->spark_shapes, 0);
-  g_ptr_array_set_size (st->node_hilite, 0);
+  g_array_set_size (st->node_ring, 0);
   g_array_set_size (st->node_orb, 0);
   g_array_set_size (st->node_glow, 0);
 
@@ -539,14 +642,24 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
   m = cmacs_graph_n_edges (g);
 
   g_array_set_size (st->node_emit, n);
-  g_array_set_size (st->edge_emit, m);
+  g_array_set_size (st->edge_link, m);
+  g_array_set_size (st->edge_flip, 0);
+  g_array_set_size (st->edge_flip, m);
   {
     guint z;
     for (z = 0; z < n; z++) g_array_index (st->node_emit, gint32, z) = -1;
-    for (z = 0; z < m; z++) g_array_index (st->edge_emit, gint32, z) = -1;
+    for (z = 0; z < m; z++) g_array_index (st->edge_link, gint32, z) = -1;
   }
 
   st->flat = (dims == 2);
+  st->concentric = (layout != NULL
+                    && cmacs_graph_layout_get_kind (layout)
+                         != CMACS_GRAPH_LAYOUT_FORCE);
+  st->reach = ring_gap * 4.0;
+  for (i = 0; i < CMACS_SB_RING_COUNT; i++)
+    st->reach = MAX (st->reach,
+                     cmacs_graph_layout_band_radius (layout, i)
+                     + cmacs_graph_layout_band_depth (layout, i));
 
   /* The dressing goes under everything: lanes and core are additive
      ribbons and glows that write no depth, so whatever is drawn after
@@ -582,54 +695,45 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
             rad = cmacs_sb_ring_radius ((CmacsSbRing) band, ring_gap);
           unpack_rgba (rgba, &cr, &cg, &cb, &ca);
 
-          /* Drawn as a polyline rather than as an LrgCircle3D, because a
+          /* A run of curved pieces rather than a circle, because a
              circle is flat and the band it names is not: the galaxy warp
              lifts one side of the disc and drops the other, and a flat
              ring cuts straight through that instead of following it.
              Sampling the layout's own warp is also what keeps the two in
              step when the tilt changes. */
-          for (v = 0; v < SB_BAND_VERTICES; v++)
+          for (v = 0; v < SB_GUIDE_ARCS; v++)
             {
-              double a0 = 2.0 * G_PI * (double) v / SB_BAND_VERTICES;
-              double a1 = 2.0 * G_PI * (double) (v + 1) / SB_BAND_VERTICES;
-              double h0 = (dims == 2)
-                            ? 0.0
-                            : cmacs_graph_layout_warp_height (layout, rad, a0);
-              double h1 = (dims == 2)
-                            ? 0.0
-                            : cmacs_graph_layout_warp_height (layout, rad, a1);
-              LrgLine3D *seg;
-              /* Brighter over a lane than it needed to be alone: the
-                 crisp line is what the eye locks onto in the soft
-                 fill. */
-              g_autoptr (GrlColor) col =
-                grl_color_new (cr, cg, cb, st->dressing ? 96 : 70);
+              double a0 = 2.0 * G_PI * (double) v / SB_GUIDE_ARCS;
+              double a1 = 2.0 * G_PI * (double) (v + 1) / SB_GUIDE_ARCS;
+              guint32 col = ((guint32) cr << 24) | ((guint32) cg << 16)
+                            | ((guint32) cb << 8)
+                            | (guint32) (st->dressing ? 120 : 90);
+              float pa[3], pb[3], pc[3];
+              int k;
 
-              if (dims == 2)
-                seg = lrg_line3d_new_from_to
-                        ((float) (rad * cos (a0)), (float) (rad * sin (a0)), 0.0f,
-                         (float) (rad * cos (a1)), (float) (rad * sin (a1)), 0.0f);
-              else
-                seg = lrg_line3d_new_from_to
-                        ((float) (rad * cos (a0)), (float) h0,
-                         (float) (rad * sin (a0)),
-                         (float) (rad * cos (a1)), (float) h1,
-                         (float) (rad * sin (a1)));
-              lrg_shape_set_color (LRG_SHAPE (seg), col);
-              cmacs_libregnum_render_ctx_add_drawable (r, seg);
+              ring_point (layout, dims, rad, a0, pa);
+              ring_point (layout, dims, rad, a1, pb);
+              /* The control point that sends the curve through the ring
+                 halfway along. */
+              ring_point (layout, dims, rad, 0.5 * (a0 + a1), pc);
+              for (k = 0; k < 3; k++)
+                pc[k] = 2.0f * pc[k] - 0.5f * (pa[k] + pb[k]);
+              cmacs_libregnum_render_ctx_add_link (r, pa, pb, pc, 1.3f,
+                                                   col, col, TRUE);
             }
         }
     }
 
-  /* Edges next, so they render behind the nodes they connect.  With
-     separate budgets they can no longer starve the nodes by going
-     first. */
+  /* Links.  The renderer draws them after the solid geometry with the
+     depth test on, so they pass behind the nodes in front of them
+     whatever order things are emitted in here. */
   for (i = 0; i < m; i++)
     {
       CmacsGraphEdge *e = cmacs_graph_edge (g, i);
       CmacsGraphNode *a, *b;
-      LrgLine3D *line;
-      g_autoptr (GrlColor) col = NULL;
+      float at[3] = { 0.0f, 0.0f, 0.0f };
+      guint32 ca, cb;
+      gint link;
 
       if (!e) continue;
       a = cmacs_graph_node (g, e->a);
@@ -640,30 +744,15 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
       if (!a->visible || !b->visible) continue;
       if (n_edges_drawn >= SB_MAX_EDGE_DRAWABLES) break;
 
-      line = lrg_line3d_new_from_to (a->x, a->y, a->z, b->x, b->y, b->z);
-      col = edge_base_color (e, a, b, edge_rest_alpha (m));
-      lrg_shape_set_color (LRG_SHAPE (line), col);
-
-      g_array_index (st->edge_emit, gint32, i) = (gint32) n_edges_drawn;
-      g_ptr_array_add (st->edge_shapes, line);
-      cmacs_libregnum_render_ctx_add_drawable (r, line);
+      edge_colors (e, a, b, edge_rest_alpha (m), &ca, &cb);
+      link = cmacs_libregnum_render_ctx_add_link (r, at, at, NULL,
+                                                  SB_EDGE_WIDTH, ca, cb,
+                                                  FALSE);
+      if (link < 0) break;
+      g_array_index (st->edge_link, gint32, i) = link;
+      place_link (r, st, g, i);
       n_edges_drawn++;
     }
-
-  /* Spark pool for the travelling light.  Created once, parked at the
-     origin with zero alpha, and repositioned each frame -- so lighting a
-     note's links costs no drawable churn and no rebuild. */
-  {
-    guint sp;
-    for (sp = 0; sp < SB_N_SPARKS; sp++)
-      {
-        LrgLine3D *sl = lrg_line3d_new_from_to (0, 0, 0, 0, 0, 0);
-        g_autoptr (GrlColor) c0 = grl_color_new (255, 255, 255, 0);
-        lrg_shape_set_color (LRG_SHAPE (sl), c0);
-        g_ptr_array_add (st->spark_shapes, sl);
-        cmacs_libregnum_render_ctx_add_drawable (r, sl);
-      }
-  }
 
   /* Nodes.  One glyph and one node-table entry each; the node-table
      `path' is the caller's id string, because the numeric scene id is
@@ -675,6 +764,7 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
       LrgShape3D *shape;
       g_autoptr (GrlColor) col = NULL;
       guint8 cr, cg, cb, ca;
+      double ring_radius = 0.0;
       guint id;
 
       if (!nd || !nd->visible) continue;
@@ -688,13 +778,12 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
 
       g_array_index (st->node_emit, gint32, i) = (gint32) n_nodes_drawn;
 
-      /* A sphere-shaped node is drawn ONLY by the orb pass, with no
-         LrgSphere3D under it.  Keeping both would draw the same ball
-         twice: the unlit one is a flat disc of colour and would show
-         through the shaded one wherever the two tessellations disagree.
+      /* A lit node is drawn ONLY by the orb pass, with no shape under it:
+         the unlit one is a flat patch of colour and would show through
+         the lit one wherever the two tessellations disagree.
          node_shapes still gets an entry -- NULL -- so it stays
          index-aligned with the other per-node arrays. */
-      if (st->shading && orb_kind_p (kind))
+      if (st->shading)
         shape = NULL;
       else
         {
@@ -704,22 +793,9 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
         }
       g_ptr_array_add (st->node_shapes, shape);
 
-      /* Lighting.  Spheres become ORBS -- real, per-vertex-lit sphere
-         geometry drawn by the renderer's orb pass -- rather than the
-         camera-facing impostor quads this used to draw.  An impostor is
-         a picture of a sphere with its highlight baked into screen
-         space, so orbiting never changes how anything is lit and a
-         field of them reads as stickers on a sheet; real geometry has a
-         real silhouette, occludes properly, and turns with the camera.
-
-         Shapes that are not spheres keep their own geometry, because
-         their shape is the signal: a gem must show facets and a prism
-         must show edges.  Those get the small offset highlight instead.
-
-         Both arrays get an entry either way -- a NULL or a -1 -- so they
-         stay index-aligned with node_shapes and sync_positions can move
-         all three from one loop.  A shorter array would silently pair a
-         node with someone else's highlight. */
+      /* Lighting: every glyph is an instance in the renderer's lit pass.
+         The array gets an entry either way, so it stays index-aligned
+         with node_shapes. */
       {
         gint32 orb = -1;
 
@@ -745,28 +821,36 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
           }
         g_array_append_val (st->node_orb, orb);
 
-        if (st->shading && orb < 0)
+        if (kind == CMACS_SB_KIND_HUB || kind == CMACS_SB_KIND_CENTRE)
+          cmacs_libregnum_render_ctx_set_orb_material (r, orb, 0.0f, 1.0f);
+      }
+
+      /* A ring round a department, wider the more it holds: the size of
+         the ball says "large" and "small", and a thing that is a
+         container should not look like a large note.  A routine has a
+         tight one, being a thing that goes round. */
+      {
+        gint32 ring = -1;
+        double rr = 0.0;
+
+        if (kind == CMACS_SB_KIND_HUB)
+          rr = (double) nd->radius
+                 * (1.38 + 0.13 * log (1.0 + (double) nd->descendants));
+        else if (kind == CMACS_SB_KIND_ROUTINE)
+          rr = (double) nd->radius * 1.55;
+        if (rr > 0.0)
           {
-            double rad = (double) nd->radius;
-            double hr = rad * SB_HILITE_R;
-            double nx = (double) nd->x, ny = (double) nd->y;
-            double nz = (double) nd->z;
-            LrgSphere3D *hl =
-              lrg_sphere3d_new_at ((float) (nx + rad * SB_HILITE_OFF * SB_LIGHT_X),
-                                   (float) (ny + rad * SB_HILITE_OFF * SB_LIGHT_Y),
-                                   (float) (nz + rad * SB_HILITE_OFF * SB_LIGHT_Z),
-                                   (float) hr);
-            g_autoptr (GrlColor) hc =
-              grl_color_new ((guint8) (255 - (255 - (int) cr) * 35 / 100),
-                             (guint8) (255 - (255 - (int) cg) * 35 / 100),
-                             (guint8) (255 - (255 - (int) cb) * 35 / 100),
-                             ca);
-            lrg_shape_set_color (LRG_SHAPE (hl), hc);
-            g_ptr_array_add (st->node_hilite, hl);
-            cmacs_libregnum_render_ctx_add_drawable (r, hl);
+            float nrm[3];
+            guint32 base = ((guint32) cr << 24) | ((guint32) cg << 16)
+                           | ((guint32) cb << 8);
+            ring_normal (layout, dims, nd, nrm);
+            ring = cmacs_libregnum_render_ctx_add_ring
+                     (r, nd->x, nd->y, nd->z, (float) rr, nrm,
+                      kind == CMACS_SB_KIND_HUB ? 1.7f : 1.1f,
+                      base | SB_HUB_RING, base | SB_HUB_FILL);
           }
-        else
-          g_ptr_array_add (st->node_hilite, NULL);
+        g_array_append_val (st->node_ring, ring);
+        ring_radius = rr;
       }
 
       /* The glow: a soft additive halo in the node's own colour, drawn
@@ -786,10 +870,10 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
           {
             gboolean landmark = (kind == CMACS_SB_KIND_HUB
                                  || kind == CMACS_SB_KIND_CENTRE);
-            float gsize = nd->radius * (landmark ? 4.6f : 3.2f);
+            float gsize = nd->radius * (landmark ? 5.4f : 3.4f);
             guint32 grgba = ((guint32) cr << 24) | ((guint32) cg << 16)
                             | ((guint32) cb << 8)
-                            | (guint32) (landmark ? 64 : 44);
+                            | (guint32) (landmark ? SB_GLOW_HUB : SB_GLOW_LEAF);
             glow = cmacs_libregnum_render_ctx_add_billboard_glow
                      (r, nd->x, nd->y, nd->z, gsize, grgba);
           }
@@ -803,6 +887,9 @@ cmacs_secondbrain_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
                                                 nd->x, nd->y, nd->z,
                                                 nd->radius, nd->radius,
                                                 nd->radius);
+      if (ring_radius > 0.0)
+        cmacs_libregnum_render_ctx_set_node_clearance (r, (gint) id,
+                                                       (float) ring_radius);
       /* Hubs and the centre are permanent landmarks, so the ring names
          and department names are readable without pointing at
          anything; leaves label on hover or the map is unreadable. */
@@ -869,25 +956,9 @@ cmacs_secondbrain_scene_sync_positions (CmacsLibregnumRenderCtx *r,
   n = cmacs_graph_n_nodes (g);
   m = cmacs_graph_n_edges (g);
 
-  for (i = 0; i < m; i++)
-    {
-      CmacsGraphEdge *e = cmacs_graph_edge (g, i);
-      CmacsGraphNode *a, *b;
-      LrgLine3D *line;
-      gint32 ei;
-
-      if (!e) continue;
-      ei = (st->edge_emit && i < st->edge_emit->len)
-             ? g_array_index (st->edge_emit, gint32, i) : -1;
-      if (ei < 0 || (guint) ei >= st->edge_shapes->len) continue;
-      line = g_ptr_array_index (st->edge_shapes, (guint) ei);
-
-      a = cmacs_graph_node (g, e->a);
-      b = cmacs_graph_node (g, e->b);
-      if (!a || !b || !line) continue;
-      lrg_shape3d_set_position_xyz (LRG_SHAPE3D (line), a->x, a->y, a->z);
-      lrg_line3d_set_end_xyz (line, b->x, b->y, b->z);
-    }
+  if (m == st->edge_link->len)
+    for (i = 0; i < m; i++)
+      place_link (r, st, g, i);
 
   for (i = 0; i < n && node_i < st->node_shapes->len; i++)
     {
@@ -920,24 +991,10 @@ cmacs_secondbrain_scene_sync_positions (CmacsLibregnumRenderCtx *r,
                                                        nd->x, nd->y, nd->z);
         }
 
-      /* The specular travels with its node.  Left behind, it stops
-         being a highlight and becomes a second, smaller node hanging in
-         space -- and a tween moves every node every frame. */
-      if (st->node_hilite && node_i < st->node_hilite->len)
-        {
-          LrgShape3D *hl = g_ptr_array_index (st->node_hilite, node_i);
-          if (hl)
-            {
-              double rad = (double) nd->radius;
-              double nx = (double) nd->x, ny = (double) nd->y;
-              double nz = (double) nd->z;
-              lrg_shape3d_set_position_xyz
-                (hl,
-                 (float) (nx + rad * SB_HILITE_OFF * SB_LIGHT_X),
-                 (float) (ny + rad * SB_HILITE_OFF * SB_LIGHT_Y),
-                 (float) (nz + rad * SB_HILITE_OFF * SB_LIGHT_Z));
-            }
-        }
+      if (st->node_ring && node_i < st->node_ring->len)
+        cmacs_libregnum_render_ctx_move_ring
+          (r, g_array_index (st->node_ring, gint32, node_i),
+           nd->x, nd->y, nd->z);
 
       /* Keep the pick box under the glyph, or clicking lands on
          wherever the node used to be -- which during a tween is every
@@ -953,7 +1010,7 @@ cmacs_secondbrain_scene_sync_positions (CmacsLibregnumRenderCtx *r,
 static guint8
 bump (guint8 c)
 {
-  int v = (int) c + (255 - (int) c) / 2;
+  int v = (int) c + (255 - (int) c) * 3 / 10;
   return (guint8) MIN (255, v);
 }
 
@@ -1004,6 +1061,42 @@ node_filtered_out (SceneState *st, CmacsGraph *g, const guint8 *near,
   return FALSE;
 }
 
+/* How many neighbours of a selection are lit and named.  A note has a few
+   and gets them all, up to SB_NEIGHBOURS; a department has hundreds,
+   whose names would cover the other departments, and gets the best
+   connected SB_NEIGHBOURS_OF_MANY. */
+#define SB_NEIGHBOURS         20
+#define SB_NEIGHBOURS_OF_MANY 8
+
+static int
+degree_cmp (const void *pa, const void *pb)
+{
+  guint a = *(const guint *) pa, b = *(const guint *) pb;
+  return (a < b) - (a > b);
+}
+
+/* The fewest links a neighbour (NEAR 1) must have to be lit and named; 0
+   when they all are. */
+static guint
+neighbour_threshold (CmacsGraph *g, const guint8 *near)
+{
+  const guint most = SB_NEIGHBOURS_OF_MANY;
+  guint n = cmacs_graph_n_nodes (g), i, k = 0, least = 0;
+  guint *deg = g_new (guint, MAX (n, 1u));
+
+  for (i = 0; i < n; i++)
+    if (near[i] == 1) deg[k++] = cmacs_graph_node (g, i)->edge_count;
+  if (k > SB_NEIGHBOURS)
+    {
+      qsort (deg, k, sizeof *deg, degree_cmp);
+      least = deg[most - 1];
+      /* Many share that number: rather too few than all of them. */
+      if (deg[MIN (k - 1, 2 * most)] == least && deg[0] > least) least++;
+    }
+  g_free (deg);
+  return least;
+}
+
 void
 cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
                                      CmacsGraph *g)
@@ -1011,7 +1104,9 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
   SceneState *st = scene_state (r, FALSE);
   guint n, m, i, node_i = 0;
   gboolean any_match = FALSE;
-  gint sel_emit, sel_graph = -1;
+  gint sel_emit, sel_graph = -1, hov_emit, hov_graph = -1;
+  guint n_lit = 0, least = 0;
+  double crowd = 1.0;
   guint8 *near = NULL;
 
   if (!st || !g) return;
@@ -1032,6 +1127,11 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
       if (g_array_index (st->node_emit, gint32, i) == sel_emit)
         { sel_graph = i; break; }
   if (sel_graph < 0) sel_emit = -1;
+  hov_emit = cmacs_libregnum_render_ctx_get_hovered (r);
+  if (hov_emit >= 0 && st->node_emit)
+    for (i = 0; i < st->node_emit->len; i++)
+      if (g_array_index (st->node_emit, gint32, i) == hov_emit)
+        { hov_graph = (gint) i; break; }
 
   /* The selection's neighbourhood, computed ONCE and up front: 2 for
      the selection subtree, 1 for a node one visible edge away.  Both
@@ -1057,10 +1157,17 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
           eb = cmacs_graph_node (g, e->b);
           if (!ea || !eb || !ea->visible || !eb->visible) continue;
           if ((near[e->a] == 2) == (near[e->b] == 2)) continue;
+          n_lit++;
           other = (near[e->a] == 2) ? e->b : e->a;
           if (near[other] == 0) near[other] = 1;
         }
     }
+
+  /* A note has a handful of links and a department a thousand.  Lit at the
+     same strength the thousand are a white-out, so they share the light. */
+  if (n_lit > 24) crowd = MAX (sqrt (24.0 / (double) n_lit), 0.16);
+
+  if (near) least = neighbour_threshold (g, near);
 
   /* Flag the selection's neighbours, which is what gets their names
      drawn: a lit rope running off to an unlabelled dot says something is
@@ -1071,7 +1178,7 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
     (r, CMACS_LIBREGNUM_NODE_NEIGHBOUR);
   if (near)
     for (i = 0; i < n; i++)
-      if (near[i] == 1)
+      if (near[i] == 1 && cmacs_graph_node (g, i)->edge_count >= least)
         {
           gint oe = cmacs_secondbrain_scene_emit_index (r, i);
           if (oe >= 0)
@@ -1087,7 +1194,7 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
       LrgShape3D *shape;
       guint flags;
       guint8 cr, cg, cb, ca;
-      gint32 orb, glow;
+      gint32 orb, glow, ring;
       gboolean fdim, dimmed;
       CmacsSbKind kind;
 
@@ -1097,6 +1204,8 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
               ? g_array_index (st->node_orb, gint32, node_i) : -1;
       glow = (st->node_glow && node_i < st->node_glow->len)
                ? g_array_index (st->node_glow, gint32, node_i) : -1;
+      ring = (st->node_ring && node_i < st->node_ring->len)
+               ? g_array_index (st->node_ring, gint32, node_i) : -1;
       node_i++;
       if (!shape && orb < 0 && glow < 0) continue;
 
@@ -1114,10 +1223,8 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
                    &cr, &cg, &cb, &ca);
 
       /* An orb answers to the same flags -- searching must dim it and a
-         match must accent it, exactly as for a geometry glyph.  The
-         colour goes in raw: the orb pass multiplies it by its own shade
-         and adds a white specular on top, so unlike the impostor this
-         replaced there is no tint ceiling to buy headroom under. */
+         match must accent it, exactly as for a geometry glyph.  A dimmed
+         one is translucent, which the renderer draws after the links. */
       if (orb >= 0)
         {
           guint8 tr = cr, tg = cg, tb = cb, ta = ca;
@@ -1127,14 +1234,48 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
           else if (dimmed)
             { tr = (guint8) (cr / 3); tg = (guint8) (cg / 3);
               tb = (guint8) (cb / 3); ta = 90; }
-          else if (flags & (CMACS_LIBREGNUM_NODE_NEIGHBOUR
-                            | CMACS_LIBREGNUM_NODE_CURSOR))
+          else if ((flags & (CMACS_LIBREGNUM_NODE_NEIGHBOUR
+                             | CMACS_LIBREGNUM_NODE_CURSOR))
+                   && kind != CMACS_SB_KIND_HUB)
             { tr = bump (cr); tg = bump (cg); tb = bump (cb); ta = 255; }
 
           cmacs_libregnum_render_ctx_set_orb_color
             (r, orb,
              ((guint32) tr << 24) | ((guint32) tg << 16)
              | ((guint32) tb << 8) | (guint32) ta);
+          /* A leaf is a few pixels across, and the one you are on should
+             not have to be looked for inside its own ring. */
+          cmacs_libregnum_render_ctx_set_orb_radius
+            (r, orb, nd->radius
+                     * (kind == CMACS_SB_KIND_HUB ? 1.0f
+                        : (gint) i == sel_graph ? 1.5f
+                        : (gint) i == hov_graph
+                          || (flags & CMACS_LIBREGNUM_NODE_CURSOR) ? 1.3f
+                        : 1.0f));
+          cmacs_libregnum_render_ctx_set_orb_material
+            (r, orb,
+             dimmed ? 0.0f
+             : (gint) i == sel_graph
+               ? (kind == CMACS_SB_KIND_HUB ? 0.35f : 0.62f)
+             : (gint) i == hov_graph ? 0.45f
+             : (flags & (CMACS_LIBREGNUM_NODE_MATCH
+                         | CMACS_LIBREGNUM_NODE_CURSOR)) ? 0.35f
+             : (flags & CMACS_LIBREGNUM_NODE_NEIGHBOUR) ? 0.22f : 0.0f,
+             (kind == CMACS_SB_KIND_HUB || kind == CMACS_SB_KIND_CENTRE)
+               && !dimmed ? 1.0f : 0.0f);
+        }
+
+      if (ring >= 0)
+        {
+          guint32 base = ((guint32) cr << 24) | ((guint32) cg << 16)
+                         | ((guint32) cb << 8);
+          if (flags & CMACS_LIBREGNUM_NODE_MATCH) base = 0xFFD24A00u;
+          cmacs_libregnum_render_ctx_set_ring_color
+            (r, ring,
+             base | (dimmed ? 26u
+                     : (near && near[i] == 2) || (gint) i == hov_graph
+                       ? 235u : SB_HUB_RING),
+             base | (dimmed ? 4u : SB_HUB_FILL));
         }
 
       /* The glow answers to the same states, in intensity: additive
@@ -1148,20 +1289,22 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
           gboolean landmark = (kind == CMACS_SB_KIND_HUB
                                || kind == CMACS_SB_KIND_CENTRE);
           guint8 gr = cr, gg = cg, gb = cb;
-          guint8 galpha = landmark ? 64 : 44;
+          guint8 galpha = landmark ? SB_GLOW_HUB : SB_GLOW_LEAF;
 
           if (flags & CMACS_LIBREGNUM_NODE_MATCH)
             { gr = 255; gg = 210; gb = 74; galpha = 110; }
           else if (dimmed)
-            galpha = 6;
-          else if (near && near[i] == 2)
+            galpha = 0;
+          else if ((gint) i == sel_graph || (near && near[i] == 2 && landmark))
             {
               double pulse = 0.5 + 0.5 * sin (st->link_phase * 2.0);
-              galpha = (guint8) (70.0 + 60.0 * pulse);
+              galpha = (guint8) (80.0 + 60.0 * pulse);
             }
+          else if ((gint) i == hov_graph)
+            galpha = 100;
           else if (flags & (CMACS_LIBREGNUM_NODE_NEIGHBOUR
                             | CMACS_LIBREGNUM_NODE_CURSOR))
-            galpha = 84;
+            galpha = 62;
 
           cmacs_libregnum_render_ctx_set_billboard_color
             (r, glow,
@@ -1199,64 +1342,69 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
         }
     }
 
-  for (i = 0; i < m; i++)
+  for (i = 0; i < m && i < st->edge_link->len; i++)
     {
       CmacsGraphEdge *e = cmacs_graph_edge (g, i);
+      gint32 link = g_array_index (st->edge_link, gint32, i);
+      guint8 *flip = &g_array_index (st->edge_flip, guint8, i);
       CmacsGraphNode *ea, *eb;
-      LrgLine3D *line;
-      gint32 ei;
       guint fa, fb;
+      guint32 ca, cb;
       guint8 alpha = edge_rest_alpha (m);
-      g_autoptr (GrlColor) col = NULL;
+      float width = SB_EDGE_WIDTH;
+      gboolean at_a, at_b;
 
-      if (!e) continue;
-      ei = (st->edge_emit && i < st->edge_emit->len)
-             ? g_array_index (st->edge_emit, gint32, i) : -1;
-      if (ei < 0 || (guint) ei >= st->edge_shapes->len) continue;
-      line = g_ptr_array_index (st->edge_shapes, (guint) ei);
-
+      if (!e || link < 0) continue;
       ea = cmacs_graph_node (g, e->a);
       eb = cmacs_graph_node (g, e->b);
-      if (!line || !ea || !eb) continue;
-
-      fa = emitted_node_flags (r, st, e->a);
-      fb = emitted_node_flags (r, st, e->b);
-
-      /* An edge between two dimmed nodes is noise; one touching a match
-         is context worth seeing. */
-      if (any_match)
-        alpha = ((fa | fb) & CMACS_LIBREGNUM_NODE_MATCH) ? 160 : 18;
+      if (!ea || !eb) continue;
 
       /* A link touching the selection is THE thing you asked about, so
          it is lit and the rest recede.  At rest every link is drawn the
          same, which is honest but useless once there are more than a few
          hundred of them: the answer to "what is this note connected to"
          is invisible inside its own hairball.
-         The light travels rather than merely brightening -- each edge
-         offset by its own index -- because a bundle of static bright
-         lines still reads as one mass, while motion separates them. */
-      if (sel_graph >= 0
-          && (node_in_selection (g, sel_graph, e->a)
-              || node_in_selection (g, sel_graph, e->b)))
+         Lights run along it, outward from the selection whichever way
+         the graph happened to store the link: motion separates the ropes
+         of a bundle, and the direction says whose they are. */
+      at_a = near && near[e->a] == 2;
+      at_b = near && near[e->b] == 2;
+      if (at_a || at_b)
         {
-          /* A lit link takes the colour of the node it belongs to,
-             rather than the muted blend of its two ends: the point of
-             lighting it is to say WHOSE link it is, and a grey line
-             says nothing. */
-          CmacsGraphNode *own = cmacs_graph_node (g, (guint) sel_graph);
-          guint8 rr, gg, bb2, aa2;
-          unpack_rgba ((own && own->rgba) ? own->rgba : 0x7FA8D8FFu,
-                       &rr, &gg, &bb2, &aa2);
-          /* The tube: the node's colour, clearly visible but well below
-              the beads that run along it.  Equal brightness and the beads
-              disappear into it, which is what a pale bead on a pale line
-              looked like. */
-          col = grl_color_new (rr, gg, bb2, 150);
-          lrg_shape_set_color (LRG_SHAPE (line), col);
+          double dx = (double) ea->x - (double) eb->x;
+          double dy = (double) ea->y - (double) eb->y;
+          double dz = (double) ea->z - (double) eb->z;
+          double len = sqrt (dx * dx + dy * dy + dz * dz);
+          double gap = MAX (st->reach / 24.0, 1.0);
+          double beads = CLAMP (crowd * len / (SB_BEAD_GAPS * 6.0 * gap),
+                                1.0, (double) SB_BEADS_MAX);
+          guint8 back = (at_b && !at_a) ? 1 : 0;
+
+          if (*flip != back) { *flip = back; place_link (r, st, g, i); }
+          edge_colors (e, back ? eb : ea, back ? ea : eb,
+                       (guint8) (215.0 * crowd), &ca, &cb);
+          cmacs_libregnum_render_ctx_style_link
+            (r, link, (float) (1.1 + 1.0 * crowd), ca, cb, (float) beads);
           continue;
         }
-      if (sel_graph >= 0 && !any_match)
-        alpha = 10;                 /* recede, but do not vanish */
+
+      fa = emitted_node_flags (r, st, e->a);
+      fb = emitted_node_flags (r, st, e->b);
+
+      /* An edge between two dimmed nodes is noise; one touching a match
+         is context worth seeing, and so is one touching what the pointer
+         or the keyboard stands on. */
+      if (any_match)
+        {
+          gboolean hit = ((fa | fb) & CMACS_LIBREGNUM_NODE_MATCH) != 0;
+          alpha = hit ? 150 : 7;
+          width = hit ? 1.5f : 1.0f;
+        }
+      else if ((gint) e->a == hov_graph || (gint) e->b == hov_graph
+               || ((fa | fb) & CMACS_LIBREGNUM_NODE_CURSOR))
+        { alpha = 170; width = 1.7f; }
+      else if (sel_graph >= 0)
+        alpha = MIN (alpha, 11);        /* recede, but do not vanish */
 
       /* An edge with a filtered-out endpoint is part of what the filter
          asked to remove; leaving it at full strength redraws the very
@@ -1266,11 +1414,12 @@ cmacs_secondbrain_scene_apply_flags (CmacsLibregnumRenderCtx *r,
           || node_filtered_out (st, g, near, e->b))
         alpha = MIN (alpha, 4);
 
-      col = edge_base_color (e, ea, eb, alpha);
-      lrg_shape_set_color (LRG_SHAPE (line), col);
+      if (*flip) { *flip = 0; place_link (r, st, g, i); }
+      edge_colors (e, ea, eb, alpha, &ca, &cb);
+      cmacs_libregnum_render_ctx_style_link (r, link, width, ca, cb, 0.0f);
     }
 
-  scene_step_sparks (r, st, g, sel_graph);
+  cmacs_libregnum_render_ctx_set_link_phase (r, st->link_phase * 0.35);
   g_free (near);
 }
 
@@ -1296,138 +1445,6 @@ node_in_selection (CmacsGraph *g, gint sel, guint i)
       cur = nd->parent;
     }
   return FALSE;
-}
-
-/* Position the bead pool along the currently lit edges.
- *
- * Rope light, not fireflies: every lit edge carries a run of evenly
- * spaced beads that all advance together, so the run reads as motion in
- * the direction of the link.  A single travelling segment per edge does
- * not -- one dash sliding along a line is ambiguous about which way it
- * is going until you stare at it, and with a hundred links it is lost
- * among them entirely.
- *
- * The beads take the colour of the node whose links these are, matching
- * the lit edge underneath, so a bundle stays readable as one node's
- * connections rather than a generic glow.
- *
- * Spare beads are given zero alpha rather than removed, because removing
- * a drawable means rebuilding the scene. */
-static void
-scene_step_sparks (CmacsLibregnumRenderCtx *r, SceneState *st, CmacsGraph *g,
-                   gint sel_graph)
-{
-  guint m = cmacs_graph_n_edges (g), i, lit = 0, slot = 0;
-  guint *lit_edges;
-  guint beads;
-  guint8 cr = 255, cg = 250, cb = 210, ca;
-  CmacsGraphNode *own;
-
-  if (!st->spark_shapes || st->spark_shapes->len == 0) return;
-
-  lit_edges = g_new (guint, m ? m : 1);
-  if (sel_graph >= 0)
-    for (i = 0; i < m; i++)
-      {
-        CmacsGraphEdge *e = cmacs_graph_edge (g, i);
-        CmacsGraphNode *a, *b;
-        if (!e) continue;
-        a = cmacs_graph_node (g, e->a);
-        b = cmacs_graph_node (g, e->b);
-        if (!a || !b || !a->visible || !b->visible) continue;
-        if (node_in_selection (g, sel_graph, e->a)
-            || node_in_selection (g, sel_graph, e->b))
-          lit_edges[lit++] = i;
-      }
-
-  /* Share the pool out over the lit edges.  Few links get a full rope;
-     many links get fewer beads each rather than most edges getting none,
-     which is what a first-come split would do. */
-  beads = (lit > 0) ? (st->spark_shapes->len / lit) : 0;
-  beads = CLAMP (beads, 1u, (guint) SB_BEADS_MAX);
-
-  own = (sel_graph >= 0) ? cmacs_graph_node (g, (guint) sel_graph) : NULL;
-  if (own)
-    {
-      guint8 aa;
-      unpack_rgba (own->rgba ? own->rgba : 0x7FA8D8FFu, &cr, &cg, &cb, &aa);
-      /* Most of the way to white, keeping just enough of the node's hue
-         to say whose rope this is.  A rope light is bright lamps inside
-         a coloured tube; lamps only a little brighter than the tube are
-         not lamps.  Adding a fixed offset was not enough -- on an
-         already-bright colour it saturates and the bead vanishes. */
-      cr = (guint8) (255 - (255 - (int) cr) * 25 / 100);
-      cg = (guint8) (255 - (255 - (int) cg) * 25 / 100);
-      cb = (guint8) (255 - (255 - (int) cb) * 25 / 100);
-    }
-
-  for (slot = 0; slot < st->spark_shapes->len; slot++)
-    {
-      LrgLine3D *sp = g_ptr_array_index (st->spark_shapes, slot);
-      guint ei_slot, bead;
-
-      if (!sp) continue;
-
-      ei_slot = (lit > 0) ? slot / beads : 0;
-      bead    = (lit > 0) ? slot % beads : 0;
-
-      if (lit == 0 || ei_slot >= lit)
-        {
-          g_autoptr (GrlColor) off = grl_color_new (255, 255, 255, 0);
-          lrg_shape_set_color (LRG_SHAPE (sp), off);
-          continue;
-        }
-
-      {
-        guint ei = lit_edges[ei_slot];
-        CmacsGraphEdge *e = cmacs_graph_edge (g, ei);
-        CmacsGraphNode *a = cmacs_graph_node (g, e->a);
-        CmacsGraphNode *b = cmacs_graph_node (g, e->b);
-        double span = 1.0 / (double) beads;
-        double t, t0, t1;
-        g_autoptr (GrlColor) col = NULL;
-
-        /* Beads sit one span apart and every one of them advances by the
-           same phase, so the whole run travels together -- the direction
-           is read off the run, not off any single bead. */
-        t = (double) bead * span + st->link_phase * 0.05;
-        t -= floor (t);
-        t0 = t;
-        t1 = t + span * SB_BEAD_FILL;
-        if (t1 > 1.0) t1 = 1.0;
-
-        /* Along the edge FROM the selected node, so every rope in the
-           bundle runs the same way -- outward -- rather than each one
-           following whichever endpoint the graph happened to store
-           first. */
-        if (!node_in_selection (g, sel_graph, e->a))
-          {
-            CmacsGraphNode *tmp = a; a = b; b = tmp;
-          }
-
-        {
-          double ax = (double) a->x, ay = (double) a->y, az = (double) a->z;
-          double dx = (double) b->x - ax, dy = (double) b->y - ay;
-          double dz = (double) b->z - az;
-
-          lrg_shape3d_set_position_xyz (LRG_SHAPE3D (sp),
-                                        (float) (ax + dx * t0),
-                                        (float) (ay + dy * t0),
-                                        (float) (az + dz * t0));
-          lrg_line3d_set_end_xyz (sp,
-                                  (float) (ax + dx * t1),
-                                  (float) (ay + dy * t1),
-                                  (float) (az + dz * t1));
-        }
-
-        /* Fade in and out at the ends of the run so a bead arrives and
-           leaves rather than popping in and out at the nodes. */
-        ca = (guint8) CLAMP (170.0 + 85.0 * sin (t * G_PI), 0.0, 255.0);
-        col = grl_color_new (cr, cg, cb, ca);
-        lrg_shape_set_color (LRG_SHAPE (sp), col);
-      }
-    }
-  g_free (lit_edges);
 }
 
 /* ── Camera ───────────────────────────────────────────────────────── */
@@ -1584,102 +1601,48 @@ cmacs_secondbrain_scene_focus_node (CmacsLibregnumRenderCtx *r, guint i)
 }
 
 void
+cmacs_secondbrain_scene_set_view (CmacsLibregnumRenderCtx *r,
+                                  double azimuth, double elevation)
+{
+  SceneState *st = scene_state (r, TRUE);
+  if (!st) return;
+  st->azimuth = azimuth;
+  /* Short of straight down, where which way is up is anybody's guess. */
+  st->elevation = CLAMP (elevation, -1.45, 1.45);
+}
+
+void
+cmacs_secondbrain_scene_set_bundling (CmacsLibregnumRenderCtx *r,
+                                      double amount)
+{
+  SceneState *st = scene_state (r, TRUE);
+  if (st) st->bundle = CLAMP (amount, 0.0, 1.0);
+}
+
+void
 cmacs_secondbrain_scene_fit (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
                              CmacsGraphLayout *layout)
 {
   SceneState *st = scene_state (r, TRUE);
-  float lo[3], hi[3];
-  double cx, cy, cz, extent, dist;
-  double w, h;
-  gboolean concentric;
+  CmacsGraphFrame want = { 0 };
+  double pos[3] = { 0.0, 0.0, 20.0 }, at[3] = { 0.0, 0.0, 0.0 };
+  int vw = 0, vh = 0;
 
   if (!r || !g) return;
-  if (!cmacs_graph_layout_bounds (g, lo, hi))
-    {
-      cmacs_libregnum_render_ctx_set_camera_state (r, 0.0, 0.0, 20.0,
-                                                   0.0, 0.0, 0.0, SB_FOV);
-      return;
-    }
+  cmacs_libregnum_render_ctx_get_size (r, &vw, &vh);
+  want.flat = st->flat;
+  want.azimuth = st->azimuth;
+  want.elevation = st->elevation;
+  want.fov = SB_FOV * G_PI / 180.0;
+  want.aspect = (vw > 0 && vh > 0) ? (double) vw / (double) vh : 1.6;
+  want.margin = 1.01;
+  want.headroom = 0.025;
 
-  /* A ring layout is centred on the ORIGIN by construction, so that is
-     what the camera aims at -- not the middle of the bounding box.
-     They are not the same point: the rim is lopsided (a department's
-     members fan outward from wherever its wedge happens to be, and the
-     outermost ring may hold four nodes at four arbitrary angles), so
-     framing the box slides the whole ring system off to one side of the
-     picture and makes the concentric structure the map is built around
-     look like it is sitting in a corner of the cloud. */
-  /* Every closed-form layout here is built around the origin -- rings,
-     circles and the hex spiral all start there.  Only the force solver
-     puts the graph wherever it happens to settle, and only it wants the
-     bounding box.  (Asking whether the innermost BAND was placed looks
-     equivalent and is not: a map with an empty Skills ring would fall
-     back to box framing for no reason a reader could see.) */
-  concentric = (layout != NULL
-                && cmacs_graph_layout_get_kind (layout)
-                     != CMACS_GRAPH_LAYOUT_FORCE);
-
-  if (concentric)
-    {
-      /* Centred on the axis of symmetry, which is the origin IN THE
-         PLANE and the mid-height on the way up: the layout is concentric
-         in X and Z, and the height axis has no such symmetry -- a
-         saucer rises from its centre, so its mass sits entirely above
-         the plane and aiming at y = 0 would hang the whole map in the
-         top of the frame. */
-      cx = cz = 0.0;
-      cy = 0.5 * ((double) lo[1] + (double) hi[1]);
-      /* Half-extents measured about those centres, so the far side of a
-         lopsided rim still fits. */
-      w = 2.0 * MAX (fabs ((double) lo[0]), fabs ((double) hi[0]));
-      h = (double) hi[1] - (double) lo[1];
-      extent = MAX (MAX (w, h),
-                    2.0 * MAX (fabs ((double) lo[2]), fabs ((double) hi[2])));
-    }
-  else
-    {
-      cx = 0.5 * ((double) lo[0] + (double) hi[0]);
-      cy = 0.5 * ((double) lo[1] + (double) hi[1]);
-      cz = 0.5 * ((double) lo[2] + (double) hi[2]);
-      w  = (double) hi[0] - (double) lo[0];
-      h  = (double) hi[1] - (double) lo[1];
-      extent = MAX (MAX (w, h), (double) hi[2] - (double) lo[2]);
-    }
-  if (extent < 1.0) extent = 1.0;
-
-  if (st->flat)
-    {
-      /* Back off far enough that the bounding box fits the frustum in
-         BOTH axes: the horizontal half-angle is the vertical one scaled
-         by the aspect ratio, so a wide ring in a wide window needs the
-         larger of the two distances. */
-      double half_v = tan (SB_FOV * 0.5 * G_PI / 180.0);
-      double aspect = 1.6;
-      int vw = 0, vh = 0;
-      double dv, dh;
-
-      cmacs_libregnum_render_ctx_get_size (r, &vw, &vh);
-      if (vw > 0 && vh > 0) aspect = (double) vw / (double) vh;
-
-      if (half_v < 1e-6) half_v = 0.4;
-      dv = (h * 0.5) / half_v;
-      dh = (w * 0.5) / (half_v * aspect);
-      dist = MAX (dv, dh) * 1.15 + 2.0;
-
-      cmacs_libregnum_render_ctx_set_camera_state (r, cx, cy, cz + dist,
-                                                   cx, cy, cz, SB_FOV);
-    }
-  else
-    {
-      /* A fixed three-quarter direction, so the initial view reads as
-         three-dimensional rather than accidentally edge-on -- which,
-         for a set of coplanar rings, it otherwise would be. */
-      dist = extent * 1.25 + 4.0;
-      cmacs_libregnum_render_ctx_set_camera_state
-        (r,
-         cx + dist * 0.45, cy + dist * 0.40, cz + dist * 0.80,
-         cx, cy, cz, SB_FOV);
-    }
+  /* Frames where a running tween is going, so a map that is unfolding
+     unfolds into the picture rather than out of it. */
+  (void) cmacs_graph_layout_frame (layout, g, &want, pos, at);
+  cmacs_libregnum_render_ctx_set_camera_state (r, pos[0], pos[1], pos[2],
+                                               at[0], at[1], at[2], SB_FOV);
 }
 
 #endif /* HAVE_CMACS_SECONDBRAIN */

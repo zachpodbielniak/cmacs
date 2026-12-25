@@ -214,6 +214,7 @@ src/emacs --batch -Q -L lisp/cmacs -l cmacs-brigade-tools \
 | =cad_export= | cad | irreversible | the export overwrites its destination |
 | =cad_patch_source= | cad | irreversible | no CAD undo is reachable from the tools |
 | =cad_print= | cad | irreversible | a print job cannot be taken back |
+| =cad_render_still= | cad | inverse | Put back, or take away, the file rendering PATH to OUT makes. |
 | =cad_set_source= | cad | irreversible | no CAD undo is reachable from the tools |
 | =cad_slice= | cad | irreversible | slicer output is written by another program |
 | =context_switch= | context | inverse | Switch back to the context that was current (nothing it opened is closed). |
@@ -287,12 +288,14 @@ src/emacs --batch -Q -L lisp/cmacs -l cmacs-brigade-tools \
 | =gsurf_type_text= | gsurf | irreversible | input delivered to a page cannot be taken back |
 | =imgedit_add_layer= | imgedit | inverse | Remove the layer the call added. |
 | =imgedit_adjust= | imgedit | inverse | One step of the document's own undo. |
+| =imgedit_clean_up= | imgedit | inverse | Take away the file cleaning up PATH makes. |
 | =imgedit_draw_shape= | imgedit | inverse | One step of the document's own undo. |
 | =imgedit_draw_text= | imgedit | inverse | One step of the document's own undo. |
 | =imgedit_filter= | imgedit | inverse | One step of the document's own undo. |
 | =imgedit_prompt= | imgedit | irreversible | a model-driven edit is several edits; use imgedit_undo on the document |
 | =imgedit_save= | imgedit | inverse | Put the file the call saved over back as it was (or trash a new one). |
 | =imgedit_set_color= | imgedit | irreversible | the draw colour has no reader to restore from |
+| =imgedit_set_layer= | imgedit | inverse | One step of the document's own undo. |
 | =imgedit_transform= | imgedit | inverse | One step of the document's own undo. |
 | =imgedit_undo= | imgedit | inverse | Redo the step the call undid. |
 | =insert_org= | edit | inverse | Restore the buffer's text (its own undo list, else a snapshot). |
@@ -301,9 +304,11 @@ src/emacs --batch -Q -L lisp/cmacs -l cmacs-brigade-tools \
 | =lrgeditor_add_primitive= | lrgeditor | irreversible | lrgeditor's own undo is not reached from here |
 | =lrgeditor_add_visual= | lrgeditor | irreversible | lrgeditor's own undo is not reached from here |
 | =lrgeditor_delete= | lrgeditor | irreversible | lrgeditor's own undo is not reached from here |
+| =lrgeditor_job_cancel= | lrgeditor | irreversible | a cancelled job does not go on; start it again |
 | =lrgeditor_move= | lrgeditor | irreversible | lrgeditor's own undo is not reached from here |
 | =lrgeditor_open= | lrgeditor | irreversible | close the editor it opened |
 | =lrgeditor_play= | lrgeditor | irreversible | stop it with lrgeditor_stop |
+| =lrgeditor_request= | lrgeditor | inverse | Undo record of `lrgeditor_request' for METHOD. |
 | =lrgeditor_save= | lrgeditor | irreversible | the saved file it overwrote is not kept |
 | =lrgeditor_select= | lrgeditor | irreversible | the selection before is not kept |
 | =lrgeditor_stop= | lrgeditor | irreversible | start it again with lrgeditor_play |

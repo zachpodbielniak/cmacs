@@ -50,6 +50,8 @@ cmacs_libregnum__draw_map_labels (cairo_t *cr, CmacsLibregnumView *v,
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
   guint nc = cmacs_libregnum_render_ctx_map_label_count (ctx);
   if (nc == 0) return;
+  /* Already in the picture; see cmacs_libregnum__draw_labels. */
+  if (cmacs_libregnum_render_ctx_inscene_labels_p (ctx)) return;
   if (cmacs_libregnum_render_ctx_camera_distance (ctx) > 13.0) return;
   double sxv = (double) pw / vw, syv = (double) ph / vh;
   /* Drop the name just below the flag (if any) so the flag does not cover

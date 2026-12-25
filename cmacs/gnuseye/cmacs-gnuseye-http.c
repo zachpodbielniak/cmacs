@@ -20,11 +20,13 @@
 #include "lisp.h"
 #include "coding.h"
 #include "cmacs-gnuseye.h"
+#include "cmacs-gnuseye-globe.h"
 #include "cmacs-glib-loop.h"
 #include "cmacs-eval-dispatch.h"
 
 #include <glib.h>
 #include <libsoup/soup.h>
+#include <glib/gstdio.h>
 #include <stdint.h>
 
 #define GNUSEYE_HTTP_ATTEMPTS  3
@@ -211,6 +213,103 @@ handling; this returns immediately.  */)
   return Qt;
 }
 
+/* ── Map downloads ───────────────────────────────────────────────────
+ * A planet map is ten megabytes of JPEG that then has to be checked and
+ * scaled: seconds of work, none of it on Emacs's thread. */
+
+typedef struct
+{
+  gchar    *url, *file, *error;
+  int       max_w;
+  uint64_t  cookie;
+} MapJob;
+
+static gboolean
+map_deliver (gpointer data)
+{
+  MapJob *j = data;
+  Lisp_Object args[2] = { Qt, Qnil };
+
+  if (j->error)
+    {
+      args[0] = Qnil;
+      args[1] = build_string (j->error);
+    }
+  cmacs_dispatch_callback_invokeN (j->cookie, 2, args);
+  g_free (j->url);
+  g_free (j->file);
+  g_free (j->error);
+  g_free (j);
+  return G_SOURCE_REMOVE;
+}
+
+static gpointer
+map_worker (gpointer data)
+{
+  MapJob *j = data;
+  g_autofree gchar *raw = NULL;
+  const char *src = j->url;
+
+  if (!g_file_test (j->url, G_FILE_TEST_EXISTS))
+    {
+      SoupSession *session = soup_session_new ();
+      SoupMessage *msg = soup_message_new (SOUP_METHOD_GET, j->url);
+      GError *err = NULL;
+      GBytes *body = NULL;
+
+      soup_session_set_timeout (session, GNUSEYE_HTTP_TIMEOUT_S);
+      soup_session_set_user_agent (session, "cmacs-gnuseye/1.0 ");
+      raw = g_strconcat (j->file, ".download", NULL);
+      if (msg) body = soup_session_send_and_read (session, msg, NULL, &err);
+      if (!msg)
+        j->error = g_strdup ("invalid URL");
+      else if (!body || soup_message_get_status (msg) != 200)
+        j->error = err ? g_strdup (err->message)
+                       : g_strdup_printf ("HTTP %u",
+                                          soup_message_get_status (msg));
+      else if (!g_file_set_contents (raw, g_bytes_get_data (body, NULL),
+                                     (gssize) g_bytes_get_size (body), &err))
+        j->error = g_strdup (err->message);
+      g_clear_error (&err);
+      if (body) g_bytes_unref (body);
+      g_clear_object (&msg);
+      g_object_unref (session);
+      src = raw;
+    }
+  if (!j->error)
+    cmacs_gnuseye_install_image (src, j->file, j->max_w, &j->error);
+  if (raw) g_unlink (raw);
+  g_main_context_invoke (cmacs_glib_get_context (), map_deliver, j);
+  return NULL;
+}
+
+DEFUN ("cmacs-gnuseye-fetch-map", Fcmacs_gnuseye_fetch_map,
+       Scmacs_gnuseye_fetch_map, 4, 4, 0,
+       doc: /* Get the image at URL, at most MAX-WIDTH wide, into FILE.
+URL may also be the name of a local file.  FILE is written as JPEG, or as
+PNG when its name ends in .png, and appears only when the image is there
+completely and decodes; nothing is left behind otherwise.  Everything
+happens on a worker thread.  CALLBACK is then called with t, or with nil
+and an error message.  */)
+  (Lisp_Object url, Lisp_Object file, Lisp_Object max_width,
+   Lisp_Object callback)
+{
+  CHECK_STRING (url);
+  CHECK_STRING (file);
+  CHECK_FIXNAT (max_width);
+
+  Lisp_Object enc = ENCODE_FILE (Fexpand_file_name (file, Qnil));
+  MapJob *j = g_new0 (MapJob, 1);
+  j->url = g_strdup (SSDATA (ENCODE_UTF_8 (url)));
+  j->file = g_strdup (SSDATA (enc));
+  j->max_w = (int) min (XFIXNUM (max_width), 16384);
+  j->cookie = cmacs_dispatch_callback_register (callback);
+
+  GThread *t = g_thread_new ("gnuseye-map", map_worker, j);
+  if (t) g_thread_unref (t);   /* detached */
+  return Qt;
+}
+
 DEFUN ("cmacs-gnuseye-http-available-p", Fcmacs_gnuseye_http_available_p,
        Scmacs_gnuseye_http_available_p, 0, 0, 0,
        doc: /* Return t: the native async HTTP client is available.  */)
@@ -224,6 +323,7 @@ syms_of_cmacs_gnuseye_http (void)
 {
   defsubr (&Scmacs_gnuseye_http_get_async);
   defsubr (&Scmacs_gnuseye_http_available_p);
+  defsubr (&Scmacs_gnuseye_fetch_map);
 }
 
 #endif /* HAVE_CMACS_GNUSEYE */

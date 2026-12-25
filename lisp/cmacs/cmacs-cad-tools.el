@@ -54,6 +54,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'cmacs-brigade-registry)
 
 (declare-function cmacs-cad-mcp-open "cmacs-cad-mcp" (path))
@@ -77,11 +78,17 @@
 (declare-function cmacs-cad-mcp-assembly-set-joint "cmacs-cad-mcp"
                   (path name joint value))
 (declare-function cmacs-cad-export "cmacs-cad-defuns.c" (path out format))
+(declare-function cmacs-cad-render-start "cmacs-cad-render"
+                  (path output callback &rest options))
+(declare-function cmacs-libregnum-still-report "cmacs-libregnum-still"
+                  (answer))
+(declare-function cmacs-brigade-undo-capture-file-arg
+                  "cmacs-brigade-undo-capture" (path))
 (declare-function cmacs-cad-slice "cmacs-cad-slicer"
                   (stl &optional out-gcode extra callback))
 
 (defconst cmacs-cad-tools--export-formats
-  '("stl" "stl-ascii" "obj" "step" "iges")
+  '("stl" "stl-ascii" "obj" "step" "iges" "glb")
   "The formats `cad_export' documents.
 The helper interns the format name, so it is checked against this list
 first rather than interned from whatever a caller sent.")
@@ -205,10 +212,10 @@ perimeter."
                            (cmacs-cad-tools--path path) axis offset)))
 
 (cmacs-brigade-deftool cad-export
-    "Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges)."
+    "Export the part to OUT in FORMAT (stl/stl-ascii/obj/step/iges/glb)."
     ((path string "The part file")
      (out string "Destination file")
-     (format string "stl (the default), stl-ascii, obj, step or iges"
+     (format string "stl (the default), stl-ascii, obj, step, iges or glb"
              :optional t))
   :group 'cad
   :destructive t
@@ -222,6 +229,76 @@ perimeter."
       (error "Missing out"))
     (cmacs-cad-tools--call #'cmacs-cad-mcp-export
                            (cmacs-cad-tools--path path) out fmt)))
+
+(defun cmacs-cad-tools--still-name (path out)
+  "The file `cad_render_still' makes of PATH: OUT, or a free name beside it."
+  (if (and out (not (string-empty-p out)))
+      (expand-file-name out)
+    (let* ((base (concat (file-name-sans-extension (expand-file-name path))
+                         "-still"))
+           (name (concat base ".png")) (n 2))
+      (while (file-exists-p name)
+        (setq name (format "%s-%d.png" base n) n (1+ n)))
+      name)))
+
+(defun cmacs-cad-tools--undo-render (path &optional out &rest _)
+  "Put back, or take away, the file rendering PATH to OUT makes."
+  (and (stringp path) (not (string-empty-p path))
+       (cmacs-brigade-undo-capture-file-arg
+        (cmacs-cad-tools--still-name path out))))
+
+(cmacs-brigade-deftool cad-render-still
+    "Make a photoreal PNG of a part or assembly: path-traced on the CPU, \
+in a studio with a ground shadow. Works in a separate process and does \
+not touch the user's windows; takes from half a minute to some minutes. \
+Returns the file."
+    ((path string "The part file")
+     (out string "PNG to write (default: NAME-still.png beside the part)"
+          :optional t)
+     (part string "Show only this part" :optional t)
+     (assembly string "Show this assembly" :optional t)
+     (material string "Material for every part without one: steel, \
+aluminium, black steel, brass, copper, gold, pla, abs, red plastic, \
+orange plastic, blue plastic, rubber or glass" :optional t)
+     (width integer "Pixels, 64 to 4096 (default 1024)" :optional t)
+     (height integer "Pixels, 64 to 4096 (default 768)" :optional t)
+     (samples integer "Light paths per pixel, 1 to 1024 (default 96)"
+              :optional t)
+     (azimuth number "Camera around the part, degrees, 0 is the front \
+(default 35)" :optional t)
+     (elevation number "Camera above the ground, degrees (default 25)"
+                :optional t))
+  :group 'cad
+  :destructive t
+  :undo #'cmacs-cad-tools--undo-render
+  :confirm 'ask
+  :async t
+  :timeout 900
+  :example "emacsctl tool cad render-still --path ~/cad/bracket.cad"
+  (require 'cmacs-cad-render)
+  (cmacs-cad-tools--path path)
+  (unless (file-readable-p path)
+    (error "Cannot read %s" path))
+  (cl-loop for (value name low high) in `((,width "width" 64 4096)
+                                          (,height "height" 64 4096)
+                                          (,samples "samples" 1 1024)
+                                          (,azimuth "azimuth" -360 360)
+                                          (,elevation "elevation" 0 89))
+           unless (or (null value) (and (numberp value) (<= low value high)))
+           do (error "%s must be %d to %d" name low high))
+  (cl-flet ((given (s) (and s (not (string-empty-p s)) s)))
+    (cmacs-cad-render-start
+     path (cmacs-cad-tools--still-name path out)
+     (lambda (answer)
+       (funcall done
+                (if (plist-get answer :error)
+                    (format "Error: %s" (plist-get answer :error))
+                  (cmacs-libregnum-still-report answer))))
+     :part (given part) :assembly (given assembly)
+     :material (given material)
+     :width (or width 1024) :height (or height 768)
+     :samples (or samples 96) :time-limit 600
+     :azimuth azimuth :elevation elevation)))
 
 (cmacs-brigade-deftool cad-slice
     "Export the part to STL and slice it to G-code (waits, default 300s)."

@@ -128,7 +128,8 @@ flips apply to the whole document.
 - *Sprite mode* (right-click → Sprite): *Slice into frames…*
   (~cmacs-imgedit-slice-grid~ turns a sprite sheet into COLSxROWS frame
   layers, rebuilt in place), *Toggle onion-skin* (~cmacs-imgedit-onion-skin~:
-  active frame solid, neighbours ghosted), *Palette…* (~cmacs-imgedit-palette~
+  active frame solid, neighbours ghosted; it follows the active layer, and
+  every layer gets its own visibility and opacity back), *Palette…* (~cmacs-imgedit-palette~
   median-cut swatches; click to pick), *Export GIF (frames)…*, and *Export
   indexed PNG…* (~cmacs-imgedit-export-indexed-png~: Floyd–Steinberg-dithered
   colour reduction).
@@ -139,7 +140,9 @@ flips apply to the whole document.
 - *Layer* (right-click on the layer, or on its row in the layers panel):
   Duplicate, Rename, Move up/down, Merge down, Blend mode
   (Replace/Normal/Add/Multiply/Subtract + the extended Photoshop modes
-  Screen/Overlay/Soft-light/Color-dodge/Color-burn), Toggle lock.  A *locked* layer refuses
+  Screen/Overlay/Soft-light/Color-dodge/Color-burn, Darken/Lighten/Hard
+  light/Difference/Exclusion/Divide and Hue/Saturation/Color/Luminosity),
+  Toggle lock.  All of these can be undone.  A *locked* layer refuses
   edits until unlocked (~cmacs-imgedit-set-layer-locked~ /
   ~cmacs-imgedit-layer-locked-p~); the model reorder/rename/duplicate/blend
   DEFUNs (~cmacs-imgedit-move-layer~, ~-set-layer-name~, ~-duplicate-layer~,
@@ -344,11 +347,11 @@ hidden, so the menu keeps its shape.
 | Hide / Show | always (label follows visibility) | Toggles that layer's visibility. |
 | Lock / Unlock | always (label follows the lock) | Toggles the lock; a locked layer refuses pixel edits. |
 | Opacity ▸ 25/50/75/100%, Custom… | always; the current one is marked "(current)" | Sets that layer's opacity. |
-| Blend mode ▸ (10 modes) | always; current marked | Sets that layer's blend mode. |
+| Blend mode ▸ (20 modes) | always; current marked | Sets that layer's blend mode. |
 | Duplicate | always | Duplicates it and selects the copy. |
 | Merge down | there is a layer below and neither is locked | ~cmacs-imgedit-merge-layer-down~: composites the pair (each with its own opacity/blend/visibility) into one normal, opaque-opacity layer in the lower slot, keeping the lower layer's name. |
 | Move up / Move down | not already top / bottom | Reorders the stack. |
-| Delete layer… | more than one layer | ~cmacs-imgedit-delete-layer~; asks first (~cmacs-imgedit-confirm-layer-delete~) because layer structure is not undoable. |
+| Delete layer… | more than one layer | ~cmacs-imgedit-delete-layer~; asks first (~cmacs-imgedit-confirm-layer-delete~).  ~u~ brings it back. |
 | New layer… | always | ~cmacs-imgedit-add-layer-cmd~. |
 | Undo / Redo | ~cmacs-imgedit-can-undo-p~ / ~-can-redo-p~ | ~u~ / ~U~. |
 | Clipboard ▸ Copy image, Paste image as layer, Paste screenshot | always | The clipboard commands above. |
@@ -449,7 +452,14 @@ bottom-to-top from 0.  Colours are RGBA bytes (0..255).
   ~(cmacs-imgedit-duplicate-layer HANDLE INDEX)~ → index.
 - Per layer: ~layer-name~/~set-layer-name~, ~layer-opacity~/~set-layer-opacity~,
   ~layer-blend~/~set-layer-blend~ (0 replace, 1 over, 2 add, 3 multiply,
-  4 subtract), ~layer-visible-p~/~set-layer-visible~, ~set-layer-offset~.
+  4 subtract, 5 screen, 6 overlay, 7 soft light, 8 color dodge, 9 color
+  burn, 10 darken, 11 lighten, 12 hard light, 13 difference, 14 exclusion,
+  15 divide, 16 hue, 17 saturation, 18 color, 19 luminosity), ~layer-visible-p~/~set-layer-visible~, ~set-layer-offset~.
+- ~(cmacs-imgedit-set-blend-over-clear HANDLE ON)~: what a layer with a blend
+  mode does where nothing lies below it.  Off (the default) it only changes
+  colours and shows nothing there; on, it shows as with the normal mode, as in
+  Photoshop, Aseprite and browsers.  ~cmacs-imgedit-blend-over-clear-p~ reads
+  it, right-click → Sprite toggles it.
 
 ** Drawing (on the active layer)
 - ~(cmacs-imgedit-set-color HANDLE R G B A)~ — the colour used by the shape tools.
@@ -474,7 +484,17 @@ bottom-to-top from 0.  Colours are RGBA bytes (0..255).
 - ~(cmacs-imgedit-push-undo HANDLE)~ before an edit, then
   ~(cmacs-imgedit-undo HANDLE)~ / ~(cmacs-imgedit-redo HANDLE)~,
   ~(cmacs-imgedit-can-undo-p HANDLE)~ / ~(cmacs-imgedit-can-redo-p HANDLE)~.
-  Undo snapshots the active layer's pixels (capped ring).
+  This step is a snapshot of the active layer's pixels.
+- ~(cmacs-imgedit-push-document-undo HANDLE)~ before a change that is more than
+  that: resizing, cropping, rotating, flipping, slicing, and adding, removing,
+  moving, merging or changing layers.  Undoing it restores the canvas size and
+  every layer with its picture, name, opacity, blend mode, visibility, lock and
+  offset.  A removed layer comes back as the same layer, so older steps of it
+  still work.  The commands and menus use it where it belongs.
+- ~cmacs-imgedit-undo-memory~ (512 MiB) bounds what the steps of one document
+  take: at 4 bytes per pixel a sprite keeps 256 of them, a 4K picture 16, and
+  never fewer than 4.  A step of the whole document counts once per layer.
+  ~(cmacs-imgedit-undo-limit HANDLE)~ says how many there are room for.
 
 * Example (scripted)
 
@@ -499,7 +519,9 @@ corners), =imgedit_draw_text=, =imgedit_adjust=, =imgedit_filter=
 (blur/gaussian/pixelate/noise/sharpen/edge/emboss/bloom; optional
 =sigma=, =noise=, =amplitude=, =frequency=), =imgedit_transform=
 (flips, rotations, and =resize= with =width=, =height=, =filter=),
-=imgedit_add_layer=, =imgedit_undo=.
+=imgedit_add_layer=, =imgedit_undo=, =imgedit_set_layer= (=blend=,
+=opacity=, =visible=, =over_clear=; one undo step) and =imgedit_clean_up=
+(see [[*Cleaning up generated art]]).
 
 #+begin_example
 emacsctl tool imgedit draw-shape --handle 1 --shape circle --x1 32 --y1 32 \
@@ -510,6 +532,28 @@ emacsctl tool imgedit transform --handle 1 --kind resize --width 128 --height 12
     --filter lanczos3
 #+end_example  All headless — an agent can annotate
 a screenshot or compose a sprite with no display.
+
+* Cleaning up generated art
+
+An image generator asked for pixel art returns a large picture that only looks like it: each "pixel" is ten or twenty real ones, blurred, a little off the grid, in thousands of colours. ~M-x cmacs-imgedit-clean-up-file~ finds that grid and writes the sprite at its true size: one pixel per art pixel, a small palette, a transparent ground. A 462x418 picture of a 21x19 figure becomes a 21x19 PNG.
+
+- The result is always a *new file* beside the original (=NAME-clean.png=, then =NAME-clean-2.png=). Nothing is ever written over.
+- The work happens on another thread (=cmacs/imgedit/cmacs-imgedit-cleanup.c=, on libregnum's =lrg-pixel-cleanup.h= and =LrgAssetCleanup=). The echo area says how large an art pixel was and how sure that is.
+- When grain hides the grid, smoothed copies are searched for it; the colours still come from the original.
+- *A picture without a grid is an error and leaves no file.* So is one with fewer than eight art pixels across, or a grid with under 40% confidence. If you know the size of an art pixel, give it (~C-u~ asks, =grid= in the tool).
+- With a prefix argument there are two more kinds: =sprite= (background off, specks off, cropped, hard edges) and =tile= (made to repeat without a seam).
+
+| Option | |
+|--------+-|
+| ~cmacs-imgedit-cleanup-colors~ (32) | Most colours kept; 0 keeps all. Shades within 18 steps of a more common colour are folded into it. |
+| ~cmacs-imgedit-cleanup-steps~ | =background=, =alpha=, =orphans= (on) and =jaggies= (off: it also takes corners drawn on purpose). |
+
+In the media job list (=doc_org/cmacs/cmacs-ai-media.org=) =C= does this to a downloaded picture. For Lisp there is ~cmacs-imgedit-clean-up~ with a callback, and ~cmacs-imgedit-check-asset~, which says whether a PNG, JPEG or GLB is damaged.
+
+#+begin_example
+emacsctl tool imgedit clean-up --path ~/sprites/knight.png
+emacsctl tool imgedit clean-up --path ~/sprites/knight.png --grid 16 --colors 12
+#+end_example
 
 * 3D editor round-trip
 
@@ -534,6 +578,7 @@ node's texture in the 3D scene via ~cmacs-imgedit-after-save-functions~.
 | Layer / document engine | =deps/libregnum/src/imageedit/lrg-image-layer.{c,h}=, =lrg-image-document.{c,h}= |
 | Raw-pixel image helpers | =deps/libregnum/deps/graylib/src/graphics/grl-image.c= (=grl_image_new_from_pixels=, =grl_image_get_pixels=) |
 | Plain-C bridge (no raylib =Color= in the DEFUN TU) | =cmacs/imgedit/cmacs-imgedit-doc.{c,h}= |
+| Generated pictures: grid, sprite, tile, checks (worker thread) | =cmacs/imgedit/cmacs-imgedit-cleanup.{c,h}=, =lisp/cmacs/cmacs-imgedit-cleanup.el= |
 | DEFUNs + handle registry | =cmacs/imgedit/cmacs-imgedit-defuns.c= |
 | Init / sym registration | =cmacs/imgedit/cmacs-imgedit-init.c= |
 | Major mode + commands + right-click menu | =lisp/cmacs/cmacs-imgedit.el= |

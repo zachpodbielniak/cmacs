@@ -31,6 +31,8 @@ textured-quad-in-FBO bug and the double-buffer staleness problem.  */
 #include <stdint.h>
 #include <sys/timerfd.h>
 
+#include <c-ctype.h>
+
 #include "lisp.h"
 #include "blockinput.h"
 #include "frame.h"
@@ -56,6 +58,9 @@ textured-quad-in-FBO bug and the double-buffer staleness problem.  */
 #include "cmacs-gsurf.h"   /* compositing + input for gsurf-lrg web buffers */
 #endif
 #endif
+
+/* rlgl's (raylib): draw what was batched so far.  */
+extern void rlDrawRenderBatchActive (void);
 
 struct lrg_display_info *lrg_display_list;
 int lrg_requested_render_mode = -1;
@@ -606,14 +611,13 @@ lrg_draw_glyph_string (struct glyph_string *s)
     }
 }
 
-/* RIF define_frame_cursor: set the frame's mouse-pointer shape.  Mouse
-   cursor shapes are a later refinement (Phase 6), but this MUST be non-NULL:
-   note_mouse_highlight -> define_frame_cursor1 calls it unconditionally and a
-   NULL hook segfaults.  */
+/* RIF define_frame_cursor: set the frame's mouse-pointer shape, one of
+   those of lrg_init_frame_cursors.  */
 static void
 lrg_define_frame_cursor (struct frame *f, Emacs_Cursor cursor)
 {
   FRAME_LRG_OUTPUT (f)->current_cursor = cursor;
+  lrg_show_pointer (cursor);
 }
 
 static void
@@ -1280,9 +1284,104 @@ lrg_sync_3d_window (Lrg3DSurface *s3, Lisp_Object w)
     }
 }
 
-/* Feed F's window tree to its 3D surface so the per-window / free arrangements
-   map each Emacs window to a panel.  No-op on a 2D surface or the single-panel
-   arrangement (which uses one whole-frame panel).  */
+/* The minibuffer's panel while an ordered arrangement is on, else 0.  */
+static guint64 lrg_3d_minibuffer_panel;
+
+/* Give the panels of the window tree W their places in a sequence, *INDEX
+   counting on from the first; AT is the place of the one in front.  */
+static void
+lrg_slot_3d_windows (Lrg3DSurface *s3, Lisp_Object w, int *index, int at)
+{
+  for (; WINDOWP (w); w = XWINDOW (w)->next)
+    {
+      struct window *win = XWINDOW (w);
+
+      if (MINI_WINDOW_P (win))
+        continue;
+      if (WINDOWP (win->contents))
+        lrg_slot_3d_windows (s3, win->contents, index, at);
+      else
+        lrg_3d_surface_set_panel_slot (s3, (guintptr) win, 0,
+                                       (*index)++ - at);
+    }
+}
+
+/* How many live windows of the tree W come before TARGET, adding to *N; true
+   when it was found.  */
+static bool
+lrg_count_windows_before (Lisp_Object w, struct window *target, int *n)
+{
+  for (; WINDOWP (w); w = XWINDOW (w)->next)
+    {
+      struct window *win = XWINDOW (w);
+
+      if (win == target)
+        return true;
+      if (WINDOWP (win->contents))
+        {
+          if (lrg_count_windows_before (win->contents, target, n))
+            return true;
+        }
+      else if (!MINI_WINDOW_P (win))
+        ++*n;
+    }
+  return false;
+}
+
+/* The carousel, grid and stack arrangements put panels of one height in a
+   sequence, the selected window's in front.  The minibuffer, a line as wide
+   as the frame, cannot be one of them: it would be many times as wide as the
+   others.  It gets a place of its own below, after the others were laid
+   out.  */
+static void
+lrg_sync_3d_sequence (struct frame *f, Lrg3DSurface *s3, bool grid)
+{
+  Lisp_Object front = f->selected_window;
+  struct window *mini = (FRAME_HAS_MINIBUF_P (f)
+                         ? XWINDOW (FRAME_MINIBUF_WINDOW (f)) : NULL);
+  Lisp_Object w;
+  int index = 0, at = 0;
+
+  if (MINI_WINDOW_P (XWINDOW (front)) && WINDOWP (minibuf_selected_window))
+    front = minibuf_selected_window;
+
+  lrg_3d_surface_begin_window_sync (s3);
+  /* The root window alone: its sibling is the minibuffer.  */
+  w = f->root_window;
+  if (WINDOWP (XWINDOW (w)->contents))
+    lrg_sync_3d_window (s3, XWINDOW (w)->contents);
+  else
+    lrg_3d_surface_sync_window (s3, (guintptr) XWINDOW (w),
+                                WINDOW_LEFT_PIXEL_EDGE (XWINDOW (w)),
+                                WINDOW_TOP_PIXEL_EDGE (XWINDOW (w)),
+                                WINDOW_PIXEL_WIDTH (XWINDOW (w)),
+                                WINDOW_PIXEL_HEIGHT (XWINDOW (w)));
+  if (!lrg_count_windows_before (w, XWINDOW (front), &at))
+    at = 0;
+  lrg_slot_3d_windows (s3, w, &index, at);
+  lrg_3d_surface_end_window_sync (s3);
+
+  if (mini != NULL && WINDOW_PIXEL_WIDTH (mini) > 0)
+    {
+      gfloat width = 5.0f;
+      gfloat height = (width * (gfloat) WINDOW_PIXEL_HEIGHT (mini)
+                       / (gfloat) WINDOW_PIXEL_WIDTH (mini));
+
+      lrg_3d_minibuffer_panel = (guintptr) mini;
+      lrg_3d_surface_sync_window (s3, lrg_3d_minibuffer_panel,
+                                  WINDOW_LEFT_PIXEL_EDGE (mini),
+                                  WINDOW_TOP_PIXEL_EDGE (mini),
+                                  WINDOW_PIXEL_WIDTH (mini),
+                                  WINDOW_PIXEL_HEIGHT (mini));
+      lrg_3d_surface_set_panel_transform (s3, lrg_3d_minibuffer_panel, 0.0f,
+                                          grid ? -2.2f : -1.9f, 0.4f, 0.0f,
+                                          width, height);
+    }
+}
+
+/* Feed F's window tree to its 3D surface so the arrangements map each Emacs
+   window to a panel.  No-op on a 2D surface or the single-panel arrangement
+   (which uses one whole-frame panel).  */
 static void
 lrg_sync_3d_panels (struct frame *f, LrgFrameSurface *surf)
 {
@@ -1293,6 +1392,18 @@ lrg_sync_3d_panels (struct frame *f, LrgFrameSurface *surf)
     return;
   s3 = LRG_3D_SURFACE (surf);
   arr = lrg_3d_surface_get_arrangement_id (s3);
+  if (arr != NULL
+      && (strcmp (arr, "carousel") == 0 || strcmp (arr, "grid") == 0
+          || strcmp (arr, "stack") == 0))
+    {
+      lrg_sync_3d_sequence (f, s3, strcmp (arr, "grid") == 0);
+      return;
+    }
+  if (lrg_3d_minibuffer_panel != 0)
+    {
+      lrg_3d_surface_unpin_panel (s3, lrg_3d_minibuffer_panel);
+      lrg_3d_minibuffer_panel = 0;
+    }
   if (arr == NULL
       || (strcmp (arr, "per-window") != 0 && strcmp (arr, "free") != 0))
     return;
@@ -1353,6 +1464,9 @@ lrg_composite_child_frames (struct frame *parent, LrgFrameSurface *surf)
     }
 }
 
+/* Presents so far, for `cmacs-lrgterm--present-count'.  */
+static EMACS_INT lrg_n_presents;
+
 static void
 lrg_present_frame (struct frame *f)
 {
@@ -1385,6 +1499,7 @@ lrg_present_frame (struct frame *f)
     return;
 
   block_input ();
+  lrg_window_make_current ();
   {
     /* Clear to the frame background at alpha-background, so the uncovered
        backdrop is translucent (lets the desktop through) when requested and
@@ -1433,6 +1548,7 @@ lrg_present_frame (struct frame *f)
       lrg_menu_render (f, surf, lrg_active_menu);
 
     lrg_frame_surface_end_frame (surf);
+    lrg_n_presents++;
   }
   unblock_input ();
 }
@@ -1595,6 +1711,7 @@ lrg_animate_tick (void)
     return;
 
   block_input ();
+  lrg_window_make_current ();
   lrg_3d_surface_step (s3, 1.0f / 60.0f);
   lrg_frame_surface_begin_frame (surf);
   lrg_frame_surface_end_frame (surf);
@@ -1620,6 +1737,7 @@ lrg_recompose_now (struct frame *f)
     return;
 
   block_input ();
+  lrg_window_make_current ();
   lrg_frame_surface_begin_frame (surf);
   lrg_frame_surface_end_frame (surf);
   unblock_input ();
@@ -1974,10 +2092,15 @@ lrg_store_char (struct frame *f, struct input_event *hold_quit, int cp,
    `SPC 1', intermittently, depending on whether GLFW emitted the Tab char this
    poll).  Real Ctrl-char input (C-i, C-m, ...) comes via the key+modifier path,
    not the text queue, so dropping these here loses nothing.  */
+static int lrg_next_injected_char (void);
+
 static int
 lrg_next_text_char (void)
 {
-  int cp;
+  int cp = lrg_next_injected_char ();
+
+  if (cp != 0)
+    return cp;
 
   while ((cp = grl_input_get_char_pressed ()) != 0)
     if (cp >= 0x20 && cp != 0x7f)
@@ -2007,13 +2130,25 @@ lrg_keylog_on (void)
    repeat via the char queue, so they are NOT tracked here.  */
 static GrlKey lrg_repeat_key = GRL_KEY_NULL;
 
-/* Emit the keystroke for a "special" key K (the keysym path, or a Ctrl/Meta +
-   printable synthesised char).  Returns the number of events stored (0 if K is a
-   plain printable key with no modifier, which is handled via the char queue).
-   Shared by the initial press and the auto-repeat.  */
+/* The character that key made when it is a printable one: what the layout
+   has there, not what a US keyboard would (see lrg_take_chord_char).  */
+static int lrg_repeat_char;
+
+/* Whether K types a character: GLFW's names for the US ones, and WORLD_1
+   and WORLD_2 for the keys a US keyboard does not have.  */
+static bool
+lrg_printable_key (GrlKey k)
+{
+  return ((k >= GRL_KEY_SPACE && k <= GRL_KEY_GRAVE)
+          || (int) k == 161 || (int) k == 162);
+}
+
+/* Emit the keystroke for a "special" key K: its keysym, or for a printable
+   key with Ctrl/Meta held the character C.  Returns the number of events
+   stored.  Shared by the initial press and the auto-repeat.  */
 static int
 lrg_emit_special_key (struct frame *f, struct input_event *hold_quit,
-                      GrlKey k, int mods)
+                      GrlKey k, int c, int mods)
 {
   int keysym = lrg_keysym_for (k);
 
@@ -2027,21 +2162,17 @@ lrg_emit_special_key (struct frame *f, struct input_event *hold_quit,
       ie.timestamp = lrg_now_ms ();
       return lrg_store (f, hold_quit, &ie);
     }
-  if (k >= GRL_KEY_SPACE && k <= GRL_KEY_GRAVE
-      && (mods & (ctrl_modifier | meta_modifier)) != 0)
-    {
-      int code = (int) k;
-      if (code >= GRL_KEY_A && code <= GRL_KEY_Z)
-        code += 32;            /* 'A'..'Z' -> 'a'..'z' so C-A == C-a */
-      return lrg_store_char (f, hold_quit, code, mods);
-    }
+  /* Either case will do: keyboard.c makes C-A and C-a the same.  */
+  if (c != 0 && (mods & (ctrl_modifier | meta_modifier)) != 0)
+    return lrg_store_char (f, hold_quit, c, mods);
   return 0;
 }
 
 /* Map a raw device pixel to a frame pixel via the surface pick: a 3D ray-cast
    onto the panel under the pointer, or identity on a 2D surface.  Returns FALSE
    when a 3D ray misses every panel (pointer in empty space), so the caller can
-   skip the highlight / click there.  */
+   skip the highlight / click there.  "Device pixel" is a framebuffer pixel,
+   which raylib reports the pointer in thanks to lrg_window_sync_scale.  */
 static gboolean
 lrg_pick_xy (struct frame *f, int mx, int my, int *fx, int *fy)
 {
@@ -2061,6 +2192,13 @@ lrg_pick_xy (struct frame *f, int mx, int my, int *fx, int *fy)
   return TRUE;
 }
 
+/* The same for cmacs-lrgwindow.c.  */
+bool
+lrg_pick_frame_xy (struct frame *f, int mx, int my, int *fx, int *fy)
+{
+  return lrg_pick_xy (f, mx, my, fx, fy);
+}
+
 /* Pending keys dequeued from the GLFW key-press queue but not yet emitted because
    their text character had not arrived in the SAME poll.  On XWayland / Wayland,
    GLFW can deliver a key event and its character event in SEPARATE poll cycles
@@ -2074,11 +2212,47 @@ lrg_pick_xy (struct frame *f, int mx, int my, int *fx, int *fy)
    ORDER, and retried on later polls: a keysym key never overtakes an earlier
    printable key that is still waiting for its character.  */
 #define LRG_KEYQ_MAX 256
-#define LRG_KEYQ_MAX_WAIT 8     /* polls to wait for a char before synthesising */
+#define LRG_KEYQ_MAX_WAIT 8     /* polls to wait for a char before giving up */
 static GrlKey lrg_keyq[LRG_KEYQ_MAX];
 static int lrg_keyq_mods[LRG_KEYQ_MAX];   /* modifiers snapshot at dequeue time */
 static int lrg_keyq_len;
 static int lrg_keyq_wait;        /* polls the head printable key has waited */
+
+/* GLFW delivered a key: there is a keyboard, and a keymap.  */
+static bool lrg_key_came;
+
+/* TESTING: keys and their characters to find in the queues, as if GLFW had
+   put them there (`cmacs-lrgterm--inject-key').  */
+#define LRG_INJECT_MAX 32
+static struct { GrlKey key; int mods; } lrg_injected_keys[LRG_INJECT_MAX];
+static int lrg_n_injected_keys;
+static int lrg_injected_chars[LRG_INJECT_MAX];
+static int lrg_n_injected_chars;
+
+static int
+lrg_next_injected_char (void)
+{
+  int c;
+
+  if (lrg_n_injected_chars == 0)
+    return 0;
+  c = lrg_injected_chars[0];
+  lrg_n_injected_chars--;
+  memmove (lrg_injected_chars, lrg_injected_chars + 1,
+           lrg_n_injected_chars * sizeof lrg_injected_chars[0]);
+  return c;
+}
+
+static void
+lrg_queue_key (GrlKey k, int mods)
+{
+  if (lrg_keyq_len < LRG_KEYQ_MAX)
+    {
+      lrg_keyq[lrg_keyq_len] = k;
+      lrg_keyq_mods[lrg_keyq_len] = mods;
+      lrg_keyq_len++;
+    }
+}
 
 /* Drain the GLFW key/char queues into Emacs, preserving press order even when a
    printable key's character lags into a later poll (see lrg_keyq above).  MODS is
@@ -2093,12 +2267,13 @@ lrg_drain_keys (struct frame *f, struct input_event *hold_quit, int mods)
 
   /* Append newly pressed keys (with a modifier snapshot) to the pending queue. */
   while ((k = grl_input_get_key_pressed ()) != GRL_KEY_NULL)
-    if (lrg_keyq_len < LRG_KEYQ_MAX)
-      {
-        lrg_keyq[lrg_keyq_len] = k;
-        lrg_keyq_mods[lrg_keyq_len] = mods;
-        lrg_keyq_len++;
-      }
+    {
+      lrg_key_came = true;
+      lrg_queue_key (k, mods);
+    }
+  for (i = 0; i < lrg_n_injected_keys; i++)
+    lrg_queue_key (lrg_injected_keys[i].key, lrg_injected_keys[i].mods);
+  lrg_n_injected_keys = 0;
 
   /* Emit pending keys from the front, stopping at the first plain printable key
      whose character has not arrived yet (it will pair on a later poll).  */
@@ -2111,17 +2286,24 @@ lrg_drain_keys (struct frame *f, struct input_event *hold_quit, int mods)
 
       k = lrg_keyq[i];
       keysym = lrg_keysym_for (k);
-      printable = k >= GRL_KEY_SPACE && k <= GRL_KEY_GRAVE;
+      printable = lrg_printable_key (k);
 
       if (keysym != 0 || (printable && kcm))
         {
-          /* Keysym, or Ctrl/Meta + printable: needs no char from the queue. */
+          /* Keysym, or Ctrl/Meta + printable: needs no char from the text
+             queue.  GLFW told the latter's before its key was polled.  */
+          int c = (keysym != 0 ? 0
+                   : lrg_take_chord_char ((int) k,
+                                          (km & shift_modifier) != 0,
+                                          lrg_key_came));
           if (lrg_keylog_on ())
             fprintf (stderr,
-                     "[lrgkey] key=%d keysym=0x%x mods=0x%x -> special\n",
-                     (int) k, (unsigned) keysym, (unsigned) km);
-          count += lrg_emit_special_key (f, hold_quit, k, km);
+                     "[lrgkey] key=%d keysym=0x%x char=%d mods=0x%x"
+                     " -> special\n",
+                     (int) k, (unsigned) keysym, c, (unsigned) km);
+          count += lrg_emit_special_key (f, hold_quit, k, c, km);
           lrg_repeat_key = k;
+          lrg_repeat_char = c;
           lrg_keyq_wait = 0;
           i++;
         }
@@ -2131,16 +2313,20 @@ lrg_drain_keys (struct frame *f, struct input_event *hold_quit, int mods)
           if (cp == 0)
             {
               /* Char not here yet: wait for a later poll.  But never stall
-                 forever on a key that yields no char -- after a bound, fall back
-                 to the US-ASCII keycode (lower-cased for letters).  */
+                 forever: a dead key makes no character of its own (the next
+                 key brings the composed one), nor does one the layout leaves
+                 empty.  Such a key types nothing.  */
               if (lrg_keyq_wait < LRG_KEYQ_MAX_WAIT)
                 {
                   lrg_keyq_wait++;
                   break;
                 }
-              cp = (int) k;
-              if (cp >= GRL_KEY_A && cp <= GRL_KEY_Z)
-                cp += 32;
+              if (lrg_keylog_on ())
+                fprintf (stderr, "[lrgkey] key=%d -> no character\n",
+                         (int) k);
+              lrg_keyq_wait = 0;
+              i++;
+              continue;
             }
           if (lrg_keylog_on ())
             fprintf (stderr, "[lrgkey] key=%d -> char %d (%c)\n",
@@ -2170,6 +2356,9 @@ lrg_drain_keys (struct frame *f, struct input_event *hold_quit, int mods)
                (lrg_keyq_len - i) * sizeof lrg_keyq_mods[0]);
       lrg_keyq_len -= i;
     }
+
+  if (lrg_keyq_len == 0)
+    lrg_forget_chord_chars ();
 
   /* Once no printable key is waiting, drain remaining characters in order -- IME
      commits, pasted text, and held-key auto-repeat (GLFW's char callback fires on
@@ -2217,19 +2406,21 @@ lrg_route_keys_to_gsurf (struct frame *f, int mods)
           continue;
         }
       keysym = lrg_keysym_for (k);
-      printable = (k >= GRL_KEY_SPACE && k <= GRL_KEY_GRAVE);
+      printable = lrg_printable_key (k);
       if (keysym != 0)
         cmacs_gsurf_lrg_handle_key (f, keysym, 0, mods);
       else if (printable && kcm)
         {
-          /* Ctrl/Meta + printable: send the (lower-cased) letter keysym so
-             the page sees e.g. C-a / C-c. */
-          int sym = (k >= GRL_KEY_A && k <= GRL_KEY_Z) ? (int) k + 32 : (int) k;
-          cmacs_gsurf_lrg_handle_key (f, sym, 0, mods);
+          /* Ctrl/Meta + printable: send the layout's character, a letter in
+             lower case, so the page sees e.g. C-a / C-c. */
+          int c = lrg_take_chord_char ((int) k, (mods & shift_modifier) != 0,
+                                       true);
+          cmacs_gsurf_lrg_handle_key (f, 0, c < 128 ? c_tolower (c) : c, mods);
         }
       /* plain printable keys are delivered as text below */
     }
 
+  lrg_forget_chord_chars ();
   if (!kcm)
     while ((cp = lrg_next_text_char ()) != 0)
       cmacs_gsurf_lrg_handle_key (f, 0, cp, mods);
@@ -2268,7 +2459,9 @@ lrg_read_socket (struct terminal *terminal, struct input_event *hold_quit)
     return 0;
 
   block_input ();
+  lrg_window_make_current ();
   grl_window_poll_events (win);          /* the single poll point */
+  lrg_window_sync_scale ();
   unblock_input ();
 
   /* Close button (ESC-as-exit was disabled at window creation).  */
@@ -2298,16 +2491,21 @@ lrg_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 
   /* Window resize -> re-fit the Emacs frame to the new pixel size.  Not in
      VR: the frame is drawn off screen at its own size there, and the hidden
-     window's size means nothing.  */
-  if (grl_window_is_resized (win)
+     window's size means nothing.  The size is compared rather than asking
+     grl_window_is_resized: that flag lasts one poll, and a resize of our own
+     (set-frame-size) sets it between two, where nobody sees it.  */
 #ifdef HAVE_CMACS_LRGVR
-      && !cmacs_lrgvr_active_p ()
+  if (!cmacs_lrgvr_active_p ())
 #endif
-      )
     {
+      static int last_w, last_h;
       int w = grl_window_get_width (win);
       int h = grl_window_get_height (win);
-      if (w > 0 && h > 0
+      bool changed = w != last_w || h != last_h;
+
+      last_w = w;
+      last_h = h;
+      if (changed && w > 0 && h > 0
           && (w != FRAME_PIXEL_WIDTH (f) || h != FRAME_PIXEL_HEIGHT (f)))
         {
           block_input ();
@@ -2375,12 +2573,26 @@ lrg_read_socket (struct terminal *terminal, struct input_event *hold_quit)
        - a mapped non-character key (ESC, arrows, Tab, RET, ...) -> a
          NON_ASCII_KEYSTROKE_EVENT carrying its X keysym + modifiers;
        - a printable key with Ctrl/Meta held -> a char event with modifiers
-         (GLFW emits no char callback for those, so synthesise from the US-ASCII
-         keycode, lower-casing letters so C-A == C-a);
+         (GLFW emits no char callback for those, but its char-mods callback
+         tells what the layout made of the key, see lrg_take_chord_char);
        - a printable key with no Ctrl/Meta consumes the next Unicode char from
          the char queue (which already encodes layout + shift).
      Keys whose char has not arrived yet are held in order across polls so a
      later keysym key never overtakes them (see lrg_drain_keys / lrg_keyq).  */
+  /* The input method first: text it finished comes before a key it let
+     through.  */
+  {
+    bool allowed = dpyinfo->pgtk.x_focus_frame != NULL && !lrg_menu_capture;
+
+#ifdef HAVE_CMACS_LRGVR
+    allowed = allowed && !cmacs_lrgvr_active_p ();
+#endif
+#ifdef HAVE_CMACS_GSURF_LRG
+    allowed = allowed && !cmacs_gsurf_lrg_page_focused_p (f);
+#endif
+    count += lrg_window_input_tick (f, hold_quit, allowed);
+  }
+
 #ifdef HAVE_CMACS_GSURF_LRG
   /* A focused gsurf-lrg page eats keys (except Escape, which releases it). */
   if (cmacs_gsurf_lrg_page_focused_p (f))
@@ -2397,7 +2609,8 @@ lrg_read_socket (struct terminal *terminal, struct input_event *hold_quit)
       if (!grl_input_is_key_down (lrg_repeat_key))
         lrg_repeat_key = GRL_KEY_NULL;
       else if (grl_input_is_key_pressed_repeat (lrg_repeat_key))
-        count += lrg_emit_special_key (f, hold_quit, lrg_repeat_key, mods);
+        count += lrg_emit_special_key (f, hold_quit, lrg_repeat_key,
+                                       lrg_repeat_char, mods);
     }
 
   /* 3D spatial navigation (precedes the generic mouse handling on a 3D lrg
@@ -2605,20 +2818,15 @@ lrg_read_socket (struct terminal *terminal, struct input_event *hold_quit)
            which clears it).  Without this, drag tools (e.g. the imgedit
            brush/shape drags) never receive motion under --lrg.  */
         f->mouse_moved = true;
-        if (lrg_pick_xy (f, mx, my, &pfx, &pfy))
+        if (lrg_pick_xy (f, mx, my, &pfx, &pfy)
+            && !cmacs_lrgterm_offer_motion (f, pfx, pfy))
           {
-#ifdef HAVE_CMACS_LIBREGNUM
-            if (!cmacs_libregnum_handle_motion (f, pfx, pfy))
-#endif
-#ifdef HAVE_CMACS_GSURF_LRG
-            if (!cmacs_gsurf_lrg_handle_motion (f, pfx, pfy))
-#endif
-              {
-                block_input ();
-                note_mouse_highlight (f, pfx, pfy);
-                unblock_input ();
-              }
+            block_input ();
+            note_mouse_highlight (f, pfx, pfy);
+            unblock_input ();
           }
+        else
+          lrg_show_default_pointer ();
       }
   }
 
@@ -2646,6 +2854,9 @@ lrg_read_socket (struct terminal *terminal, struct input_event *hold_quit)
         bool released = grl_input_is_mouse_button_released ((GrlMouseButton) b);
         if (!pressed && !released)
           continue;
+        /* A click moves the caret away from what is being composed.  */
+        if (pressed)
+          lrg_input_method_reset ();
         /* The 3D spatial handler already consumed middle (orbit / panel move)
            and Ctrl+left (focus) on a 3D frame -- don't also treat them as text
            clicks.  raylib button order is L=0, R=1, M=2.  */
@@ -2948,7 +3159,11 @@ lrg_set_window_size (struct frame *f, bool change_gravity, int width, int height
   else
 #endif
   if (win != NULL)
-    grl_window_set_size (win, width, height);
+    {
+      /* The window's units, not the framebuffer's pixels.  */
+      lrg_window_unscale (&width, &height);
+      grl_window_set_size (win, width, height);
+    }
   else if (FRAME_PARENT_FRAME (f) != NULL)
     {
       /* Child frame: there is no OS window whose resize callback would confirm
@@ -3628,6 +3843,7 @@ tests and as the basis of the lrgterm_dump_screen MCP tool.  */)
   encoded = ENCODE_FILE (filename);
 
   block_input ();
+  lrg_window_make_current ();
   {
     g_autoptr (GrlColor) bg = lrg_color (FRAME_LRG_BACKGROUND_COLOR (f));
     g_autoptr (GrlImage) img = NULL;
@@ -3635,13 +3851,17 @@ tests and as the basis of the lrgterm_dump_screen MCP tool.  */)
 
     /* raylib batches draw commands and only flushes them to the framebuffer
        at end_frame (EndDrawing), which then swaps buffers.  grl_image_new_
-       from_screen reads the BACK buffer via glReadPixels.  To read fully
-       rendered+flushed content we render the (identical) frame TWICE: after
-       the second end_frame's swap, the back buffer holds the first frame's
-       flushed pixels.  (A one-shot read before end_frame sees only the clear
-       colour because the glyph quads are still in the unflushed batch.)  */
+       from_screen reads the BACK buffer via glReadPixels.
+
+       How many buffers there are to swap is the driver's choice (Mesa has up
+       to four on Wayland), and one not drawn to yet reads as black.  So a flat
+       frame is flushed and read before its swap.  A 3D scene is drawn inside
+       of end_frame, which swaps: there every buffer gets the same frame.  */
+    bool flat = !LRG_IS_3D_SURFACE (surf);
+    int passes = flat ? 1 : 4;
+
     lrg_sync_3d_panels (f, surf);
-    for (pass = 0; pass < 2; pass++)
+    for (pass = 0; pass < passes; pass++)
       {
         lrg_frame_surface_begin_frame (surf);
         lrg_frame_surface_clear (surf, bg);
@@ -3659,10 +3879,16 @@ tests and as the basis of the lrgterm_dump_screen MCP tool.  */)
         lrg_composite_child_frames (f, surf);
 
         lrg_frame_surface_end_content (surf);
+        if (flat)
+          {
+            rlDrawRenderBatchActive ();
+            img = grl_image_new_from_screen ();
+          }
         lrg_frame_surface_end_frame (surf);
       }
 
-    img = grl_image_new_from_screen ();
+    if (!flat)
+      img = grl_image_new_from_screen ();
     ok = img != NULL && grl_image_export (img, SSDATA (encoded));
   }
   unblock_input ();
@@ -3692,25 +3918,6 @@ in frame.el (the generic x-display-* primitives do not handle lrg frames).  */)
   if (w <= 0 || h <= 0)
     return Qnil;
   return Fcons (make_fixnum (w), make_fixnum (h));
-}
-
-DEFUN ("lrg-set-clipboard", Flrg_set_clipboard, Slrg_set_clipboard, 1, 1, 0,
-       doc: /* Put TEXT (a string) on the lrg window's system clipboard.
-Returns TEXT.  Used by the lrg gui-backend-set-selection method for CLIPBOARD.  */)
-  (Lisp_Object text)
-{
-  struct frame *f = lrg_any_frame ();
-  GrlWindow *win = (f != NULL) ? lrg_window_of_frame (f) : NULL;
-
-  CHECK_STRING (text);
-  if (win != NULL)
-    {
-      Lisp_Object enc = ENCODE_UTF_8 (text);
-      block_input ();
-      grl_window_set_clipboard_text (win, SSDATA (enc));
-      unblock_input ();
-    }
-  return text;
 }
 
 DEFUN ("cmacs-lrgterm-input-state", Fcmacs_lrgterm_input_state,
@@ -3780,27 +3987,46 @@ shift-/ctrl-/meta-/super-modifier Emacs bits.  Pure; exposed for tests.  */)
                         ((unsigned int) XFIXNUM (bits)));
 }
 
-DEFUN ("lrg-get-clipboard", Flrg_get_clipboard, Slrg_get_clipboard, 0, 0, 0,
-       doc: /* Return the lrg window's system clipboard text as a string, or nil.
-Used by the lrg gui-backend-get-selection method for CLIPBOARD.  */)
+DEFUN ("cmacs-lrgterm--present-count", Fcmacs_lrgterm__present_count,
+       Scmacs_lrgterm__present_count, 0, 0, 0,
+       doc: /* Return how often the lrg frame was drawn and shown.  For tests.  */)
   (void)
 {
-  struct frame *f = lrg_any_frame ();
-  GrlWindow *win = (f != NULL) ? lrg_window_of_frame (f) : NULL;
-  Lisp_Object result = Qnil;
-  gchar *text;
+  return make_int (lrg_n_presents);
+}
 
-  if (win == NULL)
-    return Qnil;
-  block_input ();
-  text = grl_window_get_clipboard_text (win);
-  unblock_input ();
-  if (text != NULL)
+DEFUN ("cmacs-lrgterm--inject-key", Fcmacs_lrgterm__inject_key,
+       Scmacs_lrgterm__inject_key, 1, 3, 0,
+       doc: /* TESTING: have the next poll find KEY pressed.
+KEY is a GrlKey number, a printable key's US character (upper case for a
+letter).  CHAR is the character the layout makes of it, or nil for a key
+that makes none, such as a dead key.  MODS are the Emacs modifier bits held.
+Returns t when queued.  */)
+  (Lisp_Object key, Lisp_Object ch, Lisp_Object mods)
+{
+  int m = 0;
+
+  CHECK_FIXNUM (key);
+  if (!NILP (ch))
+    CHECK_CHARACTER (ch);
+  if (!NILP (mods))
     {
-      result = build_string_from_utf8 (text);
-      g_free (text);
+      CHECK_FIXNUM (mods);
+      m = (int) XFIXNUM (mods);
     }
-  return result;
+  if (lrg_n_injected_keys >= LRG_INJECT_MAX
+      || lrg_n_injected_chars >= LRG_INJECT_MAX)
+    return Qnil;
+  lrg_injected_keys[lrg_n_injected_keys].key = (GrlKey) XFIXNUM (key);
+  lrg_injected_keys[lrg_n_injected_keys++].mods = m;
+  if (!NILP (ch))
+    {
+      if ((m & (ctrl_modifier | meta_modifier)) != 0)
+        lrg_push_chord_char ((int) XFIXNAT (ch));
+      else
+        lrg_injected_chars[lrg_n_injected_chars++] = (int) XFIXNAT (ch);
+    }
+  return Qt;
 }
 
 /* ====================================================== 3D runtime control ==
@@ -3902,7 +4128,8 @@ demand.  Returns MODE.  */)
 DEFUN ("cmacs-lrg-3d-set-arrangement", Fcmacs_lrg_3d_set_arrangement,
        Scmacs_lrg_3d_set_arrangement, 1, 2, 0,
        doc: /* Set FRAME's 3D panel ARRANGEMENT (a string id such as
-"single-panel" or "per-window").  Returns t on success, nil if ARRANGEMENT is
+"single-panel", "per-window", "free", "carousel", "grid" or "stack";
+see `cmacs-lrg-3d-arrangements').  Returns t on success, nil if ARRANGEMENT is
 unknown or FRAME is not a 3D lrg frame.  FRAME defaults to the selected frame.  */)
   (Lisp_Object arrangement, Lisp_Object frame)
 {
@@ -3924,7 +4151,8 @@ unknown or FRAME is not a 3D lrg frame.  FRAME defaults to the selected frame.  
 DEFUN ("cmacs-lrg-3d-set-environment", Fcmacs_lrg_3d_set_environment,
        Scmacs_lrg_3d_set_environment, 1, 2, 0,
        doc: /* Set FRAME's 3D ENVIRONMENT (a string id such as "void",
-"workshop" or "cockpit").  Returns t on success, nil if ENVIRONMENT is unknown
+"workshop", "cockpit", "sky" or "studio"; see
+`cmacs-lrg-3d-environments').  Returns t on success, nil if ENVIRONMENT is unknown
 or FRAME is not a 3D lrg frame.  FRAME defaults to the selected frame.  */)
   (Lisp_Object environment, Lisp_Object frame)
 {
@@ -4587,8 +4815,8 @@ syms_of_cmacs_lrgterm (void)
   defsubr (&Slrg_capture_screen);
   defsubr (&Slrg_popup_menu);
   defsubr (&Slrg_display_pixel_size);
-  defsubr (&Slrg_set_clipboard);
-  defsubr (&Slrg_get_clipboard);
+  defsubr (&Scmacs_lrgterm__inject_key);
+  defsubr (&Scmacs_lrgterm__present_count);
   defsubr (&Scmacs_lrgterm_input_state);
   defsubr (&Scmacs_lrgterm_mods_from_event_bits);
   defsubr (&Scmacs_lrgterm_inject_mouse);
@@ -4627,6 +4855,7 @@ syms_of_cmacs_lrgterm (void)
   defsubr (&Scmacs_lrg_3d_remove_workspace_panel);
   defsubr (&Scmacs_lrg_3d_workspace_panel_geometry);
   defsubr (&Scmacs_lrg_3d_take_pending_workspace);
+  syms_of_cmacs_lrgwindow ();
   syms_of_cmacs_lrgfont ();
   syms_of_cmacs_lrgfns ();
 }

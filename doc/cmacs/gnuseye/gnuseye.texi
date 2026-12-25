@@ -45,11 +45,63 @@ globe opens clean (map only) and you opt into exactly the feeds you want.
 Order and titles are configurable via @code{cmacs-gnuseye-group-order} and
 @code{cmacs-gnuseye-group-titles}.
 
-The globe itself is a sun-lit 3D sphere with a real political map ---
+The globe itself is a satellite view of the Earth, lit by the Sun where it
+is right now, with city lights on the night side, clouds, an atmosphere
+and the real star sky behind it.  On top lies a political map ---
 coastlines, country borders, country name labels, admin-1
 states/provinces, and country flags --- from Natural Earth + flagcdn
 (downloaded + cached once) and drawn in the globe's own lat/lon convention
-so it always aligns with the markers.
+so it always aligns with the markers.  @code{cmacs-gnuseye-map-detail}
+picks its scale, 1:50 million (@code{"50m"}, the default) or 1:110
+million.  A country's name and flag come and go together: large countries
+first, small ones once you are near enough, none where the label of a
+marker or of a larger country already is.
+
+@section Imagery and appearance
+
+@vindex cmacs-gnuseye-texture-size
+@vindex cmacs-gnuseye-base-texture
+The maps of the Earth by day and by night, of its clouds, of the stars,
+the Sun, the Moon and the planets are by Solar System Scope
+(@url{https://www.solarsystemscope.com/textures/}), CC BY 4.0; the legend
+(@kbd{?}) and the inspector of a body say so too.  They are fetched when a
+globe is first opened, in the background, and kept in
+@file{~/.cache/cmacs/gnuseye/textures/}; a file appears there only when it
+arrived completely and decodes.  Until then the globe uses whatever
+smaller file there is, or a plain ocean with a graticule.
+@kbd{M-x cmacs-gnuseye-maps-fetch} tries again.
+
+@table @code
+@item cmacs-gnuseye-texture-size
+Width kept on disk and on the GPU: 2048, 4096 (the default) or 8192.  A
+4096 map is about 45 MB of video memory, an 8192 one four times that.
+@item cmacs-gnuseye-base-texture
+Your own day map, any equirectangular image.  NASA's Blue Marble
+(@url{https://visibleearth.nasa.gov/collection/1484/blue-marble}, public
+domain) is a good one.
+@item cmacs-gnuseye-night-legibility
+Brightness of the unlit side (0.34), for reading data against.
+@item cmacs-gnuseye-city-lights
+@itemx cmacs-gnuseye-atmosphere
+@itemx cmacs-gnuseye-star-brightness
+Strength of each; 0 turns it off.
+@item cmacs-gnuseye-cloud-opacity
+Opacity of the cloud picture (0.38).  It is off by itself while a radar or
+cloud-imagery layer shows.
+@item cmacs-gnuseye-label-size
+@itemx cmacs-gnuseye-label-font
+Height in pixels (@code{nil} goes with the window) and font of the labels.
+@end table
+
+Set through Customize (or @code{setopt}) these take effect on an open
+globe at once; after @code{setq}, call
+@kbd{M-x cmacs-gnuseye-maps-apply}.
+
+Every map is sampled by the latitude and longitude of the pixel, computed
+in the shader, so it registers exactly with the markers at any size.
+Maps are decoded on worker threads.  The globe has no frame clock: it is
+drawn when something changed, and its markers are rebuilt once per frame
+however many layers changed, and not at all while no window shows it.
 
 @section Globe visualization
 
@@ -57,8 +109,8 @@ so it always aligns with the markers.
 @item @strong{Day/night terminator.}  The subsolar point is computed for the
 current time and fed to the globe shader, so the lit hemisphere tracks the
 real time of day (refreshed every @code{cmacs-gnuseye-sun-interval} s; toggle
-@code{cmacs-gnuseye-day-night}).  The night side stays partly lit with a cool
-tint so markers remain readable.
+@code{cmacs-gnuseye-day-night}).  The night side keeps a floor of
+@code{cmacs-gnuseye-night-legibility} so that markers remain readable.
 @item @strong{Filled polygons.}  Translucent regions draped on the sphere ---
 weather @emph{alert zones}, aurora bands, country @emph{choropleth} fills,
 AOIs.  An entity may carry a @code{:polygon} ring (per-tick, cleared with the
@@ -185,10 +237,10 @@ also the inspector action @code{p} on any entity.
 @end itemize
 
 The raster drapes are composed on the CPU (tile decode,
-mercator-to-equirect reprojection, luminance-to-alpha) and warped through
-the @emph{same} mesh-UV transform as the base texture, then composited
-into the globe's albedo --- so they register exactly with the markers,
-rotate with the globe, and take the day/night terminator for free, while
+mercator-to-equirect reprojection, luminance-to-alpha) into one
+equirectangular map that the globe's shader lays over the imagery --- so
+they register exactly with the markers, rotate with the globe, and take
+the day/night terminator for free, while
 markers, cones, coastlines, and labels always draw on top.
 
 @section API keys
@@ -312,11 +364,9 @@ AU, one uniform scale, so the orbital geometry is exact (the Sun 290 units
 out, Jupiter 5.2x as far from the Sun as Earth, Neptune at 29.9 AU; the Moon
 floored at 26 units, deep-space probes capped at the 9000-unit chart edge).
 Every body renders as a @emph{textured sphere} with its real surface map
-(Solar System Scope, CC BY 4.0; auto-fetched once into the cache and
-converted to PNG in-process via gdk-pixbuf), sun-lit with the same
-day/night terminator as the Earth (the Sun unlit -- self-luminous).  The
-Earth daymap doubles as the globe's default base texture.  Flat-coloured
-spheres remain the keyless fallback
+(Solar System Scope, CC BY 4.0), lit from where the Sun is drawn, so the
+phases are right; the Sun glows and Saturn has its rings.  Selecting a
+body flies to the side the Sun shines on.  Plain spheres are the fallback
 (@code{cmacs-gnuseye-celestial-textures}).
 
 @vindex cmacs-gnuseye-open-hook

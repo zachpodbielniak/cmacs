@@ -408,13 +408,27 @@ Load a typelib.  Example: @code{(gi-require "GLib" "2.0")}.
 
 @item gi-call NAMESPACE FUNCTION &rest ARGS
 Call a GI function.  Arguments are marshalled based on GI type info.
+@var{FUNCTION} is a function's name, or @code{"Type.function"} for a
+constructor or another function of an object, struct, interface or
+enumeration; with a method's name the first of @var{ARGS} is what it works
+on.  @var{NAMESPACE} is loaded if it is not yet.
 @example
-(gi-require "GLib" "2.0")
 (gi-call "GLib" "get_user_name")  @result{} "zach"
+(gi-call "Gio" "File.new_for_path" "/tmp")  @result{} a GFile
+(gi-call "GLib" "compute_checksum_for_string" 'sha256 "x" -1)
+(gi-call "GLib" "file_get_contents" "/etc/hostname")  @result{} (t "host\n")
 @end example
+Enumeration values are integers or names (a symbol or string, dashes or
+underscores); flags also a list of names.  Arrays are lists or vectors, bytes
+also a string, and a length argument that belongs to an array is neither passed
+nor returned.  Out arguments are returned: alone when the function has no value
+and only one of them, else in a list after the value.  Callbacks, hash tables,
+arrays of structs and structs that go both ways are refused with the argument's
+name.
 
 @item gi-method OBJECT METHOD &rest ARGS
-Call a method on a GObject instance or a wrapped boxed value.
+Call a method on a GObject instance or a wrapped boxed value: one of its type,
+its parents or its interfaces.
 Registered boxed structs returned by GI calls (@code{GMainContext},
 @code{GDateTime}, @code{GBytes}) arrive as boxed values and go back in
 as struct parameters.  Returns the callee gives away (@code{transfer
@@ -435,6 +449,16 @@ Return a list of all function names in @var{NAMESPACE}.
 Return an alist describing the function signature: @code{name},
 @code{args} (list of @code{(name . type)}), and @code{return-type}.
 @end table
+
+@section Libraries inside the executable
+
+libregnum and graylib are linked into cmacs, so their functions have to be
+found in the running program and not in a second copy.  The build therefore
+compiles their typelibs again without a shared-library entry
+(@file{admin/cmacs-gi-typelibs.sh}) into @file{src/cmacs-typelibs}, and
+@code{make install} puts them in @file{$libdir/cmacs/girepository-1.0}.  The
+bridge looks there before @env{GI_TYPELIB_PATH} and the system's directories; all
+other namespaces load as usual.
 
 @section High-Level Elisp Interface
 
@@ -9409,8 +9433,9 @@ answers the (non-PIE) executable; and a missing CPU backend is an
 
 @file{admin/cmacs-isa-check.sh} (@kbd{just isa-check}, and the
 Containerfile over the staged image) refuses AVX/AVX-512 (SVE on
-aarch64) in shipped code outside the @file{libggml-cpu-*.so} variants
-and functions that check the CPU themselves; with qemu-user installed
+aarch64) in shipped code outside the @file{libggml-cpu-*.so} variants,
+functions that check the CPU themselves and GCC @code{target_clones}
+versions, which the compiler's resolver picks; with qemu-user installed
 it also starts Emacs on emulated Nehalem and Haswell CPUs.
 
 Requires @code{gcc-c++} (Fedora) or @code{g++} (Debian) on the build
@@ -10966,6 +10991,15 @@ behaviour}, so the tree, gobject, mindmap, gnuseye, CAD and editor
 scenes are unchanged unless they opt in.
 
 @table @code
+@item cmacs-libregnum-set-antialiasing
+@itemx cmacs-libregnum-antialiasing
+@vindex cmacs-libregnum-antialias
+The exception to that rule: every 3D view is drawn with
+@code{cmacs-libregnum-antialias} samples per pixel (4; @code{nil} for
+none) and resolved before the labels, which stay sharp.  One setting for
+the process; games and the lrgeditor shell draw themselves and are not
+touched.  The second returns what a view's last frame was drawn with.
+
 @item cmacs-libregnum-set-node-flags
 @itemx cmacs-libregnum-clear-node-flags
 @itemx cmacs-libregnum-node-flags
@@ -11546,36 +11580,28 @@ level-authoring API from Elisp right now.
 The general approach for headless level authoring from Elisp:
 
 @lisp
-;; Ensure the Libregnum typelib is loaded
 (cmacs-gi-require "Libregnum")
 
-;; Create a new level and editor
-(let ((editor (cmacs-gi-call "Libregnum" "editor_new"))
-      (level  (cmacs-gi-call "Libregnum" "level_new" "My Level")))
+(let ((editor (cmacs-gi-call "Libregnum" "Editor.new"))
+      (level  (cmacs-gi-call "Libregnum" "Level.new" "My Level")))
+  (cmacs-gi-method-call editor "set_level" level)
 
   ;; Add a node with a primitive visual
-  (let* ((node   (cmacs-gi-call "Libregnum" "node_new" "Cube"))
-         (visual (cmacs-gi-call "Libregnum" "node_visual_new"
-                                (cmacs-gi-enum-value "Libregnum"
-                                                     "NodeVisualKind"
-                                                     "PRIMITIVE"))))
-    (cmacs-gi-method-call visual "set_primitive"
-                          (cmacs-gi-enum-value "Libregnum"
-                                               "PrimitiveType" "CUBE"))
+  (let ((node   (cmacs-gi-call "Libregnum" "Node.new" "Cube"))
+        (visual (cmacs-gi-call "Libregnum" "NodeVisual.new" 'primitive)))
+    (cmacs-gi-method-call visual "set_primitive" 'cube)
     (cmacs-gi-method-call node "set_visual" visual)
     (cmacs-gi-method-call editor "add_node" node nil))
 
   ;; Save to a .rlevel file
-  (cmacs-gi-method-call editor "save_level"
-                        "/tmp/my-level.rlevel" nil))
+  (cmacs-gi-method-call editor "save_level" "/tmp/my-level.rlevel"))
 @end lisp
 
-The snippet above illustrates the approach.  Exact GI function names follow
-the C symbols with the @code{lrg_} prefix and class-name portion stripped per
-typelib convention.  When in doubt, use
-@code{(gi-list-functions "Libregnum")} to enumerate what is available,
-or @code{(gi-function-info "Libregnum" "editor_new")} to inspect a specific
-function's signature.
+A constructor, or any other function of a type, is
+@code{"Type.function"}: @code{lrg_editor_new} is @code{"Editor.new"}.  Methods
+go through @code{cmacs-gi-method-call} with the name after the type's prefix.
+Enumeration values are given by name.  @code{(gi-function-info "Libregnum"
+"Editor.new")} shows a signature.
 
 Play-in-editor is reachable from Elisp too: @code{lrg_level_instantiate}
 produces a @code{LrgWorld} and the existing game @file{.so} hosting
@@ -12042,7 +12068,45 @@ to @kbd{3} window splits.  @code{cmacs-lrgeditor-passthrough-keys}
 
 Input restarts the view's animation clock (@code{cmacs-lrgeditor-fps});
 it stops again after @code{cmacs-lrgeditor-idle-seconds} without input,
-except while playing.
+unless something needs frames: the level or a timeline plays, a render or
+bake runs, a voxel world streams in, something is animated.  A request
+over the editor protocol counts as input, and autosave goes on while
+nothing is drawn.
+
+@subsection Unsaved work
+
+@vindex cmacs-lrgeditor-confirm-unsaved
+@findex cmacs-lrgeditor-unsaved
+File > New, Open and Quit ask about unsaved changes in the shell's own
+dialog, and a level with a newer autosave offers to restore it.  When
+Emacs ends the editor---the buffer is killed, Emacs exits, a command
+opens another project or level---Emacs asks, once, naming what would be
+lost.  @code{cmacs-lrgeditor-unsaved} returns those names: the level, its
+sculpts, open pictures, data files, scripts and the sequence.  A tool
+call, an RPC or batch gets an error instead of a prompt.
+@code{cmacs-lrgeditor-confirm-unsaved} set to @code{nil} switches the
+questions off.  Closing does not wait for running jobs: they are
+cancelled and clean up when their threads end.
+
+@subsection What the shell does not do in cmacs
+
+@vindex cmacs-lrgeditor-ray-tracing
+The editor protocol's @samp{generate.start} is refused, whatever the
+@samp{asset-generator} preference says: it could reach a service that
+charges without anybody being asked.  Use @kbd{M-x cmacs-ai-media}.
+Levels that ask for ray tracing are drawn without it, because its first
+picture can hold up Emacs for half a second; set
+@code{cmacs-lrgeditor-ray-tracing} to allow it.  Neither changes your
+preferences or the level.
+
+@vindex cmacs-lrgeditor-asset-cache
+@vindex cmacs-lrgeditor-asset-cache-directory
+@vindex cmacs-lrgeditor-asset-cache-size
+libregnum keeps assets it generated on the disk, up to 2 GB.
+@code{cmacs-lrgeditor-asset-cache-directory},
+@code{cmacs-lrgeditor-asset-cache-size} (megabytes) and
+@code{cmacs-lrgeditor-asset-cache} (@code{nil} for off) change that; the
+directory is fixed at the first use in a process.
 
 @subsection Visiting assets
 
@@ -12088,6 +12152,18 @@ add_visual, move, select, delete, action, actions, socket) and prefer the
 shell's buffer when it is open; the old @code{lrg_editor_*} names remain
 for one release.  @code{org.cmacs.Editor1.Lrg} gains @code{Action},
 @code{Actions} and @code{Socket}.
+
+@vindex cmacs-libregnum-tools-methods
+@code{lrgeditor_query} and @code{lrgeditor_request} pass a @var{method}
+and its @var{params} to the editor protocol without a socket: the first
+only methods that read, the second also those that change something
+(meshes, sculpting, textures, pixel art, nodes, voxels, stills).
+@code{lrgeditor_methods} lists them, @code{lrgeditor_jobs} and
+@code{lrgeditor_job_cancel} are for the long ones.
+@code{cmacs-libregnum-tools-methods} is the allowlist.  What is not in it
+is refused: methods that run code, load files which may carry scripts,
+generate assets or quit the editor.  A change of the level can be undone
+from the action log.
 
 The Emacs-panel editor (@kbd{M-x cmacs-libregnum-editor}) remains.  It
 draws libregnum 0.9's terrain, water, decal and probe nodes as coloured
@@ -12293,6 +12369,9 @@ embed links --- two WebKit libraries cannot coexist in one process), with
 WPE WebKit reserved as a future fully-GTK-free engine.  Only @strong{2D}
 render mode is implemented (a flat textured quad); under @command{emacs
 --lrg=3d} the same flat texture is captured onto the 3D panel automatically.
+The page is captured on a 60@tie{}Hz clock, but the frame is presented only
+when the pixels changed; a page that stood still for a second is looked at
+ten times a second until input is sent to it.
 @code{cmacs-gsurf-lrg-supported-p} reports whether this backend was built.
 
 A standalone @command{gsurf --lrg[=2d]} (the @file{deps/gsurf} binary) is a
@@ -13124,6 +13203,8 @@ emits the bill of materials as a table.
 
 See @file{doc_org/cmacs/cmacs-cad.org} for the living document.
 
+@include stills.texi
+
 @c ===================================================================
 @node CMacs Screensaver
 @chapter CMacs Screensaver: libregnum Wallpaper, Lock Screen & Buffer
@@ -13238,7 +13319,9 @@ takes an integer) warns and falls back to its defaults.
 
 Knobs: @code{cmacs-screensaver-default-config}, @code{cmacs-screensaver-fps}
 (default 30), @code{cmacs-screensaver-pause-when-covered} (default @code{t};
-skips a monitor hidden by a fullscreen window), and
+skips a monitor hidden by a fullscreen window),
+@code{cmacs-screensaver-pause-in-power-saver} (default @code{t}; freezes the
+last picture while the power profile is power saver), and
 @code{cmacs-screensaver-lock-config} (below).
 
 @section Commands
@@ -13390,6 +13473,86 @@ wheel emits @code{HORIZ_WHEEL_EVENT} with pgtk's direction convention.
 diagnosis; check @code{:armed} first --- @code{t} means modifiers are
 event-carried, @code{nil} means the polled fallback is in effect ---
 and @code{:serial} should climb as you type.
+
+@section Input methods under --lrg
+
+On Wayland the desktop's input method (ibus, fcitx, @dots{} over text-input-v3)
+writes in an lrg frame (@code{cmacs-lrg-input-method}, on by default).  What
+is being composed shows in an overlay at point, as under pgtk (a
+@code{preedit-text} event); finished text arrives as typed characters, so
+abbrevs, electric pairs, macros and Evil's repeat see it like any typing.
+On X11 the window library speaks to XIM itself, without showing the preedit.
+
+@itemize @bullet
+@item
+@emph{An input method never gets a key that is a command.}  It is told that
+text is written only when @code{cmacs-lrg-input-method-wanted-p} says so
+after a command: not in Evil's normal, visual, motion and operator states
+(@code{cmacs-lrg-input-method-evil-states} names the others), not under a
+transient map, not in a read-only buffer (but in the terminals of
+@code{cmacs-lrg-input-method-read-only-modes}), not at a password prompt,
+not while an input method of Emacs's own is on.  C adds: not in the middle
+of a key sequence, not while a command asks for a key in the echo area, not
+while a web page or a menu has the keys, and not in VR.
+@item
+@code{cmacs-lrg-input-method-functions} is an abnormal hook; a function in
+it that returns nil keeps the input method off.
+@item
+The candidate window follows the selected window's cursor, a child frame's
+too; in 3D the place on screen is looked for through the panels' picking.
+@item
+A mouse click gives up what is being composed.
+@item
+@code{cmacs-lrgterm-input-method-state} says what it is doing: whether the
+compositor offers one, whether it is wanted and enabled, and the caret it
+was told.
+@end itemize
+
+@emph{Internals.}  @code{LrgInputMethod} (libregnum) is given the caret once
+per poll with @code{lrg_input_method_update_caret} and answers with signals
+from inside of that call, on Emacs's thread; nothing waits.
+@code{cmacs-lrgwindow.c} turns them into events, @code{cmacs-lrg-input.el}
+holds the policy.  While a command runs the last answer stands: Emacs polls
+for input during redisplay, and switching off there would end the composing
+whose first characters are just being inserted.
+
+@section Keys of other layouts under --lrg
+
+GLFW names a key by its place on a US keyboard.  A plain key takes its
+character from the character queue; for a chord (@kbd{C-}, @kbd{M-}) GLFW
+puts none there, so the character comes from its char-mods callback, which
+has the layout and Shift applied: @kbd{C-q} on AZERTY is the key that says
+Q, and @kbd{M-<} is @kbd{M-<} wherever @kbd{<} is.  Where that callback has
+nothing to say (X11, with Ctrl) the layout's name of the key is used.  A key
+that makes no character, such as a dead key, types nothing; the next key
+brings the composed one.
+
+@section Scaled outputs and pointer shapes under --lrg
+
+A frame pixel is a framebuffer pixel.  On a scaled Wayland output the
+framebuffer is larger than the window, while the pointer and window sizes
+are in window units.  @code{lrg_window_sync_scale} measures the ratio after
+every poll and has raylib report the pointer in frame pixels; resizing the
+window and the input method's caret go the other way.  Text is drawn at the
+framebuffer's full resolution and is not enlarged, so choose a larger font
+on such an output.
+
+The pointer is a beam over text, a hand over links, and shows the way a
+border can be dragged.  raylib has no hourglass.
+
+@section The clipboard under --lrg
+
+The system clipboard maps to Emacs's @code{CLIPBOARD}
+selection; kill/yank interoperate with other applications.  On Wayland
+pictures and other types can be read too: @code{TARGETS} lists them and
+@code{yank-media} works.  Only text can be put there, and @code{PRIMARY} is
+not supported by the windowing layer.  @emph{Reading never hangs Emacs}:
+GLFW's own read waits for the owner for as long as that takes, so it is not
+used on Wayland.  What the lrg window copied comes from its own copy, what a
+GTK frame of the same Emacs copied from that frame, and any other program
+has @code{cmacs-lrg-clipboard-timeout} seconds (1) and
+@code{cmacs-lrg-clipboard-max-bytes} bytes; @kbd{C-g} ends the wait.  On X11
+GLFW is still asked.
 
 @section Architecture
 
@@ -13609,10 +13772,15 @@ axes:
 @table @asis
 @item Arrangement
 @code{single-panel} (whole frame on one panel), @code{per-window} (one panel per
-Emacs window), @code{free} (independent panel transforms; basic).
+Emacs window), @code{free} (independent panel transforms; basic), and, with
+a panel of one height per window and the minibuffer below, @code{carousel} (a
+ring that turns to bring the selected window in front), @code{grid} (a curved
+wall; step back with @kbd{C-c 3 -} to see all of it) and @code{stack} (one
+behind the other, the selected window in front).
 @item Environment
 @code{void} (dark backdrop), @code{workshop} (grid floor), @code{cockpit}
-(enclosed grid room).
+(enclosed grid room), @code{sky} (a sky dome over a ground
+grid), @code{studio} (neutral grey, a ringed floor).
 @end table
 
 New arrangements/environments are added by implementing the
@@ -14004,6 +14172,10 @@ reliable rendering oracle for tests and the basis of @code{lrgterm_dump_screen}.
 @code{(WIDTH . HEIGHT)} of the current monitor.
 @item lrg-set-clipboard / lrg-get-clipboard
 System-clipboard text (UTF-8).
+@item lrg-clipboard-types / lrg-get-clipboard-data TYPE
+What is on the clipboard, and its bytes as one type (Wayland).
+@item cmacs-lrgterm-input-method-state
+What the input method is doing.
 @item cmacs-lrg-render-mode &optional FRAME
 The frame's render mode (@code{"2d"}/@code{"3d"}/@code{"3dvr"}), or nil.
 @item cmacs-lrg-3d-set-arrangement / -set-environment ID &optional FRAME
@@ -14037,8 +14209,7 @@ fine), but mouse-clicking a candidate is not yet routed to the child (keyboard
 selection works).  The menu @emph{bar} is not drawn (use @code{M-x tmm-menubar}
 / @key{F10}; dialogs go to the minibuffer; the libregnum/gnuseye right-click
 @emph{context} menus, though, are drawn in-engine via @code{lrg-popup-menu});
-scroll bars and the tool bar are not drawn (inline images @emph{are} drawn); the
-mouse pointer does not change shape; IME is direct/Quail input only; @code{--lrg}
+scroll bars and the tool bar are not drawn (inline images @emph{are} drawn); @code{--lrg}
 and @code{--gowl} are mutually exclusive.
 
 In 3D mode, panels re-fit on a window resize: the surface reconciles its
@@ -14273,6 +14444,7 @@ slice-grid} rebuilds the document into COLSxROWS frame layers in place),
 
 @c ===================================================================
 @include imgedit-0.14.texi
+@include imgedit-0.35.texi
 
 @node CMacs Vidstudio
 @chapter CMacs Vidstudio: Reel-based Video Editor

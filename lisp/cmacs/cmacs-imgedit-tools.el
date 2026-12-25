@@ -5,9 +5,9 @@
 
 ;;; Commentary:
 
-;; The twelve `imgedit_*' tools, written once.
+;; The `imgedit_*' tools, written once.
 ;;
-;; They used to be handlers in cmacs/mcp/cmacs-mcp-tools-imgedit.c that
+;; Twelve of them used to be handlers in cmacs/mcp/cmacs-mcp-tools-imgedit.c that
 ;; evaluated a printf-built Lisp form.  Here they are
 ;; `cmacs-brigade-deftool' forms (doc_org/cmacs/cmacs-capability.org has
 ;; the recipe), reaching in-process agents, MCP clients,
@@ -55,7 +55,31 @@
 (declare-function cmacs-imgedit-set-color "cmacs-imgedit-defuns.c"
                   (handle r g b &optional a))
 (declare-function cmacs-imgedit-push-undo "cmacs-imgedit-defuns.c" (handle))
+(declare-function cmacs-imgedit-push-document-undo "cmacs-imgedit-defuns.c"
+                  (handle))
 (declare-function cmacs-imgedit-undo "cmacs-imgedit-defuns.c" (handle))
+(declare-function cmacs-imgedit-layer-blend "cmacs-imgedit-defuns.c"
+                  (handle index))
+(declare-function cmacs-imgedit-set-layer-blend "cmacs-imgedit-defuns.c"
+                  (handle index mode))
+(declare-function cmacs-imgedit-set-layer-opacity "cmacs-imgedit-defuns.c"
+                  (handle index opacity))
+(declare-function cmacs-imgedit-set-layer-visible "cmacs-imgedit-defuns.c"
+                  (handle index visible))
+(declare-function cmacs-imgedit-blend-over-clear-p "cmacs-imgedit-defuns.c"
+                  (handle))
+(declare-function cmacs-imgedit-set-blend-over-clear "cmacs-imgedit-defuns.c"
+                  (handle on))
+(declare-function cmacs-imgedit-blend-mode-code "cmacs-imgedit" (name))
+(declare-function cmacs-imgedit-blend-mode-name "cmacs-imgedit" (mode))
+(declare-function cmacs-imgedit-clean-up "cmacs-imgedit-cleanup"
+                  (file callback &rest keys))
+(declare-function cmacs-imgedit-cleanup-name "cmacs-imgedit-cleanup" (file))
+(declare-function cmacs-imgedit-cleanup-report "cmacs-imgedit-cleanup"
+                  (answer))
+(declare-function cmacs-brigade-undo-capture-file-arg
+                  "cmacs-brigade-undo-capture" (path))
+(declare-function cmacs-redact-file-p "cmacs-redact" (file))
 (declare-function cmacs-imgedit-draw-line "cmacs-imgedit-defuns.c"
                   (handle x1 y1 x2 y2 &optional thickness))
 (declare-function cmacs-imgedit-draw-arrow "cmacs-imgedit-defuns.c"
@@ -157,9 +181,15 @@ The message is the C handler's: WHAT must be A|B|C."
   (let* ((h (cmacs-imgedit-tools--int handle "handle"))
          (layers nil))
     (dotimes (i (cmacs-imgedit-n-layers h))
-      (push (format "%d:%s%s o=%.2f" i (cmacs-imgedit-layer-name h i)
+      (push (format "%d:%s%s o=%.2f%s" i (cmacs-imgedit-layer-name h i)
                     (if (cmacs-imgedit-layer-visible-p h i) "" " hidden")
-                    (cmacs-imgedit-layer-opacity h i))
+                    (cmacs-imgedit-layer-opacity h i)
+                    ;; Normal is what a layer has unless somebody chose.
+                    (let ((blend (cmacs-imgedit-layer-blend h i)))
+                      (if (eql blend 1) ""
+                        (require 'cmacs-imgedit)
+                        (format " blend=%s"
+                                (cmacs-imgedit-blend-mode-name blend)))))
             layers))
     (format "%dx%d active=%d layers: %s"
             (cmacs-imgedit-width h) (cmacs-imgedit-height h)
@@ -345,7 +375,8 @@ FILTER lanczos3 (default)|mitchell|box|bilinear|nearest."
                  (cmacs-imgedit-tools--choice
                   filter "filter" '("lanczos3" "mitchell" "box" "bilinear"
                                     "nearest")))))
-      (cmacs-imgedit-push-undo h)
+      ;; Every layer changes, and the canvas with them.
+      (cmacs-imgedit-push-document-undo h)
       (pcase kind
         ("flip-h" (cmacs-imgedit-flip h t))
         ("flip-v" (cmacs-imgedit-flip h nil))
@@ -388,6 +419,106 @@ FILTER lanczos3 (default)|mitchell|box|bilinear|nearest."
   (format "layer %d"
           (cmacs-imgedit-add-layer (cmacs-imgedit-tools--int handle "handle")
                                    name)))
+
+(cmacs-brigade-deftool imgedit-set-layer
+    "Set how a layer is composited (one undo step): BLEND mode, OPACITY, \
+VISIBLE.  Modes: replace, normal, add, multiply, subtract, screen, \
+overlay, soft-light, color-dodge, color-burn, darken, lighten, \
+hard-light, difference, exclusion, divide, hue, saturation, color, \
+luminosity.  OVER_CLEAR is of the whole document: whether a layer with a \
+mode shows where nothing lies below it."
+    ((handle integer "Document handle")
+     (layer integer "Layer index, 0 is the bottom (default: the active one)"
+            :optional t)
+     (blend string "Blend mode" :optional t)
+     (opacity number "0 to 1" :optional t)
+     (visible string "yes or no" :optional t)
+     (over-clear string "yes or no" :optional t))
+  :group 'imgedit
+  :destructive t
+  :undo 'cmacs-brigade-undo-capture-imgedit-edit
+  :example "emacsctl tool imgedit set-layer --handle 1 --layer 1 \
+--blend multiply --opacity 0.6"
+  (require 'cmacs-imgedit)
+  (let* ((h (cmacs-imgedit-tools--int handle "handle"))
+         (i (cmacs-imgedit-tools--int layer "layer"
+                                      (cmacs-imgedit-active-layer h)))
+         (mode (and blend
+                    (or (cmacs-imgedit-blend-mode-code blend)
+                        (error "Unknown blend mode: %s" blend)))))
+    (unless (< -1 i (cmacs-imgedit-n-layers h))
+      (error "There is no layer %d" i))
+    (unless (or (null opacity)
+                (and (numberp opacity) (<= 0 opacity 1)))
+      (error "opacity must be 0 to 1"))
+    (dolist (flag (list visible over-clear))
+      (when flag (cmacs-imgedit-tools--choice flag "a flag" '("yes" "no"))))
+    (unless (or mode opacity visible over-clear)
+      (error "Nothing to set"))
+    (cmacs-imgedit-push-document-undo h)
+    (when mode (cmacs-imgedit-set-layer-blend h i mode))
+    (when opacity (cmacs-imgedit-set-layer-opacity h i opacity))
+    (when visible
+      (cmacs-imgedit-set-layer-visible h i (equal visible "yes")))
+    (when over-clear
+      (cmacs-imgedit-set-blend-over-clear h (equal over-clear "yes")))
+    (format "layer %d: blend=%s opacity=%.2f%s" i
+            (cmacs-imgedit-blend-mode-name (cmacs-imgedit-layer-blend h i))
+            (cmacs-imgedit-layer-opacity h i)
+            (if (cmacs-imgedit-layer-visible-p h i) "" " hidden"))))
+
+(defun cmacs-imgedit-tools--undo-clean-up (path &rest _)
+  "Take away the file cleaning up PATH makes."
+  (require 'cmacs-imgedit-cleanup)
+  (and (stringp path) (not (string-empty-p path))
+       (cmacs-brigade-undo-capture-file-arg
+        (cmacs-imgedit-cleanup-name path))))
+
+(cmacs-brigade-deftool imgedit-clean-up
+    "Turn a generated picture into an asset: always a new file \
+NAME-clean.png beside it, the original is not changed.  KIND pixel \
+(default): enlarged, blurred pixel art to its true resolution, one pixel \
+per art pixel, with a small palette and a transparent background; \
+sprite: background removed, cropped; tile: made to repeat.  Returns the \
+new file with the grid size and confidence found, or an error and no file \
+when there is no grid."
+    ((path string "The picture: png, jpg, bmp or gif")
+     (kind string "pixel, sprite or tile" :optional t)
+     (colors integer "Most colours for pixel, 0 for all (default 32)"
+             :optional t)
+     (grid number "Size of an art pixel when known (default: find it)"
+           :optional t)
+     (background string "yes or no: make the ground transparent (pixel; \
+default yes)" :optional t))
+  :group 'imgedit
+  :destructive t
+  :undo #'cmacs-imgedit-tools--undo-clean-up
+  :async t
+  :example "emacsctl tool imgedit clean-up --path ~/sprites/knight.png"
+  (require 'cmacs-imgedit-cleanup)
+  (when (or (null path) (string-empty-p path))
+    (error "Missing path"))
+  (when (and (fboundp 'cmacs-redact-file-p) (cmacs-redact-file-p path))
+    (error "That file is not shown to agents"))
+  (when kind
+    (cmacs-imgedit-tools--choice kind "kind" '("pixel" "sprite" "tile")))
+  (when background
+    (cmacs-imgedit-tools--choice background "background" '("yes" "no")))
+  (when colors
+    (unless (and (integerp colors) (<= 0 colors 256))
+      (error "colors must be 0 to 256")))
+  (when (and grid (not (and (numberp grid) (>= grid 1))))
+    (error "grid must be 1 or more"))
+  (cmacs-imgedit-clean-up
+   path
+   (lambda (answer)
+     (funcall done
+              (if (plist-get answer :error)
+                  (format "Error: %s" (plist-get answer :error))
+                (cmacs-imgedit-cleanup-report answer))))
+   :kind (intern (or kind "pixel")) :colors colors :grid grid
+   :steps (if (equal background "no") '(alpha orphans)
+            '(background alpha orphans))))
 
 (cmacs-brigade-deftool imgedit-undo
     "Undo the last edit on the document."

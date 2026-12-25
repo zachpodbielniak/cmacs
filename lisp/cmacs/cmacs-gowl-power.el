@@ -30,6 +30,10 @@
 ;; power saver is holding (Super+"), that is an explicit choice, and
 ;; leaving power saver does not take it away again.
 ;;
+;; Other things that draw all day follow the same hold through
+;; `cmacs-gowl-power-hold-functions': the animated wallpaper pauses on
+;; its last picture (cmacs-screensaver.el).
+;;
 ;; Enabled by `cmacs-gowl-mode' when `cmacs-gowl-power-saver-effects' is
 ;; non-nil, which is the default.  Set it to nil in your config to keep
 ;; the effects on whatever the profile says.
@@ -87,6 +91,12 @@ effects for `performance' only."
   "When non-nil, say on the bar when power saver changes the effects."
   :type 'boolean
   :group 'cmacs-gowl-power)
+
+(defvar cmacs-gowl-power-hold-functions nil
+  "Functions called when power saver starts or stops holding effects.
+Each is called with one argument, non-nil when the hold begins and nil
+when it ends.  They run on the compositor's own thread under `--gowl':
+they must be quick, and an error in one is reported and skipped.")
 
 (defconst cmacs-gowl-power--services
   '(("net.hadess.PowerProfiles"
@@ -176,6 +186,20 @@ changing is the point, the toast is only the explanation."
 
 ;;; Holding and releasing
 
+(defun cmacs-gowl-power--set-held (state)
+  "Make STATE, a (BACKDROP . CRT) or nil, what the hold remembers.
+Runs `cmacs-gowl-power-hold-functions' when that starts or ends a hold,
+and not when it only replaces what an ongoing one remembers."
+  (let ((before (and cmacs-gowl-power--held t)))
+    (setq cmacs-gowl-power--held state)
+    (unless (eq before (and state t))
+      (run-hook-wrapped
+       'cmacs-gowl-power-hold-functions
+       (lambda (function)
+         (with-demoted-errors "Power saver hook: %S"
+           (funcall function (and state t)))
+         nil)))))
+
 (defun cmacs-gowl-power-holding-p ()
   "Return non-nil while power saver is holding the window effects off."
   (and cmacs-gowl-power--held t))
@@ -185,7 +209,7 @@ changing is the point, the toast is only the explanation."
 A toast is shown when ANNOUNCE is non-nil and something was actually
 showing; LATER defers it, for a session that is still starting."
   (let ((state (cons backdrop (and crt t))))
-    (setq cmacs-gowl-power--held state)
+    (cmacs-gowl-power--set-held state)
     (when (and (cmacs-gowl-power--live-p)
                (not (cmacs-gowl-power--dark-p state)))
       ;; Backdrop first: leaving the `crt' stop of the tour takes the
@@ -207,7 +231,7 @@ Nothing is put back when somebody chose an effect by hand meanwhile:
 the live compositor not being dark any more is that choice.  ANNOUNCE
 shows a toast when something is restored."
   (let ((saved cmacs-gowl-power--held))
-    (setq cmacs-gowl-power--held nil)
+    (cmacs-gowl-power--set-held nil)
     (when (and saved
                (not (cmacs-gowl-power--dark-p saved))
                (cmacs-gowl-power--live-p)
@@ -316,7 +340,7 @@ user's backdrop back instead of drawing it."
       (when (cmacs-gowl-power--saver-p profile)
         ;; A placeholder: the real values arrive through
         ;; `cmacs-gowl-power-apply' a moment later.
-        (setq cmacs-gowl-power--held (cons 'none nil))))))
+        (cmacs-gowl-power--set-held (cons 'none nil))))))
 
 (defun cmacs-gowl-power--on-stop ()
   "Forget the hold and the signals as `cmacs-gowl-mode' stops.

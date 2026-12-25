@@ -281,6 +281,7 @@ src/emacs-[0-9]*
 src/emacsctl
 src/cmacsctl
 src/cmacs-screensaver-render
+src/cmacs-typelibs/
 cmacs/emacsctl/emacsctl
 cmacs/emacsctl/cmacsctl
 cmacs/emacsctl/tests/test-ctl

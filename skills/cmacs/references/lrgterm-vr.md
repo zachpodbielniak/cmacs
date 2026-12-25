@@ -20,7 +20,7 @@ For headset setup, SteamOS and controllers on the Steam Frame, load the separate
 just steam-vr-shortcut                      # adds "Emacs VR" to the Steam library
 ```
 
-- Arrangements: `single-panel`, `per-window`, `free`. Environments: `void`, `workshop`, `cockpit`.
+- Arrangements: `single-panel`, `per-window`, `free`, `carousel`, `grid`, `stack`. Environments: `void`, `workshop`, `cockpit`, `sky`, `studio`.
 - Prefer `just run` to bare `src/emacs`, because it exports the libregnum library and typelib paths.
 - `emacsclient --lrg=3d:per-window:workshop` spawns a matching frame.
 - Without an OpenXR runtime or headset, `3dvr` falls back to a desktop 3D frame and prints the reason on stderr.
@@ -53,7 +53,7 @@ All `lrgterm_*` tools take no arguments. They need a live lrg frame.
 | `lrgterm_dump_screen` | PNG of exactly what the backend drew, returned as an image. Your eyes |
 | `lrgterm_force_redraw` | Full redraw and present |
 | `lrgterm_3d_state` | Render mode, arrangement, environment |
-| `lrgterm_3d_cycle_arrangement` / `_cycle_environment` | single, per-window, free / void, workshop, cockpit |
+| `lrgterm_3d_cycle_arrangement` / `_cycle_environment` | single, per-window, free, carousel, grid, stack / void, workshop, cockpit, sky, studio |
 | `lrgterm_3d_camera_orbit` | Orbit the camera around the panels |
 | `lrgterm_3d_focus_selected` / `_pin_selected` / `_unpin_all` | Like `C-c 3 f` / `p` / `U` |
 
@@ -69,7 +69,13 @@ emacsctl tool lrgterm 3d-state       # read-only tools only: the destructive one
 emacsctl tool lrgterm render-stats
 ```
 
-Other DEFUNs: `lrg-create-frame`, `lrg-display-pixel-size`, `lrg-set-clipboard` / `lrg-get-clipboard`.
+Other DEFUNs: `lrg-create-frame`, `lrg-display-pixel-size`, `lrg-set-clipboard` / `lrg-get-clipboard`, `lrg-clipboard-types` / `lrg-get-clipboard-data`, `cmacs-lrgterm-input-method-state`.
+
+## Typing and the clipboard (`cmacs-lrg-input.el`)
+
+- **Input methods** (Wayland, `cmacs-lrg-input-method`, on by default): the preedit shows in an overlay at point, finished text arrives as typed characters. They are offered only where keys are text: `cmacs-lrg-input-method-wanted-p`, tuned with `cmacs-lrg-input-method-evil-states`, `cmacs-lrg-input-method-read-only-modes` (terminals) and the hook `cmacs-lrg-input-method-functions` (nil from any function keeps it off). `M-: (cmacs-lrgterm-input-method-state)` tells why nothing happens: `:available`, `:wanted`, `:enabled`.
+- **Clipboard**: text both ways; on Wayland also pictures in (`yank-media`, `TARGETS`). A read waits at most `cmacs-lrg-clipboard-timeout` seconds and takes at most `cmacs-lrg-clipboard-max-bytes`. No PRIMARY.
+- `C-` / `M-` chords use the keyboard layout's character. On a scaled output text is not enlarged: choose a larger font.
 
 ## VR (`--lrg=3dvr`)
 
@@ -122,4 +128,4 @@ Controllers deliver input only while the session is *focused*, so launch from St
 - `doc_org/cmacs/cmacs-lrgterm.org` (*Render modes*, *VR mode*, *Hand tracking*, *Running it from a distrobox*, *MCP tools*)
 - `doc_org/cmacs/cmacs-lrgterm-3d-roadmap.org`
 - `doc_org/cmacs/cmacs-spacemouse.org`
-- `lisp/cmacs/cmacs-lrg-3d.el`, `cmacs-lrg-3d-workspaces.el`, `cmacs-lrg-vr.el`, `cmacs-lrg-vr-ui.el`, `cmacs-lrgterm-tools.el`
+- `lisp/cmacs/cmacs-lrg-3d.el`, `cmacs-lrg-3d-workspaces.el`, `cmacs-lrg-vr.el`, `cmacs-lrg-vr-ui.el`, `cmacs-lrgterm-tools.el`, `cmacs-lrg-input.el`

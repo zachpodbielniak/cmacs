@@ -1,0 +1,45 @@
+@c Included from cmacs.texi, chapter CMacs Imgedit.
+@c Copyright (C) 2026 Zach Podbielniak.
+
+@section Undo of the whole document
+
+@findex cmacs-imgedit-push-document-undo
+Resizing, cropping, rotating, flipping and slicing, and adding, removing,
+moving, merging or changing layers, are undone as a whole: the canvas
+size and every layer come back with picture, name, opacity, blend mode,
+visibility, lock and offset.  From Lisp, call
+@code{cmacs-imgedit-push-document-undo} before such a change and
+@code{cmacs-imgedit-push-undo} before an edit of the active layer.
+
+@vindex cmacs-imgedit-undo-memory
+@code{cmacs-imgedit-undo-memory} (512, in MiB) bounds what the steps of a
+document take.  The number of steps follows from the size of the
+picture, between 4 and 256.
+
+@section More blend modes
+
+Layers have ten more blend modes: darken, lighten, hard light,
+difference, exclusion, divide, hue, saturation, color and luminosity
+(codes 10 to 19).  @kbd{M-x cmacs-imgedit-toggle-blend-over-clear}
+chooses what a layer with a blend mode does where nothing lies below it:
+nothing (the default), or show as in Photoshop and Aseprite.  The tool
+@code{imgedit_set_layer} sets the mode, opacity and visibility of a
+layer in one undo step.
+
+@section Cleaning up generated art
+
+@findex cmacs-imgedit-clean-up-file
+An image generator asked for pixel art returns a large picture that only
+looks like it.  @kbd{M-x cmacs-imgedit-clean-up-file} finds the grid and
+writes the sprite at its true size, one pixel per art pixel, with a small
+palette and a transparent ground, to a new file @file{NAME-clean.png}
+beside the original.  Nothing is written over, and the work happens on
+another thread.  A picture in which no grid is found is an error and
+leaves no file; give the size of an art pixel when you know it.
+
+A prefix argument offers two more kinds: @code{sprite} (background off,
+cropped) and @code{tile} (made to repeat).
+@code{cmacs-imgedit-cleanup-colors} and
+@code{cmacs-imgedit-cleanup-steps} tune it.  In the media job list
+@kbd{C} does this to a downloaded picture; the agent tool is
+@code{imgedit_clean_up}.

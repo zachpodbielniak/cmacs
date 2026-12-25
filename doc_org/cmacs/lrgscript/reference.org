@@ -34,7 +34,21 @@
   integer game id.  See [[file:games.org][the game guide]] for the hook contract.
 - =(cmacs-lrgscript-stop-game BUFFER)= — stop the game and destroy its view.
 - =(cmacs-lrgscript-play &key ...)= — ergonomic keyword wrapper over
-  =run-game= that wraps each hook for error logging.
+  =run-game=: shows the game in a buffer of its own, forwards its keys, scales
+  its canvas, loads a =:level=, and reports a hook's error once.
+- =cmacs-lrgscript-game= — the id of the game whose hook is running.
+- =(cmacs-lrgscript-game-view ID)= — =(WIDTH HEIGHT SCALE X Y)=, or nil when the
+  game is gone.
+- =(cmacs-lrgscript-game-load-level ID FILE &optional QUALITY SCRIPTS)= — load a
+  level before the next frame; the =:level-ready= hook hears how it went.  It
+  makes what is not in the asset cache on the spot; =-play= prepares it first.
+- =(cmacs-lrgscript-game-world ID)=, =(cmacs-lrgscript-game-renderer ID)= — the
+  =LrgWorld3D= and =LrgWorld3DRenderer= of a game with a level, for =gi-method=.
+
+** Input helpers
+
+=cmacs-lrgscript-key-down-p=, =-key-pressed-p=, =-mouse-down-p=,
+=-mouse-pressed-p=, =-mouse-position=: see [[file:games.org][the game guide]].
 
 ** Drawing helpers (call only inside a =:draw= hook)
 
@@ -43,11 +57,14 @@ Thin wrappers over the graylib GI namespace (=--with-cmacs-gi=); colours are
 
 - =(cmacs-lrgscript-clear RGBA)=
 - =(cmacs-lrgscript-draw-rect X Y W H RGBA)=
+- =(cmacs-lrgscript-draw-line X1 Y1 X2 Y2 RGBA)=
 - =(cmacs-lrgscript-draw-circle X Y RADIUS RGBA)=
 - =(cmacs-lrgscript-draw-text TEXT X Y SIZE RGBA)=
+- =(cmacs-lrgscript-text-width TEXT SIZE)=
 
 The entire engine is reachable this way; anything not wrapped is one
-=(cmacs-gi-call "Graylib" ...)= or =(cmacs-gi-call "Libregnum" ...)= away.
+=(gi-call "Graylib" "draw_ring" ...)= or
+=(gi-call "Libregnum" "Type.function" ...)= away.
 
 * Hook-name translation
 

@@ -933,11 +933,14 @@ cmacs_libregnum_handle_motion (struct frame *f, double x, double y)
     if (cmacs_libregnum_render_ctx_is_game (ctx))
       {
         double gx, gy;
-        int gw, gh;
-        if (!cmacs_libregnum_render_ctx_get_mouse_capture_all (ctx)
-            && !frame_to_view_coords (f, v, x, y, &gx, &gy, &gw, &gh))
+        bool inside = false;
+        /* In the view's pixels, as the game draws; a view that captures
+         * all input follows the pointer past the window's edge. */
+        if (!app_view_coords (f, v, x, y, &gx, &gy, &inside))
           return FALSE;
-        cmacs_libregnum_render_ctx_game_mouse_move (ctx, x, y);
+        if (!inside && !cmacs_libregnum_render_ctx_get_mouse_capture_all (ctx))
+          return FALSE;
+        cmacs_libregnum_render_ctx_game_mouse_move (ctx, gx, gy);
         cmacs_libregnum_view_request_redraw (v);
         return true;
       }

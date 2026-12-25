@@ -22,6 +22,7 @@
 
 (require 'cl-lib)
 (require 'cmacs-libregnum)  ; live viewport hooks (image-* hook variables)
+(require 'cmacs-imgedit-cleanup) ; generated art to sprites
 (require 'cmacs-media-menu) ; context-built right-click menus (GTK + --lrg)
 (require 'cmacs-evil)       ; Evil/Doom keymap precedence
 (require 'transient)        ; `?' -> keybinding cheat-sheet menu
@@ -259,6 +260,15 @@ Falls back to window-relative coordinates if the object geometry is missing."
   (cmacs-imgedit-push-undo cmacs-imgedit--handle)
   (funcall fn)
   (cmacs-imgedit--render))
+
+(defmacro cmacs-imgedit--with-document-edit (&rest body)
+  "Snapshot the whole document for undo, run BODY, then re-render.
+For changes that are more than an edit of the active layer: the canvas
+size, or the layers themselves."
+  `(when cmacs-imgedit--handle
+     (cmacs-imgedit-push-document-undo cmacs-imgedit--handle)
+     ,@body
+     (cmacs-imgedit--render)))
 
 (defun cmacs-imgedit-fill-layer ()
   "Fill the active layer with the foreground colour."
@@ -767,6 +777,7 @@ Never signals; each probe reports OK or its failure."
   "Add a new transparent layer NAME on top."
   (interactive "sLayer name: ")
   ;; NOTE: distinct from the `cmacs-imgedit-add-layer' C primitive.
+  (cmacs-imgedit-push-document-undo cmacs-imgedit--handle)
   (cmacs-imgedit-add-layer cmacs-imgedit--handle
                            (if (string-empty-p name) nil name))
   (cmacs-imgedit--render)
@@ -775,10 +786,12 @@ Never signals; each probe reports OK or its failure."
 (defun cmacs-imgedit-remove-active-layer ()
   "Remove the active layer."
   (interactive)
-  (if (cmacs-imgedit-remove-layer
-       cmacs-imgedit--handle (cmacs-imgedit-active-layer cmacs-imgedit--handle))
-      (cmacs-imgedit--render)
-    (message "Cannot remove the only layer")))
+  (if (<= (cmacs-imgedit-n-layers cmacs-imgedit--handle) 1)
+      (message "Cannot remove the only layer")
+    (cmacs-imgedit--with-document-edit
+     (cmacs-imgedit-remove-layer
+      cmacs-imgedit--handle
+      (cmacs-imgedit-active-layer cmacs-imgedit--handle)))))
 
 (defun cmacs-imgedit-set-active-layer-cmd (index)
   "Make layer INDEX active."
@@ -801,10 +814,10 @@ Never signals; each probe reports OK or its failure."
 (defun cmacs-imgedit-set-layer-opacity-cmd (opacity)
   "Set the active layer OPACITY (0.0..1.0)."
   (interactive (list (read-number "Opacity (0..1): " 1.0)))
-  (cmacs-imgedit-set-layer-opacity
-   cmacs-imgedit--handle (cmacs-imgedit-active-layer cmacs-imgedit--handle)
-   opacity)
-  (cmacs-imgedit--render))
+  (cmacs-imgedit--with-document-edit
+   (cmacs-imgedit-set-layer-opacity
+    cmacs-imgedit--handle (cmacs-imgedit-active-layer cmacs-imgedit--handle)
+    opacity)))
 
 (defun cmacs-imgedit-list-layers ()
   "Echo the layer stack."
@@ -951,8 +964,8 @@ GTK clipboard (any compositor / X11), then `wl-paste'."
   "Add PNG-FILE as a new layer named NAME, then re-render."
   (when (and (file-exists-p png-file)
              (> (file-attribute-size (file-attributes png-file)) 0))
-    (cmacs-imgedit-add-layer-from-file cmacs-imgedit--handle png-file name)
-    (cmacs-imgedit--render)
+    (cmacs-imgedit--with-document-edit
+     (cmacs-imgedit-add-layer-from-file cmacs-imgedit--handle png-file name))
     t))
 
 (defun cmacs-imgedit-paste-from-clipboard ()
@@ -1201,12 +1214,14 @@ GTK clipboard (any compositor / X11), then `wl-paste'."
 (defun cmacs-imgedit-flip-horizontal ()
   "Flip the whole image left-to-right."
   (interactive)
-  (cmacs-imgedit--with-edit (cmacs-imgedit-flip cmacs-imgedit--handle t)))
+  (cmacs-imgedit--with-document-edit
+   (cmacs-imgedit-flip cmacs-imgedit--handle t)))
 
 (defun cmacs-imgedit-flip-vertical ()
   "Flip the whole image top-to-bottom."
   (interactive)
-  (cmacs-imgedit--with-edit (cmacs-imgedit-flip cmacs-imgedit--handle nil)))
+  (cmacs-imgedit--with-document-edit
+   (cmacs-imgedit-flip cmacs-imgedit--handle nil)))
 
 (defun cmacs-imgedit-adjust-brightness (amount)
   "Adjust active-layer brightness by AMOUNT (-255..255)."
@@ -1377,7 +1392,7 @@ pixels with `nearest').  Interactively a prefix argument asks for the filter."
                     (if (cmacs-imgedit--small-document-p cmacs-imgedit--handle)
                         'nearest
                       cmacs-imgedit-resize-filter))))
-    (cmacs-imgedit--with-edit
+    (cmacs-imgedit--with-document-edit
      (cmacs-imgedit-resize cmacs-imgedit--handle width height
                            (cmacs-imgedit--filter-arg filter))))
   (cmacs-imgedit--maybe-refit))
@@ -1389,20 +1404,22 @@ pixels with `nearest').  Interactively a prefix argument asks for the filter."
          (read-number "Crop width: " (cmacs-imgedit-width cmacs-imgedit--handle))
          (read-number "Crop height: " (cmacs-imgedit-height
                                        cmacs-imgedit--handle))))
-  (cmacs-imgedit--with-edit
+  (cmacs-imgedit--with-document-edit
    (cmacs-imgedit-crop cmacs-imgedit--handle x y width height))
   (cmacs-imgedit--maybe-refit))
 
 (defun cmacs-imgedit-rotate-cw ()
   "Rotate the whole document 90 degrees clockwise."
   (interactive)
-  (cmacs-imgedit--with-edit (cmacs-imgedit-rotate cmacs-imgedit--handle t))
+  (cmacs-imgedit--with-document-edit
+   (cmacs-imgedit-rotate cmacs-imgedit--handle t))
   (cmacs-imgedit--maybe-refit))
 
 (defun cmacs-imgedit-rotate-ccw ()
   "Rotate the whole document 90 degrees counter-clockwise."
   (interactive)
-  (cmacs-imgedit--with-edit (cmacs-imgedit-rotate cmacs-imgedit--handle nil))
+  (cmacs-imgedit--with-document-edit
+   (cmacs-imgedit-rotate cmacs-imgedit--handle nil))
   (cmacs-imgedit--maybe-refit))
 
 (defun cmacs-imgedit--maybe-refit ()
@@ -1435,18 +1452,18 @@ pixels with `nearest').  Interactively a prefix argument asks for the filter."
   (let* ((i (cmacs-imgedit--active))
          (n (cmacs-imgedit-n-layers cmacs-imgedit--handle)))
     (when (< (1+ i) n)
-      (cmacs-imgedit-move-layer cmacs-imgedit--handle i (1+ i))
-      (cmacs-imgedit-set-active-layer cmacs-imgedit--handle (1+ i))
-      (cmacs-imgedit--render))))
+      (cmacs-imgedit--with-document-edit
+       (cmacs-imgedit-move-layer cmacs-imgedit--handle i (1+ i))
+       (cmacs-imgedit-set-active-layer cmacs-imgedit--handle (1+ i))))))
 
 (defun cmacs-imgedit-move-layer-down ()
   "Move the active layer down one (towards the bottom)."
   (interactive)
   (let ((i (cmacs-imgedit--active)))
     (when (> i 0)
-      (cmacs-imgedit-move-layer cmacs-imgedit--handle i (1- i))
-      (cmacs-imgedit-set-active-layer cmacs-imgedit--handle (1- i))
-      (cmacs-imgedit--render))))
+      (cmacs-imgedit--with-document-edit
+       (cmacs-imgedit-move-layer cmacs-imgedit--handle i (1- i))
+       (cmacs-imgedit-set-active-layer cmacs-imgedit--handle (1- i))))))
 
 (defun cmacs-imgedit-rename-layer (name)
   "Rename the active layer to NAME."
@@ -1458,6 +1475,7 @@ pixels with `nearest').  Interactively a prefix argument asks for the filter."
 (defun cmacs-imgedit-duplicate-active-layer ()
   "Duplicate the active layer and select the copy."
   (interactive)
+  (cmacs-imgedit-push-document-undo cmacs-imgedit--handle)
   (let ((idx (cmacs-imgedit-duplicate-layer cmacs-imgedit--handle
                                             (cmacs-imgedit--active))))
     (when (>= idx 0)
@@ -1479,9 +1497,26 @@ pixels with `nearest').  Interactively a prefix argument asks for the filter."
 (defconst cmacs-imgedit--blend-modes
   '(("Replace" . 0) ("Normal" . 1) ("Add" . 2) ("Multiply" . 3)
     ("Subtract" . 4) ("Screen" . 5) ("Overlay" . 6) ("Soft light" . 7)
-    ("Color dodge" . 8) ("Color burn" . 9))
-  "Layer blend-mode names to codes (0-4 GrlImageBlendMode; 5-9 extended
-Photoshop modes implemented in the document compositor).")
+    ("Color dodge" . 8) ("Color burn" . 9) ("Darken" . 10)
+    ("Lighten" . 11) ("Hard light" . 12) ("Difference" . 13)
+    ("Exclusion" . 14) ("Divide" . 15) ("Hue" . 16) ("Saturation" . 17)
+    ("Color" . 18) ("Luminosity" . 19))
+  "Layer blend-mode names to codes.
+0-4 are GrlImageBlendMode, the rest LrgImageLayerBlend.")
+
+(defun cmacs-imgedit-blend-mode-name (mode)
+  "The name of blend MODE as the tools spell it, such as \"soft-light\"."
+  (let ((name (car (rassq mode cmacs-imgedit--blend-modes))))
+    (and name (string-replace " " "-" (downcase name)))))
+
+(defun cmacs-imgedit-blend-mode-code (name)
+  "The code of the blend mode NAME (\"soft-light\"), or nil."
+  (let ((case-fold-search t))
+    (cl-loop for (label . code) in cmacs-imgedit--blend-modes
+             when (string-equal-ignore-case
+                   (string-replace " " "-" label)
+                   (string-replace " " "-" name))
+             return code)))
 
 (defun cmacs-imgedit-set-layer-blend-mode (mode)
   "Set the active layer's blend MODE (completing-read)."
@@ -1489,9 +1524,21 @@ Photoshop modes implemented in the document compositor).")
    (list (cdr (assoc (completing-read "Blend mode: "
                                       cmacs-imgedit--blend-modes nil t)
                      cmacs-imgedit--blend-modes))))
-  (cmacs-imgedit-set-layer-blend cmacs-imgedit--handle (cmacs-imgedit--active)
-                                 mode)
-  (cmacs-imgedit--render))
+  (cmacs-imgedit--with-document-edit
+   (cmacs-imgedit-set-layer-blend cmacs-imgedit--handle
+                                  (cmacs-imgedit--active) mode)))
+
+(defun cmacs-imgedit-toggle-blend-over-clear ()
+  "Choose what blend modes do where nothing lies below a layer.
+Off, a layer with a mode such as multiply only changes the colours under
+it and shows nothing over transparency.  On, it shows as with the normal
+mode there, as in Photoshop and Aseprite."
+  (interactive)
+  (let ((on (not (cmacs-imgedit-blend-over-clear-p cmacs-imgedit--handle))))
+    (cmacs-imgedit--with-document-edit
+     (cmacs-imgedit-set-blend-over-clear cmacs-imgedit--handle on))
+    (message "Blend modes over transparency: %s"
+             (if on "shown" "nothing shown"))))
 
 (defun cmacs-imgedit--update-marquee ()
   "Show the selection bbox as a viewport marquee (live mode)."
@@ -1536,7 +1583,7 @@ Photoshop modes implemented in the document compositor).")
 (defun cmacs-imgedit-crop-to-selection ()
   "Crop the document to the selection bounding box."
   (interactive)
-  (cmacs-imgedit--with-edit
+  (cmacs-imgedit--with-document-edit
    (cmacs-imgedit-selection-crop cmacs-imgedit--handle))
   (cmacs-imgedit--update-marquee) (cmacs-imgedit--maybe-refit))
 
@@ -1575,7 +1622,7 @@ Photoshop modes implemented in the document compositor).")
 (defun cmacs-imgedit-slice-to-frames (cols rows)
   "Slice the image into COLS x ROWS frame layers (sprite mode)."
   (interactive (list (read-number "Columns: " 4) (read-number "Rows: " 4)))
-  (cmacs-imgedit--with-edit
+  (cmacs-imgedit--with-document-edit
    (cmacs-imgedit-slice-grid cmacs-imgedit--handle cols rows))
   (cmacs-imgedit--maybe-refit)
   (message "Sliced into %d frames" (* cols rows)))
@@ -1630,9 +1677,7 @@ Photoshop modes implemented in the document compositor).")
 
 (defcustom cmacs-imgedit-confirm-layer-delete t
   "Ask before deleting a layer from the right-click menu.
-Layer structure is not covered by imgedit's undo (the undo stack keeps
-pixel snapshots of one layer), so a deleted layer cannot be brought back
-with `u'."
+Undo brings a deleted layer back."
   :type 'boolean)
 
 (defcustom cmacs-imgedit-menu-hit-test-max-layers 32
@@ -1697,10 +1742,10 @@ See `cmacs-imgedit-confirm-layer-delete'.  The last layer is kept."
      ((<= (cmacs-imgedit-n-layers h) 1)
       (user-error "imgedit: cannot delete the only layer"))
      ((or (not cmacs-imgedit-confirm-layer-delete)
-          (yes-or-no-p (format "Delete layer %d \"%s\"? (not undoable) "
+          (yes-or-no-p (format "Delete layer %d \"%s\"? "
                                i (cmacs-imgedit-layer-name h i))))
-      (cmacs-imgedit-remove-layer h i)
-      (cmacs-imgedit--render)
+      (cmacs-imgedit--with-document-edit
+       (cmacs-imgedit-remove-layer h i))
       (message "Deleted layer %d" i)))))
 
 (defun cmacs-imgedit-merge-layer-down (&optional index)
@@ -1711,8 +1756,7 @@ opacity, blend mode, offset and visibility -- into one new layer that
 takes the lower layer's place and name, with normal blending at full
 opacity.  The model has no merge primitive, so this flattens just the
 pair (every other layer hidden for the moment), loads the result back as
-a layer, and removes the two originals.  Like every structural layer
-change it is not covered by undo."
+a layer, and removes the two originals.  It is one undo step."
   (interactive)
   (let* ((h cmacs-imgedit--handle)
          (i (or index (cmacs-imgedit-active-layer h)))
@@ -1727,6 +1771,7 @@ change it is not covered by undo."
           (name (cmacs-imgedit-layer-name h (1- i)))
           (file (make-temp-file "cmacs-imgedit-merge" nil ".png"))
           (png nil))
+      (cmacs-imgedit-push-document-undo h)
       (unwind-protect
           (progn
             ;; 1. Flatten only the pair, each still honouring its own
@@ -1870,6 +1915,7 @@ lock, opacity, blend mode, duplicate, merge down, reorder, delete."
                            (format "%d%%" (round (* 100 o)))
                            (< (abs (- o opacity)) 0.005))
                    :action (lambda (c)
+                             (cmacs-imgedit-push-document-undo h)
                              (cmacs-imgedit-set-layer-opacity
                               h (plist-get c :layer) o)
                              (cmacs-imgedit--render))))
@@ -1885,6 +1931,7 @@ lock, opacity, blend mode, duplicate, merge down, reorder, delete."
            (list :label (cmacs-imgedit--menu-current (car m)
                                                      (eql (cdr m) blend))
                  :action (lambda (c)
+                           (cmacs-imgedit-push-document-undo h)
                            (cmacs-imgedit-set-layer-blend
                             h (plist-get c :layer) (cdr m))
                            (cmacs-imgedit--render))))
@@ -2050,7 +2097,14 @@ active, and are greyed out while that layer is locked."
         (:label ,(format "Onion-skin: %s (toggle)"
                          (if cmacs-imgedit--onion "on" "off"))
          :command cmacs-imgedit-toggle-onion-skin)
-        (:label "Palette…" :command cmacs-imgedit-show-palette))))))
+        (:label "Palette…" :command cmacs-imgedit-show-palette)
+        (:label "Clean up generated art (a file)…"
+         :command cmacs-imgedit-clean-up-file)
+        (:label ,(format "Blend modes over transparency: %s (toggle)"
+                         (if (cmacs-imgedit-blend-over-clear-p
+                              cmacs-imgedit--handle)
+                             "shown" "not shown"))
+         :command cmacs-imgedit-toggle-blend-over-clear))))))
 
 (defun cmacs-imgedit-menu-file-items (_ctx)
   "Menu section: save, export, zoom."

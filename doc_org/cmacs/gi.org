@@ -13,9 +13,9 @@ functions with =gi-call=.
 | Function                                         | Description                                         |
 |--------------------------------------------------+-----------------------------------------------------|
 | =(gi-require NAMESPACE &optional VERSION)=       | Load a GI namespace (e.g., "Gtk" "4.0")            |
-| =(gi-call NAMESPACE FUNCTION &rest ARGS)=        | Call a GI function, return result as string         |
+| =(gi-call NAMESPACE FUNCTION &rest ARGS)=        | Call a GI function, or a type's: "Type.function"    |
 | =(gi-enum NAMESPACE ENUM-TYPE MEMBER)=           | Look up an enum value by name                       |
-| =(gi-flags NAMESPACE FLAGS-TYPE &rest MEMBERS)=  | Combine flag values by name                         |
+| =(gi-method OBJECT METHOD &rest ARGS)=           | Call a method of an object or boxed value           |
 | =(gi-list-functions NAMESPACE)=                  | List all functions in a loaded namespace             |
 | =(gi-function-info NAMESPACE FUNCTION)=          | Return parameter/return type info for a function    |
 
@@ -45,13 +45,47 @@ functions with =gi-call=.
 ;; => nil
 #+end_src
 
+** Names
+
+- =gi-call= takes the name of a function, or ="Type.function"= for a constructor or any other function of an object, a struct, an interface or an enumeration: ="File.new_for_path"= in Gio, ="Color.new"= in Graylib.  With the name of a method, its first argument is the instance.
+- It loads the namespace when nobody has yet, in its newest version; =gi-require= first for another one.
+- =gi-method= finds methods of the object's type, of its parents and of its interfaces.  An object whose own class is in no typelib (=GLocalFile=) answers to its interfaces' methods.
+
+** Arguments and results
+
+#+begin_src emacs-lisp
+;; Enumerations by name; flags also as a list of names
+(gi-call "GLib" "compute_checksum_for_string" 'sha256 "x" -1)
+(gi-call "Gio" "Application.new" nil '(is-service non-unique))
+
+;; Arrays are lists or vectors; bytes are also strings
+(gi-call "GLib" "build_filenamev" '("a" "b"))          ; => "a/b"
+(gi-call "GLib" "base64_encode" "hello")               ; => "aGVsbG8="
+
+;; Out arguments are returned
+(gi-call "GLib" "file_get_contents" "/etc/hostname")   ; => (t "host\n")
+(gi-method (gi-call "GLib" "DateTime.new_now_utc") "get_ymd") ; => (2026 12 25)
+#+end_src
+
+- Out arguments: a function without a value and with one of them returns it alone; otherwise a list of the value, if there is one, and what came out in order.
+- The length of an array is neither passed nor returned; an array of fixed size has to have it.
+- Arguments at the end that may be NULL can be left out.
+- An object or boxed value of the wrong type, a missing argument or an unknown member signals =gi-error= with the argument's name; nothing is called.
+- Not passed, and refused by name: callbacks, hash tables, arrays of structs, structs and arrays that go both ways, and arrays whose size the introspection data does not say.
+
 ** Values crossing the bridge
 
 - Objects and interfaces are wrapped GObjects; registered boxed structs (=GMainContext=, =GDateTime=, =GBytes=, ...) are wrapped boxed values that =gi-method= accepts as an instance and any GI function accepts as a struct parameter.  A plain C struct with no GType stays =nil=.
-- Enums and flags are integers; =GType= parameters and returns are type-name strings; =gunichar= is a character.
+- Enums and flags come back as integers; =GType= parameters and returns are type-name strings; =gunichar= is a character.
 - Ownership follows the annotation.  A =transfer full= return -- every constructor's -- is released once the Lisp wrapper holds its own reference, and a returned string's buffer is freed after it is copied.  Before this, every object a GI call returned kept one reference for the life of the process.  An argument the callee takes over (=transfer full=) is its own: strings and registered boxed values are copied, objects referenced.
 - 64-bit integers are bignums where needed.  An integer outside the range of its GLib type, of any width from 8 to 64 bits, signals =args-out-of-range= instead of being cut down, so -1 for a =guint= is an error.  Flags alone also accept a negative 32-bit mask, because =gi-enum= returns some that way.
 - =gobject-new= and =gi-method= find a type's typelib entry by stripping the namespace's own C prefix (=g_irepository_get_c_prefix=), which is =G= for Gio, GLib and GObject rather than the namespace name; the name-based strip remains a fallback.
+
+* Libraries inside the executable
+
+libregnum and graylib are linked into cmacs whole.  The typelibs their own builds make name =liblibregnum.so.0= and =libgraylib.so.0=, and GObject Introspection opens the library a typelib names.  Normally it was not found, so no libregnum function could be called at all; had it been, a second libregnum would have registered its types over the first.  Do not put it on =LD_LIBRARY_PATH=.
+
+The build compiles both again without that entry, which means "the running program": =admin/cmacs-gi-typelibs.sh=, run by =src/Makefile.in=, writes =src/cmacs-typelibs/=, and =make install= puts them in =$libdir/cmacs/girepository-1.0/=.  The bridge looks beside the executable, then in the installed directory, then where GI always looks (=GI_TYPELIB_PATH= and the system's), so other namespaces load their real libraries.  Without =g-ir-scanner= or =g-ir-compiler= at build time there is a NOTICE and these two namespaces are missing.
 
 * High-Level Elisp Interface
 

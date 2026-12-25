@@ -46,13 +46,99 @@ extern void cmacs_lrgterm_present_now (void) __attribute__ ((weak));
    driver the frame would only repaint on unrelated redisplays and the page
    appears frozen/laggy.  Mirror cmacs-libregnum's animation clock: while any
    gsurf-lrg view is on-screen, a ~60 Hz timer on cmacs's GMainContext
-   re-presents the frame (re-capture the page texture + composite).  It
-   self-terminates once no gsurf-lrg view is displayed, so an idle session
-   (no web buffer visible) costs nothing.  */
+   captures the pages, and re-presents the frame when one of them looks
+   different from the last time.  A present re-exposes the whole frame, so a
+   page that stands still must not cause one; WebKit delivers a snapshot of it
+   all the same, so the pixels are compared, not just their arrival.  A page
+   that stood still for a while is looked at less often, until input is sent
+   to it.  The timer self-terminates once no gsurf-lrg view is displayed, so
+   an idle session (no web buffer visible) costs nothing.  */
 
 #define CMACS_GSURF_LRG_PRESENT_MS 16   /* ~60 fps */
 
+/* A page unchanged for this many ticks is captured at every
+   CMACS_GSURF_LRG_IDLE_EVERY-th tick only (~10 a second).  */
+#define CMACS_GSURF_LRG_IDLE_AFTER 60
+#define CMACS_GSURF_LRG_IDLE_EVERY 6
+
 static guint cmacs_gsurf_lrg_present_timer; /* GSource id, 0 when stopped */
+static guint cmacs_gsurf_lrg_still_ticks;   /* since a page last changed */
+static guint64 cmacs_gsurf_lrg_seen;        /* what the pages looked like */
+
+/* Add SIZE bytes at DATA to the hash H, a word at a time: about a tenth of a
+   millisecond a megabyte, against the milliseconds of a present.  */
+static guint64
+lrg_hash_pixels (guint64 h, const guint8 *data, size_t size)
+{
+  size_t i;
+
+  for (i = 0; i + sizeof (guint64) <= size; i += sizeof (guint64))
+    {
+      guint64 word;
+
+      memcpy (&word, data + i, sizeof word);
+      h = (h ^ word) * G_GUINT64_CONSTANT (0x9E3779B97F4A7C15);
+      h ^= h >> 32;
+    }
+  return h;
+}
+
+/* Go through the pages shown in W's subtree.  With HASH NULL, capture each
+   and return true if anything new arrived; else add what each looks like to
+   *HASH.  */
+static bool
+walk_window_tree (Lisp_Object w, guint64 *hash)
+{
+  bool fresh = false;
+
+  for (; !NILP (w) && WINDOWP (w); w = XWINDOW (w)->next)
+    {
+      Lisp_Object contents = XWINDOW (w)->contents;
+
+      if (WINDOWP (contents))
+        fresh |= walk_window_tree (contents, hash);
+      else if (BUFFERP (contents))
+        {
+          CmacsGsurfView *v = cmacs_gsurf_view_for_buffer (contents);
+          GsurfLrgView *lv;
+          const guint8 *px;
+          int pw = 0, ph = 0;
+
+          if (v == NULL || !cmacs_gsurf_view_is_lrg (v)
+              || cmacs_gsurf_view_gsurf (v) == NULL)
+            continue;
+          lv = GSURF_LRG_VIEW (cmacs_gsurf_view_gsurf (v));
+          if (hash == NULL)
+            {
+              fresh |= gsurf_lrg_view_capture (lv) != FALSE;
+              continue;
+            }
+          px = gsurf_lrg_view_peek_pixels (lv, &pw, &ph);
+          *hash = (*hash + (guint64) pw) * 31 + (guint64) ph;
+          if (px != NULL && pw > 0 && ph > 0)
+            *hash = lrg_hash_pixels (*hash, px,
+                                     (size_t) pw * (size_t) ph * 4);
+        }
+    }
+  return fresh;
+}
+
+/* The same for every live lrg frame.  */
+static bool
+walk_lrg_pages (guint64 *hash)
+{
+  Lisp_Object tail, frame;
+  bool fresh = false;
+
+  FOR_EACH_FRAME (tail, frame)
+    {
+      struct frame *f = XFRAME (frame);
+
+      if (FRAME_LIVE_P (f) && FRAME_LRG_P (f))
+        fresh |= walk_window_tree (f->root_window, hash);
+    }
+  return fresh;
+}
 
 /* Does any window in W's subtree show a buffer with a gsurf-lrg view? */
 static bool
@@ -97,6 +183,8 @@ cmacs_gsurf_lrg_any_onscreen (void)
 static gboolean
 cmacs_gsurf_lrg_present_tick (gpointer user)
 {
+  guint64 hash = 0;
+
   (void) user;
 
   /* Stop once no page is visible (idle costs nothing).  */
@@ -106,8 +194,21 @@ cmacs_gsurf_lrg_present_tick (gpointer user)
       return G_SOURCE_REMOVE;
     }
 
-  /* Re-present: lrg_present_frame re-runs the composite, which re-captures the
-     page and uploads any fresh snapshot.  No-op if the symbol is absent.  */
+  cmacs_gsurf_lrg_still_ticks++;
+  if (cmacs_gsurf_lrg_still_ticks > CMACS_GSURF_LRG_IDLE_AFTER
+      && cmacs_gsurf_lrg_still_ticks % CMACS_GSURF_LRG_IDLE_EVERY != 0)
+    return G_SOURCE_CONTINUE;
+
+  if (!walk_lrg_pages (NULL))
+    return G_SOURCE_CONTINUE;
+  walk_lrg_pages (&hash);
+  if (hash == cmacs_gsurf_lrg_seen)
+    return G_SOURCE_CONTINUE;
+  cmacs_gsurf_lrg_seen = hash;
+  cmacs_gsurf_lrg_still_ticks = 0;
+
+  /* Re-present: lrg_present_frame re-runs the composite, which uploads the
+     snapshot just captured.  No-op if the symbol is absent.  */
   if (cmacs_lrgterm_present_now != NULL)
     cmacs_lrgterm_present_now ();
   return G_SOURCE_CONTINUE;
@@ -134,6 +235,14 @@ cmacs_gsurf_lrg_kick_present_clock (void)
   g_source_set_callback (src, cmacs_gsurf_lrg_present_tick, NULL, NULL);
   cmacs_gsurf_lrg_present_timer = g_source_attach (src, ctx);
   g_source_unref (src);
+}
+
+/* Input went to a page: look at it at the full rate again.  */
+static void
+cmacs_gsurf_lrg_wake_present_clock (void)
+{
+  cmacs_gsurf_lrg_still_ticks = 0;
+  cmacs_gsurf_lrg_kick_present_clock ();
 }
 
 /* ── Composite ──────────────────────────────────────────────────────── */
@@ -262,6 +371,8 @@ cmacs_gsurf_lrg_handle_motion (struct frame *f, double x, double y)
   lrg_page_coords ((int) x, (int) y, bx, by, bw, bh, &px, &py);
   gsurf_lrg_view_send_motion (GSURF_LRG_VIEW (cmacs_gsurf_view_gsurf (v)),
                               px, py, GSURF_MOD_NONE);
+  /* It may be a hover: a menu to open, a link to underline.  */
+  cmacs_gsurf_lrg_wake_present_clock ();
   return true;
 }
 
@@ -287,7 +398,7 @@ cmacs_gsurf_lrg_handle_button (struct frame *f, int button, int press,
   gsurf_lrg_view_send_button (GSURF_LRG_VIEW (cmacs_gsurf_view_gsurf (v)),
                               px, py, (guint) button, press != 0,
                               GSURF_MOD_NONE);
-  cmacs_gsurf_lrg_kick_present_clock ();
+  cmacs_gsurf_lrg_wake_present_clock ();
   return true;
 }
 
@@ -310,7 +421,7 @@ cmacs_gsurf_lrg_handle_scroll (struct frame *f, double dx, double dy,
                             dx * CMACS_GSURF_LRG_SCROLL_STEP,
                             dy * CMACS_GSURF_LRG_SCROLL_STEP,
                             GSURF_MOD_NONE);
-  cmacs_gsurf_lrg_kick_present_clock ();
+  cmacs_gsurf_lrg_wake_present_clock ();
   return true;
 }
 
@@ -393,7 +504,7 @@ cmacs_gsurf_lrg_handle_key (struct frame *f, int keysym, int unichar, int mods)
       if (gsurf_module_manager_dispatch_key_event (mgr, gv, sym, 0, gmods,
                                                    GSURF_MODE_NORMAL))
         {
-          cmacs_gsurf_lrg_kick_present_clock ();
+          cmacs_gsurf_lrg_wake_present_clock ();
           return true;
         }
     }
@@ -401,7 +512,7 @@ cmacs_gsurf_lrg_handle_key (struct frame *f, int keysym, int unichar, int mods)
   /* Unconsumed: deliver to the page so the user can type / drive the page.  */
   gsurf_lrg_view_send_key (lv, sym, 0, gmods, TRUE);
   gsurf_lrg_view_send_key (lv, sym, 0, gmods, FALSE);
-  cmacs_gsurf_lrg_kick_present_clock ();
+  cmacs_gsurf_lrg_wake_present_clock ();
   return true;
 }
 

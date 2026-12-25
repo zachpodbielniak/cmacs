@@ -103,8 +103,9 @@ Three rules keep it that way:
 =admin/cmacs-isa-check.sh= (=just isa-check=, and the Containerfile
 over the staged image) disassembles every shipped ELF file and refuses
 AVX/AVX-512 (=%ymm=/=%zmm=; SVE on aarch64) outside the
-=libggml-cpu-*.so= variants and an allow list of functions that check
-the CPU themselves.  With qemu-user installed, =just isa-check= also
+=libggml-cpu-*.so= variants, an allow list of functions that check
+the CPU themselves, and GCC =target_clones= versions, which the
+compiler's resolver picks.  With qemu-user installed, =just isa-check= also
 starts =src/emacs= on emulated Nehalem (SSE4.2) and Haswell (AVX2, no
 AVX-512) and loads the backend.  =cmacs-whisper-tests.el= runs the
 static half and a source guard on the CMake arguments.

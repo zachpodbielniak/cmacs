@@ -222,7 +222,7 @@ gnuseye_latlon_to_flat (double lat_deg, double lon_deg, double alt_m,
 {
   double s = GNUSEYE_GLOBE_RADIUS;
   *x = lon_deg * GNUSEYE_DEG2RAD * s;
-  *z = lat_deg * GNUSEYE_DEG2RAD * s;   /* +Z = north (reads up in the view) */
+  *z = -lat_deg * GNUSEYE_DEG2RAD * s;
   *y = (alt_m / GNUSEYE_EARTH_RADIUS_M) * s;
 }
 
@@ -233,7 +233,7 @@ gnuseye_flat_to_latlon (double x, double y, double z,
 {
   double s = GNUSEYE_GLOBE_RADIUS;
   *lon_deg = (x / s) * GNUSEYE_RAD2DEG;
-  *lat_deg = (z / s) * GNUSEYE_RAD2DEG;
+  *lat_deg = (-z / s) * GNUSEYE_RAD2DEG;
   *alt_m = (y / s) * GNUSEYE_EARTH_RADIUS_M;
 }
 
