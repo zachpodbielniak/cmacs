@@ -27,6 +27,7 @@
 ;;; Code:
 
 (require 'cmacs-lattice)
+(require 'cmacs-evil)
 
 (declare-function cmacs-lattice-open-room "cmacs-lattice-chat"
                   (room &optional account thread))
@@ -224,16 +225,98 @@
 
 (define-derived-mode cmacs-lattice-rooms-mode special-mode "Lattice"
   "The Matrix rooms of the account in use."
+  (when (fboundp 'doom-mark-buffer-as-real-h) (doom-mark-buffer-as-real-h))
   (setq-local truncate-lines t
               revert-buffer-function
               (lambda (&rest _)
                 (cmacs-lattice--ensure)
                 (cmacs-lattice-rooms--draw))))
 
-;; Evil's normal state would take RET, n, r and the rest.
-(with-eval-after-load 'evil
-  (when (fboundp 'evil-set-initial-state)
-    (evil-set-initial-state 'cmacs-lattice-rooms-mode 'emacs)))
+(defun cmacs-lattice-rooms-previous-unread ()
+  "Go to the previous room with something unread."
+  (interactive)
+  (let ((start (point)) (found nil))
+    (while (and (not found) (= 0 (forward-line -1)))
+      (let ((room (when-let* ((id (get-text-property (point)
+                                                     'cmacs-lattice-room)))
+                    (cmacs-lattice-room id))))
+        (setq found (and room (> (or (cmacs-lattice--get 'unread_count room)
+                                     0)
+                                 0)))))
+    (unless found
+      (goto-char start)
+      (user-error "Nothing unread above"))))
+
+(defun cmacs-lattice-rooms-next-group (&optional back)
+  "Go to the next group of rooms, or the one before if BACK."
+  (interactive)
+  (let ((start (point)) (found nil) (step (if back -1 1)))
+    (while (and (not found) (= 0 (forward-line step)) (not (eobp)))
+      (setq found (get-text-property (point) 'cmacs-lattice-group)))
+    (unless found (goto-char start))))
+
+(defun cmacs-lattice-rooms-previous-group ()
+  "Go to the group of rooms before."
+  (interactive)
+  (cmacs-lattice-rooms-next-group t))
+
+(defun cmacs-lattice-rooms-open-other-window ()
+  "Open the room at point in another window."
+  (interactive)
+  (let ((id (cmacs-lattice-rooms--at-point)) (list (current-buffer)))
+    (require 'cmacs-lattice-chat)
+    (select-window (or (next-window nil 'nomini)
+                       (split-window-sensibly) (selected-window)))
+    (when (eq (current-buffer) list)
+      (select-window (or (split-window-sensibly) (selected-window))))
+    (cmacs-lattice-open-room id)))
+
+;;;; Evil and Doom
+
+;; Evil's movement and search stay as they are, and s, f and t are left to
+;; evil-snipe.  The list is read-only, so the keys that change text are
+;; free.
+(declare-function evil-define-key* "evil-core"
+                  (state keymap key def &rest bindings))
+(declare-function evil-set-initial-state "evil-core" (mode state))
+
+(defun cmacs-lattice-rooms--evil ()
+  "Bind the keys for Evil."
+  (when (fboundp 'evil-define-key*)
+    (evil-set-initial-state 'cmacs-lattice-rooms-mode 'normal)
+    (evil-define-key* '(normal motion) cmacs-lattice-rooms-mode-map
+                      (kbd "RET") #'cmacs-lattice-rooms-open
+                      (kbd "TAB") #'cmacs-lattice-rooms-open
+                      [tab] #'cmacs-lattice-rooms-open
+                      (kbd "za") #'cmacs-lattice-rooms-open
+                      (kbd "o") #'cmacs-lattice-rooms-open-other-window
+                      (kbd "C-j") #'next-line
+                      (kbd "C-k") #'previous-line
+                      (kbd "]]") #'cmacs-lattice-rooms-next-group
+                      (kbd "[[") #'cmacs-lattice-rooms-previous-group
+                      (kbd "]u") #'cmacs-lattice-rooms-next-unread
+                      (kbd "[u") #'cmacs-lattice-rooms-previous-unread
+                      (kbd "gr") #'revert-buffer
+                      (kbd "r") #'cmacs-lattice-rooms-mark-read
+                      (kbd "i") #'cmacs-lattice-find-room
+                      (kbd "J") #'cmacs-lattice-join
+                      (kbd "+") #'cmacs-lattice-direct
+                      (kbd "D") #'cmacs-lattice-rooms-leave
+                      (kbd "q") #'quit-window)))
+
+(with-eval-after-load 'evil (cmacs-lattice-rooms--evil))
+
+(cmacs-evil-localleader
+ 'cmacs-lattice-rooms-mode-map
+ '(("f" "find room" cmacs-lattice-find-room)
+   ("u" "next unread" cmacs-lattice-rooms-next-unread)
+   ("r" "mark read" cmacs-lattice-rooms-mark-read)
+   ("j" "join" cmacs-lattice-join)
+   ("d" "direct chat" cmacs-lattice-direct)
+   ("l" "leave" cmacs-lattice-rooms-leave)
+   ("a" "account" cmacs-lattice-switch-account)
+   ("s" "sign in" cmacs-lattice-sign-in)
+   ("q" "disconnect" cmacs-lattice-disconnect)))
 
 (add-hook 'cmacs-lattice-changed-functions #'cmacs-lattice-rooms--changed)
 

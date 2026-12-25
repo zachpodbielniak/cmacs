@@ -191,5 +191,34 @@ loaded yet, which is the normal case at file-load time."
     (with-eval-after-load 'evil-snipe
       (add-to-list 'evil-snipe-disabled-modes mode))))
 
+(defvar doom-localleader-key)
+(defvar doom-localleader-alt-key)
+(declare-function general-define-key "general" (&rest args))
+
+;;;###autoload
+(defun cmacs-evil-localleader (map bindings)
+  "Put BINDINGS on Doom's localleader (SPC m) in MAP, a symbol.
+Each is (KEYS LABEL COMMAND), KEYS as for `kbd' after the prefix; with a
+nil COMMAND, LABEL names the prefix KEYS.  Without Doom this does
+nothing.  It is what `map! :localleader' does, as a function, so that a
+file that calls it needs neither Doom nor general.el."
+  (when (and (fboundp 'general-define-key) (boundp 'doom-localleader-alt-key))
+    (apply #'general-define-key
+           :keymaps map
+           :major-modes t
+           (append
+            (if (featurep 'evil)
+                (list :states '(normal visual motion emacs insert)
+                      :prefix doom-localleader-key
+                      :non-normal-prefix doom-localleader-alt-key)
+              (list :prefix doom-localleader-alt-key))
+            (mapcan (pcase-lambda (`(,keys ,label ,command))
+                      (list (mapconcat #'char-to-string keys " ")
+                            (if command
+                                (list command :which-key label)
+                              (list :ignore t :which-key label))))
+                    bindings)))
+    t))
+
 (provide 'cmacs-evil)
 ;;; cmacs-evil.el ends here

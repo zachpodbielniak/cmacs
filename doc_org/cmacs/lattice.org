@@ -18,40 +18,79 @@ It needs *lattice 0.53.0* or newer installed. Nothing of lattice is needed to bu
 
 ** The room list
 
-| Key | Does |
-|-----+------|
-| =RET= | opens the room, answers an invitation, folds a group |
-| =u= | next room with something unread |
-| =r= | marks it read |
-| =f= | finds a room by name |
-| =j=, =d= | joins a room, starts an encrypted direct chat |
-| =L= | leaves the room |
-| =a=, =S= | switches account, signs in |
+| Doom / Evil    | Emacs      | Does                                               |
+|----------------+------------+----------------------------------------------------|
+| =j=, =k=, =C-j=, =C-k= | =n=, =p= | moves; =gg=, =G=, =/= and the rest are Evil's |
+| =RET=          | =RET=      | opens the room, answers an invitation, folds a group |
+| =o=            |            | opens it in another window                         |
+| =za=, =TAB=    | =TAB=      | folds a group                                      |
+| =]]=, =[[=     |            | next, previous group                               |
+| =]u=, =[u=     | =u=        | next, previous room with something unread          |
+| =r=            | =r=        | marks it read                                      |
+| =i=            | =f=        | finds a room by name                               |
+| =J=, =+=       | =j=, =d=   | joins a room, starts an encrypted direct chat      |
+| =D=            | =L=        | leaves the room                                    |
+| =SPC m a=, =SPC m s= | =a=, =S= | switches account, signs in                     |
+| =gr=, =q=      | =g=, =q=   | draws it again, closes the window                  |
 
 =!= before a name says that the room is not encrypted.
 
 ** A room
 
-Messages are above, what you write is at the prompt below them.
+Messages are above, and what you write is below the line under them. *=RET= never sends*: it starts a new line, and on a message it opens the link, the thread or the file.
 
 | Key | Does |
 |-----+------|
-| =RET= | sends; on a message: follows the link, opens the thread or saves the file |
-| =C-j=, =S-RET= | a new line |
+| =C-c C-c= (=ZZ=) | sends, with the files |
+| =C-c C-k= (=ZQ=) | clears what is written, and stops answering or editing; undo brings the text back |
 | =TAB= | completes a member after =@= |
-| =M-p=, =M-n= | the message above, below |
 | =C-c C-r= | answers the message at point |
 | =C-c C-e= | edits yours at point, or your last one |
-| =C-c C-k= | stops answering or editing |
 | =C-c C-l= | reacts, or takes the reaction back |
 | =C-c C-d= | deletes it for everybody |
 | =C-c C-t= | opens its thread, or starts one |
-| =C-c C-a= | sends a file |
 | =C-c C-s= | saves the file of the message |
 | =C-c C-o= | loads older messages; scrolling to the top does as well |
 | =C-c C-f=, =C-c C-b= | another room, the room list |
+| =M-p=, =M-n= | the message above, below |
+
+Under Evil the buffer opens in normal state. In what you write every key is Evil's own. The messages are read-only, so on them the keys that change text are commands on the message at point:
+
+| On a message | Does |
+|--------------+------|
+| =i=, =a=, =o=, =I=, =A=, =O= | goes to what you write, in insert state |
+| =r=, =c=, =D=, =R= | reply, change (edit), delete, react |
+| =RET=, =q= | opens what the message has, closes the window |
+| =]]=, =[[=, =C-j=, =C-k= | next, previous message, anywhere |
+
+=s=, =f= and =t= are left to evil-snipe. Under Doom every command is also on the localleader, =SPC m=, with which-key labels.
 
 Text goes to the daemon as typed: Markdown, and lattice's slash commands (=/me=, =/topic=, ...).
+
+** Files, pictures and other things to insert
+
+A file is a chip in the text, =[photo.png, 120k]=. It is deleted and undone like text and sent with =C-c C-c=. The text with one file is its caption; with several files, or in an answer, the text is a message of its own and the files follow it.
+
+| Key | Doom | Inserts |
+|-----+------+---------|
+| =C-c C-a= | =SPC m i f= | a file; a wildcard (=~/pics/*.png=) inserts every file it matches |
+| =C-c C-y= | =SPC m i p= | the clipboard: a copied picture or copied files, else text |
+| =C-c TAB t= | =SPC m i t= | the text of a file, as a block of code |
+| =C-c TAB e= | =SPC m i e= | an emoji |
+| drag and drop | | files dropped on the window |
+
+=M-x cmacs-lattice-share=, from anywhere, asks for a room and puts something into a message there: the marked files in Dired, the region as a block of code, or the file of the buffer. It sends nothing by itself.
+
+A pasted picture is kept in a private directory until cmacs exits.
+
+For keys of your own, in Doom's =config.el=:
+
+#+begin_src elisp
+(map! :leader
+      :desc "Matrix rooms" "M r" #'cmacs-lattice
+      :desc "Matrix room"  "M t" #'cmacs-lattice-find-room
+      :desc "Share here"   "M s" #'cmacs-lattice-share)
+#+end_src
 
 ** Options
 

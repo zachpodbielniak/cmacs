@@ -14,6 +14,8 @@
 - Needs lattice >= 0.53.0 on `PATH` (`cmacs-lattice-program`). The daemon has the accounts, keys and notifications; `lattice daemon status` says whether it runs.
 - Configure flag `--with-cmacs-lattice`, needs `--with-cmacs-glib`; `IS-CMACS-LATTICE`.
 - Commands: `cmacs-lattice`, `cmacs-lattice-find-room`, `cmacs-lattice-sign-in`, `cmacs-lattice-switch-account`, `cmacs-lattice-join`, `cmacs-lattice-direct`, `cmacs-lattice-disconnect`.
+- Keys in a room: `C-c C-c` (`ZZ`) sends, `C-c C-k` (`ZQ`) clears, **`RET` never sends**. Files are chips in the text (`C-c C-a`, clipboard `C-c C-y`, drag and drop) and go with it. Under Evil both buffers are in normal state; on a message `r` `c` `D` `R` reply, edit, delete, react. Doom: everything on `SPC m`, bound with `cmacs-evil-localleader`.
+- `cmacs-lattice-share` puts Dired's marked files, the region or the buffer's file into a message; the user sends it.
 - Options: `cmacs-lattice-socket`, `cmacs-lattice-start-daemon`, `cmacs-lattice-show-rooms`, `cmacs-lattice-show-images`, `cmacs-lattice-image-width`, `cmacs-lattice-send-typing`.
 - Hooks: `cmacs-lattice-changed-functions` (`connection`, `accounts`, `rooms`), `cmacs-lattice-event-functions` (each daemon event). Both run inside a GLib callback: no prompts, nothing slow.
 - `(cmacs-lattice-request METHOD PLIST CALLBACK)` asks the daemon anything; it never waits. Protocol: `docs/architecture/daemon.org` in lattice.

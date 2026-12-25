@@ -26,6 +26,15 @@
 
 ;;; Code:
 
+(defvar evil-state)
+(defvar doom-localleader-key)
+(defvar doom-localleader-alt-key)
+(declare-function evil-local-mode "evil-core" (&optional arg))
+(declare-function evil-normal-state "evil-states" (&optional arg))
+(declare-function evil-get-auxiliary-keymap "evil-core"
+                  (map state &optional create ignore-parent))
+(declare-function evil-snipe-local-mode "evil-snipe" (&optional arg))
+
 (require 'ert)
 (require 'cl-lib)
 (require 'cmacs)
@@ -96,8 +105,8 @@
   (declare (indent 1) (debug t))
   `(progn
      (skip-unless (fboundp 'cmacs-lattice--open))
-     (let* ((dir (make-temp-file "cl" t))
-            (cmacs-lattice-socket (expand-file-name "s" dir))
+     (let* ((socket-dir (make-temp-file "cl" t))
+            (cmacs-lattice-socket (expand-file-name "s" socket-dir))
             (cmacs-lattice-start-daemon nil)
             (cmacs-lattice-send-typing nil)
             (cmacs-lattice-test--asked nil)
@@ -121,7 +130,7 @@
          (delete-process server)
          (when (process-live-p cmacs-lattice-test--peer)
            (delete-process cmacs-lattice-test--peer))
-         (delete-directory dir t)))))
+         (delete-directory socket-dir t)))))
 
 (defun cmacs-lattice-test--open (&rest changes)
   "Open room !r with CHANGES; return its buffer."
@@ -289,14 +298,14 @@
         (with-current-buffer (cmacs-lattice-test--open)
           (goto-char (point-max))
           (insert "psst")
-          (cmacs-lattice-chat-return)
+          (cmacs-lattice-chat-send)
           (cmacs-lattice-test--wait
            (lambda () (equal (cmacs-lattice-chat--input-string) "psst")))
           (should (string-search "Bob has 1 session" question))
           (should-not accepted)
           (setq yes t cmacs-lattice-test--asked nil)
           (goto-char (point-max))
-          (cmacs-lattice-chat-return)
+          (cmacs-lattice-chat-send)
           (cmacs-lattice-test--wait
            (lambda ()
              (and accepted
@@ -398,6 +407,243 @@
   (require 'cmacs-ai-view)
   (should (memq 'cmacs-lattice-chat-mode cmacs-ai-view-exclude-modes))
   (should (memq 'cmacs-lattice-rooms-mode cmacs-ai-view-exclude-modes)))
+
+;;;; Writing
+
+(defun cmacs-lattice-test--methods ()
+  "Return the methods the daemon was asked, the first first."
+  (nreverse (delq nil (mapcar (lambda (m) (alist-get 'method m))
+                              cmacs-lattice-test--asked))))
+
+(defmacro cmacs-lattice-test--writing (&rest body)
+  "Run BODY in a room with one message, selected in a window."
+  (declare (indent 0) (debug t))
+  `(cmacs-lattice-test--with nil
+     (let ((buffer (cmacs-lattice-test--open
+                    (cmacs-lattice-test--message "$m" "@a:x" "hello"))))
+       (switch-to-buffer buffer)
+       (buffer-enable-undo)
+       (goto-char (point-max))
+       (setq cmacs-lattice-test--asked nil)
+       ,@body)))
+
+(ert-deftest cmacs-lattice-test-return-never-sends ()
+  "RET is a new line; C-c C-c sends; C-c C-k clears."
+  (cmacs-lattice-test--writing
+    (execute-kbd-macro (kbd "a RET b"))
+    (should (equal (cmacs-lattice-chat--input-string) "a\nb"))
+    (goto-char (point-min))
+    (search-forward "hello")
+    (execute-kbd-macro (kbd "RET"))
+    (should-not (member "chat.text" (cmacs-lattice-test--methods)))
+    (goto-char (point-max))
+    (execute-kbd-macro (kbd "C-c C-k"))
+    (should (equal (cmacs-lattice-chat--input-string) ""))
+    (execute-kbd-macro (kbd "h i C-c C-c"))
+    (should (equal (cmacs-lattice-chat--input-string) ""))
+    (cmacs-lattice-test--wait
+     (lambda () (equal "hi" (alist-get 'text (cmacs-lattice-test--params
+                                              "chat.text")))))))
+
+(ert-deftest cmacs-lattice-test-files ()
+  "Files are sent with the text; a broken chip is no file."
+  (let* ((dir (make-temp-file "cl" t))
+         (one (expand-file-name "one two.txt" dir))
+         (two (expand-file-name "b.txt" dir)))
+    (unwind-protect
+        (progn
+          (write-region "x" nil one nil 'quiet)
+          (write-region "y" nil two nil 'quiet)
+          (cmacs-lattice-test--writing
+            ;; alone: the text is its caption
+            (insert "look ")
+            (cmacs-lattice-chat-attach one)
+            (cmacs-lattice-chat-send)
+            (cmacs-lattice-test--wait
+             (lambda () (cmacs-lattice-test--params "chat.attach")))
+            (should (equal (alist-get 'path (cmacs-lattice-test--params
+                                             "chat.attach"))
+                           one))
+            (should (equal (string-trim
+                            (alist-get 'caption (cmacs-lattice-test--params
+                                                 "chat.attach")))
+                           "look"))
+            (should-not (cmacs-lattice-test--params "chat.text"))
+            ;; two: the text, then both in order
+            (setq cmacs-lattice-test--asked nil)
+            (insert "both ")
+            (cmacs-lattice-chat-attach (expand-file-name "*.txt" dir))
+            (cmacs-lattice-chat-send)
+            (cmacs-lattice-test--wait
+             (lambda () (equal (cl-remove-if-not
+                                (lambda (m) (string-prefix-p "chat." m))
+                                (cmacs-lattice-test--methods))
+                               '("chat.text" "chat.attach" "chat.attach"))))
+            ;; deleting a part deletes it, and undo brings it back
+            (cmacs-lattice-chat-attach two)
+            (should (cdr (cmacs-lattice-chat--written)))
+            (undo-boundary)
+            (goto-char (- (point) 2))
+            (delete-char -1)
+            (should-not (cdr (cmacs-lattice-chat--written)))
+            (should-not (string-search "b.txt"
+                                       (cmacs-lattice-chat--input-string)))
+            (undo-boundary)
+            (setq last-command nil)
+            (undo-only)
+            (should (equal (cdr (cmacs-lattice-chat--written)) (list two)))
+            (should-error (cmacs-lattice-chat-attach dir) :type 'user-error)))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-lattice-test-file-not-sent-comes-back ()
+  "What the daemon refuses is at the prompt again, files as well."
+  (let ((file (make-temp-file "cl")))
+    (unwind-protect
+        (cmacs-lattice-test--writing
+          (push (cons "chat.attach" '(:error (code . -33000)
+                                             (message . "no")))
+                cmacs-lattice-test--answers)
+          (insert "see ")
+          (cmacs-lattice-chat-attach file)
+          (cmacs-lattice-chat-send)
+          (cmacs-lattice-test--wait
+           (lambda () (cdr (cmacs-lattice-chat--written))))
+          (should (equal (cdr (cmacs-lattice-chat--written)) (list file)))
+          (should (string-search "see" (car (cmacs-lattice-chat--written)))))
+      (delete-file file))))
+
+(ert-deftest cmacs-lattice-test-paste-picture ()
+  "A picture in the clipboard becomes a private file in the message."
+  (cmacs-lattice-test--writing
+    (cl-letf (((symbol-function 'display-graphic-p) #'always)
+              ((symbol-function 'gui-get-selection)
+               (lambda (_ type)
+                 (pcase type
+                   ('TARGETS [TARGETS image/png])
+                   ('image/png (unibyte-string 137 80 78 71))))))
+      (cmacs-lattice-chat-paste))
+    (let ((file (cadr (cmacs-lattice-chat--written))))
+      (should (string-suffix-p ".png" file))
+      (should (= (file-modes file) #o600))
+      (should (= (file-modes (file-name-directory file)) #o700))
+      (cmacs-lattice-chat--forget-scratch)
+      (should-not (file-exists-p file)))))
+
+(ert-deftest cmacs-lattice-test-code-fence ()
+  "Text with backquotes cannot end its own block."
+  (cmacs-lattice-test--writing
+    (cmacs-lattice-chat--insert-code "a\n```\nb" "sh")
+    (should (string-prefix-p "````sh\na\n```\nb\n````"
+                             (cmacs-lattice-chat--input-string)))))
+
+;; With Evil: run as cmacs-evil-tests.el says, with the packages on the
+;; load path; without them these skip.
+
+(defmacro cmacs-lattice-test--evil (&rest body)
+  "Run BODY as `cmacs-lattice-test--writing' does, in normal state."
+  (declare (indent 0) (debug t))
+  `(progn
+     (skip-unless (and (require 'evil nil t) (require 'evil-snipe nil t)))
+     (cmacs-lattice-test--writing
+       (evil-local-mode 1)
+       (evil-snipe-local-mode 1)
+       (evil-normal-state)
+       (cl-flet ((keys (keys) (execute-kbd-macro (kbd keys)))
+                 (input () (cmacs-lattice-chat--input-string)))
+         ,@body))))
+
+(ert-deftest cmacs-lattice-test-evil-writing ()
+  "Evil's line commands work in what is written, on its first line too."
+  (cmacs-lattice-test--evil
+    (keys "i one RET two <escape>")
+    (should (equal (input) "one\ntwo"))
+    (keys "0 x")
+    (should (equal (input) "one\nwo"))
+    (keys "k d d")
+    (should (equal (input) "wo"))
+    (keys "d d")
+    (should (equal (input) ""))
+    (keys "p i x <escape> c c new <escape>")
+    (should (string-search "new" (input)))
+    (keys "u")
+    (keys "C-c C-k I start <escape>")
+    (should (equal (input) "start"))
+    (keys "0 i > <escape> A ! <escape>")
+    (should (equal (input) ">start!"))
+    (keys "V d")
+    (should (equal (input) ""))
+    (keys "i sent <escape> Z Z")
+    (cmacs-lattice-test--wait
+     (lambda () (equal "sent" (alist-get 'text (cmacs-lattice-test--params
+                                                "chat.text")))))))
+
+(ert-deftest cmacs-lattice-test-evil-messages ()
+  "On a message the editing keys are commands, and movement is Evil's."
+  (cmacs-lattice-test--evil
+    (goto-char (point-min))
+    (search-forward "hell")
+    (let ((at (point)))
+      (keys "h l")
+      (should (= (point) at)))
+    (keys "k")
+    (should (< (point) cmacs-lattice-chat--input))
+    (keys "j r")
+    (should (equal (cmacs-lattice--get 'event_id cmacs-lattice-chat--reply)
+                   "$m"))
+    (goto-char (point-min))
+    (keys "i text <escape>")
+    (should (equal (input) "text"))
+    (keys "g g")
+    (should (= (point) (point-min)))
+    (keys "G")
+    (should (>= (point) cmacs-lattice-chat--input))
+    (goto-char (1- (point-max)))
+    (keys "r T")
+    (should (equal (input) "texT"))
+    (should (eq (key-binding "s") 'evil-snipe-s))))
+
+(ert-deftest cmacs-lattice-test-evil-rooms ()
+  "The room list opens in normal state and j moves."
+  (skip-unless (and (require 'evil nil t) (require 'evil-snipe nil t)))
+  (cmacs-lattice-test--with nil
+    (cmacs-lattice-test--event
+     "rooms.changed" '((account . "@me:x")
+                       (rooms . [((room_id . "!r:x") (name . "One"))
+                                 ((room_id . "!s:x") (name . "Two")
+                                  (unread_count . 2))])))
+    (cmacs-lattice-test--wait (lambda () (cmacs-lattice-room "!s:x")))
+    (cmacs-lattice-rooms)
+    (evil-local-mode 1)
+    (should (eq evil-state 'normal))
+    (cl-flet ((keys (keys) (execute-kbd-macro (kbd keys))))
+      (goto-char (point-min))
+      (keys "] u")
+      (should (equal (get-text-property (point) 'cmacs-lattice-room) "!s:x"))
+      (keys "[ [")
+      (should (get-text-property (point) 'cmacs-lattice-group))
+      (let ((line (line-number-at-pos)))
+        (keys "j")
+        (should (= (line-number-at-pos) (1+ line))))
+      (keys "RET")
+      (should (derived-mode-p 'cmacs-lattice-chat-mode)))
+    (kill-buffer cmacs-lattice-rooms--buffer)))
+
+(ert-deftest cmacs-lattice-test-doom-localleader ()
+  "SPC m has the commands under Doom's keys."
+  (skip-unless (and (require 'evil nil t) (require 'general nil t)))
+  (let ((doom-localleader-key "SPC m") (doom-localleader-alt-key "M-SPC m")
+        (map (make-sparse-keymap)))
+    (defvar cmacs-lattice-test--map)
+    (setq cmacs-lattice-test--map map)
+    (should (cmacs-evil-localleader
+             'cmacs-lattice-test--map
+             '(("c" "send" cmacs-lattice-chat-send) ("i" "insert" nil)
+               ("if" "file" cmacs-lattice-chat-attach))))
+    (let ((normal (evil-get-auxiliary-keymap map 'normal)))
+      (should (eq (lookup-key normal (kbd "SPC m c"))
+                  'cmacs-lattice-chat-send))
+      (should (eq (lookup-key normal (kbd "SPC m i f"))
+                  'cmacs-lattice-chat-attach)))))
 
 (provide 'cmacs-lattice-tests)
 ;;; cmacs-lattice-tests.el ends here

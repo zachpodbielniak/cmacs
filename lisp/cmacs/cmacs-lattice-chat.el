@@ -22,7 +22,13 @@
 ;;; Commentary:
 
 ;; A room, or a thread of one: the messages above, what you are writing
-;; below them, at the prompt.  RET sends.
+;; below them.  C-c C-c sends it and C-c C-k clears it; RET is a new line.
+;;
+;; What you write starts at the beginning of a line, under a heading of
+;; its own, so that Evil's line commands (dd, cc, I, 0) work there as
+;; anywhere.  A file is in it as a chip, a piece of text that stands for
+;; the file: it goes where the text goes, is deleted like text, and is
+;; sent with it.
 ;;
 ;; The daemon sends changes, not a transcript: an event at either end, a
 ;; new version of one, the state of a message being sent.  An edit, a
@@ -40,6 +46,8 @@
 
 (require 'cmacs-lattice)
 (require 'cmacs-lattice-rooms)
+(require 'cmacs-evil)
+(require 'dnd)
 (require 'ewoc)
 (require 'shr)
 
@@ -64,8 +72,10 @@ The daemon downloads and decrypts them."
   "Your own name above your messages." :group 'cmacs-lattice)
 (defface cmacs-lattice-warning '((t :inherit warning))
   "A message that failed or cannot be trusted." :group 'cmacs-lattice)
-(defface cmacs-lattice-prompt '((t :inherit minibuffer-prompt))
-  "The prompt." :group 'cmacs-lattice)
+(defface cmacs-lattice-prompt '((t :inherit shadow :extend t))
+  "The line above what you write." :group 'cmacs-lattice)
+(defface cmacs-lattice-file '((t :inherit link :box (:line-width -1)))
+  "A file in a message you write." :group 'cmacs-lattice)
 
 ;; A row.  HEAD and DAY say whether the name and the date go above it.
 (cl-defstruct (cmacs-lattice-row (:constructor cmacs-lattice-row--make))
@@ -821,9 +831,9 @@ CALLBACK is called with the bytes and their type, or with nil and why."
       (cond
        ((not (cmacs-lattice-connected-p))
         (concat "  " (cmacs-lattice-status)))
-       (cmacs-lattice-chat--editing "  Editing (C-c C-k: stop)")
+       (cmacs-lattice-chat--editing "  Editing")
        (cmacs-lattice-chat--reply
-        (format "  Answering %s (C-c C-k: stop)"
+        (format "  Answering %s"
                 (cmacs-lattice-chat--name cmacs-lattice-chat--reply)))
        (cmacs-lattice-chat--typing
         (concat "  " (cmacs-lattice--one-line cmacs-lattice-chat--typing)))
@@ -844,77 +854,194 @@ CALLBACK is called with the bytes and their type, or with nil and why."
   (goto-char (point-max))
   (insert text))
 
-(defun cmacs-lattice-chat--send (buffer text reply edits)
-  "Send TEXT from BUFFER, an answer to REPLY or a new version of EDITS."
-  (with-current-buffer buffer
-    (cmacs-lattice-request
-     "chat.text"
-     (cmacs-lattice-chat--where :text text :reply_to reply :edits edits)
-     (lambda (result error)
-       (cond
-        ((null error)
-         (when-let* ((feedback (cmacs-lattice--get 'feedback result)))
-           (message "%s" (cmacs-lattice-chat--clean feedback))))
-        ((eql (plist-get error :code) cmacs-lattice--needs-confirmation)
-         (cmacs-lattice--soon #'cmacs-lattice-chat--confirm buffer text reply
-                              edits (plist-get error :message)))
-        (t (cmacs-lattice-chat--give-back buffer text)
-           (cmacs-lattice-chat--say nil error)))))))
+(defvar cmacs-lattice-chat--scratch nil
+  "The private directory of pictures pasted from the clipboard, or nil.")
 
-(defun cmacs-lattice-chat--give-back (buffer text)
-  "Put TEXT, which was not sent, back at the prompt of BUFFER."
+(defun cmacs-lattice-chat--forget-scratch ()
+  "Delete the pictures that were pasted."
+  (when (and cmacs-lattice-chat--scratch
+             (file-directory-p cmacs-lattice-chat--scratch))
+    (delete-directory cmacs-lattice-chat--scratch t))
+  (setq cmacs-lattice-chat--scratch nil))
+
+(add-hook 'kill-emacs-hook #'cmacs-lattice-chat--forget-scratch)
+
+(defun cmacs-lattice-chat--chip (path)
+  "Return the text that stands for the file PATH."
+  (let ((label (format "[%s, %s]"
+                       (cmacs-lattice--one-line (file-name-nondirectory path))
+                       (file-size-human-readable
+                        (file-attribute-size (file-attributes path))))))
+    ;; the list is made anew for each chip, so two next to each other
+    ;; are two runs of the property
+    (propertize label 'face 'cmacs-lattice-file 'rear-nonsticky t
+                'help-echo path 'cmacs-lattice-file (list path label))))
+
+(defun cmacs-lattice-chat--chips ()
+  "Return the chips at the prompt in order: a list of (START END FILE).
+FILE is the path, or nil when a part of the chip was deleted."
+  (let ((at (marker-position cmacs-lattice-chat--input)) (chips nil))
+    (while (< at (point-max))
+      (let ((file (get-text-property at 'cmacs-lattice-file))
+            (next (next-single-property-change at 'cmacs-lattice-file nil
+                                               (point-max))))
+        (when file
+          (push (list at next
+                      (and (equal (buffer-substring-no-properties at next)
+                                  (nth 1 file))
+                           (car file)))
+                chips))
+        (setq at next)))
+    (nreverse chips)))
+
+(defun cmacs-lattice-chat--drop-broken (&rest _)
+  "Delete what is left of a chip of which a part was deleted."
+  (unless undo-in-progress
+    (save-excursion
+      (dolist (chip (nreverse (cmacs-lattice-chat--chips)))
+        (unless (nth 2 chip)
+          (delete-region (nth 0 chip) (nth 1 chip)))))))
+
+(defun cmacs-lattice-chat--written ()
+  "Return (TEXT . FILES), what is written at the prompt."
+  (let ((text nil) (files nil) (at (marker-position
+                                    cmacs-lattice-chat--input)))
+    (pcase-dolist (`(,start ,end ,file) (cmacs-lattice-chat--chips))
+      (push (buffer-substring-no-properties at start) text)
+      (when file (push file files))
+      (setq at end))
+    (push (buffer-substring-no-properties at (point-max)) text)
+    (cons (string-trim (apply #'concat (nreverse text)) "[\n]+")
+          (nreverse files))))
+
+(defun cmacs-lattice-chat--parts (text files reply edits)
+  "Return the messages that TEXT and FILES are, each a plist.
+REPLY and EDITS are of the text.  The text is the caption of a file that
+is alone, unless it is an answer or a command, which a caption cannot be."
+  (if (and files (null (cdr files)) (null reply)
+           (not (string-prefix-p "/" text)))
+      (list (list :file (car files)
+                  :caption (unless (string-blank-p text) text)))
+    (append (unless (string-blank-p text)
+              (list (list :text text :reply reply :edits edits)))
+            (mapcar (lambda (file) (list :file file)) files))))
+
+(defun cmacs-lattice-chat--send (buffer parts)
+  "Send PARTS from BUFFER, one after the other so that they stay in order.
+What does not go is put back at the prompt."
+  (when (and parts (buffer-live-p buffer))
+    (with-current-buffer buffer
+      (let* ((part (car parts)) (file (plist-get part :file)))
+        (cmacs-lattice-request
+         (if file "chat.attach" "chat.text")
+         (if file (cmacs-lattice-chat--where
+                   :path file :caption (plist-get part :caption))
+           (cmacs-lattice-chat--where :text (plist-get part :text)
+                                      :reply_to (plist-get part :reply)
+                                      :edits (plist-get part :edits)))
+         (lambda (result error)
+           (cond
+            ((null error)
+             (when-let* ((feedback (cmacs-lattice--get 'feedback result)))
+               (message "%s" (cmacs-lattice-chat--clean feedback)))
+             (cmacs-lattice-chat--send buffer (cdr parts)))
+            ((eql (plist-get error :code) cmacs-lattice--needs-confirmation)
+             (cmacs-lattice--soon #'cmacs-lattice-chat--confirm buffer parts
+                                  (plist-get error :message)))
+            (t (cmacs-lattice-chat--give-back buffer parts)
+               (cmacs-lattice-chat--say nil error)))))))))
+
+(defun cmacs-lattice-chat--give-back (buffer parts)
+  "Put PARTS, which were not sent, back at the prompt of BUFFER.
+They go above what was written since."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (if (string-blank-p (cmacs-lattice-chat--input-string))
-          (cmacs-lattice-chat--set-input text)
-        (kill-new text)
-        (message "The message that was not sent is in the kill ring")))))
+      (let ((since (not (string-empty-p (cmacs-lattice-chat--input-string)))))
+        (save-excursion
+          (goto-char cmacs-lattice-chat--input)
+          (dolist (part parts)
+            (when-let* ((text (or (plist-get part :text)
+                                  (plist-get part :caption))))
+              (insert text "\n"))
+            (when-let* ((file (plist-get part :file)))
+              (if (file-readable-p file)
+                  (insert (cmacs-lattice-chat--chip file) "\n")
+                (message "lattice: %s is gone" file))))
+          (unless (or since (not (bolp))
+                      (= (point) cmacs-lattice-chat--input))
+            (delete-char -1)))
+        (unless since (goto-char (point-max)))))))
 
-(defun cmacs-lattice-chat--confirm (buffer text reply edits why)
-  "Ask whether TEXT of BUFFER goes to sessions nobody verified.
+(defun cmacs-lattice-chat--confirm (buffer parts why)
+  "Ask whether PARTS of BUFFER go to sessions nobody verified.
 WHY names them, and is what the daemon is told was accepted; when there
-are others by then it refuses.  REPLY and EDITS are as for sending."
+are others by then it refuses."
   (when (buffer-live-p buffer)
     (if (not (condition-case nil
                  (yes-or-no-p (concat (cmacs-lattice--one-line why)
                                       "  Send anyway? "))
                (quit nil)))
-        (cmacs-lattice-chat--give-back buffer text)
+        (cmacs-lattice-chat--give-back buffer parts)
       (with-current-buffer buffer
         (cmacs-lattice-request
          "chat.accept_unverified" (cmacs-lattice-chat--where :unverified why)
          (lambda (_result error)
            (if error
-               (progn (cmacs-lattice-chat--give-back buffer text)
+               (progn (cmacs-lattice-chat--give-back buffer parts)
                       (cmacs-lattice-chat--say nil error))
-             (when (buffer-live-p buffer)
-               (cmacs-lattice-chat--send buffer text reply edits)))))))))
+             (cmacs-lattice-chat--send buffer parts))))))))
+
+(defun cmacs-lattice-chat-send ()
+  "Send what is written, with its files."
+  (interactive)
+  (pcase-let ((`(,text . ,files) (cmacs-lattice-chat--written))
+              (reply (cmacs-lattice--get 'event_id
+                                         cmacs-lattice-chat--reply))
+              (edits (cmacs-lattice--get 'event_id
+                                         cmacs-lattice-chat--editing)))
+    (when (and (string-blank-p text) (null files))
+      (user-error "Nothing to send"))
+    (when (and edits files)
+      (user-error "An edit cannot carry a file: C-c C-k, then send it"))
+    (dolist (file files)
+      (unless (file-readable-p file) (user-error "%s is gone" file)))
+    (unless (cmacs-lattice-connected-p)
+      (user-error "%s" (cmacs-lattice-status)))
+    (setq cmacs-lattice-chat--reply nil
+          cmacs-lattice-chat--editing nil)
+    (cmacs-lattice-chat--set-input "")
+    (setq buffer-undo-list nil)
+    (cmacs-lattice-chat--stop-typing)
+    (force-mode-line-update)
+    (cmacs-lattice-chat--send
+     (current-buffer) (cmacs-lattice-chat--parts text files reply edits))))
+
+(defun cmacs-lattice-chat-clear ()
+  "Clear what is written, and stop answering or editing.
+Undo brings the text back."
+  (interactive)
+  (setq cmacs-lattice-chat--reply nil
+        cmacs-lattice-chat--editing nil)
+  (undo-boundary)
+  (cmacs-lattice-chat--set-input "")
+  (undo-boundary)
+  (cmacs-lattice-chat--stop-typing)
+  (force-mode-line-update))
 
 (defun cmacs-lattice-chat-return ()
-  "Send what is written, or act on the message at point."
+  "Start a new line; on a message, open what it has.
+That is the link at point, its thread or its file.  Nothing is sent."
   (interactive)
-  (if (< (point) cmacs-lattice-chat--input)
-      (let ((event (cmacs-lattice-chat--at-point)))
-        (cond
-         ((get-text-property (point) 'shr-url) (shr-browse-url))
-         ((get-text-property (point) 'cmacs-lattice-thread)
-          (cmacs-lattice-chat-thread))
-         ((cmacs-lattice--get 'media_mxc event)
-          (call-interactively #'cmacs-lattice-chat-save-file))
-         (t (goto-char (point-max)))))
-    (let ((text (string-trim-right (cmacs-lattice-chat--input-string))))
-      (when (string-blank-p text) (user-error "Nothing to send"))
-      (unless (cmacs-lattice-connected-p)
-        (user-error "%s" (cmacs-lattice-status)))
-      (let ((reply (cmacs-lattice--get 'event_id cmacs-lattice-chat--reply))
-            (edits (cmacs-lattice--get 'event_id
-                                       cmacs-lattice-chat--editing)))
-        (setq cmacs-lattice-chat--reply nil
-              cmacs-lattice-chat--editing nil)
-        (cmacs-lattice-chat--set-input "")
-        (setq buffer-undo-list nil)
-        (cmacs-lattice-chat--stop-typing)
-        (cmacs-lattice-chat--send (current-buffer) text reply edits)))))
+  (if (>= (point) cmacs-lattice-chat--input)
+      (call-interactively #'newline)
+    (let ((event (cmacs-lattice-chat--at-point)))
+      (cond
+       ((get-text-property (point) 'shr-url) (shr-browse-url))
+       ((get-text-property (point) 'cmacs-lattice-thread)
+        (cmacs-lattice-chat-thread))
+       ((cmacs-lattice--get 'media_mxc event)
+        (call-interactively #'cmacs-lattice-chat-save-file))
+       (t (message "Nothing to open here"))))))
 
 (defun cmacs-lattice-chat--tell-typing (typing)
   "Tell the server whether the user is TYPING."
@@ -1022,14 +1149,6 @@ are others by then it refuses.  REPLY and EDITS are as for sending."
      (or (cmacs-lattice--get 'body (cmacs-lattice-chat--latest event)) ""))
     (force-mode-line-update)))
 
-(defun cmacs-lattice-chat-cancel ()
-  "Stop answering or editing."
-  (interactive)
-  (when cmacs-lattice-chat--editing (cmacs-lattice-chat--set-input ""))
-  (setq cmacs-lattice-chat--editing nil
-        cmacs-lattice-chat--reply nil)
-  (force-mode-line-update))
-
 (defun cmacs-lattice-chat-react (key)
   "React to the message at point with KEY, or take that back."
   (interactive
@@ -1058,40 +1177,154 @@ are others by then it refuses.  REPLY and EDITS are as for sending."
        (cmacs-lattice-chat--where
         :event_id (cmacs-lattice--get 'event_id event))))))
 
-(defun cmacs-lattice-chat-attach (file caption)
-  "Send FILE to the room, with CAPTION unless it is empty."
-  (interactive (list (read-file-name "Send: " nil nil t)
-                     (read-string "Caption: ")))
-  (let ((path (expand-file-name file)))
-    (when (file-remote-p path)
-      (user-error "The daemon cannot read a remote file"))
-    (unless (file-regular-p path) (user-error "%s is no file" path))
-    (cmacs-lattice-chat--attach (current-buffer) path
-                                (unless (string-blank-p caption) caption))))
+;;;; Putting files into a message
 
-(defun cmacs-lattice-chat--attach (buffer path caption)
-  "Send PATH with CAPTION from BUFFER, asking first when it is needed."
-  (with-current-buffer buffer
-    (cmacs-lattice-request
-     "chat.attach" (cmacs-lattice-chat--where :path path :caption caption)
-     (lambda (_result error)
-       (if (not (eql (plist-get error :code)
-                     cmacs-lattice--needs-confirmation))
-           (cmacs-lattice-chat--say nil error)
-         (cmacs-lattice--soon
-          (lambda ()
-            (let ((why (plist-get error :message)))
-              (when (and (buffer-live-p buffer)
-                         (yes-or-no-p (concat (cmacs-lattice--one-line why)
-                                              "  Send anyway? ")))
-                (with-current-buffer buffer
-                  (cmacs-lattice-request
-                   "chat.accept_unverified"
-                   (cmacs-lattice-chat--where :unverified why)
-                   (lambda (_result problem)
-                     (if problem (cmacs-lattice-chat--say nil problem)
-                       (cmacs-lattice-chat--attach buffer path
-                                                   caption))))))))))))))
+(defun cmacs-lattice-chat--check-file (file)
+  "Return the absolute name of FILE, or signal why it cannot be sent."
+  (let* ((path (expand-file-name file))
+         (limit (cmacs-lattice--get
+                 'upload_limit (cdr (assoc cmacs-lattice-chat--account
+                                           cmacs-lattice--accounts))))
+         (size (and (not (file-remote-p path))
+                    (file-attribute-size (file-attributes path)))))
+    (cond
+     ((file-remote-p path) (user-error "The daemon cannot read a remote file"))
+     ((not (file-regular-p path)) (user-error "%s is no file" path))
+     ((not (file-readable-p path)) (user-error "%s cannot be read" path))
+     ((and limit (> limit 0) (> size limit))
+      (user-error "%s is %s, and the server takes %s"
+                  (file-name-nondirectory path)
+                  (file-size-human-readable size)
+                  (file-size-human-readable limit))))
+    path))
+
+(defun cmacs-lattice-chat--insert-files (files)
+  "Put FILES into the message, at point or, on a message, at the end."
+  (let ((chips (mapcar (lambda (file)
+                         (cmacs-lattice-chat--chip
+                          (cmacs-lattice-chat--check-file file)))
+                       files)))
+    (when (< (point) cmacs-lattice-chat--input) (goto-char (point-max)))
+    (dolist (chip chips)
+      (unless (or (= (point) cmacs-lattice-chat--input)
+                  (memq (char-before) '(?\s ?\n)))
+        (insert " "))
+      (insert chip " "))))
+
+(defun cmacs-lattice-chat-attach (file)
+  "Put FILE into the message; with a wildcard, every file it matches."
+  (interactive (list (read-file-name "Insert file: " nil nil 'confirm)))
+  (cmacs-lattice-chat--insert-files
+   (if (file-exists-p file) (list file)
+     (or (cl-remove-if-not #'file-regular-p
+                           (file-expand-wildcards (expand-file-name file) t))
+         (user-error "%s is no file" file)))))
+
+(defun cmacs-lattice-chat-insert-text (file)
+  "Put the text of FILE into the message, as a block of code."
+  (interactive (list (read-file-name "Insert the text of: " nil nil t)))
+  (let ((path (cmacs-lattice-chat--check-file file)))
+    (when (> (file-attribute-size (file-attributes path)) 30000)
+      (user-error "Too long for a message; insert the file itself"))
+    (cmacs-lattice-chat--insert-code
+     (with-temp-buffer (insert-file-contents path) (buffer-string))
+     (or (file-name-extension path) ""))))
+
+(defun cmacs-lattice-chat--insert-code (text language)
+  "Put TEXT, which is LANGUAGE, into the message as a block of code."
+  (when (< (point) cmacs-lattice-chat--input) (goto-char (point-max)))
+  (unless (bolp) (insert "\n"))
+  ;; longer than any run of backquotes in the text
+  (let ((fence "```"))
+    (while (string-search fence text) (setq fence (concat fence "`")))
+    (insert fence language "\n" (string-trim-right text "[\n]+") "\n"
+            fence "\n")))
+
+(defun cmacs-lattice-chat-insert-emoji ()
+  "Put an emoji into the message."
+  (interactive)
+  (when (< (point) cmacs-lattice-chat--input) (goto-char (point-max)))
+  (call-interactively (if (fboundp 'cmacs-emoji-insert) #'cmacs-emoji-insert
+                        #'emoji-search)))
+
+(defun cmacs-lattice-chat--insert-picture (type data)
+  "Put DATA, a picture of TYPE from the clipboard, into the message."
+  (unless (and cmacs-lattice-chat--scratch
+               (file-directory-p cmacs-lattice-chat--scratch))
+    ;; a directory only this user can enter
+    (setq cmacs-lattice-chat--scratch
+          (make-temp-file "cmacs-lattice-" t)))
+  (let ((file (expand-file-name
+               (format-time-string
+                (concat "picture-%Y%m%d-%H%M%S-%3N."
+                        (pcase (symbol-name type)
+                          ("image/jpeg" "jpg") ("image/gif" "gif")
+                          ("image/webp" "webp") (_ "png"))))
+               cmacs-lattice-chat--scratch))
+        (coding-system-for-write 'binary))
+    (with-file-modes #o600 (write-region data nil file nil 'quiet))
+    (cmacs-lattice-chat--insert-files (list file))))
+
+(defun cmacs-lattice-chat--uris (text)
+  "Return the files that TEXT, a list of file: addresses, names."
+  (delq nil (mapcar (lambda (line)
+                      (and (string-prefix-p "file:" line)
+                           (dnd-get-local-file-name line t)))
+                    (split-string (or text "") "[\r\n\0]+" t))))
+
+(defun cmacs-lattice-chat-paste ()
+  "Paste: copied files and a copied picture go into the message as files."
+  (interactive)
+  (let* ((clip (lambda (type)
+                 (and (display-graphic-p)
+                      (ignore-errors (gui-get-selection 'CLIPBOARD type)))))
+         (targets (append (funcall clip 'TARGETS) nil))
+         (files (and (memq 'text/uri-list targets)
+                     (cmacs-lattice-chat--uris
+                      (funcall clip 'text/uri-list))))
+         (type (cl-find-if (lambda (type) (memq type targets))
+                           '(image/png image/jpeg image/webp image/gif)))
+         (data (and type (null files) (funcall clip type))))
+    (when (< (point) cmacs-lattice-chat--input) (goto-char (point-max)))
+    (cond (files (cmacs-lattice-chat--insert-files files))
+          ((and data (not (string-empty-p data)))
+           (cmacs-lattice-chat--insert-picture type data))
+          (t (yank)))))
+
+(defun cmacs-lattice-chat--dropped (uri _action)
+  "Put the file URI, dropped on the window, into the message."
+  (cmacs-lattice-chat--insert-files
+   (list (or (dnd-get-local-file-name uri t)
+             (user-error "%s is no file" uri))))
+  'private)
+
+;;;###autoload
+(defun cmacs-lattice-share (room)
+  "Put what is here into a message to ROOM, which you then send.
+In Dired that is the marked files; with an active region, its text as a
+block of code; otherwise the file of this buffer."
+  (interactive
+   (progn
+     (cmacs-lattice--ensure)
+     (let ((choices (cmacs-lattice--room-choices)))
+       (unless choices (user-error "%s" (cmacs-lattice-status)))
+       (list (cdr (assoc (completing-read "Share in: " choices nil t)
+                         choices))))))
+  (let* ((files (and (derived-mode-p 'dired-mode)
+                     (fboundp 'dired-get-marked-files)
+                     (dired-get-marked-files)))
+         (text (and (null files) (use-region-p)
+                    (buffer-substring-no-properties (region-beginning)
+                                                    (region-end))))
+         (language (string-remove-suffix
+                    "-mode" (string-remove-suffix
+                             "-ts-mode" (symbol-name major-mode))))
+         (file (and (null files) (null text) buffer-file-name)))
+    (unless (or files text file)
+      (user-error "No marked files, region or file here"))
+    (cmacs-lattice-open-room room)
+    (if text (cmacs-lattice-chat--insert-code text language)
+      (cmacs-lattice-chat--insert-files (or files (list file))))))
 
 (defun cmacs-lattice-chat-thread ()
   "Open the thread of the message at point, or start one."
@@ -1151,20 +1384,28 @@ are others by then it refuses.  REPLY and EDITS are as for sending."
 
 ;;;; The mode
 
+(defvar-keymap cmacs-lattice-chat-insert-map
+  :doc "What can be put into a message."
+  "f" #'cmacs-lattice-chat-attach
+  "t" #'cmacs-lattice-chat-insert-text
+  "p" #'cmacs-lattice-chat-paste
+  "e" #'cmacs-lattice-chat-insert-emoji)
+
 (defvar-keymap cmacs-lattice-chat-mode-map
   :doc "Keys of a Matrix room."
   "RET" #'cmacs-lattice-chat-return
-  "C-j" #'newline
-  "S-<return>" #'newline
   "M-p" #'cmacs-lattice-chat-previous
   "M-n" #'cmacs-lattice-chat-next
   "TAB" #'completion-at-point
+  "C-c C-c" #'cmacs-lattice-chat-send
+  "C-c C-k" #'cmacs-lattice-chat-clear
+  "C-c C-a" #'cmacs-lattice-chat-attach
+  "C-c C-y" #'cmacs-lattice-chat-paste
+  "C-c TAB" cmacs-lattice-chat-insert-map
   "C-c C-r" #'cmacs-lattice-chat-reply
   "C-c C-e" #'cmacs-lattice-chat-edit
-  "C-c C-k" #'cmacs-lattice-chat-cancel
   "C-c C-d" #'cmacs-lattice-chat-delete
   "C-c C-l" #'cmacs-lattice-chat-react
-  "C-c C-a" #'cmacs-lattice-chat-attach
   "C-c C-t" #'cmacs-lattice-chat-thread
   "C-c C-o" #'cmacs-lattice-chat-older
   "C-c C-s" #'cmacs-lattice-chat-save-file
@@ -1184,19 +1425,111 @@ are others by then it refuses.  REPLY and EDITS are as for sending."
     (setq cmacs-lattice-chat--ewoc
           (ewoc-create #'cmacs-lattice-chat--draw nil nil t))
     (goto-char (point-max))
-    (insert (propertize "\n> " 'face 'cmacs-lattice-prompt
-                        'read-only "The prompt" 'front-sticky '(read-only)
-                        'rear-nonsticky t 'field 'cmacs-lattice-prompt)))
+    (insert (propertize
+             (substitute-command-keys
+              "\n── \\<cmacs-lattice-chat-mode-map>\\[cmacs-lattice-chat-send] \
+sends, \\[cmacs-lattice-chat-clear] clears, \\[cmacs-lattice-chat-attach] \
+adds a file ──\n")
+             'face 'cmacs-lattice-prompt
+             'read-only "The line above what you write"
+             'front-sticky '(read-only) 'rear-nonsticky t)))
   (setq cmacs-lattice-chat--input (point-max-marker))
   (cmacs-lattice-chat--clear)
   (setq buffer-undo-list nil)
+  (setq-local dnd-protocol-alist
+              (cons '("^file:" . cmacs-lattice-chat--dropped)
+                    dnd-protocol-alist))
+  ;; Doom hides buffers without a file from its buffer lists
+  (when (fboundp 'doom-mark-buffer-as-real-h) (doom-mark-buffer-as-real-h))
+  (add-hook 'after-change-functions #'cmacs-lattice-chat--drop-broken nil t)
   (add-hook 'post-self-insert-hook #'cmacs-lattice-chat--typed nil t)
   (add-hook 'window-scroll-functions #'cmacs-lattice-chat--scrolled nil t))
 
-(with-eval-after-load 'evil
+;;;; Evil and Doom
+
+;; The messages are read-only, so the keys that change text mean nothing
+;; there and are commands on the message at point; below them, in what
+;; you write, every key is Evil's own.  Movement is Evil's everywhere,
+;; and s, f and t are left to evil-snipe.
+
+(declare-function evil-insert-state "evil-states" (&optional arg))
+(declare-function evil-define-key* "evil-core"
+                  (state keymap key def &rest bindings))
+
+(defun cmacs-lattice-chat-write ()
+  "Go to what you write, in insert state."
+  (interactive)
+  (goto-char (point-max))
+  (when (fboundp 'evil-insert-state) (evil-insert-state)))
+
+(defun cmacs-lattice-chat--on-message (command)
+  "Return a binding that is COMMAND on a message, and not there below."
+  `(menu-item "" ,command
+              :filter ,(lambda (command)
+                         (and (< (point) cmacs-lattice-chat--input)
+                              command))))
+
+(defun cmacs-lattice-chat--evil-delete (function beg end &optional type
+                                                 &rest args)
+  "Call FUNCTION, `evil-delete', on BEG, END, TYPE and ARGS.
+Deleting the last line of a buffer takes the newline before it as well,
+which for the first line of a message is not the user's."
+  (if (and (derived-mode-p 'cmacs-lattice-chat-mode)
+           (eq type 'line)
+           (>= beg cmacs-lattice-chat--input))
+      (save-restriction
+        (narrow-to-region cmacs-lattice-chat--input (point-max))
+        (apply function beg end type args))
+    (apply function beg end type args)))
+
+(defun cmacs-lattice-chat--evil ()
+  "Bind the keys for Evil."
   (when (fboundp 'evil-define-key*)
-    (evil-define-key* '(normal insert) cmacs-lattice-chat-mode-map
-                      (kbd "RET") #'cmacs-lattice-chat-return)))
+    (dolist (binding '(("i" . cmacs-lattice-chat-write)
+                       ("I" . cmacs-lattice-chat-write)
+                       ("a" . cmacs-lattice-chat-write)
+                       ("A" . cmacs-lattice-chat-write)
+                       ("o" . cmacs-lattice-chat-write)
+                       ("O" . cmacs-lattice-chat-write)
+                       ("r" . cmacs-lattice-chat-reply)
+                       ("c" . cmacs-lattice-chat-edit)
+                       ("D" . cmacs-lattice-chat-delete)
+                       ("R" . cmacs-lattice-chat-react)
+                       ("q" . quit-window)
+                       ("RET" . cmacs-lattice-chat-return)))
+      (evil-define-key* 'normal cmacs-lattice-chat-mode-map
+                        (kbd (car binding))
+                        (cmacs-lattice-chat--on-message (cdr binding))))
+    (evil-define-key* 'normal cmacs-lattice-chat-mode-map
+                      (kbd "]]") #'cmacs-lattice-chat-next
+                      (kbd "[[") #'cmacs-lattice-chat-previous
+                      (kbd "C-j") #'cmacs-lattice-chat-next
+                      (kbd "C-k") #'cmacs-lattice-chat-previous
+                      (kbd "gr") #'revert-buffer
+                      (kbd "ZZ") #'cmacs-lattice-chat-send
+                      (kbd "ZQ") #'cmacs-lattice-chat-clear)
+    (advice-add 'evil-delete :around #'cmacs-lattice-chat--evil-delete)))
+
+(with-eval-after-load 'evil (cmacs-lattice-chat--evil))
+
+(cmacs-evil-localleader
+ 'cmacs-lattice-chat-mode-map
+ '(("c" "send" cmacs-lattice-chat-send)
+   ("k" "clear" cmacs-lattice-chat-clear)
+   ("r" "reply" cmacs-lattice-chat-reply)
+   ("e" "edit" cmacs-lattice-chat-edit)
+   ("d" "delete" cmacs-lattice-chat-delete)
+   ("l" "react" cmacs-lattice-chat-react)
+   ("t" "thread" cmacs-lattice-chat-thread)
+   ("o" "older messages" cmacs-lattice-chat-older)
+   ("s" "save file" cmacs-lattice-chat-save-file)
+   ("f" "find room" cmacs-lattice-find-room)
+   ("b" "room list" cmacs-lattice)
+   ("i" "insert" nil)
+   ("if" "file" cmacs-lattice-chat-attach)
+   ("it" "text of a file" cmacs-lattice-chat-insert-text)
+   ("ip" "clipboard" cmacs-lattice-chat-paste)
+   ("ie" "emoji" cmacs-lattice-chat-insert-emoji)))
 
 (add-hook 'cmacs-lattice-event-functions #'cmacs-lattice-chat--on-event)
 (add-hook 'cmacs-lattice-changed-functions #'cmacs-lattice-chat--changed)

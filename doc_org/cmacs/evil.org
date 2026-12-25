@@ -50,6 +50,8 @@ The boundaries are deliberate:
     (evil-define-key 'normal cmacs-transcribe-mode-map "s" #'my-command))
   #+end_src
 
+=cmacs-evil-localleader= puts a mode's commands on Doom's localleader (=SPC m=) with which-key labels, as =map! :localleader= does but without needing Doom to compile or load; the Matrix buffers use it.
+
 The companion entry point =cmacs-evil-intercept-mode-map= does the promotion *without* copying, for a mode that already installs its keys per state with =evil-define-key*= and wants exactly those bindings kept (gsurf, gsurf-lite, gnuseye's panes).
 
 Both are no-ops when Evil is absent, and defer their work with =with-eval-after-load= when Evil has not loaded yet — so a vanilla Emacs build behaves as if none of this existed.

@@ -25,13 +25,29 @@ Open a room by name.
 Leave the daemon, which goes on.
 @end table
 
-In a room the messages are above, and what you write is at the prompt
-below them.  @kbd{RET} sends and @kbd{C-j} starts a new line;
-@kbd{C-c C-r} answers the message at point, @kbd{C-c C-e} edits yours,
-@kbd{C-c C-l} reacts, @kbd{C-c C-d} deletes, @kbd{C-c C-t} opens its
-thread, @kbd{C-c C-a} sends a file, @kbd{C-c C-s} saves one and
-@kbd{C-c C-o} loads older messages.  @kbd{C-c C-k} stops answering or
-editing.
+In a room the messages are above, and what you write is below the line
+under them.  @kbd{RET} never sends: it starts a new line, and on a
+message it opens the link, the thread or the file.  @kbd{C-c C-c} sends
+and @kbd{C-c C-k} clears, which undo takes back.  @kbd{C-c C-r} answers
+the message at point, @kbd{C-c C-e} edits yours, @kbd{C-c C-l} reacts,
+@kbd{C-c C-d} deletes, @kbd{C-c C-t} opens its thread, @kbd{C-c C-s}
+saves its file and @kbd{C-c C-o} loads older messages.
+
+@findex cmacs-lattice-share
+A file is a chip in the text and is sent with it.  @kbd{C-c C-a} inserts
+one, or all that match a wildcard; @kbd{C-c C-y} inserts a copied
+picture or copied files; @kbd{C-c @key{TAB} t} inserts the text of a
+file as a block of code, and @kbd{C-c @key{TAB} e} an emoji.  Files can
+be dropped on the window.  @kbd{M-x cmacs-lattice-share} puts the files
+marked in Dired, the region or the file of the buffer into a message.
+
+@cindex Evil, in Matrix rooms
+Both buffers open in Evil's normal state and leave its movement alone.
+On a message @kbd{i} goes to what you write, and @kbd{r}, @kbd{c},
+@kbd{D} and @kbd{R} reply, edit, delete and react; @kbd{]]} and
+@kbd{[[} move by message, or by group in the room list, where @kbd{]u}
+and @kbd{[u} go to what is unread.  Under Doom every command is also on
+the localleader, @kbd{SPC m}.
 
 @table @code
 @item cmacs-lattice-program
