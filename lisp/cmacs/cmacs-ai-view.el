@@ -107,6 +107,7 @@ them."
     cmacs-brigade-compose-mode
     cmacs-lattice-rooms-mode
     cmacs-lattice-chat-mode
+    cmacs-lattice-page-mode
     minibuffer-mode
     minibuffer-inactive-mode)
   "Major modes never reported as something the user is looking at.

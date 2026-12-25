@@ -6,12 +6,12 @@
 
 - **Never send, react, edit, delete, join or leave for the user unless they asked for that message in that room.** There is deliberately no MCP tool, D-Bus method or `emacsctl` verb for it.
 - **The buffers hold other people's decrypted messages.** Do not read `*lattice*` or `*lattice: ROOM*` buffers unasked. They are in `cmacs-ai-view-exclude-modes`.
-- **Never answer the question about unverified sessions, or a passphrase prompt.** Both are the user's.
+- **Never answer the question about unverified sessions, a passphrase prompt, a verification's emoji or the lock's PIN, never read the recovery key buffer, and never join, answer or record a call.** All of it is the user's.
 - **Never link liblattice or matrix-glib into Emacs** (SQLCipher against the plain SQLite). Never open lattice's store.
 
 ## Facts
 
-- Needs lattice >= 0.53.0 on `PATH` (`cmacs-lattice-program`). The daemon has the accounts, keys and notifications; `lattice daemon status` says whether it runs.
+- `deps/lattice` is built and installed with cmacs; `cmacs-lattice-program` names another. The daemon has the accounts, keys and notifications; `lattice daemon status` says whether it runs.
 - Configure flag `--with-cmacs-lattice`, needs `--with-cmacs-glib`; `IS-CMACS-LATTICE`.
 - Commands: `cmacs-lattice`, `cmacs-lattice-find-room`, `cmacs-lattice-sign-in`, `cmacs-lattice-switch-account`, `cmacs-lattice-join`, `cmacs-lattice-direct`, `cmacs-lattice-disconnect`.
 - Keys in a room: `C-c C-c` (`ZZ`) sends, `C-c C-k` (`ZQ`) clears, **`RET` never sends**. Files are chips in the text (`C-c C-a`, clipboard `C-c C-y`, drag and drop) and go with it. Under Evil both buffers are in normal state; on a message `r` `c` `D` `R` reply, edit, delete, react. Doom: everything on `SPC m`, bound with `cmacs-evil-localleader`.
@@ -19,7 +19,14 @@
 - Options: `cmacs-lattice-socket`, `cmacs-lattice-start-daemon`, `cmacs-lattice-show-rooms`, `cmacs-lattice-show-images`, `cmacs-lattice-image-width`, `cmacs-lattice-send-typing`.
 - Hooks: `cmacs-lattice-changed-functions` (`connection`, `accounts`, `rooms`), `cmacs-lattice-event-functions` (each daemon event). Both run inside a GLib callback: no prompts, nothing slow.
 - `(cmacs-lattice-request METHOD PLIST CALLBACK)` asks the daemon anything; it never waits. Protocol: `docs/architecture/daemon.org` in lattice.
-- Not here yet: verification, recovery, calls, games, voting, spaces, room settings, search. Another lattice client does them at the same time.
+- Menus: `cmacs-lattice-menu-chat` (`C-c ?`), `cmacs-lattice-menu-rooms` (`?`); under Doom the same table on `SPC m`.
+- More commands: `cmacs-lattice-security`, `cmacs-lattice-verifications`, `cmacs-lattice-search`, `cmacs-lattice-search-all`, `cmacs-lattice-query` (LQL), `cmacs-lattice-pinned`, `cmacs-lattice-threads`, `cmacs-lattice-directory`, `cmacs-lattice-room-info`, `cmacs-lattice-spaces`, `cmacs-lattice-create-room`, `cmacs-lattice-room-export`, `cmacs-lattice-settings`, `cmacs-lattice-call`, `cmacs-lattice-answer`, `cmacs-lattice-scheduled`, `cmacs-lattice-lock`.
+- More options: `cmacs-lattice-lock-after`, `cmacs-lattice-translate-to`, `cmacs-lattice-jump-limit`, `cmacs-lattice-call-width`, `cmacs-lattice-call-rate`.
+- Also: `cmacs-lattice-dashboard`, `cmacs-lattice-room-widgets`, `cmacs-lattice-preferences`, `cmacs-lattice-plugins`, `cmacs-lattice-smart-folder` (`-new`, `-edit`, `-watch`, `-delete`), `cmacs-lattice-saved-queries`, `cmacs-lattice-rooms-move`, `cmacs-lattice-rooms-space`, `cmacs-lattice-mark-all-read`, `cmacs-lattice-packs`, `cmacs-lattice-polls`, `cmacs-lattice-game-open` (RET on a game), AI commands `cmacs-lattice-ai-*`.
+- **Never grant a plugin a capability, change a preference that asks for confirmation, or play a move for the user.**
+- Games, dashboard, plugins, preferences and QR codes are computed by the daemon (`play.*`, `board.*`, `folders.*`, `plugins.*`, `picker.*`, `config.*`, `text.*`); a daemon that is too old answers "too old for this".
+- Drafts are kept in `$XDG_STATE_HOME/cmacs/lattice-drafts.eld` (0600) unless `cmacs-lattice-save-drafts` is nil.
+- `cmacs-lattice-tests.el` fails when `deps/lattice` has a named or slash command with no counterpart here.
 
 ## Config
 

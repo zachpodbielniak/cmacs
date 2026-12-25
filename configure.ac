@@ -1622,6 +1622,7 @@ if test "$with_cmacs_stickers" != "no"; then
   AC_DEFINE([HAVE_CMACS_STICKERS], 1, [CMacs stickers])
   CMACS_STICKERS_OBJ="cmacs-stickers-defuns.o cmacs-emoji-defuns.o"
 fi
+HAVE_CMACS_LATTICE_PROGRAM=no
 if test "$with_cmacs_lattice" != "no"; then
   if test "$with_cmacs_glib" = "no"; then
     AC_MSG_ERROR([--with-cmacs-lattice requires --with-cmacs-glib (the daemon's socket is read on the cmacs GMainContext)])
@@ -1633,6 +1634,25 @@ if test "$with_cmacs_lattice" != "no"; then
   PKG_CHECK_MODULES([CMACS_LATTICE], [gio-2.0 gio-unix-2.0 >= 2.66])
   AC_DEFINE([HAVE_CMACS_LATTICE], 1, [CMacs lattice (Matrix) client])
   CMACS_LATTICE_OBJ="cmacs-lattice-init.o cmacs-lattice-defuns.o cmacs-lattice-conn.o"
+  # The daemon itself is the `lattice' program of deps/lattice, built beside
+  # cmacs (src/Makefile.in) and installed with it, as tallow is.  A build
+  # machine without its packages still gets the client, which then runs the
+  # `lattice' on PATH.
+  # /usr/bin first, as matrix-glib does: a cargo elsewhere on PATH may be a
+  # wrapper that runs an older one in a container.
+  AC_PATH_PROG([CMACS_LATTICE_CARGO], [cargo], [no], [/usr/bin:$PATH])
+  if test ! -f "$srcdir/deps/lattice/Makefile"; then
+    AC_MSG_NOTICE([deps/lattice is not checked out (admin/cmacs-submodules.sh) -- cmacs-lattice will use the lattice on PATH])
+  elif test "$CMACS_LATTICE_CARGO" = no; then
+    AC_MSG_NOTICE([no cargo -- deps/lattice is not built (its encryption library is Rust); cmacs-lattice will use the lattice on PATH])
+  elif test "`(echo 1.96; $CMACS_LATTICE_CARGO --version | cut -d' ' -f2) | sort -V | head -n 1`" != 1.96; then
+    # Ubuntu 24.04 ships an older one; vodozemac names its minimum.
+    AC_MSG_NOTICE([cargo is older than 1.96 -- deps/lattice is not built; cmacs-lattice will use the lattice on PATH])
+  else
+    PKG_CHECK_EXISTS([sqlcipher libsoup-3.0 json-glib-1.0 libsecret-1 libcmark openssl],
+      [HAVE_CMACS_LATTICE_PROGRAM=yes],
+      [AC_MSG_NOTICE([deps/lattice needs sqlcipher, libsoup-3.0, json-glib, libsecret, libcmark and openssl -- not built; cmacs-lattice will use the lattice on PATH])])
+  fi
 fi
 if test "$with_cmacs_spacemouse" != "no"; then
   if test "$with_cmacs_glib" = "no"; then
@@ -2465,6 +2485,7 @@ AC_SUBST(CMACS_HANDTRACK_LIBS)
 AC_SUBST(CMACS_GESTURE_OBJ)
 AC_SUBST(CMACS_STICKERS_OBJ)
 AC_SUBST(CMACS_LATTICE_OBJ)
+AC_SUBST(HAVE_CMACS_LATTICE_PROGRAM)
 AC_SUBST(CMACS_LATTICE_CFLAGS)
 AC_SUBST(CMACS_LATTICE_LIBS)
 AC_SUBST(CMACS_SPACEMOUSE_OBJ)

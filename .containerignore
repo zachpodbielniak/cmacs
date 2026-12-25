@@ -43,6 +43,9 @@ deps/sherpa-onnx/build
 # exists, so a leaked host build/<type>/tallow made the image try to
 # install (and rebuild) a toolchain configure had switched off.
 deps/tallow/build
+# lattice's as well, with its own copies of LQL, matrix-glib and the rest
+deps/lattice/build
+deps/lattice/deps/*/build
 **/CMakeCache.txt
 # gcc -MMD dependency files record ABSOLUTE paths to the headers of the
 # machine that compiled them.  Leaking a host .d into the context makes

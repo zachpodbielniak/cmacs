@@ -342,6 +342,9 @@ set_packages_fedora () {
 	# bzip2, libxml2); libsystemd is optional (the journal source).
 	# cmacs-tallow: libffi for the suet VM, gdb behind `tallow dap'.
 	PKGS_LQL=(libzstd-devel xz-devel bzip2-devel libxml2-devel systemd-devel libffi-devel gdb)
+	# cmacs-lattice: deps/lattice, the Matrix daemon and its own window
+	# (sqlcipher and cargo are what it cannot be built without).
+	PKGS_LATTICE=(sqlcipher-devel cargo rust libsoup3-devel json-glib-devel libsecret-devel cmark-devel openssl-devel luajit-devel libarchive-devel qrencode-devel zbar-devel enchant2-devel gtk4-devel libadwaita-devel ncurses-devel)
 
 	# cmacs-dbexplorer talks to databases through orm-glib.  SQLite and
 	# libpq already arrive with PKGS_GLIB above (Emacs needs sqlite for
@@ -474,6 +477,9 @@ set_packages_debian () {
 	PKGS_OFFICE=(libzip-dev libxml2-dev)
 	# cmacs-lql / cmacs-tallow.  See the Fedora block.
 	PKGS_LQL=(libzstd-dev liblzma-dev libbz2-dev libxml2-dev libsystemd-dev libffi-dev gdb)
+	# cmacs-lattice: deps/lattice, the Matrix daemon and its own window
+	# (sqlcipher and cargo are what it cannot be built without).
+	PKGS_LATTICE=(libsqlcipher-dev cargo rustc libsoup-3.0-dev libjson-glib-dev libsecret-1-dev libcmark-dev libssl-dev libluajit-5.1-dev libarchive-dev libqrencode-dev libzbar-dev libenchant-2-dev libgtk-4-dev libadwaita-1-dev libncurses-dev)
 	# cmacs-print + ACL/xattr.  See the Fedora block.  gdbus is in
 	# libglib2.0-bin here, NOT in libglib2.0-dev.
 	PKGS_PRINT=(poppler-utils libglib2.0-bin libacl1-dev libattr1-dev)
@@ -555,6 +561,9 @@ set_packages_arch () {
 	PKGS_OFFICE=(libzip libxml2)
 	# cmacs-lql / cmacs-tallow.  See the Fedora block.
 	PKGS_LQL=(zstd xz bzip2 libxml2 systemd-libs libffi gdb)
+	# cmacs-lattice: deps/lattice, the Matrix daemon and its own window
+	# (sqlcipher and cargo are what it cannot be built without).
+	PKGS_LATTICE=(sqlcipher rust libsoup3 json-glib libsecret cmark openssl luajit libarchive qrencode zbar enchant gtk4 libadwaita ncurses)
 	# cmacs-dbexplorer: MariaDB connector.  See the Fedora block.
 	# cmacs-print + ACL/xattr.  See the Fedora block.
 	PKGS_PRINT=(poppler acl attr)
@@ -599,6 +608,9 @@ set_packages_macos () {
 	PKGS_OFFICE=(libzip libxml2)
 	# cmacs-lql / cmacs-tallow.  See the Fedora block.
 	PKGS_LQL=(zstd xz libffi)
+	# cmacs-lattice: deps/lattice, the Matrix daemon and its own window
+	# (sqlcipher and cargo are what it cannot be built without).
+	PKGS_LATTICE=(sqlcipher rust libsoup json-glib libsecret cmark openssl@4 luajit libarchive qrencode zbar enchant gtk4 libadwaita ncurses)
 	# cmacs-dbexplorer: MariaDB connector.  See the Fedora block.
 	# cmacs-print + ACL/xattr.  See the Fedora block.  macOS carries
 	# ACL/xattr in libSystem, so there is nothing to install for those.
@@ -637,6 +649,9 @@ set_packages_freebsd () {
 	PKGS_OFFICE=(libzip libxml2)
 	# cmacs-lql / cmacs-tallow.  See the Fedora block.
 	PKGS_LQL=(zstd libffi gdb)
+	# cmacs-lattice: deps/lattice, the Matrix daemon and its own window
+	# (sqlcipher and cargo are what it cannot be built without).
+	PKGS_LATTICE=(sqlcipher rust libsoup3 json-glib libsecret cmark openssl luajit libarchive libqrencode zbar enchant2 gtk4 libadwaita ncurses)
 	# cmacs-dbexplorer: MariaDB connector.  See the Fedora block.
 	# cmacs-print + ACL/xattr.  See the Fedora block.  FreeBSD's ACL and
 	# extattr interfaces are in libc.
@@ -671,6 +686,7 @@ all_packages () {
 	     "${PKGS_PRINT[@]}" \
 	     "${PKGS_DBEXPLORER[@]}" \
 	     "${PKGS_LQL[@]}" \
+	     "${PKGS_LATTICE[@]}" \
 	     "${PKGS_SPACEMOUSE[@]}" \
 	     "${PKGS_STICKERS[@]}" \
 	     "${PKGS_CAMERA[@]}"
@@ -1109,6 +1125,7 @@ list_packages () {
 	echo "Office:          ${PKGS_OFFICE[*]:-N/A}"
 	echo "dbexplorer:      ${PKGS_DBEXPLORER[*]:-N/A}"
 	echo "LQL/Tallow:      ${PKGS_LQL[*]:-N/A}"
+	echo "Lattice:         ${PKGS_LATTICE[*]:-N/A}"
 	echo "SpaceMouse:      ${PKGS_SPACEMOUSE[*]:-N/A}"
 	echo "Camera/hands:    ${PKGS_CAMERA[*]:-N/A}"
 	echo ""

@@ -59,6 +59,15 @@ extern bool cmacs_lattice_send (uint64_t handle, const char *line,
 extern void cmacs_lattice_close (uint64_t handle);
 extern bool cmacs_lattice_is_open (uint64_t handle);
 
+/* The picture of a call in PATH, scaled down to at most MAX_WIDTH, as RGB
+   bytes (free with cmacs_lattice_free), or NULL when PATH is no picture of
+   the daemon HANDLE is connected to.  */
+extern unsigned char *cmacs_lattice_frame_rgb (uint64_t handle,
+                                               const char *path, int width,
+                                               int height, int stride,
+                                               int max_width, int *out_w,
+                                               int *out_h);
+
 /* Implemented in the defuns half; called on the main thread, from a GLib
    callback.  STATE is "open" or "closed"; WHY says what went wrong.  */
 extern void cmacs_lattice_deliver_line (uint64_t handle, const char *line,

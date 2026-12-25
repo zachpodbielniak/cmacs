@@ -7,7 +7,7 @@
 
 =M-x cmacs-lattice= is a Matrix client in Emacs buffers. The accounts, the encryption keys and the sync are not in Emacs: they are in the *lattice daemon* (=~/source/projects/lattice=, =docs/architecture/daemon.org= there), one process that every lattice window, terminal and this client share. So cmacs, =lattice= and =lattice --backend tui= can be open at once on one account, as one Matrix device.
 
-It needs *lattice 0.53.0* or newer installed. Nothing of lattice is needed to build cmacs, and there is no submodule.
+lattice is a dependency of cmacs: =deps/lattice= is built with it (=make=) and installed with it (=make install=, with the daemon's systemd user unit). Under =just run= the checkout's own is used, otherwise the installed one; =cmacs-lattice-program= names another. It is a program beside cmacs, never a library in it.
 
 * Using it
 
@@ -83,7 +83,73 @@ A file is a chip in the text, =[photo.png, 120k]=. It is deleted and undone like
 
 A pasted picture is kept in a private directory until cmacs exits.
 
-For keys of your own, in Doom's =config.el=:
+Stickers (=SPC m i s=) are the room's packs and your own library (=M-x cmacs-stickers=). A voice message (=SPC m i v=) is recorded until the same command is given again, and then sent or dropped; it goes as Ogg Opus when =ffmpeg= is installed. Polls are =SPC m i o=, places =SPC m i l= (with a prefix argument: shared live), games =SPC m i g=.
+
+** Every command
+
+=C-c ?= in a room and =?= in the room list (=g?= under Evil) open a menu with every command. Under Doom the same table is the localleader, =SPC m=, so the two are always alike. In a room:
+
+| =SPC m= | Commands |
+|---------+----------|
+| =c=, =k=, =L= | send, clear, send later (=30m=, =tomorrow 9:00=) |
+| =i= ... | insert: file, text, clipboard, emoji, sticker, voice, poll, location, game |
+| =m= ... | the message at point: reply, edit, react, delete, thread, forward, pin, play or show, save, copy, link, who read it, translate, report, drop a failed one |
+| =s= ... | search: this room, every room, files, LQL, index this room, pinned, threads, older, summarize |
+| =r= ... | the room: settings and members, invite, notifications, favourite, live locations, export, call |
+
+In the room list =n= makes and joins things (rooms, direct chats, spaces, the public directory), =S= lists the spaces and =a= is the account: settings, security, verifications, QR codes, the lock, signing out.
+
+Settings, members, results and the like are *pages*: =RET= does what a line is for, =TAB= or =C-j= goes to the next one, =]]= to the next heading, =gr= asks again, =q= closes.
+
+** Groups, spaces and smart folders
+
+The room list has the groups of your account, in the order and folded as lattice has them. =m= moves a room to a group; a new name makes one, and =People= or =Rooms= takes the room out. =G= (Evil =gm=) on a heading renames, moves, folds or deletes the group. =o= (=gs=) shows the rooms of one space only. =R= (=x=) marks everything read. In a room =/group=, =/ungroup= and =/groups= do the same.
+
+A *smart folder* is a query in the room list: =M-x cmacs-lattice-smart-folder-new= (=SPC m F n=). =RET= runs it, and =cmacs-lattice-smart-folder-watch= notifies of what is new in it.
+
+A dot says whether the other one of a direct chat is online. Pictures of people and rooms are shown unless =cmacs-lattice-show-avatars= is nil.
+
+** The dashboard
+
+=M-x cmacs-lattice-dashboard= (=H= in the room list, =SPC m h=) shows the widgets of your account: unread rooms, mentions, queries, what plugins offer. =RET= on a title changes, moves or removes the widget, and on a line does what the line is for. =cmacs-lattice-room-widgets= has those of a room. A widget works only while it is shown.
+
+** Games
+
+=/game chess @somebody:server=, and =RET= on a game opens its board. On a chess board =RET= picks a piece up and puts it down; in Battleship it fires at a cell; in blackjack and poker the lines below the table are what you can do. The rules and the cryptography that hides fleets and decks are lattice's, and run in the daemon.
+
+** Preferences and plugins
+
+=M-x cmacs-lattice-preferences= has every option of lattice with its documentation, and =M-x cmacs-lattice-plugins= the plugins, what each may do and its settings. They are kept in lattice's configuration and count for its other windows. What lowers a protection is asked first, and sending messages to a model is asked for in lattice's own words, once or twice. A plugin's commands complete after =/=.
+
+** AI
+
+=SPC m a= in a room: summarize, what did I miss, ask your history (the model writes a query, which you see before it runs, and gets none of your messages), to-dos as Org, describe a picture, translate, rephrase, and notes of audio, video or a recorded call. Every command that gives messages away asks first.
+
+** Searching
+
+=SPC m s s= searches this room and =SPC m s a= every room. Words are looked for in the text; =from:alice=, =in:"Room name"=, =has:image= (video, audio, file, sticker, media, link), =since:7d=, =before:2w=, =is:mine= (edited, encrypted, thread), =-word= and ="a phrase"= narrow it. =SPC m s q= takes [[file:lql.org][LQL]]. =RET= on a result opens the room there, loading older messages to reach it.
+
+A search in one room says how far back it reached, and can fetch and search older messages.
+
+** Security
+
+=M-x cmacs-lattice-security=: your sessions, verifying them by emoji, recovery and the key backup. A request from the other side shows in the echo area; =M-x cmacs-lattice-verifications= opens it. To verify a person, choose them in the room's member list.
+
+A new recovery key is shown once, in a buffer that is wiped when it is closed; =w= copies it.
+
+The daemon draws and reads QR codes. One is read from a picture or, when cmacs has =--with-cmacs-camera=, with the camera: the frames stay in memory, and the camera closes as soon as the code is read.
+
+** Calls
+
+=SPC m r c=, or =/call= and =/videocall=. The call runs in the daemon: its microphone, camera and speakers. This is the remote control, with everybody's picture while the page is visible (=cmacs-lattice-call-width=, =cmacs-lattice-call-rate=). Closing the page leaves the call, after asking.
+
+** The lock
+
+=M-x cmacs-lattice-set-pin=, then =cmacs-lattice-lock=, or =cmacs-lattice-lock-after= for minutes without a key. It closes every Matrix buffer and has the daemon refuse this client until the PIN is given; what was written and not sent is kept. *It is a screen guard, not a vault*: somebody who can evaluate Lisp in this Emacs can connect again. The session lock is what protects a computer.
+
+** Keys of your own
+
+In Doom's =config.el=:
 
 #+begin_src elisp
 (map! :leader
@@ -96,13 +162,17 @@ For keys of your own, in Doom's =config.el=:
 
 | Variable | Default | Meaning |
 |----------+---------+---------|
-| =cmacs-lattice-program= | ="lattice"= | what starts the daemon |
+| =cmacs-lattice-program= | nil | the lattice to run; nil: the one cmacs was built with |
 | =cmacs-lattice-socket= | nil | another daemon's socket |
 | =cmacs-lattice-start-daemon= | t | start one when none runs |
 | =cmacs-lattice-show-rooms= | nil | cmacs shows the room when a notification is clicked |
 | =cmacs-lattice-show-images= | t | pictures in the chat |
 | =cmacs-lattice-image-width= | 420 | their greatest width |
 | =cmacs-lattice-send-typing= | t | others see that you type |
+| =cmacs-lattice-jump-limit= | 60 | how often older messages are loaded to reach a result |
+| =cmacs-lattice-translate-to= | ="English"= | the language of =SPC m m T= |
+| =cmacs-lattice-lock-after= | nil | minutes until it locks |
+| =cmacs-lattice-call-width=, =-rate= | 320, 8 | pictures in a call: width, how many a second |
 
 Notifications are the daemon's. It is told which room is on the screen, and stays quiet about that one.
 
@@ -112,6 +182,8 @@ Notifications are the daemon's. It is told which room is on the screen, and stay
 - *The other end is checked*, before a byte is sent: the socket's owner on disk and the user id the kernel gives for the listening process.
 - *Sessions nobody verified.* When a message would go to one, the daemon refuses and says whose; cmacs asks, and "yes" covers exactly those sessions. With "no" the text is back at the prompt.
 - *Strangers write what is shown.* HTML goes through =shr= with images, colours and fonts off, so nothing is fetched; control and bidirectional override characters are removed; an edit counts only when its author wrote the message; only PNG, JPEG, GIF and WebP are drawn.
+- *A message leaves its encryption only after a question*: forwarding to a room that is not encrypted, exporting, and giving messages to an AI provider (=translate=, =summarize=).
+- *A call's pictures* are read only from files beside the daemon's own socket, never through a link.
 - *Models.* The buffers are in =cmacs-ai-view-exclude-modes=, and there is no agent tool. An agent that may evaluate Lisp can read any buffer, these as well.
 
 * How it is built
@@ -123,8 +195,15 @@ Notifications are the daemon's. It is told which room is on the screen, and stay
 | =cmacs/lattice/cmacs-lattice-conn.c= | the socket: asynchronous GIO on the cmacs main context; sees no =lisp.h= |
 | =cmacs/lattice/cmacs-lattice-defuns.c= | five primitives and two Lisp functions it calls |
 | =lisp/cmacs/cmacs-lattice.el= | requests, events, accounts, rooms, starting the daemon, questions |
-| =lisp/cmacs/cmacs-lattice-rooms.el= | the room list |
-| =lisp/cmacs/cmacs-lattice-chat.el= | a room or a thread |
+| =cmacs-lattice-rooms.el=, =-chat.el= | the room list; a room or a thread |
+| =cmacs-lattice-page.el= | the pages the rest is made of |
+| =cmacs-lattice-security.el= | sessions, verification, recovery |
+| =cmacs-lattice-search.el= | search, pinned, threads, the directory |
+| =cmacs-lattice-message.el= | what is done with a message; polls, voice, stickers, places, later, chess |
+| =cmacs-lattice-room.el= | settings, members, spaces, export |
+| =cmacs-lattice-user.el= | the account, notifications, QR codes, the lock |
+| =cmacs-lattice-call.el= | calls, playing files |
+| =cmacs-lattice-menu.el= | one table: the menus and Doom's localleader |
 
 Rules worth keeping:
 
@@ -135,9 +214,20 @@ Rules worth keeping:
 - *Relations are kept by the message they are about*, not applied to it, because an edit or a deletion comes before its message when history is loaded backwards.
 - *A member that is absent* from the daemon's JSON is nil, 0, false, or an enum's first value: an event without =kind= is text.
 
-* Not here yet
+* Parity with lattice's own window
 
-Verifying sessions, recovery, calls, games, voting in polls (they are shown), spaces, room settings and searching. Another lattice client has them all, at the same time and on the same account: =lattice= or =lattice --backend tui=.
+Everything the GTK window does has a place here. =cmacs-lattice-test-parity-commands= and =-parity-slash= read =deps/lattice= and fail when lattice has a named command or a slash command without one, so a new lattice shows what is missing. What belongs to the desktop shell is Emacs's own:
+
+| In the GTK window | Here |
+|-------------------+------|
+| its keys, =M-x=, the minibuffer | Emacs's, with Evil and Doom |
+| rooms side by side | windows |
+| themes, fonts, zoom | the Emacs theme, =text-scale-adjust= |
+| the tray icon, notifications | the daemon's, for every client |
+| AI | the provider cmacs uses, asked for each time; speech is recognized on this computer |
+| the app lock | =cmacs-lattice-lock=, for this Emacs |
+
+A preference that is about lattice's own window (its theme, its message spacing) can be changed here and counts there.
 
 * Tests
 

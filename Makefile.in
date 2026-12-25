@@ -846,6 +846,15 @@ ifeq (${ns_self_contained},no)
 			fi; \
 		done; \
 	fi
+	## lattice (--with-cmacs-lattice): the program, its daemon's systemd
+	## user unit and its data, through lattice's own install.  The same
+	## arguments as src/Makefile.in built it with, or it would rebuild.
+	@set -e; if test "@HAVE_CMACS_LATTICE_PROGRAM@" = yes \
+	    && test -f $(srcdir)/deps/lattice/build/release/lattice; then \
+		$(MAKE) -C $(srcdir)/deps/lattice install \
+			PREFIX="${prefix}" BINDIR="${bindir}" LIBDIR="${libdir}" \
+			DATADIR="${datadir}" DEBUG=0 GIR=0 DESTDIR="$(DESTDIR)"; \
+	fi
 	@set -e; podmoddir="${libdir}/podomation/modules"; \
 	if test -d $(srcdir)/deps/podomation/build/$(CMACS_DEP_BUILDTYPE)/modules; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)$$podmoddir"; \

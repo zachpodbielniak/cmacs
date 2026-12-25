@@ -56,9 +56,11 @@
   :group 'cmacs
   :prefix "cmacs-lattice-")
 
-(defcustom cmacs-lattice-program "lattice"
-  "The lattice program, which starts the daemon when none runs."
-  :type 'string)
+(defcustom cmacs-lattice-program nil
+  "The lattice program, which starts the daemon when none runs.
+With nil that is the one cmacs was built with: the checkout's own under
+`just run', else the installed one."
+  :type '(choice (const :tag "The one of this cmacs" nil) file))
 
 (defcustom cmacs-lattice-socket nil
   "The daemon's socket, or nil for the one of the user's own accounts."
@@ -76,7 +78,7 @@ With nil the daemon asks another client with a window, or starts one."
   :type 'boolean)
 
 (defconst cmacs-lattice--protocol 1)
-(defconst cmacs-lattice--needs "0.53.0"
+(defconst cmacs-lattice--needs "0.55.0"
   "The first lattice with a daemon.
 An older one takes `lattice daemon start' for a request to show its
 window, so the version is asked first.")
@@ -106,6 +108,10 @@ window, so the version is asked first.")
 (defvar cmacs-lattice--active nil "The user id of the account in use.")
 (defvar cmacs-lattice--rooms (make-hash-table :test #'equal)
   "(ACCOUNT . ROOM-ID) to the room, an alist.")
+(defvar cmacs-lattice--groups nil
+  "The groups of the room list: an alist of user id to (ORDER . FOLDED).")
+(defvar cmacs-lattice--folders nil
+  "The smart folders, as the daemon describes them.")
 (defvar cmacs-lattice--asking nil
   "The id of the daemon's question the minibuffer shows, or nil.")
 (defvar cmacs-lattice--dropped nil
@@ -230,8 +236,27 @@ message in the echo area.  Return the request's id."
            id (cmacs-lattice--get 'result message)
            (and problem
                 (list :code (cmacs-lattice--get 'code problem)
-                      :message (or (cmacs-lattice--get 'message problem)
-                                   "refused"))))))))))
+                      :message
+                      (if (eql -32601 (cmacs-lattice--get 'code problem))
+                          "the lattice daemon that is running is too old \
+for this; restart it with the lattice of this cmacs"
+                        (or (cmacs-lattice--get 'message problem)
+                            "refused")))))))))))
+
+(defun cmacs-lattice--done (text)
+  "Return a callback that says TEXT, or what went wrong."
+  (lambda (_result error)
+    (cond (error (message "lattice: %s" (plist-get error :message)))
+          (text (message "%s" text)))))
+
+(defun cmacs-lattice--state (&optional account)
+  "Return what is known of ACCOUNT, or of the one in use."
+  (cdr (assoc (or account (cmacs-lattice-account)) cmacs-lattice--accounts)))
+
+(defun cmacs-lattice--id ()
+  "Return an id for something this client starts."
+  (format "cmacs.%d.%d" (truncate (* 1000 (float-time)))
+          (cl-incf cmacs-lattice--next-id)))
 
 ;;;; Events
 
@@ -255,6 +280,10 @@ message in the echo area.  Return the request's id."
   "Take the rooms that changed from PARAMS."
   (let ((account (cmacs-lattice--get 'account params))
         (all (assq 'all params)))
+    (when (or (assq 'group_order params) (assq 'groups_collapsed params))
+      (setf (alist-get account cmacs-lattice--groups nil nil #'equal)
+            (cons (cmacs-lattice--get 'group_order params)
+                  (cmacs-lattice--get 'groups_collapsed params))))
     (dolist (room (cmacs-lattice--get 'rooms params))
       (puthash (cons account (cmacs-lattice--get 'room_id room)) room
                cmacs-lattice--rooms))
@@ -290,6 +319,11 @@ message in the echo area.  Return the request's id."
             (cell (assoc (cmacs-lattice--get 'account params)
                          cmacs-lattice--accounts)))
        (when (and cell state)
+         ;; these come only when they are new
+         (dolist (key '(notifications data scheduled))
+           (when-let* (((not (assq key state)))
+                       (old (assq key (cdr cell))))
+             (push old state)))
          (setcdr cell state)
          (cmacs-lattice--changed 'accounts))))
     ("rooms.changed" (cmacs-lattice--take-rooms params))
@@ -308,15 +342,28 @@ message in the echo area.  Return the request's id."
 
 ;;;; Questions of the daemon
 
+(defvar cmacs-lattice-frame-function nil
+  "Called with the parameters of a call's picture and a function.
+The function has no arguments and is to be called when the picture was
+looked at: only then does the daemon write the next one.")
+
 (defun cmacs-lattice--asked (id method params)
   "Answer the daemon's request ID for METHOD with PARAMS."
-  (if (equal method "passphrase.ask")
-      (cmacs-lattice--soon #'cmacs-lattice--ask-passphrase
-                           cmacs-lattice--handle id params)
-    ;; a call's pictures, or something newer than this client
-    (cmacs-lattice--write
-     `((id . ,id) (error . ((code . -32601)
-                            (message . "cmacs cannot do that")))))))
+  (cond
+   ((equal method "passphrase.ask")
+    (cmacs-lattice--soon #'cmacs-lattice--ask-passphrase
+                         cmacs-lattice--handle id params))
+   ((and (equal method "call.frame") cmacs-lattice-frame-function)
+    (let ((handle cmacs-lattice--handle))
+      (funcall cmacs-lattice-frame-function params
+               (lambda ()
+                 (when (eql handle cmacs-lattice--handle)
+                   (cmacs-lattice--write
+                    `((id . ,id) (result . ,(make-hash-table)))))))))
+   ;; something newer than this client
+   (t (cmacs-lattice--write
+       `((id . ,id) (error . ((code . -32601)
+                              (message . "cmacs cannot do that"))))))))
 
 (defun cmacs-lattice--ask-passphrase (handle id params)
   "Ask for the passphrase the daemon on HANDLE wants as ID with PARAMS."
@@ -441,14 +488,39 @@ message in the echo area.  Return the request's id."
 
 ;;;; Starting the daemon
 
+(defun cmacs-lattice--program ()
+  "Return the lattice program to run."
+  (or cmacs-lattice-program
+      ;; next to this file in a checkout, never in an installed tree
+      (when-let* ((file (or (locate-library "cmacs-lattice.el")
+                            (locate-library "cmacs-lattice")))
+                  (built (expand-file-name
+                          "../../deps/lattice/build/release/lattice"
+                          (file-name-directory file)))
+                  ((file-executable-p built)))
+        built)
+      "lattice"))
+
 (defun cmacs-lattice--run (args callback)
   "Run lattice with ARGS; call CALLBACK with its exit status and output."
-  (let ((buffer (generate-new-buffer " *cmacs-lattice*" t)))
+  (let* ((buffer (generate-new-buffer " *cmacs-lattice*" t))
+         ;; a lattice that is not installed does not find what it ships
+         (plugins (expand-file-name "../../data/plugins/builtin"
+                                    (file-name-directory
+                                     (or (executable-find
+                                          (cmacs-lattice--program))
+                                         "/"))))
+         (process-environment
+          (if (and (file-directory-p plugins)
+                   (null (getenv "LATTICE_PLUGINS_DIR")))
+              (cons (concat "LATTICE_PLUGINS_DIR=" plugins)
+                    process-environment)
+            process-environment)))
     (condition-case err
         (make-process
          :name "cmacs-lattice" :buffer buffer :noquery t
          :connection-type 'pipe
-         :command (cons cmacs-lattice-program args)
+         :command (cons (cmacs-lattice--program) args)
          :sentinel
          (lambda (process _event)
            (when (memq (process-status process) '(exit signal))
@@ -481,13 +553,13 @@ message in the echo area.  Return the request's id."
            (cond
             ((/= status 0)
              (cmacs-lattice--no-daemon
-              (format "%s does not run: %s" cmacs-lattice-program output)))
+              (format "%s does not run: %s" (cmacs-lattice--program) output)))
             ((not (and (string-match "^lattice \\([0-9.]+[0-9]\\)" output)
                        (version<= cmacs-lattice--needs
                                   (match-string 1 output))))
              (cmacs-lattice--no-daemon
               (format "%s is needed for its daemon, and %s is %s"
-                      cmacs-lattice--needs cmacs-lattice-program
+                      cmacs-lattice--needs (cmacs-lattice--program)
                       (or (match-string 1 output) "something else"))))
             (t
              (setq cmacs-lattice--starting
@@ -545,32 +617,78 @@ message in the echo area.  Return the request's id."
 (defun cmacs-lattice ()
   "Show the Matrix rooms, starting the lattice daemon when none runs."
   (interactive)
+  (cmacs-lattice--load)
   (cmacs-lattice--ensure)
-  (require 'cmacs-lattice-rooms)
   (cmacs-lattice-rooms))
 
-(defun cmacs-lattice-sign-in (homeserver how &optional user)
-  "Sign in at HOMESERVER by HOW: \"password\", \"sso\" or \"oidc\".
-USER is for the first, which asks for the password: it goes to the
-daemon once, is kept nowhere, and is no argument because arguments end
-up in the command history."
-  (interactive
-   (let ((how (completing-read "Sign in with: " '("password" "sso" "oidc")
-                               nil t nil nil "password")))
-     (list (read-string "Homeserver (a name or https:// address): "
-                        nil nil "matrix.org")
-           how
-           (when (equal how "password") (read-string "User name: ")))))
+(defun cmacs-lattice--load ()
+  "Load the whole client: its parts hang on each other's hooks."
+  (dolist (part '(rooms chat page security search message room user call
+                  game board prefs ai menu))
+    (require (intern (format "cmacs-lattice-%s" part)))))
+
+(defun cmacs-lattice-sign-in (homeserver &optional how user provider)
+  "Sign in at HOMESERVER.
+Interactively, the server is asked first which ways it has.  HOW is
+\"password\", \"sso\" or \"oidc\"; USER is for the first, which asks for
+the password: it goes to the daemon once, is kept nowhere, and is no
+argument because arguments end up in the command history.  PROVIDER is
+the id of who confirms who you are, for the second."
+  (interactive (list (read-string "Homeserver (a name or https:// address): "
+                                  nil nil "matrix.org")))
   (unless (cmacs-lattice-connected-p)
     (user-error "%s" (cmacs-lattice-status)))
-  (let ((password (when (equal how "password") (read-passwd "Password: "))))
-    (cmacs-lattice-request
-     "account.login"
-     (list :homeserver homeserver :how how :user user :password password)
-     (lambda (_result error)
-       (message "lattice: %s" (if error (plist-get error :message)
-                                "signed in"))))
-    (when password (clear-string password))))
+  (if (null how) (cmacs-lattice--ask-how homeserver)
+    (let ((password (when (equal how "password")
+                      (read-passwd "Password: "))))
+      (cmacs-lattice-request
+       "account.login"
+       (list :homeserver homeserver :how how :user user :idp provider
+             :password password)
+       (lambda (_result error)
+         (message "lattice: %s" (if error (plist-get error :message)
+                                  "signed in"))))
+      (when password (clear-string password)))))
+
+(declare-function cmacs-lattice-sign-in-qr "cmacs-lattice-user" (homeserver))
+(defun cmacs-lattice--ask-how (homeserver)
+  "Ask HOMESERVER how one can sign in there, then the user, and do it."
+  (message "Asking %s..." homeserver)
+  (cmacs-lattice-request
+   "account.probe" (list :homeserver homeserver)
+   (lambda (server error)
+     (if error (message "lattice: %s" (plist-get error :message))
+       (cmacs-lattice--soon
+        (lambda ()
+          (let* ((ways
+                  (append
+                   (when (cmacs-lattice--get 'oidc server)
+                     '(("in the browser" "oidc")))
+                   (when (cmacs-lattice--get 'password server)
+                     '(("with a password" "password")))
+                   (when (cmacs-lattice--get 'sso server)
+                     (or (mapcar
+                          (lambda (provider)
+                            (list (format "with %s" (cmacs-lattice--one-line
+                                                     (cmacs-lattice--get
+                                                      'name provider)))
+                                  "sso" (cmacs-lattice--get 'id provider)))
+                          (cmacs-lattice--get 'providers server))
+                         '(("with single sign-on" "sso"))))
+                   (when (cmacs-lattice--get 'qr server)
+                     '(("with a QR code and another device" "qr")))))
+                 (way (progn
+                        (unless ways (user-error "%s has no way of signing in \
+that is known here" homeserver))
+                        (cdr (assoc (completing-read "Sign in " ways nil t nil
+                                                     nil (caar ways))
+                                    ways)))))
+            (if (equal (car way) "qr") (cmacs-lattice-sign-in-qr homeserver)
+              (cmacs-lattice-sign-in
+               homeserver (car way)
+               (when (equal (car way) "password")
+                 (read-string "User name: "))
+               (cadr way))))))))))
 
 (defun cmacs-lattice-switch-account (account)
   "Use ACCOUNT, in every lattice client."
@@ -598,6 +716,7 @@ up in the command history."
   "Open ROOM, an id, chosen by its name."
   (interactive
    (progn
+     (cmacs-lattice--load)
      (cmacs-lattice--ensure)
      (let ((choices (cmacs-lattice--room-choices)))
        (unless choices (user-error "%s" (cmacs-lattice-status)))

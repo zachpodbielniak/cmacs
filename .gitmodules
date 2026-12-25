@@ -52,3 +52,6 @@
 [submodule "deps/sherpa-onnx"]
 	path = deps/sherpa-onnx
 	url = https://github.com/k2-fsa/sherpa-onnx.git
+[submodule "deps/lattice"]
+	path = deps/lattice
+	url = git@git-ssh.podbielniak.com:zachpodbielniak/lattice.git

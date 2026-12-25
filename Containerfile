@@ -184,6 +184,9 @@ RUN set -eux; \
             libyaml-devel json-glib-devel libdex-devel \
             libzip-devel libxml2-devel \
             libzstd-devel xz-devel bzip2-devel systemd-devel libffi-devel \
+            sqlcipher-devel cargo rust libsecret-devel cmark-devel \
+            gtk4-devel libadwaita-devel qrencode-devel zbar-devel \
+            luajit-devel enchant2-devel \
             gdk-pixbuf2-devel \
             libsoup3-devel nettle-devel readline-devel \
             libetpan-devel sqlite-devel libpq-devel \
@@ -237,6 +240,9 @@ RUN set -eux; \
             libyaml-dev libjson-glib-dev \
             libzip-dev libxml2-dev \
             libzstd-dev liblzma-dev libbz2-dev libsystemd-dev libffi-dev \
+            libsqlcipher-dev cargo rustc libsecret-1-dev libcmark-dev \
+            libgtk-4-dev libadwaita-1-dev libqrencode-dev libzbar-dev \
+            libluajit-5.1-dev libenchant-2-dev \
             libgdk-pixbuf-2.0-dev \
             libsoup-3.0-dev libreadline-dev \
             libetpan-dev libsqlite3-dev libpq-dev \
@@ -307,6 +313,8 @@ RUN set -eux; \
             libyaml json-glib libdex \
             libzip libxml2 \
             zstd xz bzip2 systemd-libs libffi \
+            sqlcipher rust libsecret cmark gtk4 libadwaita qrencode zbar \
+            luajit enchant \
             gdk-pixbuf2 \
             libsoup3 nettle readline \
             libetpan sqlite postgresql-libs \

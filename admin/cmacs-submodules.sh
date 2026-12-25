@@ -73,6 +73,12 @@ SKIP=(
 	"deps/bacon=deps/yaml-glib"
 	"deps/podomation/deps/bacon=deps/crispy"
 	"deps/podomation/deps/bacon=deps/yaml-glib"
+	# lattice is a program of its own (src/Makefile.in) and builds with the
+	# versions it pins, not ours.  These are what it does not build: the AI
+	# features are off, and it hands its own orm-glib to matrix-glib.
+	"deps/lattice=deps/ai-glib"
+	"deps/lattice/deps/libre-query-language=deps/yaml-glib"
+	"deps/lattice/deps/matrix-glib=deps/orm-glib"
 	# freetype's meson subproject.  cad-glib builds freetype through
 	# cmake and by compiling sources directly, and never names dlg.
 	"deps/cad-glib/deps/solvespace/extlib/freetype=dlg"

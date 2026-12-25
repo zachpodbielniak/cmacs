@@ -35,6 +35,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later  */
 
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <gio/gio.h>
 #include <gio/gunixsocketaddress.h>
@@ -50,6 +52,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later  */
 typedef struct
 {
   gint               ref;
+  char              *path;       /* the socket's */
   uint64_t           handle;
   GCancellable      *cancellable;
   GSocketConnection *connection;
@@ -93,6 +96,7 @@ conn_unref (gpointer data)
   g_byte_array_unref (c->in);
   g_clear_object (&c->connection);
   g_object_unref (c->cancellable);
+  g_free (c->path);
   g_free (c);
 }
 
@@ -340,6 +344,7 @@ cmacs_lattice_open (const char *path)
   c = g_new0 (Conn, 1);
   c->ref = 1;
   c->handle = ++last_handle;
+  c->path = g_strdup (path);
   c->cancellable = g_cancellable_new ();
   c->in = g_byte_array_new ();
   g_queue_init (&c->out);
@@ -393,6 +398,64 @@ cmacs_lattice_default_socket (void)
   g_autofree gchar *name = g_strdup_printf ("%.16s.sock", hash);
 
   return g_build_filename (g_get_user_runtime_dir (), "lattice", name, NULL);
+}
+
+/* A call's picture: raw RGBA in a file beside the socket, named by the
+   daemon.  Only such a file is read, never one behind a link or of another
+   user, whatever name arrives; and it is copied smaller at once, because
+   the daemon writes the next one into the same file.  */
+unsigned char *
+cmacs_lattice_frame_rgb (uint64_t handle, const char *path, int width,
+                         int height, int stride, int max_width, int *out_w,
+                         int *out_h)
+{
+  Conn *c = lookup (handle);
+  g_autofree gchar *prefix = NULL;
+  const unsigned char *in;
+  unsigned char *out;
+  struct stat info;
+  size_t length;
+  void *map;
+  int fd, w, h, x, y;
+
+  if (c == NULL || width < 1 || width > 16384 || height < 1 || height > 16384
+      || stride < width * 4 || stride > 16384 * 4 + 256 || max_width < 1)
+    return NULL;
+  prefix = g_strconcat (c->path, ".frame-", NULL);
+  if (!g_str_has_prefix (path, prefix)
+      || strchr (path + strlen (prefix), '/') != NULL)
+    return NULL;
+  length = (size_t) stride * (size_t) height;
+  fd = open (path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return NULL;
+  if (fstat (fd, &info) != 0 || !S_ISREG (info.st_mode)
+      || info.st_uid != getuid () || (guint64) info.st_size < length)
+    {
+      close (fd);
+      return NULL;
+    }
+  map = mmap (NULL, length, PROT_READ, MAP_SHARED, fd, 0);
+  close (fd);
+  if (map == MAP_FAILED)
+    return NULL;
+  in = map;
+  w = MIN (width, max_width);
+  h = MAX (1, (int) ((gint64) height * w / width));
+  out = g_malloc ((size_t) w * (size_t) h * 3);
+  for (y = 0; y < h; y++)
+    {
+      const unsigned char *row
+        = in + (size_t) stride * (size_t) ((gint64) y * height / h);
+      unsigned char *to = out + (size_t) y * (size_t) w * 3;
+
+      for (x = 0; x < w; x++, to += 3)
+        memcpy (to, row + 4 * (size_t) ((gint64) x * width / w), 3);
+    }
+  munmap (map, length);
+  *out_w = w;
+  *out_h = h;
+  return out;
 }
 
 void

@@ -41,6 +41,7 @@
 (require 'cmacs-lattice nil t)
 (require 'cmacs-lattice-rooms nil t)
 (require 'cmacs-lattice-chat nil t)
+(when (fboundp 'cmacs-lattice--load) (cmacs-lattice--load))
 
 (defvar cmacs-lattice-test--asked nil "Requests the daemon got.")
 (defvar cmacs-lattice-test--answers nil "Method to an answer or function.")
@@ -109,6 +110,9 @@
             (cmacs-lattice-socket (expand-file-name "s" socket-dir))
             (cmacs-lattice-start-daemon nil)
             (cmacs-lattice-send-typing nil)
+            (cmacs-lattice-chat--drafts (make-hash-table :test #'equal))
+            (cmacs-lattice--groups nil)
+            (cmacs-lattice--folders nil)
             (cmacs-lattice-test--asked nil)
             (cmacs-lattice-test--partial "")
             (cmacs-lattice-test--answers
@@ -394,7 +398,7 @@
           (set-file-modes cmacs-lattice-program #o700)
           (cmacs-lattice--ensure)
           (cmacs-lattice-test--wait
-           (lambda () (string-search "0.53.0 is needed"
+           (lambda () (string-search "0.55.0 is needed"
                                      (or cmacs-lattice--problem ""))))
           (should (equal (with-temp-buffer (insert-file-contents log)
                                            (buffer-string))
@@ -406,7 +410,8 @@
   "Decrypted messages are not offered to a model as what is on screen."
   (require 'cmacs-ai-view)
   (should (memq 'cmacs-lattice-chat-mode cmacs-ai-view-exclude-modes))
-  (should (memq 'cmacs-lattice-rooms-mode cmacs-ai-view-exclude-modes)))
+  (should (memq 'cmacs-lattice-rooms-mode cmacs-ai-view-exclude-modes))
+  (should (memq 'cmacs-lattice-page-mode cmacs-ai-view-exclude-modes)))
 
 ;;;; Writing
 
@@ -535,6 +540,844 @@
     (cmacs-lattice-chat--insert-code "a\n```\nb" "sh")
     (should (string-prefix-p "````sh\na\n```\nb\n````"
                              (cmacs-lattice-chat--input-string)))))
+
+;;;; Pages
+
+(defun cmacs-lattice-test--page (buffer text)
+  "Wait until BUFFER, a page, shows TEXT."
+  (cmacs-lattice-test--wait
+   (lambda () (with-current-buffer buffer
+                (string-search text (buffer-string))))))
+
+(defun cmacs-lattice-test--press (buffer text)
+  "Press RET on the line with TEXT in BUFFER, a page."
+  (with-current-buffer buffer
+    (goto-char (point-min))
+    (search-forward text)
+    (goto-char (match-beginning 0))
+    (cmacs-lattice-page-return)))
+
+(defmacro cmacs-lattice-test--pages (answers &rest body)
+  "Run BODY like `cmacs-lattice-test--with' ANSWERS; close the pages."
+  (declare (indent 1) (debug t))
+  `(cmacs-lattice-test--with ,answers
+     (unwind-protect (progn ,@body)
+       (dolist (buffer (buffer-list))
+         (when (eq (buffer-local-value 'major-mode buffer)
+                   'cmacs-lattice-page-mode)
+           (let ((kill-buffer-query-functions nil))
+             (kill-buffer buffer)))))))
+
+(ert-deftest cmacs-lattice-test-verification ()
+  "The emoji are the specification's, and nothing is confirmed unasked."
+  (cmacs-lattice-test--pages nil
+    (let ((say (lambda (&rest more)
+                 (cmacs-lattice-test--event
+                  "security.session"
+                  `((account . "@me:x")
+                    (session (id . "v1") (user_id . "@a:x") ,@more))))))
+      (funcall say '(state . "requested") '(incoming . t))
+      (cmacs-lattice-test--wait
+       (lambda () (gethash '("@me:x" . "v1")
+                           cmacs-lattice-security--sessions)))
+      (cmacs-lattice-verifications)
+      (let ((page (current-buffer)))
+        (cmacs-lattice-test--press page "Accept")
+        (funcall say '(state . "keys-exchanged") '(emoji . [0 63 1 2 3 4 5])
+                 '(decimals . [1234 5678 9012]))
+        (cmacs-lattice-test--page page "Dog")
+        (cmacs-lattice-test--page page "Pin")
+        (cmacs-lattice-test--page page "1234  5678  9012")
+        (cmacs-lattice-test--wait
+         (lambda () (equal "accept"
+                           (alist-get 'action (cmacs-lattice-test--params
+                                               "security.session")))))
+        (cmacs-lattice-test--press page "They do NOT match")
+        (cmacs-lattice-test--wait
+         (lambda () (equal "mismatch"
+                           (alist-get 'action (cmacs-lattice-test--params
+                                               "security.session")))))
+        (funcall say '(state . "done"))
+        (cmacs-lattice-test--page page "Verified.")))))
+
+(ert-deftest cmacs-lattice-test-recovery-key ()
+  "The new key is shown once, in no message, and wiped with its buffer."
+  (cmacs-lattice-test--pages
+      '(("security.devices" . ((user_id . "@me:x") (devices . [])))
+        ("security.setup_recovery" . ((recovery_key . "EsTc 1234"))))
+    (let ((page (cmacs-lattice-security)) (inhibit-message t))
+      ;; nothing to press before encryption runs: it could not work yet
+      (with-current-buffer page
+        (should-not (string-search "Set up recovery" (buffer-string))))
+      (cmacs-lattice-test--event
+       "account.changed"
+       '((account . "@me:x")
+         (state (user_id . "@me:x")
+                (security (crypto . "ready")
+                          (cross_signing . "not-set-up")))))
+      (cmacs-lattice-test--page page "Set up recovery")
+      (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) "")))
+        (cmacs-lattice-test--press page "Set up recovery"))
+      (cmacs-lattice-test--wait
+       (lambda () (get-buffer "*lattice recovery key*")))
+      (with-current-buffer "*lattice recovery key*"
+        (should (string-search "EsTc 1234" (buffer-string))))
+      (kill-buffer "*lattice recovery key*")
+      (should-not (string-search
+                   "EsTc" (with-current-buffer (messages-buffer)
+                            (buffer-string))))
+      (should-not (cl-some (lambda (kill) (string-search "EsTc" kill))
+                           kill-ring))))
+  (should (cmacs-lattice-security--key-p
+           "EsTc KdVq mNp2 9QzR tUvW xYab cDef gHjk MnPq RsTu VwXy Z123"))
+  (should-not (cmacs-lattice-security--key-p "correct horse battery")))
+
+(ert-deftest cmacs-lattice-test-search-words ()
+  "Words become LQL, and cannot become more of it than words."
+  (cl-flet ((lql (text) (cmacs-lattice-search-to-lql text)))
+    (should (string-search
+             (concat "sender == user(\"alice\") and kind == \"image\" and "
+                     "contains(text, \"two words\", TRUE) and "
+                     "not contains(text, \"no\", TRUE) and ts >= ago(14d)")
+             (lql "from:alice has:image \"two words\" -no since:2w")))
+    (should (string-search "contains(text, \"https://a.b\", TRUE)"
+                           (lql "https://a.b")))
+    (should (string-search "contains(text, \"\\\\\", TRUE)" (lql "\\")))
+    (should (string-search "user(\") | exec ls\")"
+                           (string-replace "\\" ""
+                                           (lql "from:\") | exec ls\""))))
+    (should (equal (lql "attachments | limit 1") "attachments | limit 1"))
+    (should-error (lql "has:pdf") :type 'user-error)
+    (should-error (lql "since:monday") :type 'user-error)
+    (should (string-search "room_id == \"!r:x\" and"
+                           (cmacs-lattice-search-to-lql "a" "!r:x")))))
+
+(ert-deftest cmacs-lattice-test-search-results ()
+  "RET on a result opens its room at the message."
+  (cmacs-lattice-test--pages
+      '(("query.run"
+         . ((columns . [((name . "body")) ((name . "event_id"))])
+            (rows . [((cells . ["found it" "$m"]) (room . "!r:x")
+                      (event_id . "$m"))])
+            (elapsed_ms . 3))))
+    (cl-letf (((symbol-function 'pulse-momentary-highlight-region) #'ignore))
+      (let ((page (cmacs-lattice-search-all "found")))
+        (cmacs-lattice-test--page page "found it")
+        (cmacs-lattice-test--press page "found it")
+        (cmacs-lattice-test--wait
+         (lambda () (cmacs-lattice-test--params "timeline.open")))
+        (let ((chat (car (cmacs-lattice-chat--buffers "@me:x" "!r:x"))))
+          (cmacs-lattice-test--changes
+           chat (cmacs-lattice-test--message "$m" "@a:x" "found it")
+           (cmacs-lattice-test--message "$n" "@a:x" "later"))
+          (with-current-buffer chat
+            (cmacs-lattice-test--wait
+             (lambda ()
+               (when-let* ((node (ewoc-locate cmacs-lattice-chat--ewoc)))
+                 (equal "$m" (cmacs-lattice--get
+                              'event_id (cmacs-lattice-row-event
+                                         (ewoc-data node)))))))))))))
+
+(ert-deftest cmacs-lattice-test-room-page ()
+  "Only what the account may do is offered."
+  (cmacs-lattice-test--pages
+      '(("room.open" . ((room_id . "!r:x") (display_name . "Room")
+                        (topic . "about") (can . ["set-topic"]))))
+    (let ((page (cmacs-lattice-room-info "!r:x" "@me:x")))
+      (cmacs-lattice-test--page page "Topic:")
+      (cmacs-lattice-test--event
+       "members.splice"
+       '((account . "@me:x") (room . "!r:x")
+         (splice (position . 0) (removed . 0)
+                 (added . [((user_id . "@a:x") (membership . "join")
+                            (power_level . 100))]))))
+      (cmacs-lattice-test--page page "@a:x  admin")
+      (with-current-buffer page
+        (should (string-match-p "Topic: +about  (change)" (buffer-string)))
+        (should (string-match-p "Name: +none$" (buffer-string)))
+        (should-not (string-search "Invite somebody" (buffer-string))))
+      (let ((offered nil))
+        (cl-letf (((symbol-function 'cmacs-lattice-menu)
+                   (lambda (_ choices)
+                     (setq offered (mapcar #'car (delq nil choices))))))
+          (cmacs-lattice-test--press page "@a:x"))
+        (should (member "Direct chat" offered))
+        (should-not (member "Ban" offered)))
+      (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "new")))
+        (cmacs-lattice-test--press page "Topic:"))
+      (cmacs-lattice-test--wait
+       (lambda () (equal "new" (alist-get 'text (cmacs-lattice-test--params
+                                                 "room.action"))))))))
+
+(ert-deftest cmacs-lattice-test-forward-to-plain-room ()
+  "An encrypted message goes to a room that is not only after a yes."
+  (cmacs-lattice-test--pages nil
+    (cmacs-lattice-test--event
+     "rooms.changed" '((account . "@me:x")
+                       (rooms . [((room_id . "!p:x") (name . "Plain"))])))
+    (cmacs-lattice-test--wait (lambda () (cmacs-lattice-room "!p:x")))
+    (with-current-buffer (cmacs-lattice-test--open
+                          (cmacs-lattice-test--message "$m" "@a:x" "secret"))
+      (goto-char (point-min))
+      (search-forward "secret")
+      (cl-letf (((symbol-function 'yes-or-no-p) #'ignore))
+        (should-error (cmacs-lattice-chat-forward "!p:x") :type 'user-error))
+      (should-not (cmacs-lattice-test--params "chat.send"))
+      (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+        (cmacs-lattice-chat-forward "!p:x"))
+      (cmacs-lattice-test--wait
+       (lambda () (cmacs-lattice-test--params "chat.send")))
+      (let* ((params (cmacs-lattice-test--params "chat.send"))
+             (event (alist-get 'event params)))
+        (should (equal (alist-get 'room params) "!p:x"))
+        (should (equal (alist-get 'forward_event_id event) "$m"))
+        (should-not (alist-get 'encrypted event))))))
+
+;;;; Games, played by the daemon
+
+(defconst cmacs-lattice-test--chess
+  '((event_id . "$g") (game . "chess") (title . "Chess") (state . "playing")
+    (status . "Your move") (seat . 0) (turn . 0) (own_turn . t)
+    (players . [((user_id . "@me:x") (name . "you") (joined . t))
+                ((user_id . "@a:x") (name . "Al") (joined . t))])
+    (fen . "7k/P7/8/8/8/8/8/K7 w - - 0 1")
+    (moves . ["a6a7"]) (last_move . "a6a7")
+    (legal . ["a7a8q" "a7a8r" "a7a8b" "a7a8n" "a1a2" "a1b1"])))
+
+(ert-deftest cmacs-lattice-test-game-chess ()
+  "A piece is picked up, shows where it can go, and a pawn asks."
+  (cmacs-lattice-test--pages
+      `(("play.open" . ,cmacs-lattice-test--chess))
+    (with-current-buffer (cmacs-lattice-test--open)
+      (cmacs-lattice-game-open "$g"))
+    (let* ((page (get-buffer "*lattice game*"))
+           (square (lambda (name)
+                     (with-current-buffer page
+                       (goto-char (point-min))
+                       (while (not (equal name (get-text-property
+                                                (point) 'help-echo)))
+                         (forward-char))
+                       (cmacs-lattice-page-return)))))
+      (cmacs-lattice-test--page page "Your move")
+      (should-error (funcall square "b2") :type 'user-error)
+      (funcall square "a7")
+      (cmacs-lattice-test--wait
+       (lambda () (with-current-buffer page (cmacs-lattice-page-get :from))))
+      (with-current-buffer page (cmacs-lattice-page-redraw))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _) "knight")))
+        (funcall square "a8"))
+      (cmacs-lattice-test--wait
+       (lambda () (cmacs-lattice-test--params "play.act")))
+      (let ((act (cmacs-lattice-test--params "play.act")))
+        (should (equal (alist-get 'text act) "a7a8n"))
+        (should (equal (alist-get 'event_id act) "$g")))
+      ;; the other one resigned: the page follows
+      (cmacs-lattice-test--event
+       "play.changed"
+       '((account . "@me:x") (room . "!r:x")
+         (game (event_id . "$g") (game . "chess") (title . "Chess")
+               (state . "finished") (status . "Al resigned") (seat . 0)
+               (players . []) (fen . "7k/P7/8/8/8/8/8/K7 w - - 0 1"))))
+      (cmacs-lattice-test--page page "Al resigned")
+      (with-current-buffer page
+        (should-not (string-search "Resign\n" (buffer-string))))
+      (kill-buffer page)
+      (cmacs-lattice-test--wait
+       (lambda () (cmacs-lattice-test--params "play.close"))))))
+
+(ert-deftest cmacs-lattice-test-game-cards ()
+  "A card that is face down is not named, and only offered bets are made."
+  (cmacs-lattice-test--pages
+      '(("play.open"
+         . ((event_id . "$c") (game . "poker") (title . "Poker")
+            (state . "playing") (status . "Your turn") (seat . 0) (turn . 0)
+            (players . [((user_id . "@me:x") (name . "you") (joined . t))
+                        ((user_id . "@a:x") (name . "Al") (joined . t))])
+            (hand . 3) (pot . 60) (to_call . 20) (min_raise . 60) (button . 1)
+            (table . [((name . "A♥") (red . t))])
+            (seats . [((chips . 980) (bet . 20) (audit . 1)
+                       (cards . [((name . "K♠"))]))
+                      ((chips . 900) (bet . 40) (audit . -1)
+                       (cards . [()]))])
+            (actions . ["fold" "call" "raise"]))))
+    (with-current-buffer (cmacs-lattice-test--open)
+      (cmacs-lattice-game-open "$c"))
+    (let ((page (get-buffer "*lattice game*")))
+      (cmacs-lattice-test--page page "Call 20")
+      (with-current-buffer page
+        (let ((text (buffer-string)))
+          (should (string-search "[A♥]" text))
+          (should (string-search "[??]" text))
+          (should (string-search "did not check out" text))
+          (should-not (string-search "Double" text))))
+      (cl-letf (((symbol-function 'read-number) (lambda (&rest _) 80)))
+        (cmacs-lattice-test--press page "Raise"))
+      (cmacs-lattice-test--wait
+       (lambda () (equal 80 (alist-get 'number (cmacs-lattice-test--params
+                                                "play.act"))))))))
+
+;;;; The room list's groups
+
+(ert-deftest cmacs-lattice-test-groups ()
+  "Rooms are in the groups their tags say, in the order the account has."
+  (cmacs-lattice-test--with nil
+    (cmacs-lattice-rooms)
+    (cmacs-lattice-test--event
+     "rooms.changed"
+     '((account . "@me:x")
+       (group_order . ["u.Work" "rooms" "people" "m.favourite"])
+       (groups_collapsed . ["people"])
+       (rooms . [((room_id . "!w:x") (name . "Work room") (tags . ["u.Work"]))
+                 ((room_id . "!d:x") (name . "Al") (flags . ["dm"])
+                  (presence . "online") (unread_count . 2))
+                 ((room_id . "!p:x") (name . "Plain")
+                  (spaces . ["!s:x"]))
+                 ((room_id . "!s:x") (name . "Space") (flags . ["space"]))])))
+    (with-current-buffer "*lattice*"
+      (cmacs-lattice-test--wait
+       (lambda () (string-search "Plain" (buffer-string))))
+      (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+        (should (< (string-search "Work (1)" text)
+                   (string-search "Rooms (1)" text)
+                   (string-search "People (1, 1 unread)" text)))
+        ;; folded in the account, so folded here
+        (should-not (string-search "Al " text))
+        (should-not (string-search "Space" text)))
+      ;; moving takes the old group's tag away
+      (cmacs-lattice-rooms-move "u.New" "!w:x")
+      (cmacs-lattice-test--wait
+       (lambda () (= 2 (cl-count "room.tag" cmacs-lattice-test--asked
+                                 :test #'equal
+                                 :key (lambda (m) (alist-get 'method m))))))
+      (cmacs-lattice-rooms-space "!s:x")
+      (let ((text (buffer-string)))
+        (should (string-search "Plain" text))
+        (should-not (string-search "Work room" text)))
+      (cmacs-lattice-rooms-space nil)
+      (cmacs-lattice-rooms--shift "rooms" -1)
+      (cmacs-lattice-test--wait
+       (lambda () (equal (take 2 (append (alist-get
+                                          'order (cmacs-lattice-test--params
+                                                  "rooms.groups"))
+                                         nil))
+                         '("rooms" "u.Work"))))
+      ;; unfolding the last one says so: an empty list, not nothing
+      (cmacs-lattice-rooms--fold "people")
+      (cmacs-lattice-test--wait
+       (lambda () (assq 'collapsed (cmacs-lattice-test--params
+                                    "rooms.groups"))))
+      (should (string-search "Al " (buffer-string))))
+    (kill-buffer "*lattice*")))
+
+;;;; The chat's marks
+
+(ert-deftest cmacs-lattice-test-new-messages-line ()
+  "The line stays below what was read when the room was opened."
+  (cmacs-lattice-test--with nil
+    (let ((chat (cmacs-lattice-test--open
+                 (cmacs-lattice-test--message "$1" "@a:x" "old")
+                 (cmacs-lattice-test--message "$2" "@a:x" "news")
+                 '((op . "fully_read") (event_id . "$1")))))
+      (should (string-match-p "old\\(?:.\\|\n\\)*New messages\\(?:.\\|\n\\)*news"
+                              (cmacs-lattice-test--shown chat)))
+      (cmacs-lattice-test--changes
+       chat '((op . "fully_read") (event_id . "$2"))
+       (cmacs-lattice-test--message "$3" "@a:x" "more"))
+      (should (string-match-p "New messages\\(?:.\\|\n\\)*news"
+                              (cmacs-lattice-test--shown chat)))
+      (with-current-buffer chat
+        (cmacs-lattice-chat-first-unread)
+        (should (equal "$2" (cmacs-lattice--get
+                             'event_id (cmacs-lattice-chat--at-point))))))))
+
+(ert-deftest cmacs-lattice-test-reactions-and-readers ()
+  "One's own reaction is marked, and receipts show at the message read."
+  (cmacs-lattice-test--with nil
+    (let ((chat
+           (cmacs-lattice-test--open
+            (cmacs-lattice-test--message "$1" "@a:x" "hello")
+            '((op . "append")
+              (event (event_id . "$r1") (sender . "@me:x")
+                     (relation . "annotation") (relates_to . "$1")
+                     (reaction_key . "👍")))
+            '((op . "append")
+              (event (event_id . "$r2") (sender . "@a:x")
+                     (relation . "annotation") (relates_to . "$1")
+                     (reaction_key . "🎉")))
+            '((op . "receipt") (event_id . "$1") (user_id . "@bo:x"))
+            '((op . "receipt") (event_id . "$1") (user_id . "@me:x")))))
+      (let ((text (cmacs-lattice-test--shown chat)))
+        (should (string-search "[👍 1]" text))
+        (should (string-search " 🎉 1 " text))
+        (should (string-search "✓ @bo:x" text))
+        (should-not (string-search "✓ @bo:x, @me" text)))
+      ;; it moves with what was read
+      (cmacs-lattice-test--changes
+       chat (cmacs-lattice-test--message "$2" "@a:x" "second")
+       '((op . "receipt") (event_id . "$2") (user_id . "@bo:x")))
+      (should (string-match-p "second.*✓ @bo:x"
+                              (cmacs-lattice-test--shown chat)))
+      (should-not (string-match-p "hello.*✓" (cmacs-lattice-test--shown
+                                              chat))))))
+
+(ert-deftest cmacs-lattice-test-custom-emoji ()
+  "A custom emoji is its name where pictures are not shown."
+  (skip-unless (fboundp 'libxml-parse-html-region))
+  (cmacs-lattice-test--with nil
+    (let ((chat (cmacs-lattice-test--open
+                 (cmacs-lattice-test--message
+                  "$1" "@a:x" "hi :cat:"
+                  '(formatted_body . "hi <img data-mx-emoticon alt=\":cat:\" \
+src=\"mxc://x/y\"> \uf8f07\uf8f1 there")))))
+      (should (string-search "hi :cat: 7 there"
+                             (cmacs-lattice-test--shown chat))))))
+
+(ert-deftest cmacs-lattice-test-encrypted-later ()
+  "A room that becomes encrypted while it is open says so."
+  (cmacs-lattice-test--with nil
+    (let ((chat (cmacs-lattice-test--open)))
+      (with-current-buffer chat
+        (should (string-search "Not encrypted" (cmacs-lattice-chat--header)))
+        (cmacs-lattice-test--event
+         "room.details" '((account . "@me:x") (room . "!r:x")
+                          (details (encrypted . t) (pinned . ["$1"]))))
+        (cmacs-lattice-test--wait (lambda () cmacs-lattice-chat--encrypted))
+        (should (string-search "Encrypted" (cmacs-lattice-chat--header)))
+        (should (string-search "1 pinned" (cmacs-lattice-chat--header)))))))
+
+(ert-deftest cmacs-lattice-test-drafts ()
+  "What was not sent is there again when the room is opened again."
+  (cmacs-lattice-test--with nil
+    (let ((chat (cmacs-lattice-test--open)))
+      (with-current-buffer chat (goto-char (point-max)) (insert "half a"))
+      (kill-buffer chat)
+      (with-current-buffer (cmacs-lattice-open-room "!r:x")
+        (should (equal "half a" (cmacs-lattice-chat--input-string)))
+        (cmacs-lattice-chat-clear))
+      (kill-buffer (car (cmacs-lattice-chat--buffers nil "!r:x")))
+      (should (= 0 (hash-table-count cmacs-lattice-chat--drafts))))))
+
+;;;; The dashboard, preferences and plugins
+
+(ert-deftest cmacs-lattice-test-dashboard ()
+  "Every kind of widget is drawn, and its actions ask when they should."
+  (cmacs-lattice-test--pages
+      '(("board.open"
+         . ((boards . [((id . "b") (name . "Home"))]) (active . "b")
+            (widgets
+             . [((id . "w1") (title . "Numbers") (state . "ready")
+                 (data (kind . "stat") (text . "42") (label . "unread")))
+                ((id . "w2") (title . "Rows") (row . 1)
+                 (data (kind . "table") (columns . ["who" "n"])
+                       (rows . [((cells . ["Al" "3"]))])))
+                ((id . "w3") (title . "Bars") (row . 2)
+                 (data (kind . "chart") (chart_kind . "bar")
+                       (labels . ["a" "b"])
+                       (series . [((name . "n") (values . [2 1]))])))
+                ((id . "w4") (title . "Links") (row . 3)
+                 (data (kind . "links")
+                       (items . [((title . "A page")
+                                  (action (kind . "open-uri") (confirm . t)
+                                          (uri . "https://x.test/")
+                                          (text . "Open x.test")))
+                                 ((title . "Bad")
+                                  (action (kind . "open-uri")
+                                          (uri . "file:///etc/passwd")
+                                          (text . "x")))])))
+                ((id . "w5") (title . "Broken") (row . 4)
+                 (error . "no network"))]))))
+    (cmacs-lattice-dashboard)
+    (let ((page (get-buffer "*lattice dashboard*")) (opened nil))
+      (cmacs-lattice-test--page page "no network")
+      (with-current-buffer page
+        (dolist (text '("42" "unread" "who  n" "Al   3" "████" "A page"))
+          (should (string-search text (buffer-string)))))
+      (cl-letf (((symbol-function 'browse-url)
+                 (lambda (url &rest _) (push url opened)))
+                ((symbol-function 'y-or-n-p) #'ignore))
+        (cmacs-lattice-test--press page "A page")
+        (should-not opened)
+        (should-error (cmacs-lattice-test--press page "Bad")
+                      :type 'user-error)
+        (cl-letf (((symbol-function 'y-or-n-p) #'always))
+          (cmacs-lattice-test--press page "A page"))
+        (should (equal opened '("https://x.test/"))))
+      (cmacs-lattice-test--event
+       "widget.changed"
+       '((widget (id . "w1") (title . "Numbers")
+                 (data (kind . "stat") (text . "43")))))
+      (cmacs-lattice-test--page page "43"))))
+
+(ert-deftest cmacs-lattice-test-preferences ()
+  "An option that lowers a protection is set only after a yes."
+  (cmacs-lattice-test--pages
+      `(("config.list"
+         . ((path . "/home/me/c.yaml")
+            (options . [((key . "security") (title . "Security"))
+                        ((key . "security.keys") (type . "boolean")
+                         (title . "Share keys") (value . :false)
+                         (doc . "Weakens it.") (flags . ["security"]))])))
+        ("config.set"
+         . ,(lambda (params)
+              (if (alist-get 'confirmed params) '((ok . t))
+                '(:error (code . -33011)
+                         (message . "This lowers a protection."))))))
+    (cmacs-lattice-preferences)
+    (let ((page (get-buffer "*lattice preferences*")) (asked nil))
+      (cmacs-lattice-test--page page "protects you")
+      (cl-letf (((symbol-function 'yes-or-no-p)
+                 (lambda (prompt) (push prompt asked) nil)))
+        (cmacs-lattice-test--press page "Share keys")
+        (cmacs-lattice-test--wait (lambda () asked)))
+      (should (string-search "lowers a protection" (car asked)))
+      (should-not (alist-get 'confirmed (cmacs-lattice-test--params
+                                         "config.set")))
+      (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+        (cmacs-lattice-test--press page "Share keys")
+        (cmacs-lattice-test--wait
+         (lambda () (alist-get 'confirmed (cmacs-lattice-test--params
+                                           "config.set")))))
+      (should (equal "true" (alist-get 'value (cmacs-lattice-test--params
+                                               "config.set")))))))
+
+(ert-deftest cmacs-lattice-test-plugins ()
+  "A capability is given after a yes; a secret is not shown."
+  (cmacs-lattice-test--pages
+      `(("plugins.open"
+         . ((commands . [((name . "gif") (description . "Find"))])
+            (plugins
+             . [((id . "g") (name . "GIFs") (version . "1") (enabled . t)
+                 (capabilities . [((name . "network") (scope . ["https://g"])
+                                   (description . "Reach sites"))])
+                 (settings . [((key . "k") (type . "secret")
+                               (label . "Key"))]))])))
+        ("plugins.grant"
+         . ,(lambda (params)
+              (if (alist-get 'confirmed params) '((ok . t))
+                '(:error (code . -33011) (message . "Allow it?"))))))
+    (cmacs-lattice-plugins)
+    (let ((page (get-buffer "*lattice plugins*")))
+      (cmacs-lattice-test--page page "Reach sites (https://g)")
+      (cmacs-lattice-test--page page "a secret, never shown")
+      (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+        (cmacs-lattice-test--press page "Reach sites")
+        (cmacs-lattice-test--wait
+         (lambda () (alist-get 'confirmed (cmacs-lattice-test--params
+                                           "plugins.grant")))))
+      ;; the plugin's command is completed after a /
+      (with-current-buffer (cmacs-lattice-test--open)
+        (goto-char (point-max))
+        (insert "/gi")
+        (should (member "/gif" (nth 2 (cmacs-lattice-chat--complete))))))))
+
+(ert-deftest cmacs-lattice-test-queries-are-lql ()
+  "What this client asks for is LQL to lattice itself."
+  (let ((program (expand-file-name "deps/lattice/build/release/lattice"
+                                   source-directory))
+        (queries (list (cmacs-lattice-search-to-lql
+                        "from:al has:image since:7d -no \"a phrase\"" "!r:x")))
+        (home (make-temp-file "lattice-lql" t)))
+    (skip-unless (file-executable-p program))
+    (cl-letf (((symbol-function 'cmacs-lattice-request)
+               (lambda (_method plist &rest _)
+                 (push (plist-get plist :query) queries))))
+      (cmacs-lattice-ai--query "@me:x" "!r:x" "ts > now() - 2h" 9 #'ignore)
+      (cmacs-lattice-ai--query "@me:x" "!r:x" nil 9 #'ignore))
+    (with-temp-buffer
+      (setq cmacs-lattice-page-account "@me:x"
+            cmacs-lattice-page--data '(:details ((name . "n"))))
+      (cmacs-lattice-room--draw "!r:x")
+      (goto-char (point-min))
+      (search-forward "Files")
+      (cl-letf (((symbol-function 'cmacs-lattice-search--run)
+                 (lambda (query &rest _) (push query queries))))
+        (funcall (get-text-property (1- (point)) 'cmacs-lattice-do))))
+    (should (= 4 (length queries)))
+    (unwind-protect
+        (dolist (query queries)
+          (with-temp-buffer
+            (let ((default-directory (file-name-as-directory home))
+                  (process-environment
+                   (append (mapcar (lambda (name) (concat name "=" home))
+                                   '("HOME" "XDG_CONFIG_HOME" "XDG_DATA_HOME"
+                                     "XDG_STATE_HOME" "XDG_CACHE_HOME"
+                                     "XDG_RUNTIME_DIR"))
+                           process-environment)))
+              (ert-info (query)
+                (should (eq 0 (call-process program nil t nil
+                                            "--query" query)))))))
+      (delete-directory home t))))
+
+(ert-deftest cmacs-lattice-test-csv ()
+  "Cells are quoted, and none becomes a formula in a spreadsheet."
+  (let ((kill-ring nil) (interprogram-cut-function nil))
+    (cmacs-lattice-search--copy-csv
+     nil '((columns ((name . "a")) ((name . "b")))
+           (rows ((cells "x,\"y\"" "=1+1")))))
+    (should (equal (current-kill 0) "a,b\n\"x,\"\"y\"\"\",'=1+1\n"))))
+
+(ert-deftest cmacs-lattice-test-link-has-servers ()
+  "A link names servers that are in the room, the busiest first."
+  (with-temp-buffer
+    (setq cmacs-lattice-chat--room "!r:x"
+          cmacs-lattice-chat--members
+          '(((user_id . "@a:one") (membership . "join"))
+            ((user_id . "@b:two") (membership . "join"))
+            ((user_id . "@c:two") (membership . "join"))
+            ((user_id . "@d:three") (membership . "leave"))))
+    (should (equal (cmacs-lattice-chat--permalink "$e")
+                   "https://matrix.to/#/%21r%3Ax/%24e?via=two&via=one"))))
+
+;;;; Parity with lattice's own window
+
+(defconst cmacs-lattice-test--parity
+  '(("execute-command" . execute-extended-command)
+    ("find-file" . cmacs-lattice-chat-attach)
+    ("attach-file" . cmacs-lattice-chat-attach)
+    ("switch-room" . cmacs-lattice-find-room)
+    ("save" . cmacs-lattice-room-export)
+    ("describe-bindings" . describe-bindings)
+    ("next-theme" . load-theme)
+    ("mark-all-read" . cmacs-lattice-mark-all-read)
+    ("reply-last" . cmacs-lattice-chat-reply-last)
+    ("open-video" . cmacs-lattice-chat-open-video)
+    ("pinned-messages" . cmacs-lattice-pinned)
+    ("pin-message" . cmacs-lattice-chat-pin)
+    ("unpin-message" . cmacs-lattice-chat-unpin)
+    ("message-actions" . cmacs-lattice-chat-actions)
+    ("edit-last" . cmacs-lattice-chat-edit)
+    ("sticker-picker" . cmacs-lattice-chat-sticker)
+    ("keyboard-quit" . keyboard-quit)
+    ("search-room" . cmacs-lattice-search)
+    ("search-all" . cmacs-lattice-search-all)
+    ("find-attachments" . cmacs-lattice-search-files)
+    ("query" . cmacs-lattice-query)
+    ("saved-queries" . cmacs-lattice-saved-queries)
+    ("scheduled-messages" . cmacs-lattice-scheduled)
+    ("query-history" . cmacs-lattice-query-again)
+    ("reindex-room" . cmacs-lattice-index-room)
+    ("backfill-room" . cmacs-lattice-index-room)
+    ("smart-folder" . cmacs-lattice-smart-folder)
+    ("smart-folder-new" . cmacs-lattice-smart-folder-new)
+    ("smart-folder-edit" . cmacs-lattice-smart-folder-edit)
+    ("smart-folder-delete" . cmacs-lattice-smart-folder-delete)
+    ("smart-folder-watch" . cmacs-lattice-smart-folder-watch)
+    ("ai-summarize" . cmacs-lattice-chat-summarize)
+    ("ai-summarize-range" . cmacs-lattice-ai-summarize-range)
+    ("ai-catch-up" . cmacs-lattice-ai-catch-up)
+    ("ai-rephrase" . cmacs-lattice-ai-rephrase)
+    ("ai-media-summary" . cmacs-lattice-ai-media-summary)
+    ("ai-ask" . cmacs-lattice-ai-ask)
+    ("ai-action-items" . cmacs-lattice-ai-action-items)
+    ("ai-describe-image" . cmacs-lattice-ai-describe-image)
+    ("ai-call-notes" . cmacs-lattice-ai-call-notes)
+    ;; on the page of the call, "Record"
+    ("ai-record-call" . cmacs-lattice-call))
+  "What does here what a named command of lattice does there.")
+
+(defun cmacs-lattice-test--source (file)
+  "Return the text of FILE of deps/lattice, or nil."
+  (let ((path (expand-file-name
+               (concat "../../deps/lattice/" file)
+               (file-name-directory (or (locate-library
+                                         "cmacs-lattice-tests")
+                                        (expand-file-name
+                                         "test/cmacs/x" source-directory))))))
+    (when (file-readable-p path)
+      (with-temp-buffer (insert-file-contents path) (buffer-string)))))
+
+(ert-deftest cmacs-lattice-test-parity-commands ()
+  "Every named command of lattice has one here."
+  (let ((text (concat (cmacs-lattice-test--source "src/keys/lattice-commands.c")
+                      (cmacs-lattice-test--source
+                       "src/keys/lattice-commands-ai.c")))
+        (start 0) (names nil))
+    (skip-unless (not (string-empty-p text)))
+    (while (string-match "commands_register(self, *\"\\([a-z-]+\\)\"" text
+                         start)
+      (setq start (match-end 0))
+      (push (match-string 1 text) names))
+    (should (> (length names) 20))
+    (dolist (name names)
+      (let ((command (cdr (assoc name cmacs-lattice-test--parity))))
+        (ert-info ((format "lattice's %s" name))
+          (should (commandp command)))))))
+
+(ert-deftest cmacs-lattice-test-parity-slash ()
+  "Every slash command of lattice is this client's or the daemon's."
+  (let ((text (cmacs-lattice-test--source
+               "src/model/lattice-chat-controller.c"))
+        (start 0) (names nil))
+    (skip-unless text)
+    (while (string-match "{ \"\\([a-z]+\\)\", BUILTIN_" text start)
+      (setq start (match-end 0))
+      (push (match-string 1 text) names))
+    (should (> (length names) 40))
+    (dolist (name names)
+      (ert-info ((format "lattice's /%s" name))
+        (should (or (assoc name cmacs-lattice-chat-commands)
+                    (member name cmacs-lattice-chat--slash)))))))
+
+(ert-deftest cmacs-lattice-test-voice-facts ()
+  "A WAV's length and waveform are read from it."
+  (require 'cmacs-voice)
+  (let ((file (make-temp-file "cl" nil ".wav")))
+    (unwind-protect
+        (progn
+          (cmacs-voice-write-wav
+           (apply #'unibyte-string
+                  (cl-loop repeat 8000 append '(0 64)))
+           file 16000)
+          (let ((facts (cmacs-lattice-message--read-wav file)))
+            (should (= (car facts) 500))
+            (should (= (length (cdr facts)) 60))
+            (should (cl-every (lambda (peak) (= peak 512)) (cdr facts)))))
+      (delete-file file))))
+
+(ert-deftest cmacs-lattice-test-call-frame-file ()
+  "Only a picture the daemon wrote beside its socket is read."
+  (cmacs-lattice-test--pages nil
+    (let* ((good (concat cmacs-lattice-socket ".frame-abc"))
+           (link (concat cmacs-lattice-socket ".frame-link"))
+           (other (expand-file-name "other" (file-name-directory
+                                             cmacs-lattice-socket)))
+           (coding-system-for-write 'binary)
+           (pixels (apply #'unibyte-string
+                          (cl-loop repeat 8 append '(1 2 3 255))))
+           (frame (lambda (path w h stride)
+                    (cmacs-lattice--frame cmacs-lattice--handle path w h
+                                          stride 100))))
+      (write-region pixels nil good nil 'quiet)
+      (write-region pixels nil other nil 'quiet)
+      (make-symbolic-link other link)
+      (should (equal (funcall frame good 4 2 16)
+                     (concat "P6\n4 2\n255\n"
+                             (apply #'unibyte-string
+                                    (cl-loop repeat 8 append '(1 2 3))))))
+      (should-not (funcall frame other 4 2 16))
+      (should-not (funcall frame link 4 2 16))
+      (should-not (funcall frame good 4 3 16))
+      (should-not (funcall frame good 4 2 8))
+      (should-not (funcall frame good 0 0 0))
+      (should-not (funcall frame (concat good "/../../x") 4 2 16)))))
+
+(ert-deftest cmacs-lattice-test-call ()
+  "Another call server is joined only after a yes, and that one only."
+  (let ((agreed nil))
+    (cmacs-lattice-test--pages
+        (list (cons "call.join"
+                    (lambda (params)
+                      (setq agreed (alist-get 'server params))
+                      (unless agreed
+                        '(:error (code . -33011)
+                                 (message . "The call is on another server")
+                                 )))))
+      (let ((page (cmacs-lattice-call "!r:x" "@me:x")))
+        (cmacs-lattice-test--event
+         "call.state" '((account . "@me:x") (room . "!r:x")
+                        (call (state . "idle") (server . "https://sfu.y"))))
+        (cmacs-lattice-test--page page "Join")
+        (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+          (cmacs-lattice-test--press page "Join")
+          (cmacs-lattice-test--wait (lambda () agreed)))
+        (should (equal agreed "https://sfu.y"))
+        (cmacs-lattice-test--event
+         "call.state"
+         '((account . "@me:x") (room . "!r:x")
+           (call (state . "connected") (encrypted . t)
+                 (participants . [((key . "k") (user_id . "@a:x")
+                                   (name . "Ann") (encrypted . t))]))))
+        (cmacs-lattice-test--page page "Ann")
+        (cmacs-lattice-test--page page "connected, encrypted")
+        ;; closing the page leaves the call
+        (with-current-buffer page
+          (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+            (kill-buffer page)))
+        (cmacs-lattice-test--wait
+         (lambda () (member "call.leave" (cmacs-lattice-test--methods))))))))
+
+(ert-deftest cmacs-lattice-test-frame-is-answered ()
+  "A picture nobody looks at is answered too, or the daemon would wait."
+  (cmacs-lattice-test--with nil
+    (cmacs-lattice-test--say
+     '((jsonrpc . "2.0") (id . 90) (method . "call.frame")
+       (params (account . "@me:x") (room . "!r:x") (key . "k"))))
+    (cmacs-lattice-test--wait
+     (lambda () (cl-find-if (lambda (m) (and (not (alist-get 'method m))
+                                             (eql 90 (alist-get 'id m))
+                                             (assq 'result m)))
+                            cmacs-lattice-test--asked)))))
+
+(ert-deftest cmacs-lattice-test-lock ()
+  "The lock takes the messages away and gives back what was written."
+  (let* ((state (make-temp-file "cl" t))
+         (process-environment (cons (concat "XDG_STATE_HOME=" state)
+                                    process-environment))
+         (pin "2468"))
+    (unwind-protect
+        (cmacs-lattice-test--writing
+          (cl-letf (((symbol-function 'read-passwd)
+                     (lambda (&rest _) (copy-sequence pin)))
+                    ((symbol-function 'sleep-for) #'ignore))
+            (cmacs-lattice-set-pin)
+            (should (= (file-modes (cmacs-lattice-user--pin-file)) #o600))
+            (insert "unsent")
+            (cmacs-lattice-lock)
+            (should-not (buffer-live-p buffer))
+            (cmacs-lattice-test--wait
+             (lambda () (alist-get 'locked (cmacs-lattice-test--params
+                                            "client.state"))))
+            (setq pin "1111")
+            (should-error (cmacs-lattice-open-room "!r:x") :type 'user-error)
+            (should-not (cmacs-lattice-chat--buffers nil nil))
+            (setq pin "2468")
+            (cmacs-lattice-unlock)
+            (with-current-buffer (car (cmacs-lattice-chat--buffers nil nil))
+              (should (equal (cmacs-lattice-chat--input-string) "unsent")))))
+      (setq cmacs-lattice-locked nil cmacs-lattice-user--reopen nil)
+      (delete-directory state t))))
+
+(ert-deftest cmacs-lattice-test-slash-commands ()
+  "A command of this client opens something and is not sent."
+  (cmacs-lattice-test--pages nil
+    (let ((chat (cmacs-lattice-test--open)))
+      (set-buffer chat)
+      (goto-char (point-max))
+      (insert "/searchall from:alice")
+      (cmacs-lattice-chat-send)
+      (cmacs-lattice-test--wait
+       (lambda () (cmacs-lattice-test--params "query.run")))
+      (should-not (cmacs-lattice-test--params "chat.text"))
+      (set-buffer chat)
+      (goto-char (point-max))
+      (insert "/me waves")
+      (cmacs-lattice-chat-send)
+      (cmacs-lattice-test--wait
+       (lambda () (equal "/me waves"
+                         (alist-get 'text (cmacs-lattice-test--params
+                                           "chat.text"))))))))
+
+(ert-deftest cmacs-lattice-test-menus-name-commands ()
+  "Every entry of the menus is a command, and no two share their keys."
+  (dolist (table (list cmacs-lattice-menu--chat cmacs-lattice-menu--rooms))
+    (let ((seen nil))
+      (dolist (entry table)
+        (should-not (member (car entry) seen))
+        (push (car entry) seen)
+        (when (nth 2 entry) (should (commandp (nth 2 entry)))))))
+  (should (commandp 'cmacs-lattice-menu-chat))
+  (should (commandp 'cmacs-lattice-menu-rooms)))
+
+(ert-deftest cmacs-lattice-test-own-program ()
+  "The lattice in the checkout is used before one on PATH."
+  (let ((built (expand-file-name "../../deps/lattice/build/release/lattice"
+                                 (file-name-directory
+                                  (locate-library "cmacs-lattice")))))
+    (skip-unless (file-executable-p built))
+    (should (equal (cmacs-lattice--program) built))
+    (let ((cmacs-lattice-program "/x/lattice"))
+      (should (equal (cmacs-lattice--program) "/x/lattice")))))
 
 ;; With Evil: run as cmacs-evil-tests.el says, with the packages on the
 ;; load path; without them these skip.

@@ -438,6 +438,7 @@ CMACS_HANDTRACK_LIBS = @CMACS_HANDTRACK_LIBS@
 CMACS_GESTURE_OBJ = @CMACS_GESTURE_OBJ@
 CMACS_STICKERS_OBJ = @CMACS_STICKERS_OBJ@
 CMACS_LATTICE_OBJ = @CMACS_LATTICE_OBJ@
+HAVE_CMACS_LATTICE_PROGRAM = @HAVE_CMACS_LATTICE_PROGRAM@
 CMACS_LATTICE_CFLAGS = @CMACS_LATTICE_CFLAGS@
 CMACS_LATTICE_LIBS = @CMACS_LATTICE_LIBS@
 CMACS_SPACEMOUSE_OBJ = @CMACS_SPACEMOUSE_OBJ@
@@ -1831,6 +1832,29 @@ cmacs-tallow-toolchain:
 	printf '%s\n' '$(CMACS_TALLOW_DIRS) $(CMACS_DEP_MAKEFLAGS)' \
 	  > $(CMACS_TALLOW_STAMP)
 all: cmacs-tallow-toolchain
+endif
+
+## Build the lattice program: the daemon that cmacs-lattice.el is a client
+## of, and lattice's own window and terminal.  A program, never a library
+## of ours -- it brings SQLCipher, which has to be the only SQLite of its
+## process.  So it hangs off `all' like tallow, and builds with its own
+## pinned dependencies rather than ours: nothing of the two is in one
+## process, and an encryption library is no place for a version its author
+## did not test.  Always a release build.  lattice compiles its directories
+## in and notices when they change (.build-flags), so no stamp is needed.
+ifeq ($(HAVE_CMACS_LATTICE_PROGRAM),yes)
+prefix = @prefix@
+exec_prefix = @exec_prefix@
+datarootdir = @datarootdir@
+datadir = @datadir@
+bindir = @bindir@
+libdir = @libdir@
+CMACS_LATTICE_DIRS = PREFIX="$(prefix)" BINDIR="$(bindir)" \
+  LIBDIR="$(libdir)" DATADIR="$(datadir)" DEBUG=0 GIR=0
+.PHONY: cmacs-lattice-program
+cmacs-lattice-program:
+	$(MAKE) $(CMACS_LATTICE_DIRS) -C $(srcdir)/../deps/lattice all
+all: cmacs-lattice-program
 endif
 
 ## Build libclawt-1.0.a (the clawtilla fleet library).

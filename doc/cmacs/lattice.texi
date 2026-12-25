@@ -7,8 +7,9 @@
 @kbd{M-x cmacs-lattice} is a Matrix client in Emacs buffers.  The
 accounts, the encryption keys and the sync are in the @dfn{lattice
 daemon}, one process that every lattice window, terminal and this client
-share, so all of them can be open at once on one account.  It needs
-lattice 0.53.0 or newer installed, and starts the daemon when none runs.
+share, so all of them can be open at once on one account.  lattice
+is built and installed with cmacs, from @file{deps/lattice}, and the
+daemon is started when none runs.
 The configure option is @code{--with-cmacs-lattice}.
 
 @table @kbd
@@ -69,6 +70,58 @@ sessions nobody verified is refused by the daemon, and sent only after
 you agreed to exactly those.  HTML is shown without images, colours or
 fonts, and fetches nothing.
 
-Verification, recovery, calls, games, voting, spaces, room settings and
-search are not in this client yet; another lattice client has them, at
-the same time.
+@kbd{C-c ?} in a room and @kbd{?} in the room list open a menu of every
+command, which under Doom is also the localleader.  Settings, members and
+results are pages: @kbd{RET} does what a line is for, @kbd{TAB} goes to
+the next one.
+
+@table @kbd
+@item M-x cmacs-lattice-security
+Your sessions, verification by emoji, recovery and the key backup.
+@item M-x cmacs-lattice-search
+@itemx M-x cmacs-lattice-search-all
+@itemx M-x cmacs-lattice-query
+Search this room or every room, with prefixes such as @code{from:alice
+has:image since:7d}, or with LQL.
+@item M-x cmacs-lattice-room-info
+A room's settings and members.
+@item M-x cmacs-lattice-spaces
+@itemx M-x cmacs-lattice-directory
+Spaces, and public rooms.
+@item M-x cmacs-lattice-call
+Call from this room.  The microphone, camera and speakers are the
+daemon's; closing the page leaves the call.
+@item M-x cmacs-lattice-settings
+The account: profile, notifications, addresses, password.
+@item M-x cmacs-lattice-lock
+Close every Matrix buffer until the PIN of @code{cmacs-lattice-set-pin} is
+given.  It is a guard against somebody who walks by, not a vault.
+@end table
+
+@table @kbd
+@item M-x cmacs-lattice-dashboard
+Widgets of your account: unread rooms, mentions, queries.
+@item M-x cmacs-lattice-smart-folder-new
+A query that is a row of the room list.
+@item M-x cmacs-lattice-preferences
+@itemx M-x cmacs-lattice-plugins
+The options of lattice and its plugins, for its other windows too.
+@item M-x cmacs-lattice-rooms-move
+Move a room to a group; a new name makes the group.
+@item M-x cmacs-lattice-ai-catch-up
+@itemx M-x cmacs-lattice-ai-ask
+What you missed, and a question about your history, by the AI provider
+of cmacs, which is asked for each time messages are given away.
+@end table
+
+@cindex games, in Matrix rooms
+@kbd{/game chess @@somebody:server} starts a game: chess, Battleship,
+blackjack or poker.  @key{RET} on it opens the board, where @key{RET} on
+a square, a cell or a line plays.
+
+@vindex cmacs-lattice-save-drafts
+What you wrote and did not send is kept per room, and across restarts
+unless @code{cmacs-lattice-save-drafts} is @code{nil}.
+@code{cmacs-lattice-show-avatars} is for the pictures of people and
+rooms, @code{cmacs-lattice-animate-images} for how long animated
+pictures play.

@@ -125,6 +125,40 @@ DEFUN ("cmacs-lattice--open-p", Fcmacs_lattice__open_p,
   return cmacs_lattice_is_open (lattice_handle (handle)) ? Qt : Qnil;
 }
 
+DEFUN ("cmacs-lattice--frame", Fcmacs_lattice__frame, Scmacs_lattice__frame,
+       6, 6, 0,
+       doc: /* Return a call's picture as a PPM image, a unibyte string.
+HANDLE is the connection it came from and PATH, WIDTH, HEIGHT and STRIDE
+are what the daemon said of it.  It is at most MAX-WIDTH pixels wide.
+Return nil when PATH is not a picture of that daemon.  */)
+  (Lisp_Object handle, Lisp_Object path, Lisp_Object width,
+   Lisp_Object height, Lisp_Object stride, Lisp_Object max_width)
+{
+  unsigned char *rgb;
+  char head[64];
+  int w = 0, h = 0, n;
+  Lisp_Object out;
+
+  CHECK_STRING (path);
+  check_integer_range (width, 0, INT_MAX);
+  check_integer_range (height, 0, INT_MAX);
+  check_integer_range (stride, 0, INT_MAX);
+  check_integer_range (max_width, 1, 4096);
+  rgb = cmacs_lattice_frame_rgb (lattice_handle (handle),
+                                 SSDATA (ENCODE_FILE (path)),
+                                 XFIXNUM (width), XFIXNUM (height),
+                                 XFIXNUM (stride), XFIXNUM (max_width),
+                                 &w, &h);
+  if (rgb == NULL)
+    return Qnil;
+  n = sprintf (head, "P6\n%d %d\n255\n", w, h);
+  out = make_uninit_string (n + (ptrdiff_t) w * h * 3);
+  memcpy (SDATA (out), head, n);
+  memcpy (SDATA (out) + n, rgb, (size_t) w * h * 3);
+  cmacs_lattice_free ((char *) rgb);
+  return out;
+}
+
 void
 syms_of_cmacs_lattice_defuns (void)
 {
@@ -143,6 +177,7 @@ syms_of_cmacs_lattice_defuns (void)
   defsubr (&Scmacs_lattice__send);
   defsubr (&Scmacs_lattice__close);
   defsubr (&Scmacs_lattice__open_p);
+  defsubr (&Scmacs_lattice__frame);
 }
 
 #endif /* HAVE_CMACS_LATTICE */
