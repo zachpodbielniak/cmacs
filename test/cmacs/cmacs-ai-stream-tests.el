@@ -25,6 +25,7 @@
 (require 'ert)
 
 (declare-function cmacs-ai-client-new "cmacs-ai-client.c")
+(declare-function cmacs-ai-client-set-system-prompt "cmacs-ai-client.c")
 (declare-function cmacs-ai-session-new "cmacs-ai-session.c")
 (declare-function cmacs-ai-session-free "cmacs-ai-session.c")
 (declare-function cmacs-ai-session-append-message "cmacs-ai-session.c")
@@ -154,6 +155,23 @@ MISSING is how many bytes of the promised length never come."
     (list (cmacs-ai-stream-tests--ends)
           (plist-get (cdr (assq :end cmacs-ai-stream-tests--got)) :text)
           (cmacs-ai-session-message-count session))))
+
+(defun cmacs-ai-stream-tests--case-system ()
+  "The instructions of the client are in a streamed request."
+  (setq cmacs-ai-stream-tests--answers
+        (list (cmacs-ai-stream-tests--sse
+               (cmacs-ai-stream-tests--said "hello"))))
+  (let ((client (cmacs-ai-client-new 'claude)))
+    (cmacs-ai-client-set-system-prompt client "Answer in rhyme.")
+    (cmacs-ai-chat-stream (cmacs-ai-session-new client) "hi"
+                          #'cmacs-ai-stream-tests--hear)
+    (cmacs-ai-stream-tests--spin
+     (lambda () (> (cmacs-ai-stream-tests--ends) 0)))
+    (let ((system (alist-get 'system
+                             (json-parse-string
+                              (car cmacs-ai-stream-tests--bodies)
+                              :object-type 'alist))))
+      (and (string-search "Answer in rhyme." (format "%S" system)) t))))
 
 (defun cmacs-ai-stream-tests--case-config ()
   "What Lisp sets is what is sent, by a client made before or after."
@@ -367,6 +385,12 @@ They set the shared configuration and each client had one of its own."
                    t refused (nil "not-a-key"))
                  (cmacs-ai-stream-tests--run
                   'cmacs-ai-stream-tests--case-config))))
+
+(ert-deftest cmacs-ai-stream-sends-the-system-prompt ()
+  "A streamed turn over HTTP carries the client's instructions."
+  (skip-unless (fboundp 'cmacs-ai-chat-stream))
+  (should (eq t (cmacs-ai-stream-tests--run
+                 'cmacs-ai-stream-tests--case-system))))
 
 (ert-deftest cmacs-ai-stream-that-just-stops-still-ends ()
   "A caller hears of a stream that closed without finishing, once."

@@ -664,11 +664,24 @@ cmacs_ai__start_stream (Lisp_Object session, Lisp_Object callback,
   cmacs_ai__streams = g_list_prepend (cmacs_ai__streams, s);
   cmacs_ai_stream__callback_set (s->stream_id, callback);
 
+  /* The prompt goes with every turn, for both kinds of client: an
+   * asynchronous call uses only what it is handed.  A CLI given NULL
+   * ran under its own coding persona (a summariser asked for JSON
+   * replied with questions about the source tree it was started in),
+   * and an HTTP provider sent no instructions at all: only its
+   * synchronous call reads the prompt of the client.  */
+  const gchar *system_prompt = NULL;
+
+  if (AI_IS_CLI_CLIENT (prov))
+    system_prompt = ai_cli_client_get_system_prompt (AI_CLI_CLIENT (prov));
+  else if (AI_IS_CLIENT (prov))
+    system_prompt = ai_client_get_system_prompt (AI_CLIENT (prov));
+
   if (s->streamable == NULL)
     {
       cmacs_ai_stream__deliver (s, list1 (intern (":start")));
       ai_provider_chat_async (prov, cmacs_ai_session_get_messages (sess),
-                              NULL, 0, tools, s->cancellable,
+                              system_prompt, 0, tools, s->cancellable,
                               on_chat_finished, s);
       return Qt;
     }
@@ -681,16 +694,6 @@ cmacs_ai__start_stream (Lisp_Object session, Lisp_Object callback,
                                    G_CALLBACK (on_stream_tool_use), s);
   s->sig_end   = g_signal_connect (prov, "stream-end",
                                    G_CALLBACK (on_stream_end), s);
-
-  /* CMACS: an HTTP provider reads a NULL system prompt from its own
-   * configuration, but the CLI base class hands whatever it is given
-   * straight to build_argv -- so NULL meant "no --system-prompt-file",
-   * and every streamed CLI turn ran under Claude Code's default coding
-   * persona instead of the caller's prompt (a summariser asked for JSON
-   * replied with questions about the source tree it was started in).
-   * Pass the client's prompt explicitly for CLI clients. */
-  const gchar *system_prompt = AI_IS_CLI_CLIENT (prov)
-    ? ai_cli_client_get_system_prompt (AI_CLI_CLIENT (prov)) : NULL;
 
   ai_streamable_chat_stream_async (s->streamable,
                                    cmacs_ai_session_get_messages (sess),
