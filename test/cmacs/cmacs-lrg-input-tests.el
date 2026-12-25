@@ -13,8 +13,8 @@
 ;;       -l test/cmacs/cmacs-lrg-input-tests.el \
 ;;       --eval '(cmacs-lrg-input-tests-run-live "/tmp/result")'
 ;;
-;; What an input method does is injected where LrgInputMethod's signals
-;; arrive; the way from the compositor to those signals is tested upstream
+;; What an input method does is injected where LrgInputMethod's client
+;; stores it; the way from the compositor to that client is tested upstream
 ;; (deps/libregnum/tests/test-ui-wayland-input.c).
 
 ;;; Code:

@@ -555,19 +555,21 @@ came with chords.  REST is CHARS without what was used.  For tests.  */)
 /* ==================================================== input methods ==
 
    LrgInputMethod is told where the caret is and whether text is written,
-   and answers with signals from inside of lrg_window_input_tick: finished
-   text becomes key events like typed characters, the preedit a
+   and hands us, its client, the text from inside of lrg_window_input_tick:
+   finished text becomes key events like typed characters, the preedit a
    PREEDIT_TEXT_EVENT as in pgtkim.c.  Lisp (cmacs-lrg-input.el) decides
    when text is written; keys that are commands never reach an input
    method.  */
 
 static LrgInputMethod *lrg_im;
+static LrgCanvas *lrg_im_canvas;        /* empty: the update asks for one */
+static bool lrg_im_shown;               /* Lisp was given a preedit */
 static bool lrg_im_wanted;              /* Lisp: a buffer that takes text */
 static bool lrg_im_on;                  /* what was told last */
 static bool lrg_im_reset;               /* give up what is being composed */
 static float lrg_im_caret[4];           /* in window units */
 
-/* The tick under way, for the signal handlers.  */
+/* The tick under way, for the client and the signal handler.  */
 static struct
 {
   struct frame *f;
@@ -599,8 +601,9 @@ lrg_im_preedit (LrgInputMethod *im, const gchar *text, gint cursor,
   (void) im;
   (void) cursor;
   (void) data;
-  if (lrg_im_tick.f == NULL)
+  if (lrg_im_tick.f == NULL || (text == NULL && !lrg_im_shown))
     return;
+  lrg_im_shown = text != NULL;
   lrg_im_store_arg (text == NULL ? Qnil
                     : list1 (list2 (build_string_from_utf8 (text),
                                     Fcons (intern_c_string ("ul"), Qt))));
@@ -643,12 +646,30 @@ lrg_im_commit (LrgInputMethod *im, const gchar *text, gpointer data)
 static void
 lrg_im_delete (LrgInputMethod *im, guint before, guint after, gpointer data)
 {
-  (void) im;
-  (void) data;
-  if (lrg_im_tick.f == NULL)
+  /* Switched off just now: keys are commands, and so would this be.  */
+  if (lrg_im_tick.f == NULL || !lrg_im_on)
     return;
+  lrg_im_preedit (im, NULL, 0, data);
   lrg_im_store_arg (list3 (intern_c_string ("delete"),
                            make_uint (before), make_uint (after)));
+}
+
+/* What the input method did in one step.  Text that was still under way
+   when it was switched off comes too, and is dropped: in a buffer whose
+   keys are commands it would run them.  */
+static void
+lrg_im_client (LrgInputMethod *im, const gchar *commit, const gchar *preedit,
+               gint cursor, gpointer data)
+{
+  if (!lrg_im_on)
+    commit = preedit = NULL;
+  /* One that goes on being composed is only replaced: no flicker.  */
+  if (preedit == NULL || commit != NULL)
+    lrg_im_preedit (im, NULL, 0, data);
+  if (commit != NULL)
+    lrg_im_commit (im, commit, data);
+  if (preedit != NULL)
+    lrg_im_preedit (im, preedit, cursor, data);
 }
 
 /* The window pixel that shows frame pixel (FX, FY) of F.  The same in 2D.
@@ -810,7 +831,7 @@ DEFUN ("cmacs-lrgterm-input-method-state",
                        make_float (lrg_im_caret[3])));
 }
 
-/* TESTING: signals to send at the next tick, as LrgInputMethod would.  */
+/* TESTING: what to do at the next tick, as lrg_im_client would.  */
 static Lisp_Object lrg_im_injected;
 
 DEFUN ("cmacs-lrgterm--inject-input-method",
@@ -1174,8 +1195,10 @@ lrg_window_services_up (GrlWindow *win)
   if (!lrg_on_wayland ())
     return;
   lrg_im = lrg_input_method_new ();
-  g_signal_connect (lrg_im, "preedit", G_CALLBACK (lrg_im_preedit), NULL);
-  g_signal_connect (lrg_im, "commit", G_CALLBACK (lrg_im_commit), NULL);
+  lrg_im_canvas = lrg_canvas_new ();
+  lrg_im_shown = false;
+  lrg_input_method_set_enabled (lrg_im, false);
+  lrg_input_method_set_client (lrg_im, lrg_im_client, NULL, NULL);
   g_signal_connect (lrg_im, "delete-surrounding", G_CALLBACK (lrg_im_delete),
                     NULL);
   lrg_clip = lrg_clipboard_reader_new ();
@@ -1188,6 +1211,7 @@ lrg_window_services_down (void)
 {
   lrg_served_window = NULL;
   g_clear_object (&lrg_im);
+  g_clear_object (&lrg_im_canvas);
   g_clear_object (&lrg_clip);
   lrg_im_on = false;
   lrg_clip_own = Qnil;
@@ -1215,9 +1239,12 @@ lrg_window_input_tick (struct frame *f, struct input_event *hold_quit,
   lrg_im_tick.count = 0;
   lrg_im_on = on;
   if (lrg_im != NULL)
-    lrg_input_method_update_caret (lrg_im, on, lrg_im_caret[0],
-                                   lrg_im_caret[1], lrg_im_caret[2],
-                                   lrg_im_caret[3]);
+    {
+      lrg_input_method_set_enabled (lrg_im, on);
+      lrg_input_method_set_client_rect (lrg_im, lrg_im_caret[0],
+                                        lrg_im_caret[1], lrg_im_caret[3]);
+      lrg_input_method_update (lrg_im, lrg_im_canvas, 1.0f);
+    }
   if (!NILP (lrg_im_injected))
     lrg_im_send_injected ();
   lrg_im_tick.f = NULL;

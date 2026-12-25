@@ -13508,10 +13508,11 @@ compositor offers one, whether it is wanted and enabled, and the caret it
 was told.
 @end itemize
 
-@emph{Internals.}  @code{LrgInputMethod} (libregnum) is given the caret once
-per poll with @code{lrg_input_method_update_caret} and answers with signals
-from inside of that call, on Emacs's thread; nothing waits.
-@code{cmacs-lrgwindow.c} turns them into events, @code{cmacs-lrg-input.el}
+@emph{Internals.}  @code{LrgInputMethod} (libregnum) is given the caret
+and asked once per poll with @code{lrg_input_method_update}; it hands
+@code{cmacs-lrgwindow.c}, its client (@code{lrg_input_method_set_client}),
+the text from inside of that call, on Emacs's thread; nothing waits.
+@code{cmacs-lrgwindow.c} turns it into events, @code{cmacs-lrg-input.el}
 holds the policy.  While a command runs the last answer stands: Emacs polls
 for input during redisplay, and switching off there would end the composing
 whose first characters are just being inserted.

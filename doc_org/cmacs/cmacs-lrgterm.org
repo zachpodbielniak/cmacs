@@ -219,7 +219,7 @@ On Wayland the desktop's input method (ibus, fcitx, ... over text-input-v3) writ
 - A mouse click gives up what is being composed.
 - ~cmacs-lrgterm-input-method-state~ says what it is doing: whether the compositor offers one, whether it is wanted and enabled, and the caret it was told.
 
-*Internals.*  ~LrgInputMethod~ (libregnum) is given the caret once per poll with ~lrg_input_method_update_caret~ and answers with signals from inside of that call, on Emacs's thread; nothing waits.  ~cmacs-lrgwindow.c~ turns them into events, ~cmacs-lrg-input.el~ holds the policy.  While a command runs the last answer stands: Emacs polls for input during redisplay, and switching off there would end the composing whose first characters are just being inserted.
+*Internals.*  ~LrgInputMethod~ (libregnum) is given the caret and asked once per poll with ~lrg_input_method_update~; it hands ~cmacs-lrgwindow.c~, its client (~lrg_input_method_set_client~), the text from inside of that call, on Emacs's thread; nothing waits.  ~cmacs-lrgwindow.c~ turns it into events, ~cmacs-lrg-input.el~ holds the policy.  While a command runs the last answer stands: Emacs polls for input during redisplay, and switching off there would end the composing whose first characters are just being inserted.
 
 *** Keys of other layouts
 
