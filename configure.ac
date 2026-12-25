@@ -1276,8 +1276,11 @@ if test "$with_cmacs_libregnum" != "no"; then
   # wayland development files are there, and lrg-input-method.c and
   # lrg-clipboard-reader.c then call wl_proxy_* / wl_display_* directly.  temacs
   # gets the library from gowl's link line, cmacs-screensaver-render does not.
+  # harfbuzz: libregnum (>= 0.36.1) shapes text with it when it is there, and
+  # lrg-paint-font.c then calls hb_*.  temacs has it from Emacs's own font code,
+  # the renderer again does not.
   for cmacs_lrg_sm in luajit python3-embed gjs-1.0 girepository-2.0 fribidi \
-                      wayland-client; do
+                      harfbuzz wayland-client; do
     if $PKG_CONFIG --exists "$cmacs_lrg_sm" 2>/dev/null; then
       CMACS_LIBREGNUM_LIBS="$CMACS_LIBREGNUM_LIBS `$PKG_CONFIG --libs $cmacs_lrg_sm`"
     fi

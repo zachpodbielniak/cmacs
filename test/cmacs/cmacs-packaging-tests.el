@@ -480,6 +480,7 @@ renderer, which links libregnum alone, does not."
       (pcase-dolist (`(,symbol . ,lib)
                      '((" U wl_proxy_" . "-lwayland-client")
                        (" U fribidi_" . "-lfribidi")
+                       (" U hb_" . "-lharfbuzz")
                        (" U lua_" . "-lluajit")
                        (" U gjs_" . "-lgjs")
                        (" U xrCreate" . "-lopenxr_loader")
