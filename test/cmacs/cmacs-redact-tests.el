@@ -540,6 +540,136 @@ SPEC is (VAR NAME &optional FILE MODE)."
                          (expand-file-name "other.txt" root))))
         (delete-directory root t)))))
 
+(defvar cmacs-mcp-workspace-root)
+(defvar cmacs-redact--file-projects)
+(declare-function cmacs-project-tools--grep-result "cmacs-project-tools")
+
+(ert-deftest cmacs-redact-test-project-tools-obey-every-way-to-write-a-rule ()
+  "By ~, by the project's name, by a directory, and through a link."
+  (skip-unless (and (require 'cmacs-brigade-tools nil t)
+                    (require 'cmacs-project-tools nil t)
+                    (fboundp 'cmacs-project-tools--resolve)))
+  (require 'cmacs-core-tools)
+  (let* ((home (file-truename (make-temp-file "cmacs-redact-home" t)))
+         (process-environment (cons (concat "HOME=" home) process-environment))
+         (proj (file-name-as-directory (expand-file-name "proj" home)))
+         (cmacs-mcp-workspace-root proj)
+         (read (lambda (path)
+                 (cmacs-brigade-call-tool
+                  "project_read_file" (json-serialize `((path . ,path))))))
+         (refused "\\`Error: file not readable"))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "client-x" proj) t)
+          (make-directory (expand-file-name ".git" proj))
+          (write-region "contents\n" nil (expand-file-name "n.txt" proj)
+                        nil 'silent)
+          (write-region "contents\n" nil (expand-file-name "client-x/c.txt" proj)
+                        nil 'silent)
+          (make-symbolic-link (expand-file-name "client-x/c.txt" proj)
+                              (expand-file-name "plain" proj))
+          (cmacs-redact-tests--with-rules
+              '((:match ((:file . "/client-x/")) :exclude t))
+            (should (equal "contents\n" (funcall read "n.txt")))
+            (should (string-match-p refused (funcall read "client-x/c.txt")))
+            (should (string-match-p refused (funcall read "plain")))
+            (should (equal ".git/\nn.txt\t9" (cmacs-brigade-call-tool
+                                              "project_list_files" "{}")))
+            (should (equal "\"./n.txt:1:contents\""
+                           (cmacs-project-tools--grep-result
+                            "./n.txt:1:contents\n./client-x/c.txt:1:contents\n"
+                            proj))))
+          (cmacs-redact-tests--with-rules
+              '((:match ((:file . "\\`~/proj/n")) :exclude t))
+            (should (string-match-p refused (funcall read "n.txt")))
+            (should (equal "contents\n" (funcall read "client-x/c.txt"))))
+          (cmacs-redact-tests--with-rules
+              '((:match ((:project . "\\`proj\\'")) :exclude t))
+            (let ((cmacs-redact-resolve-projects t)
+                  (cmacs-redact--file-projects nil))
+              (should (string-match-p refused (funcall read "n.txt")))
+              (should (cmacs-redact-file-p (expand-file-name "n.txt" proj)))
+              (should-not (cmacs-redact-file-p
+                           (expand-file-name "x.txt" home))))))
+      (delete-directory home t))))
+
+(defvar cmacs-redact-tests--root)       ; below
+
+(ert-deftest cmacs-redact-test-a-relative-file-resource-is-refused ()
+  "The rules and the reader would each start from their own directory."
+  (cmacs-redact-tests--with-rules
+      '((:match ((:file . "/hidden-dir/")) :exclude t))
+    (let ((default-directory "/tmp/"))
+      (should-error (cmacs-redact-resource-guard "file" "a.txt"))
+      (should-error (cmacs-redact-resource-guard "file" "hidden-dir/../a"))
+      (should-not (cmacs-redact-resource-guard "file" "/tmp/a.txt"))))
+  ;; The C handler asks about, and reads, one and the same absolute name.
+  ;; A source check: nothing here speaks MCP.
+  (let ((source (expand-file-name "cmacs/mcp/cmacs-mcp-resources.c"
+                                  cmacs-redact-tests--root)))
+    (skip-unless (file-readable-p source))
+    (with-temp-buffer
+      (insert-file-contents source)
+      (re-search-forward "^handle_file_resource ")
+      (narrow-to-region (point) (progn (re-search-forward "^}") (point)))
+      (goto-char (point-min))
+      (should (re-search-forward "if (!g_path_is_absolute (path))" nil t))
+      (should (re-search-forward "canonical = g_canonicalize_filename" nil t))
+      (should (re-search-forward
+               "resource_allowed (\"file\", canonical)" nil t))
+      (should (re-search-forward "g_file_get_contents (canonical," nil t)))))
+
+(defvar cmacs-gsurf--page-title)
+
+(defmacro cmacs-redact-tests--with-held-page (uri title &rest body)
+  "Run BODY in a gsurf buffer `page' that holds a secret.
+URI and TITLE are what was known before.  Its live address and title
+signal, as the C primitives do under a hold."
+  (declare (indent 2))
+  `(let ((page (generate-new-buffer "*gsurf: My Bank 12345*")))
+     (unwind-protect
+         (cl-letf (((symbol-function 'cmacs-gsurf-secret-hold-p)
+                    (lambda (b) (eq b page)))
+                   ((symbol-function 'cmacs-gsurf-known-uri)
+                    (lambda (_b) ,uri))
+                   ((symbol-function 'cmacs-gsurf-get-uri)
+                    (lambda (&rest _) (error "Held")))
+                   ((symbol-function 'cmacs-gsurf-get-title)
+                    (lambda (&rest _) (error "Held")))
+                   ((symbol-function 'cmacs-gsurf-container-id) #'ignore))
+           (with-current-buffer page
+             (setq major-mode 'cmacs-gsurf-mode)
+             (setq-local cmacs-gsurf--page-title ,title))
+           ,@body)
+       (kill-buffer page))))
+
+(ert-deftest cmacs-redact-test-a-held-page-obeys-the-rules ()
+  "A page holding a secret is excluded and rewritten as before the hold."
+  (cmacs-redact-tests--with-rules
+      '((:match ((:url . "bank")) :exclude t)
+        (:match ((:title . "12345")) :replace ((:title "12345" "***"))))
+    (cmacs-redact-tests--with-held-page "https://bank.example/" "My Bank 12345"
+      (should (cmacs-redact-buffer-p page))
+      (should-not (cmacs-redact-buffer page))
+      (should-error (cmacs-redact-resource-guard "buffer" (buffer-name page))))
+    (cmacs-redact-tests--with-held-page "https://shop.example/" "My Bank 12345"
+      (should-not (cmacs-redact-buffer-p page))
+      (let ((shown (cmacs-redact-buffer page)))
+        (should-not (plist-get shown :title))
+        (should (equal "*gsurf: My Bank ***" (string-trim-right
+                                              (plist-get shown :buffer)
+                                              "\\*\\(?:<[0-9]+>\\)?")))))))
+
+(ert-deftest cmacs-redact-test-a-held-page-with-no-address-is-withheld ()
+  "Even with no rule at all: nobody can say what page it is."
+  (cmacs-redact-tests--with-rules nil
+    (dolist (uri '(nil ""))
+      (cmacs-redact-tests--with-held-page uri nil
+        (should (cmacs-redact-buffer-p page))
+        (should-not (cmacs-redact-buffer page))
+        (let ((cmacs-redact--as-model nil))
+          (should-not (cmacs-redact-buffer-p page)))))))
+
 ;;;; Never which rule
 
 (ert-deftest cmacs-redact-test-nothing-reveals-the-rule ()

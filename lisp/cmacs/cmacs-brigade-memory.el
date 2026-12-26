@@ -190,7 +190,8 @@ mismatch rather than as unexplained drift in result quality."
   :group 'cmacs-brigade-memory)
 
 (defcustom cmacs-brigade-chunk-overlap 200
-  "Bytes of the previous chunk repeated at the head of a split one."
+  "Bytes of the previous chunk repeated at the head of a split one.
+More than a third of `cmacs-brigade-chunk-target-bytes' counts as a third."
   :type 'integer
   :group 'cmacs-brigade-memory)
 
@@ -553,7 +554,8 @@ rather than the state plist, so the state stays private."
       ;; Abort discards the temporary; the live index never saw any of it.
       (ignore-errors (cmacs-brigade-index-writer-abort (plist-get st :writer)))
       (message "cmacs-brigade: build cancelled after %d chunks"
-               (plist-get st :total)))))
+               (plist-get st :total))
+      (cmacs-brigade-memory--drain-updates))))
 
 ;;;###autoload
 (defun cmacs-brigade-memory-build (&optional force)
@@ -726,38 +728,43 @@ looked at as many chunkless files as it is willing to in one turn."
       (setq cmacs-brigade-memory--build nil)
       (ignore-errors (cmacs-brigade-index-writer-abort (plist-get st :writer)))
       (message "cmacs-brigade: build failed after %d chunks: %s"
-               (plist-get st :total) why))))
+               (plist-get st :total) why)
+      (cmacs-brigade-memory--drain-updates))))
 
 (defun cmacs-brigade-memory--build-finish ()
   "Commit the built index and record what it was built from."
   (let ((st cmacs-brigade-memory--build))
     (setq cmacs-brigade-memory--build nil)
-    (condition-case err
-        (progn
-          (cmacs-brigade-index-writer-commit (plist-get st :writer))
-          (cmacs-brigade-memory--write-meta (nreverse (plist-get st :meta)))
-          (cmacs-brigade-memory--write-manifest
-           (list :version 1
-                 :model cmacs-brigade-embed-model
-                 :dim cmacs-brigade-embed-dim
-                 :chunk-target cmacs-brigade-chunk-target-bytes
-                 :chunk-overlap cmacs-brigade-chunk-overlap
-                 :count (plist-get st :total)
-                 :files (plist-get st :nfiles)
-                 :built-at (format-time-string "%FT%T%z")))
-          ;; The open index is the pre-build one; drop it so the next
-          ;; search maps what was just committed.
-          (ignore-errors (cmacs-brigade-memory-close))
-          (message "cmacs-brigade: indexed %d chunks from %d files in %s"
-                   (plist-get st :total) (plist-get st :nfiles)
-                   (format-seconds "%h:%.2m:%.2s"
-                                   (- (float-time) (plist-get st :t0))))
-          (plist-get st :total))
-      (error
-       (ignore-errors (cmacs-brigade-index-writer-abort (plist-get st :writer)))
-       (message "cmacs-brigade: could not commit the index: %s"
-                (error-message-string err))
-       nil))))
+    (prog1
+        (condition-case err
+            (progn
+              (cmacs-brigade-memory--stage-meta (nreverse (plist-get st :meta)))
+              (cmacs-brigade-index-writer-commit (plist-get st :writer))
+              (cmacs-brigade-memory--publish-meta)
+              (cmacs-brigade-memory--write-manifest
+               (list :version 1
+                     :model cmacs-brigade-embed-model
+                     :dim cmacs-brigade-embed-dim
+                     :chunk-target cmacs-brigade-chunk-target-bytes
+                     :chunk-overlap cmacs-brigade-chunk-overlap
+                     :count (plist-get st :total)
+                     :files (plist-get st :nfiles)
+                     :built-at (format-time-string "%FT%T%z")))
+              ;; The open index is the pre-build one; drop it so the next
+              ;; search maps what was just committed.
+              (ignore-errors (cmacs-brigade-memory-close))
+              (message "cmacs-brigade: indexed %d chunks from %d files in %s"
+                       (plist-get st :total) (plist-get st :nfiles)
+                       (format-seconds "%h:%.2m:%.2s"
+                                       (- (float-time) (plist-get st :t0))))
+              (plist-get st :total))
+          (error
+           (ignore-errors (cmacs-brigade-index-writer-abort (plist-get st :writer)))
+           (message "cmacs-brigade: could not commit the index: %s"
+                    (error-message-string err))
+           nil))
+      ;; Files that changed while this ran: it may have read them before.
+      (cmacs-brigade-memory--drain-updates))))
 
 ;; A build in flight owns a temporary index directory.  Exiting without
 ;; discarding it leaves that behind to be found later and puzzled over.
@@ -790,11 +797,24 @@ heading path above it."
 (defun cmacs-brigade-memory--meta-file ()
   (expand-file-name "meta.eld" cmacs-brigade-memory-index-dir))
 
-(defun cmacs-brigade-memory--write-meta (meta)
-  (with-temp-file (cmacs-brigade-memory--meta-file)
+(defun cmacs-brigade-memory--stage-meta (meta)
+  "Write META beside the metadata file, for `--publish-meta' to put there.
+Before the vectors are committed: on a full disk this is what fails, and
+vectors with another index's metadata would be worse than an old index."
+  (with-temp-file (concat (cmacs-brigade-memory--meta-file) ".new")
     (let ((print-length nil) (print-level nil))
       (prin1 (vconcat meta) (current-buffer))
       (insert "\n"))))
+
+(defun cmacs-brigade-memory--publish-meta ()
+  "Put the staged metadata in place."
+  (let ((file (cmacs-brigade-memory--meta-file)))
+    (rename-file (concat file ".new") file t)))
+
+(defun cmacs-brigade-memory--write-meta (meta)
+  "Replace the index's metadata with META."
+  (cmacs-brigade-memory--stage-meta meta)
+  (cmacs-brigade-memory--publish-meta))
 
 (defvar cmacs-brigade-memory--meta nil
   "Cached chunk metadata vector, parallel to the index rows.")
@@ -971,9 +991,10 @@ non-nil when an update was started or queued."
           (let ((new (nreverse (plist-get st :rows))))
             (dolist (r new)
               (cmacs-brigade-index-writer-add writer (cdr r)))
+            (cmacs-brigade-memory--stage-meta (append (reverse kept) (mapcar #'car new)))
             (cmacs-brigade-index-writer-commit writer)
             (setq writer nil)
-            (cmacs-brigade-memory--write-meta (append (nreverse kept) (mapcar #'car new)))
+            (cmacs-brigade-memory--publish-meta)
             (let ((m (cmacs-brigade-memory-manifest)))
               (cmacs-brigade-memory--write-manifest
                (plist-put (plist-put m :count (+ (length kept) (length new)))
@@ -997,14 +1018,23 @@ non-nil when an update was started or queued."
                n (- (float-time) (plist-get st :t0))))
     (dolist (cb (plist-get st :callbacks))
       (ignore-errors (funcall cb n)))
-    ;; Anything that arrived meanwhile.
-    (when cmacs-brigade-memory--update-queue
-      (let ((queue cmacs-brigade-memory--update-queue))
-        (setq cmacs-brigade-memory--update-queue nil)
-        (cmacs-brigade-memory-update-files
-         (mapcar #'car queue)
-         (let ((cbs (apply #'append (mapcar #'cdr queue))))
-           (and cbs (lambda (k) (dolist (cb cbs) (ignore-errors (funcall cb k)))))))))))
+    (cmacs-brigade-memory--drain-updates)))
+
+(defun cmacs-brigade-memory--drain-updates ()
+  "Update the files that were waiting for a build or an update to end."
+  (when cmacs-brigade-memory--update-queue
+    (let* ((queue cmacs-brigade-memory--update-queue)
+           (cbs (apply #'append (mapcar #'cdr queue)))
+           (told nil)
+           (tell (lambda (k)
+                   (setq told t)
+                   (dolist (cb cbs) (ignore-errors (funcall cb k))))))
+      (setq cmacs-brigade-memory--update-queue nil)
+      ;; Refused when a failed build left no index to update; whoever
+      ;; waits is told that too.
+      (unless (or (cmacs-brigade-memory-update-files (mapcar #'car queue) tell)
+                  told)
+        (funcall tell nil)))))
 
 (defun cmacs-brigade-memory--lexical (query limit)
   "Return paths matching QUERY literally, best first, via ripgrep.
@@ -1147,9 +1177,11 @@ relevant to a question.  Returns ranked excerpts with their source
 paths.  Use this before answering anything about the user's own
 decisions, projects, or history."
   ((query string "What to look for, phrased as a question or topic")
-   (k integer "How many results to return" :optional t :default 8))
+   (k integer "How many results to return, 50 at most" :optional t
+      :default 8))
   :group 'memory
-  (let ((results (cmacs-brigade-memory-search query (or k 8))))
+  (let ((results (cmacs-brigade-memory-search
+                  query (max 1 (min 50 (or k 8))))))
     (if (null results)
         "No matching material in the index."
       (mapconcat

@@ -165,11 +165,8 @@ The stubbed rules exclude the buffers named in
                 (lambda (&rest args)
                   (replace-regexp-in-string "hunter2" "[redacted]"
                                             (car args) t t)))
-               ((symbol-function 'cmacs-redact-event)
-                (lambda (&rest args)
-                  (let ((file (plist-get (car args) :file)))
-                    (and (not (and file (string-match-p "secret" file)))
-                         (car args))))))
+               ((symbol-function 'cmacs-redact-file-p)
+                (lambda (file) (string-match-p "secret" file))))
        (let ((load-prefer-newer t))
          (load (expand-file-name "lisp/cmacs/cmacs-core-tools" root) nil t)
          (dolist (family (cmacs-core-tools-tests--family-files))
@@ -670,6 +667,21 @@ Tools that only move the selection are destructive and not confirmed."
                "* Nope\n** Deeper\nmade\n"
                (with-current-buffer buffer (buffer-string)))))))
 
+(ert-deftest cmacs-core-tools-test-org-insert-slash-in-title ()
+  "A title with a slash in it is a title before it is a path."
+  (cmacs-core-tools-tests--with-tools
+    (cmacs-core-tools-tests--with-buffer "cct-orgslash"
+        "* TCP/IP\nold\n* A\n** B\n"
+      (with-current-buffer buffer (org-mode))
+      (dolist (create '(nil t))
+        (cmacs-core-tools-tests--call
+         "insert_org" "buffer" "cct-orgslash" "text" "new"
+         "heading" "TCP/IP" "create" create))
+      (cmacs-core-tools-tests--call
+       "insert_org" "buffer" "cct-orgslash" "text" "below" "heading" "A/B")
+      (should (equal (with-current-buffer buffer (buffer-string))
+                     "* TCP/IP\nold\nnew\nnew\n* A\n** B\nbelow\n")))))
+
 (ert-deftest cmacs-core-tools-test-org-json-keys-match-c ()
   "The transcribed org walker emits the keys the C template emits.
 The template in cmacs-eval-dispatch.c still serves the D-Bus interface,
@@ -1112,13 +1124,7 @@ The bugs these guard against never return, so they cannot run here."
                      "\"GLib\nGio\""))
       (should (equal (cmacs-core-tools-tests--call
                       "gi_describe" "namespace" "Gio" "symbol" "File")
-                     "\"Gio.File\"")))
-    ;; Neither function exists in the tree today; the tool says so.
-    (unless (fboundp 'gi-describe)
-      (should (string-match-p
-               "gi-describe.* is not defined"
-               (cmacs-core-tools-tests--error
-                "gi_describe" "namespace" "Gio" "symbol" "File"))))))
+                     "\"Gio.File\"")))))
 
 (provide 'cmacs-core-tools-tests)
 

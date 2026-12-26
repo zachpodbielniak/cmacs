@@ -38,7 +38,7 @@
 
 (declare-function cmacs-redact-buffer-p "cmacs-redact" (buffer-or-name))
 (declare-function cmacs-redact-text "cmacs-redact" (string))
-(declare-function cmacs-redact-event "cmacs-redact" (plist))
+(declare-function cmacs-redact-file-p "cmacs-redact" (file))
 
 (defconst cmacs-core-tools-no-buffer-format
   "No such buffer, or it is not available: %s"
@@ -88,16 +88,15 @@ For the tools that may create the buffer they are given (`create_buffer',
   (require 'cmacs-redact)
   (cmacs-redact-text (or string "")))
 
-(defun cmacs-core-tools-file-hidden-p (file &optional project)
-  "Non-nil when the redaction rules exclude FILE, a file of PROJECT.
-A file on disk is described to the rules the way the journal describes a
-buffer visiting it -- kind `buffer' with :file and :project -- so a rule
-written to keep a file out of the journal keeps it out of a tool result
-without having to be written twice."
+(defun cmacs-core-tools-file-hidden-p (file &optional _project)
+  "Non-nil when the redaction rules exclude FILE.
+`cmacs-redact-file-p' describes a file on disk to the rules the way the
+journal describes a buffer visiting it -- its name with ~ for the home
+directory, its project's name -- and also as the file a link leads to.
+So a rule written to keep a file out of the journal keeps it out of a
+tool result without having to be written twice."
   (require 'cmacs-redact)
-  (null (cmacs-redact-event
-         (append (list :kind 'buffer :file file)
-                 (and project (list :project project))))))
+  (and (cmacs-redact-file-p file) t))
 
 (provide 'cmacs-core-tools)
 

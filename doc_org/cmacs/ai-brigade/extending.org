@@ -43,7 +43,7 @@ Tool-level keywords:
 | Keyword        | Meaning                                                       |
 |----------------+---------------------------------------------------------------|
 | =:group=         | Allowlist vocabulary — an agent can ask for the whole group   |
-| =:destructive=   | Excluded from read-only agents unless named explicitly        |
+| =:destructive=   | An in-process agent has it only when its =tools:= names it    |
 | =:confirm=       | =nil= / =ask= / =always= — gated before dispatch, via the approval handler |
 | =:async=         | Body receives a =done= callback instead of returning           |
 | =:timeout=       | Seconds before an async tool is failed and reaped              |

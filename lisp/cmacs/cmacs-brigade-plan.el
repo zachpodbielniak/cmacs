@@ -338,8 +338,20 @@ yet, and means there is nothing to restore."
        (and (stringp cost) (round (* 1000000 (string-to-number cost))))
        (org-entry-get nil "BRIGADE-ERROR")))))
 
-(defun cmacs-brigade-plan--adopt-entry (id plan)
-  "Adopt the entry at point under ID, applying any pending command."
+(defun cmacs-brigade-plan--shown-state ()
+  "The runtime state last written on the entry at point; `draft' if none."
+  (let ((shown (org-entry-get nil "BRIGADE-STATE")))
+    (if shown (intern (string-trim shown)) 'draft)))
+
+(defun cmacs-brigade-plan--adopt-entry (id plan &optional asked)
+  "Adopt the entry at point under ID in PLAN, applying any command.
+
+A keyword is a command only when somebody changed it: when it is not the
+one the entry's own `:BRIGADE-STATE:' is shown by.  Renders wait for idle
+time, so a task queued a moment ago still says TODO here, and reading
+that as \"back to draft\" took queued tasks out of the queue whenever
+another one was added to the file.  ASKED non-nil says the keyword was
+just set by hand and always is one."
   (let* ((entry (cmacs-brigade-plan--read-entry))
          ;; :MODEL:, :TOOLS:, :BUDGET: and :ISOLATION: on the headline are
          ;; intent, and have to reach the runner.  The runtime record
@@ -367,9 +379,17 @@ yet, and means there is nothing to restore."
                      (or (cmacs-brigade-plan--restore-entry id) record)
                    record))
          (current (plist-get record :state))
-         (wanted (alist-get (or (plist-get entry :keyword) "TODO")
-                            cmacs-brigade-plan-keyword->command
-                            nil nil #'equal)))
+         (shown (cmacs-brigade-plan--shown-state))
+         (keyword (or (plist-get entry :keyword) "TODO"))
+         (wanted (and (or asked
+                          (not (equal keyword
+                                      (cmacs-brigade-plan--keyword-for shown))))
+                      (alist-get keyword cmacs-brigade-plan-keyword->command
+                                 nil nil #'equal))))
+    ;; What was running when cmacs stopped comes back `interrupted'; the
+    ;; file has to learn that, since nothing else will change it.
+    (when (and (eq current 'interrupted) (not (eq shown current)))
+      (cmacs-brigade-plan-queue-render plan (list record)))
     (if (or (null wanted) (eq wanted current))
         (list :id id :state current)
       ;; The keyword differs from the runtime state, so the human asked
@@ -721,7 +741,7 @@ are never moved or reordered -- order is the human's."
     (let ((id (cmacs-brigade-plan--entry-id)))
       (when (and id (cmacs-brigade-plan--task-p))
         (let ((res (cmacs-brigade-plan--adopt-entry
-                    id (or (buffer-file-name) (buffer-name)))))
+                    id (or (buffer-file-name) (buffer-name)) 'asked)))
           (when (plist-get res :rejected)
             (message "cmacs-brigade: %s" (plist-get res :reason))))))))
 

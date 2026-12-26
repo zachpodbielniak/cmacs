@@ -45,6 +45,8 @@
 (require 'cmacs-brigade-agent-def)
 (require 'cl-lib)
 (require 'subr-x)
+(require 'seq)
+(require 'time-date)
 
 (defgroup cmacs-brigade-schedule nil
   "Scheduled agent runs."
@@ -118,6 +120,7 @@ rather than looping forever."
 (defvar cmacs-brigade-schedule-fired-functions nil
   "Abnormal hook run with the schedule plist and task id when one fires.")
 
+(defvar cmacs-brigade-restrict-privileged-tools)
 (declare-function cmacs-brigade-plan-adopt "cmacs-brigade-plan")
 (declare-function cmacs-brigade-plan-mode "cmacs-brigade-plan")
 ;; Private to the plan layer, but exactly the right primitives: one
@@ -316,13 +319,42 @@ anything it cannot read, rather than quietly scheduling the wrong time."
 
 ;;;; Next fire
 ;;
-;; Field-wise fast-forward rather than minute-stepping: a schedule like
-;; "0 3 1 1 *" is one match in 525,600 minutes, and walking it a minute
-;; at a time to find out would be absurd.  Advancing the coarsest field
-;; that fails converges in a few hundred steps at worst.
+;; Day by day over the calendar, and only inside a day that matches by the
+;; clock: a schedule like "0 3 1 1 *" is one match in 525,600 minutes, and
+;; walking it a minute at a time to find out would be absurd.  Counting
+;; days also bounds the search for one that never comes.
 
-(defun cmacs-brigade-schedule--encode (sec min hour day month year)
-  (encode-time (list sec min hour day month year nil -1 nil)))
+(defun cmacs-brigade-schedule--offset (time)
+  "Seconds local time is ahead of UTC at TIME."
+  (car (current-time-zone time)))
+
+(defun cmacs-brigade-schedule--at (min hour day month year)
+  "The moment the clock first shows HOUR:MIN on DAY, MONTH, YEAR.
+
+A time the clock skips when it goes forward is the moment it jumps, so
+that the job runs that day.  A time it shows twice when it goes back is
+the first of the two."
+  (let* ((time (encode-time (list 0 min hour day month year nil -1 nil)))
+         (shown (decode-time time))
+         (before (cmacs-brigade-schedule--offset (time-subtract time 10800))))
+    (if (and (= (nth 1 shown) min) (= (nth 2 shown) hour)
+             (= (nth 3 shown) day))
+        (let* ((back (- before (cmacs-brigade-schedule--offset time)))
+               (first (time-subtract time back)))
+          (if (and (> back 0)
+                   (equal (seq-subseq (decode-time first) 1 6)
+                          (seq-subseq shown 1 6)))
+              first
+            time))
+      ;; Read with the offset from before the jump it is past the jump;
+      ;; walk back to where the new offset began.
+      (let* ((past (encode-time (list 0 min hour day month year nil nil
+                                      before)))
+             (after (cmacs-brigade-schedule--offset past)))
+        (while (= after (cmacs-brigade-schedule--offset
+                         (time-subtract past 60)))
+          (setq past (time-subtract past 60)))
+        past))))
 
 (defun cmacs-brigade-schedule--day-matches (spec dom dow)
   "Whether DOM/DOW satisfy SPEC's day fields.
@@ -341,50 +373,80 @@ has used cron before."
      (dom-star dow-ok)
      (t dom-ok))))
 
+(defun cmacs-brigade-schedule--next-in-day (spec from day month year)
+  "The first time SPEC fires on DAY, MONTH, YEAR not before FROM, or nil.
+The day is known to match."
+  (let ((minutes (plist-get spec :minute))
+        (hours (plist-get spec :hour))
+        (found nil))
+    (if (cmacs-brigade-schedule--every-p hours 'hour)
+        ;; Every hour means every hour that passes, so both of an hour the
+        ;; clock shows twice.  Minute by minute, because an hour need not
+        ;; start on a multiple of sixty of them.
+        (let ((time (cmacs-brigade-schedule--at 0 0 day month year))
+              (dd nil))
+          (when (time-less-p time from) (setq time from))
+          (while (and (not found)
+                      (setq dd (decode-time time))
+                      (= day (nth 3 dd)))
+            (if (memq (nth 1 dd) minutes)
+                (setq found time)
+              (setq time (time-add time 60)))))
+      ;; A time of day: once each, whatever the clock does.
+      (cl-loop for hour in hours until found do
+               (cl-loop for min in minutes until found
+                        for time = (cmacs-brigade-schedule--at
+                                    min hour day month year)
+                        unless (time-less-p time from)
+                        do (setq found time))))
+    found))
+
 (defun cmacs-brigade-schedule-next (spec &optional after)
   "Return the next time SPEC fires strictly after AFTER, or nil.
 
-AFTER defaults to now.  nil means the search hit
-`cmacs-brigade-schedule-max-horizon-days' without a match, which for a
-cron expression means it can never fire."
+AFTER defaults to now.  nil means no day within
+`cmacs-brigade-schedule-max-horizon-days' matches, which for a cron
+expression means it can never fire -- the 30th of February.
+
+A daylight-saving change neither loses a run nor doubles it: a time of
+day the clock skips fires when it jumps, and one it shows twice fires
+the first time.  An expression whose hour is every hour goes by the
+hours that pass instead."
   (let ((after (or after (current-time))))
     (pcase (plist-get spec :kind)
       ('reboot nil)
       ('every (time-add after (plist-get spec :interval)))
       (_
-       ;; Start at the top of the next minute: firing is minute-grained,
-       ;; and "strictly after" must not return the current minute again.
-       (let* ((t0 (time-add after 60))
-              (d (decode-time t0))
-              (sec 0)
-              (min (nth 1 d)) (hour (nth 2 d))
+       ;; From the top of the next minute: firing is minute-grained, and
+       ;; "strictly after" must not return the current minute again.
+       (let* ((d (decode-time after nil 'integer))
+              (from (time-add (time-convert after 'integer)
+                              (- 60 (nth 0 d))))
+              (d (decode-time from))
               (day (nth 3 d)) (month (nth 4 d)) (year (nth 5 d))
-              (limit (* cmacs-brigade-schedule-max-horizon-days 24 60))
-              (steps 0)
+              (left cmacs-brigade-schedule-max-horizon-days)
               result)
-         (while (and (null result) (< steps limit))
-           (setq steps (1+ steps))
-           (let* ((now (cmacs-brigade-schedule--encode sec min hour day
-                                                       month year))
-                  (dd (decode-time now)))
-             ;; Re-decode every iteration: arithmetic on the raw fields
-             ;; can produce day 32, and only encode/decode knows what
-             ;; that means in this month.
-             (setq min (nth 1 dd) hour (nth 2 dd) day (nth 3 dd)
-                   month (nth 4 dd) year (nth 5 dd))
+         (while (and (null result) (>= left 0))
+           (let ((length (date-days-in-month year month)))
              (cond
               ((not (memq month (plist-get spec :month)))
-               ;; Skip to the first of next month.
-               (setq month (1+ month) day 1 hour 0 min 0)
-               (when (> month 12) (setq month 1 year (1+ year))))
-              ((not (cmacs-brigade-schedule--day-matches
-                     spec day (nth 6 dd)))
-               (setq day (1+ day) hour 0 min 0))
-              ((not (memq hour (plist-get spec :hour)))
-               (setq hour (1+ hour) min 0))
-              ((not (memq min (plist-get spec :minute)))
-               (setq min (1+ min)))
-              (t (setq result now)))))
+               (setq left (- left (1+ (- length day)))
+                     day length))
+              ((cmacs-brigade-schedule--day-matches
+                spec day
+                ;; The weekday of a date, so asked of UTC, which has no
+                ;; missing hours.
+                (nth 6 (decode-time
+                        (encode-time (list 0 0 12 day month year nil nil 0))
+                        0)))
+               (setq result (cmacs-brigade-schedule--next-in-day
+                             spec from day month year)
+                     left (1- left)))
+              (t (setq left (1- left))))
+             (setq day (1+ day))
+             (when (> day length)
+               (setq day 1 month (1+ month))
+               (when (> month 12) (setq month 1 year (1+ year))))))
          result)))))
 
 (defun cmacs-brigade-schedule-next-runs (expr n &optional after)
@@ -392,9 +454,10 @@ cron expression means it can never fire."
   (let ((spec (cmacs-brigade-schedule-parse expr))
         (at (or after (current-time)))
         out)
-    (dotimes (_ n)
-      (let ((next (cmacs-brigade-schedule-next spec at)))
-        (when next (push next out) (setq at next))))
+    (while (and (> n 0)
+                (setq at (cmacs-brigade-schedule-next spec at)))
+      (push at out)
+      (setq n (1- n)))
     (nreverse out)))
 
 
@@ -640,20 +703,36 @@ overriding a model or a tool list means rather than two that drift."
 (defvar cmacs-brigade-schedule--last nil
   "Alist of schedule id -> last fire time, as a float.")
 
+(defvar cmacs-brigade-schedule--settled nil
+  "Alist of schedule id -> (TIME . CRON): settled up to TIME.
+
+What was due before TIME has run, or was skipped, or was never asked for
+because the schedule was not there yet; so the next run is counted from
+TIME, or from the last one if that is later.  CRON is the expression it
+was for, nil while the schedule is disabled: with another one the count
+starts afresh.")
+
 (defun cmacs-brigade-schedule--load-state ()
   (let ((file (cmacs-brigade-schedule--state-file)))
-    (setq cmacs-brigade-schedule--last
-          (when (file-readable-p file)
-            (ignore-errors
-              (with-temp-buffer
-                (insert-file-contents file)
-                (read (current-buffer))))))))
+    (setq cmacs-brigade-schedule--last nil
+          cmacs-brigade-schedule--settled nil)
+    (when (file-readable-p file)
+      ;; Two forms, the second absent from a file an older cmacs wrote.
+      (ignore-errors
+        (with-temp-buffer
+          (insert-file-contents file)
+          (setq cmacs-brigade-schedule--last (read (current-buffer))
+                cmacs-brigade-schedule--settled
+                (ignore-errors (read (current-buffer)))))))))
 
 (defun cmacs-brigade-schedule--save-state ()
   (let ((file (cmacs-brigade-schedule--state-file)))
     (make-directory (file-name-directory file) t)
     (with-temp-file file
-      (prin1 cmacs-brigade-schedule--last (current-buffer)))))
+      (prin1 cmacs-brigade-schedule--last (current-buffer))
+      (insert "\n")
+      (prin1 cmacs-brigade-schedule--settled (current-buffer))
+      (insert "\n"))))
 
 (defun cmacs-brigade-schedule-last-fire (id)
   "When ID last fired, or nil."
@@ -663,6 +742,25 @@ overriding a model or a tool list means rather than two that drift."
   (setf (alist-get id cmacs-brigade-schedule--last nil nil #'equal)
         (float-time))
   (cmacs-brigade-schedule--save-state))
+
+(defun cmacs-brigade-schedule--settle (sched &optional time)
+  "Record that SCHED owes nothing from before TIME, which is now if nil."
+  (setf (alist-get (plist-get sched :id) cmacs-brigade-schedule--settled
+                   nil nil #'equal)
+        (cons (float-time time)
+              (and (plist-get sched :enabled) (plist-get sched :cron))))
+  (cmacs-brigade-schedule--save-state))
+
+(defun cmacs-brigade-schedule--since (sched)
+  "The time to count SCHED's next run from, or nil when that is not known.
+nil for one not seen before, or not with this expression, or not
+enabled when last seen."
+  (let* ((id (plist-get sched :id))
+         (last (cmacs-brigade-schedule-last-fire id))
+         (settled (cdr (assoc id cmacs-brigade-schedule--settled))))
+    (cond ((null settled) last)
+          ((equal (cdr settled) (plist-get sched :cron))
+           (if last (max last (car settled)) (car settled))))))
 
 
 ;;;; Firing
@@ -750,12 +848,16 @@ overriding a model or a tool list means rather than two that drift."
         ;; Due means "the next fire computed from the last one has
         ;; arrived".  Anchoring on the last fire rather than on now is
         ;; what stops a timer that runs a few seconds early from
-        ;; skipping the slot entirely.
-        (let* ((last (cmacs-brigade-schedule-last-fire (plist-get s :id)))
-               (from (if last (seconds-to-time last)
-                       (time-subtract now 60)))
-               (next (cmacs-brigade-schedule--due s from)))
-          (when (and next (time-less-p next now))
+        ;; skipping the slot entirely.  One written into the file by hand
+        ;; and not seen before is given the minute this tick is for.
+        (unless (cmacs-brigade-schedule--since s)
+          (cmacs-brigade-schedule--settle s (time-subtract now 60)))
+        (let ((next (cmacs-brigade-schedule--due
+                     s (cmacs-brigade-schedule--since s))))
+          (when (and next (not (time-less-p now next)))
+            ;; Before it runs: one that fails has had its turn, and must
+            ;; not be due again the moment the timer is re-armed.
+            (cmacs-brigade-schedule--settle s now)
             (condition-case err
                 (cmacs-brigade-schedule-fire s)
               (error (message "cmacs-brigade-schedule: %s failed: %s"
@@ -768,9 +870,23 @@ overriding a model or a tool list means rather than two that drift."
   (when cmacs-brigade-schedule--timer
     (cancel-timer cmacs-brigade-schedule--timer)
     (setq cmacs-brigade-schedule--timer nil))
-  (let ((soonest nil))
+  (let ((soonest nil)
+        (now (current-time)))
     (dolist (s (cmacs-brigade-schedule-list))
-      (let ((next (cmacs-brigade-schedule--due s)))
+      ;; Counted from what is settled, not from now: from now an interval
+      ;; never gets any shorter.
+      (cond
+       ((not (plist-get s :enabled))
+        (let ((settled (assoc (plist-get s :id)
+                              cmacs-brigade-schedule--settled)))
+          (unless (and settled (null (cddr settled)))
+            (cmacs-brigade-schedule--settle s))))
+       ((not (cmacs-brigade-schedule--since s))
+        (cmacs-brigade-schedule--settle s)))
+      (let ((next (cmacs-brigade-schedule--due
+                   s (cmacs-brigade-schedule--since s))))
+        (when (and next (time-less-p next now))
+          (setq next now))
         (when (and next (or (null soonest) (time-less-p next soonest)))
           (setq soonest next))))
     (when soonest
@@ -785,10 +901,10 @@ overriding a model or a tool list means rather than two that drift."
   "Fire anything missed while cmacs was not running."
   (let ((now (current-time)))
     (dolist (s (cmacs-brigade-schedule-list))
-      (let ((last (cmacs-brigade-schedule-last-fire (plist-get s :id))))
-        (when (and (plist-get s :enabled) last
+      (let ((since (cmacs-brigade-schedule--since s)))
+        (when (and (plist-get s :enabled) since
                    (eq (plist-get s :catchup) 'run))
-          (let ((next (cmacs-brigade-schedule--due s (seconds-to-time last))))
+          (let ((next (cmacs-brigade-schedule--due s since)))
             (when (and next (time-less-p next now)
                        ;; A machine off for a month must not wake up and
                        ;; fire a month of backlog.
@@ -796,7 +912,24 @@ overriding a model or a tool list means rather than two that drift."
                           cmacs-brigade-schedule-catchup-grace))
               (message "cmacs-brigade-schedule: catching up %s"
                        (plist-get s :title))
-              (ignore-errors (cmacs-brigade-schedule-fire s)))))))))
+              (ignore-errors (cmacs-brigade-schedule-fire s)))))))
+    ;; What was missed and not run above is forgotten here, or the first
+    ;; tick of any other schedule would find it due.
+    (dolist (s (cmacs-brigade-schedule-list))
+      (let ((since (cmacs-brigade-schedule--since s)))
+        (when (plist-get s :enabled)
+          (let ((next (and since (cmacs-brigade-schedule--due s since))))
+            (when (or (null since)
+                      (and next (time-less-p next now)))
+              (cmacs-brigade-schedule--settle s now))))))))
+
+(defun cmacs-brigade-schedule--upcoming (sched)
+  "When SCHED is next expected to fire, for showing, or nil."
+  (let* ((since (cmacs-brigade-schedule--since sched))
+         (next (and since (cmacs-brigade-schedule--due sched since))))
+    (if (and next (time-less-p nil next))
+        next
+      (cmacs-brigade-schedule--due sched))))
 
 ;;;###autoload
 (define-minor-mode cmacs-brigade-schedule-mode
@@ -954,7 +1087,9 @@ written; TITLE is reduced to one and PROMPT may be any text."
          nil nil))
       (when killed (save-buffer)))
     (setq cmacs-brigade-schedule--last
-          (assoc-delete-all id cmacs-brigade-schedule--last))
+          (assoc-delete-all id cmacs-brigade-schedule--last)
+          cmacs-brigade-schedule--settled
+          (assoc-delete-all id cmacs-brigade-schedule--settled))
     (cmacs-brigade-schedule--save-state)
     (cmacs-brigade-schedule-reload)
     killed))
@@ -975,7 +1110,7 @@ written; TITLE is reduced to one and PROMPT may be any text."
                     "M-x cmacs-brigade-schedule-from-prompt, or edit\n"
                     (cmacs-brigade-schedule--file) "\n")
           (dolist (s schedules)
-            (let ((next (cmacs-brigade-schedule--due s))
+            (let ((next (cmacs-brigade-schedule--upcoming s))
                   (last (cmacs-brigade-schedule-last-fire (plist-get s :id))))
               (insert (propertize (plist-get s :title) 'face 'bold)
                       (if (plist-get s :enabled) ""
@@ -1009,7 +1144,7 @@ written; TITLE is reduced to one and PROMPT may be any text."
      (when schedules
        (mapcar
         (lambda (s)
-          (let ((next (cmacs-brigade-schedule--due s)))
+          (let ((next (cmacs-brigade-schedule--upcoming s)))
             (format "%-28s %-16s %s"
                     (truncate-string-to-width (plist-get s :title) 28)
                     (plist-get s :cron)
@@ -1047,9 +1182,11 @@ external client are no brigade task and are not limited."
                    (cl-every
                     (lambda (name)
                       (or (cmacs-brigade-tool-allowed-p (or held "") name)
-                          ;; A group never carries its privileged tools,
-                          ;; so naming one asks for the others only.
-                          (and (not (equal name wire))
+                          ;; While privileged tools are restricted, a
+                          ;; group does not carry them, so naming one
+                          ;; asks for the others only.
+                          (and cmacs-brigade-restrict-privileged-tools
+                               (not (equal name wire))
                                (cmacs-brigade-tool-privileged-p name))))
                     (split-string (cmacs-brigade-allowlist-expand wire)
                                   "[, \t\n]+" t)))))
@@ -1072,7 +1209,7 @@ cron expression, and when it next fires."
       (if (null schedules) "No schedules are configured."
         (mapconcat
          (lambda (s)
-           (let ((next (cmacs-brigade-schedule--due s)))
+           (let ((next (cmacs-brigade-schedule--upcoming s)))
              (format "%s [%s]\n  cron: %s (%s)\n  agent: %s  model: %s\n\
   enabled: %s  next: %s"
                      (plist-get s :title) (plist-get s :id)
@@ -1092,7 +1229,7 @@ means what you intended."
      (count integer "How many upcoming times to show" :optional t))
     :group 'schedule
     (condition-case err
-        (let* ((n (or count 5))
+        (let* ((n (max 1 (min 50 (or count 5))))
                (runs (cmacs-brigade-schedule-next-runs cron n)))
           (format "%s means: %s\nNext %d:\n%s"
                   cron (cmacs-brigade-schedule-describe cron) (length runs)

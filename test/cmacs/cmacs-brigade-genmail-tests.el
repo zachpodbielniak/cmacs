@@ -702,6 +702,34 @@ normal Tuesday."
   (should-not (cmacs-brigade-genmail-query
                "subject:zzz-definitely-no-such-message-zzz" 1)))
 
+(ert-deftest cmacs-brigade-genmail-mail-read-is-the-whole-message ()
+  "Decoded, and with what is below a quote or a signature mark."
+  (skip-unless (cmacs-brigade-genmail-tests--available-p))
+  (let ((file (make-temp-file "genmail-msg")))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'binary))
+            (write-region
+             (concat "From: a@example.com\nSubject: s\nMIME-Version: 1.0\n"
+                     "Content-Type: multipart/alternative; boundary=\"B\"\n\n"
+                     "--B\nContent-Type: text/plain; charset=utf-8\n"
+                     "Content-Transfer-Encoding: base64\n\n"
+                     (base64-encode-string
+                      (encode-coding-string
+                       "café\n> quoted\n-- \nsig\nbelow\n" 'utf-8))
+                     "\n--B--\n")
+             nil file nil 'silent))
+          (cl-letf (((symbol-function 'cmacs-brigade-genmail-query)
+                     (lambda (&rest _)
+                       (list (list :path file :subject "s"
+                                   :from '((:email "a@example.com")))))))
+            (let ((text (cmacs-brigade-call-tool "mail_read"
+                                                 "{\"msgid\":\"x\"}")))
+              (dolist (part '("café" "> quoted" "sig" "below"))
+                (should (string-search part text)))
+              (should-not (string-search "Content-Transfer" text)))))
+      (delete-file file))))
+
 (provide 'cmacs-brigade-genmail-tests)
 
 ;;; cmacs-brigade-genmail-tests.el ends here

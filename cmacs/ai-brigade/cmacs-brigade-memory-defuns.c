@@ -79,7 +79,8 @@ DEFUN ("cmacs-brigade-chunk-string", Fcmacs_brigade_chunk_string,
 
 PATH names the document and seeds each chunk's breadcrumb.  TARGET is the
 soft chunk size in bytes (nil selects the default) and OVERLAP is how
-much of a split chunk is repeated at the head of the next one.
+much of a split chunk is repeated at the head of the next one, at most a
+third of TARGET.
 
 Each element is a plist with :text, :heading, :start and :length.  The
 :heading is a synthetic breadcrumb ("path > Section > Subsection")
@@ -207,7 +208,11 @@ trade recall for single-digit milliseconds.  */)
   CHECK_FIXNAT (k);
 
   dim = cmacs_brigade_index_dim (ix);
-  want = (guint) XFIXNUM (k);
+  /* K comes from a model.  No more rows than there are, which also
+     bounds what is allocated: GLib aborts when it cannot allocate.  */
+  want = (guint) MIN ((guint64) XFIXNAT (k),
+                      MIN (cmacs_brigade_index_count (ix),
+                           (guint64) G_MAXINT));
   if (want == 0) return Qnil;
 
   /* Accept either a vector or a list; callers building a query by hand

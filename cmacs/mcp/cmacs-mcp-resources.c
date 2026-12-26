@@ -92,6 +92,7 @@ handle_file_resource (McpServer   *server,
                       gpointer     user_data)
 {
   const gchar *path;
+  g_autofree gchar *canonical = NULL;
   g_autofree gchar *content = NULL;
   g_autoptr (GError) error = NULL;
   McpResourceContents *rc;
@@ -104,10 +105,19 @@ handle_file_resource (McpServer   *server,
   else
     path = uri;
 
-  if (!resource_allowed ("file", path))
+  /* The rules must be asked about the very file that is read.  Lisp
+     resolves a relative name against a buffer's directory, a "~" against
+     the home and a ".." without following links; the kernel does none of
+     the three.  So only an absolute name, cleaned the way Lisp cleans
+     it, and the same string for both.  */
+  if (!g_path_is_absolute (path))
+    return NULL;
+  canonical = g_canonicalize_filename (path, "/");
+
+  if (!resource_allowed ("file", canonical))
     return NULL;
 
-  if (!g_file_get_contents (path, &content, NULL, &error))
+  if (!g_file_get_contents (canonical, &content, NULL, &error))
     return NULL;
 
   rc = mcp_resource_contents_new_text (uri, content, "text/plain");

@@ -220,6 +220,10 @@ cmacs_brigade_chunk_text (const gchar *text, const gchar *path,
   st.path     = path;
   st.target   = target > 0 ? target : 1400;
   st.overlap  = overlap > 0 ? overlap : CHUNK_OVERLAP_DEFAULT;
+  /* A cut takes at least half the target off the buffer and puts the
+   * overlap back on.  Kept well below that, so every cut gets
+   * somewhere: an overlap as long as the cut never ended.  */
+  st.overlap  = MIN (st.overlap, st.target / 3);
   st.buf_start = 0;
   st.cursor    = 0;
   st.pending_heading = NULL;

@@ -778,12 +778,29 @@ confirmation options are off unless a test turns one on."
     (should-not (cmacs-context-current))
     (should-not (cmacs-context-tests--calls-to 'gowl-spawn))))
 
+(defun cmacs-context-tests--ask-to-switch (name)
+  "Call context_switch for NAME as from an RPC, then let the user be asked."
+  (let ((noninteractive nil)
+        reply)
+    (let ((inhibit-interaction t))
+      (setq reply (cmacs-brigade-call-tool
+                   "context_switch" (json-serialize `((name . ,name))))))
+    (accept-process-output nil 0.05)
+    reply))
+
+(defun cmacs-context-tests--agree ()
+  "Confirm the plan the user is shown, as they would."
+  (with-current-buffer "*cmacs-journal-restore*"
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+      (cmacs-journal-restore-confirm)))
+  (should (cmacs-context-tests--settle)))
+
 (ert-deftest cmacs-context-test-tools ()
   "The tools list, report and switch, showing only redacted names."
   (cmacs-context-tests--with
     (cmacs-context-tests--with-tools
       (cmacs-context-define "work" :apps '("foot") :project "acme-merger")
-      (cmacs-context-define "acme-merger")
+      (cmacs-context-define "acme-merger" :apps '("xterm"))
       (cmacs-context-define "diagnosis")
       ;; A call with no arguments at all, as MCP may send it.
       (let ((listing (cmacs-brigade-call-tool "context_list" nil)))
@@ -793,20 +810,17 @@ confirmation options are off unless a test turns one on."
         (should-not (string-match-p "diagnosis\\|withheld" listing)))
       (should (equal "none" (cmacs-brigade-call-tool "context_current" "{}")))
       ;; By the name it was shown.
-      (let ((reply (cmacs-brigade-call-tool "context_switch"
-                                            "{\"name\":\"client-1\"}")))
-        (should (string-match-p "\\`Switching to client-1\\." reply))
+      (let ((reply (cmacs-context-tests--ask-to-switch "client-1")))
+        (should (string-match-p "being asked about switching to client-1;"
+                                reply))
         (should-not (string-match-p "acme" reply)))
-      (should (cmacs-context-tests--settle))
+      (cmacs-context-tests--agree)
       (should (equal "acme-merger" (cmacs-context-current)))
       (should (equal "client-1"
                      (cmacs-brigade-call-tool "context_current" "{}")))
-      ;; One that starts a program says so, and starts it.
-      (let ((reply (cmacs-brigade-call-tool "context_switch"
-                                            "{\"name\":\"work\"}")))
-        (should (string-match-p "starting 1 application" reply)))
-      (should (cmacs-context-tests--settle))
-      (should (= 1 (length (cmacs-context-tests--calls-to 'gowl-spawn))))
+      (cmacs-context-tests--ask-to-switch "work")
+      (cmacs-context-tests--agree)
+      (should (= 2 (length (cmacs-context-tests--calls-to 'gowl-spawn))))
       ;; A withheld name, its real name, and a name that is nobody's
       ;; all get the same answer.
       (dolist (name '("diagnosis" "[withheld by your privacy rules]" "nope"))
@@ -833,7 +847,46 @@ confirmation options are off unless a test turns one on."
                  (cmacs-brigade-call-tool "context_switch"
                                           "{\"name\":\"work\"}"))))
       (should-not (cmacs-context-current))
-      (should-not (cmacs-context-tests--calls-to 'gowl-spawn)))))
+      (should-not (cmacs-context-tests--calls-to 'gowl-spawn))
+      ;; With every tool approved, the user is asked all the same.
+      (let ((cmacs-brigade-auto-approve t)
+            (cmacs-context-confirm-first-switch nil)
+            (cmacs-context-confirm-launches nil))
+        (should (string-match-p "being asked"
+                                (cmacs-context-tests--ask-to-switch "work")))
+        (should-not (cmacs-context-current))
+        (should-not (cmacs-context-tests--calls-to 'gowl-spawn))
+        (with-current-buffer "*cmacs-journal-restore*"
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
+            (cmacs-journal-restore-confirm)))
+        (should-not (cmacs-context-current))
+        ;; And where nobody can be asked, nothing is done.
+        (should (string-match-p
+                 "\\`Error: .*nobody is here"
+                 (cmacs-brigade-call-tool "context_switch"
+                                          "{\"name\":\"work\"}")))))))
+
+(ert-deftest cmacs-context-test-switch-tool-waits-for-the-dispatch ()
+  "A timer run by a wait inside the call does not ask there."
+  (cmacs-context-tests--with
+    (cmacs-context-tests--with-tools
+      (cmacs-context-define "work" :apps '("foot"))
+      (let ((noninteractive nil) (shown 0))
+        (cl-letf (((symbol-function 'cmacs-context-switch)
+                   (lambda (&rest _)
+                     (should-not (cmacs-context--agent-p))
+                     (cl-incf shown))))
+          (let ((inhibit-interaction t))
+            (cmacs-brigade-call-tool "context_switch" "{\"name\":\"work\"}")
+            (accept-process-output nil 0.05)
+            (should (= 0 shown))
+            ;; One question at a time.
+            (should (string-match-p
+                     "already being asked"
+                     (cmacs-brigade-call-tool "context_switch"
+                                              "{\"name\":\"work\"}"))))
+          (sleep-for 0.7)
+          (should (= 1 shown)))))))
 
 ;;;; Voice
 

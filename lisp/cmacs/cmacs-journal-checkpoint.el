@@ -254,12 +254,21 @@ frame's selected window."
             (mapcar (lambda (a) (decode-coding-string a 'utf-8 t)) args)))))))
 
 (defun cmacs-journal-checkpoint--url-arg-ok-p (arg)
-  "Non-nil unless ARG is a URL the filters would not record.
-A browser started as `firefox https://...' carries a page in its
-command line, where no `url' rule would otherwise look."
-  (or (not (string-match-p "\\`[a-z][a-z0-9+.-]*://" arg))
-      (let ((kept (cmacs-journal-filter-apply (list :kind 'url :url arg))))
-        (and kept (equal (plist-get kept :url) arg)))))
+  "Non-nil unless ARG holds a URL the filters would not record.
+A browser started as `firefox https://...' or with `--app=https://...'
+carries a page in its command line, where no `url' rule would otherwise
+look."
+  (let ((case-fold-search t)
+        (start 0)
+        (ok t))
+    ;; From every scheme to the end, not only to a space or a comma: a
+    ;; rule may match on any part of the address.
+    (while (and ok (string-match "[a-z][a-z0-9+.-]*://" arg start))
+      (setq start (match-end 0))
+      (let* ((url (substring arg (match-beginning 0)))
+             (kept (cmacs-journal-filter-apply (list :kind 'url :url url))))
+        (setq ok (and kept (equal (plist-get kept :url) url)))))
+    ok))
 
 (defun cmacs-journal-checkpoint--command (pid app)
   "A command that would start the program of PID again, or nil.
@@ -424,14 +433,18 @@ array, t stays true."
                         object))
       (or (nreverse object) (make-hash-table))))
    ((listp value) (vconcat (mapcar #'cmacs-journal-checkpoint--json value)))
-   ((stringp value) (substring-no-properties value))
+   ((stringp value) (cmacs-journal--clean-string value))
    (t value)))
 
 (defun cmacs-journal-checkpoint-encode (snapshot)
   "SNAPSHOT as the JSON text of a checkpoint event's `detail'."
-  (json-serialize
-   (cmacs-journal-checkpoint--json
-    (append (list :v cmacs-journal-checkpoint-version) snapshot))))
+  ;; Decoded: `json-serialize' returns bytes, and as bytes a name with an
+  ;; accent in it is not a string the event itself can be written with.
+  (decode-coding-string
+   (json-serialize
+    (cmacs-journal-checkpoint--json
+     (append (list :v cmacs-journal-checkpoint-version) snapshot)))
+   'utf-8-unix t))
 
 (defun cmacs-journal-checkpoint-decode (event)
   "The snapshot plist a `checkpoint' EVENT holds, or nil.

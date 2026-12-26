@@ -309,7 +309,7 @@ MCP resources expose Emacs state as readable URIs.
 | URI Pattern             | Description                                      |
 |-------------------------+--------------------------------------------------|
 | =buffer://{name}=       | Text content of an Emacs buffer by name          |
-| =file://{path}=         | Read a file from the filesystem                  |
+| =file://{path}=         | Read a file; the path must be absolute           |
 | =messages://=           | Contents of the =*Messages*= buffer              |
 | =variable://{name}=     | Current value of an Elisp variable               |
 | =process://{name}=      | Output buffer of a named subprocess              |

@@ -56,8 +56,8 @@
 (declare-function gowl-set-monitor-transform "cmacs-gowl.c"
                   (transform &optional monitor))
 (declare-function cmacs-context-current "cmacs-context" ())
-(declare-function cmacs-context-switch "cmacs-context"
-                  (name &optional show-plan))
+(declare-function cmacs-context-tools--resolve "cmacs-context-tools" (given))
+(declare-function cmacs-context-tools-switch-back "cmacs-context-tools" (name))
 (declare-function cmacs-screensaver--wallpaper-active-p
                   "cmacs-screensaver-defuns.c" ())
 (declare-function cmacs-screensaver-set-wallpaper "cmacs-screensaver" (name))
@@ -68,7 +68,7 @@
 (declare-function cmacs-screensaver-set-fps "cmacs-screensaver" (fps))
 (declare-function cmacs-gsurf-tools--target "cmacs-gsurf-tools"
                   (name &optional allow-excluded))
-(declare-function cmacs-gsurf-get-uri "cmacs-gsurf-defuns.c" (buffer))
+(declare-function cmacs-journal--gsurf-uri "cmacs-journal" (buffer))
 (declare-function cmacs-gsurf-load-uri "cmacs-gsurf-defuns.c" (buffer uri))
 (declare-function cmacs-gsurf-get-zoom "cmacs-gsurf-defuns.c" (buffer))
 (declare-function cmacs-gsurf-set-zoom "cmacs-gsurf-defuns.c" (buffer level))
@@ -84,7 +84,6 @@
 (declare-function cmacs-podomation-start "cmacs-podomation.c" ())
 (declare-function cmacs-podomation-stop "cmacs-podomation.c" ())
 
-(defvar cmacs-context--approved)
 (defvar cmacs-screensaver-wallpaper-config)
 (defvar cmacs-screensaver-default-config)
 
@@ -388,9 +387,10 @@ has focus)"))
 
 ;;;; Contexts
 
-(defun cmacs-brigade-undo-capture-context-switch (_name)
+(defun cmacs-brigade-undo-capture-context-switch (name)
   "Switch back to the context that was current (nothing it opened is closed)."
   (require 'cmacs-context)
+  (require 'cmacs-context-tools)
   (let ((prev (cmacs-context-current)))
     (if (null prev)
         '(irreversible "no context was current before the switch")
@@ -399,16 +399,16 @@ has focus)"))
             :object '(context)
             :summary (format "switch back to the context %s (what the \
 switch opened stays open)" prev)
-            :after (lambda (rec _result)
-                     (append (list :left (cmacs-context-current)) rec))
+            ;; Where the switch goes, not where the call left things: it
+            ;; returns while the user is still being asked.
+            :left (cmacs-context-tools--resolve name)
             :stale (lambda (rec)
                      (unless (equal (cmacs-context-current)
                                     (plist-get rec :left))
-                       "the context was switched again since"))
+                       "that context is not the current one"))
             :inverse (lambda (rec)
-                       ;; The person asking for the undo is the yes.
-                       (let ((cmacs-context--approved t))
-                         (cmacs-context-switch (plist-get rec :prev))))))))
+                       (cmacs-context-tools-switch-back
+                        (plist-get rec :prev)))))))
 
 
 ;;;; Screensaver
@@ -524,9 +524,12 @@ known (it was not started by a tool)"))
   "Load the page the view showed before."
   (require 'cmacs-gsurf-tools)
   (let* ((b (cmacs-gsurf-tools--target buffer t))
-         (prev (ignore-errors (cmacs-gsurf-get-uri b))))
+         ;; Under a secret hold, the address from before it: that is the
+         ;; page to go back to, and navigating is what ends the hold.
+         (prev (progn (require 'cmacs-journal)
+                      (cmacs-journal--gsurf-uri b))))
     (if (or (null prev) (string-empty-p prev) (equal prev "about:blank"))
-        '(irreversible "the view had no page before")
+        '(irreversible "the view had no page before, or none that is known")
       (list :kind 'gsurf-navigate
             :buffer b
             :prev prev

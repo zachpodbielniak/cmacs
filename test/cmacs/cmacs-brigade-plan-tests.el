@@ -289,11 +289,43 @@ task is not in, which is worse than declining the edit."
             (goto-char (point-min))
             (re-search-forward "^\\* ")
             (let ((cmacs-brigade-plan--suppress t)) (org-todo "TODO"))
-            (let ((r (cmacs-brigade-plan--adopt-entry id file)))
+            ;; `asked': what the TODO hook says of a change made by hand.
+            (let ((r (cmacs-brigade-plan--adopt-entry id file 'asked)))
               (should (plist-get r :rejected))
               (should (string-match-p "running" (plist-get r :reason))))
             (should (equal "INPROGRESS" (org-get-todo-state))))
         (cmacs-brigade-task-forget id)))))
+
+(ert-deftest cmacs-brigade-plan-adopt-leaves-queued-tasks-queued ()
+  "Adding a task does not take the ones queued a moment ago out again.
+
+Their keyword still says TODO on disk, because renders wait for idle
+time; nobody asked for them to become drafts."
+  (skip-unless (cmacs-brigade-plan-tests--available-p))
+  (cmacs-brigade-plan-tests--with-plan cmacs-brigade-plan-tests--one-task
+    (let ((ids (list (plist-get (car (cmacs-brigade-plan-adopt)) :id))))
+      (unwind-protect
+          (progn
+            (cmacs-brigade-task-transition (car ids) 'queued)
+            (dotimes (n 2)
+              (push (cmacs-brigade-plan-append-task
+                     file (list :title (format "more %d" n) :prompt "p"
+                                :agent "general"))
+                    ids)
+              (cmacs-brigade-task-transition (car ids) 'queued))
+            (cmacs-brigade-plan-adopt)
+            (dolist (id ids)
+              (should (eq 'queued (plist-get (cmacs-brigade-task-get id)
+                                             :state))))
+            ;; A keyword somebody changed is still a command.
+            (goto-char (point-min))
+            (re-search-forward "^\\* ")
+            (let ((cmacs-brigade-plan--suppress t)) (org-todo "CANCELLED"))
+            (cmacs-brigade-plan-adopt)
+            (should (eq 'cancelled
+                        (plist-get (cmacs-brigade-task-get (car (last ids)))
+                                   :state))))
+        (dolist (id ids) (cmacs-brigade-task-forget id))))))
 
 (ert-deftest cmacs-brigade-plan-refuses-stale-buffer ()
   "A file changed on disk is not written to.

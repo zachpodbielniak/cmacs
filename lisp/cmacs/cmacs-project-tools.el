@@ -95,9 +95,14 @@ workspace that points out of it is an escape."
           (error "path escapes workspace root"))))
     (cons root target)))
 
-(defun cmacs-project-tools--hidden-p (file root)
-  "Non-nil when the redaction rules exclude FILE of the workspace ROOT."
-  (cmacs-core-tools-file-hidden-p file root))
+(defun cmacs-project-tools--hidden-p (file _root)
+  "Non-nil when the redaction rules exclude FILE of the workspace.
+A directory is asked about as one too, with its final slash, which is
+how a rule for a whole directory is written."
+  (or (cmacs-core-tools-file-hidden-p file)
+      (and (not (directory-name-p file))
+           (file-directory-p file)
+           (cmacs-core-tools-file-hidden-p (file-name-as-directory file)))))
 
 (cmacs-brigade-deftool project-root
   "Return the absolute path of the workspace root (the open \
@@ -217,7 +222,7 @@ to the workspace root."
   "Turn grep's OUTPUT, run in DIRECTORY, into the tool's answer.
 Hits in files the redaction rules exclude are dropped before the limit
 is applied, so they do not use up the 200 a caller is given."
-  (let ((lines nil) (n 0))
+  (let ((lines nil) (n 0) (asked nil))
     (dolist (line (split-string output "\n" t))
       (when (< n cmacs-project-tools-grep-limit)
         ;; "-rn" prints FILE:LINE:TEXT.  A line that is not of that
@@ -225,9 +230,14 @@ is applied, so they do not use up the 200 a caller is given."
         ;; -I, but be exact) names no file and is kept as it is.
         (let ((file (and (string-match "\\`\\(.+?\\):[0-9]+:" line)
                          (match-string 1 line))))
-          (unless (and file
-                       (cmacs-core-tools-file-hidden-p
-                        (expand-file-name file directory) directory))
+          ;; The hits of one file come together; ask about it once.
+          (unless (equal file (car asked))
+            (setq asked (cons file
+                              (and file
+                                   (cmacs-project-tools--hidden-p
+                                    (expand-file-name file directory)
+                                    directory)))))
+          (unless (cdr asked)
             (push line lines)
             (setq n (1+ n))))))
     (cmacs-core-tools-print

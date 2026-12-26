@@ -501,7 +501,7 @@ The contexts, one per line.
 @item context_current
 The one you are in, or @code{none}.
 @item context_switch
-Switch; @code{:destructive}, and the person is asked first.
+Ask the person to switch; @code{:destructive}.
 @end table
 
 A context's name is your own text, so every name shown to a caller goes
@@ -512,10 +512,15 @@ name your rules withhold is not listed and cannot be switched to through
 a tool---with the answer a name that does not exist gets.
 
 An agent or a remote caller cannot call @code{cmacs-context-switch} or
-@code{cmacs-context-save} directly: a switch starts programs, and the
-tool's confirmation is what stands in for the person.  A switch reached
-through the tool never shows the plan buffer, because nothing on that
-path may prompt.
+@code{cmacs-context-save} directly: a switch starts programs, so it takes
+the person's yes, and no setting of the brigade's
+(@code{cmacs-brigade-auto-approve}) stands in for it.
+@code{context_switch} returns at once and, once the call is over, shows
+the plan buffer; the switch happens when you confirm it there and not
+otherwise.  One question is open at a time, and where nobody can be
+asked, in batch, the tool refuses.  An agent that wants to know what you
+decided asks @code{context_current}.  It cannot undo its way back either:
+that is a switch too.
 
 @node Context Options
 @section Options

@@ -45,33 +45,141 @@
     (should (plist-get p :cwd)))
   (cmacs-brigade-isolation-teardown 'none "t"))
 
-(ert-deftest cmacs-brigade-isolation-worktree-round-trip ()
-  "A worktree is created, and removed even when dirty.
+(defun cmacs-brigade-run-tests--git (dir &rest args)
+  "Run git ARGS in DIR and return the output, trimmed."
+  (with-temp-buffer
+    (let ((default-directory (file-name-as-directory dir)))
+      (apply #'call-process "git" nil t nil
+             "-c" "user.email=t@t" "-c" "user.name=t" args))
+    (string-trim (buffer-string))))
 
-`git worktree remove' refuses a dirty checkout by default, and an
-agent's worktree is dirty by definition -- that is what it is for."
+(defun cmacs-brigade-run-tests--make-repo (dir)
+  "Make a git repository with one commit in DIR."
+  (make-directory dir t)
+  (cmacs-brigade-run-tests--git dir "init" "-q")
+  (with-temp-file (expand-file-name "f.txt" dir) (insert "hi\n"))
+  (cmacs-brigade-run-tests--git dir "add" "-A")
+  (cmacs-brigade-run-tests--git dir "commit" "-qm" "init"))
+
+(defmacro cmacs-brigade-run-tests--with-repos (&rest body)
+  "Run BODY with repositories `repo' and `other', in a buffer of `other'."
+  (declare (indent 0))
+  `(let* ((top (make-temp-file "brigade-repo" t))
+          (repo (expand-file-name "a" top))
+          (other (expand-file-name "b" top))
+          (cmacs-brigade-worktree-root (expand-file-name "wt" top))
+          (cmacs-brigade-output-dir (expand-file-name "out" top))
+          (cmacs-brigade-isolation--worktrees (make-hash-table :test 'equal)))
+     (unwind-protect
+         (progn
+           (cmacs-brigade-run-tests--make-repo repo)
+           (cmacs-brigade-run-tests--make-repo other)
+           (with-temp-buffer
+             (setq default-directory (file-name-as-directory other))
+             ,@body))
+       (delete-directory top t))))
+
+(ert-deftest cmacs-brigade-isolation-worktree-round-trip ()
+  "A worktree with nothing in it that is not elsewhere goes, branch and all."
   (skip-unless (and (featurep 'cmacs-brigade-isolation) (executable-find "git")))
-  (let* ((repo (make-temp-file "brigade-repo" t))
-         (default-directory (file-name-as-directory repo))
-         (cmacs-brigade-worktree-root (expand-file-name "wt" repo)))
-    (unwind-protect
-        (progn
-          (call-process "git" nil nil nil "init" "-q")
-          (call-process "git" nil nil nil "config" "user.email" "t@t")
-          (call-process "git" nil nil nil "config" "user.name" "t")
-          (with-temp-file (expand-file-name "f.txt" repo) (insert "hi\n"))
-          (call-process "git" nil nil nil "add" "-A")
-          (call-process "git" nil nil nil "commit" "-qm" "init")
-          (let* ((p (cmacs-brigade-isolation-prepare 'worktree "ag1"))
-                 (cwd (plist-get p :cwd)))
+  (cmacs-brigade-run-tests--with-repos
+    (let ((cwd (let ((default-directory (file-name-as-directory repo)))
+                 (plist-get (cmacs-brigade-isolation-prepare 'worktree "ag1")
+                            :cwd))))
+      (should (file-exists-p (expand-file-name "f.txt" cwd)))
+      (should (equal "brigade/ag1" (cmacs-brigade-run-tests--git
+                                    cwd "branch" "--show-current")))
+      ;; From a buffer in another repository, and twice: teardown runs
+      ;; from a sentinel and from an unwind path.
+      (cmacs-brigade-isolation-teardown 'worktree "ag1")
+      (should-not (file-exists-p cwd))
+      (cmacs-brigade-isolation-teardown 'worktree "ag1")
+      (should (equal "" (cmacs-brigade-run-tests--git
+                         repo "branch" "--list" "brigade/*")))
+      (should-not (string-match-p "prunable\\|agent-ag1"
+                                  (cmacs-brigade-run-tests--git
+                                   repo "worktree" "list"))))))
+
+(ert-deftest cmacs-brigade-isolation-worktree-keeps-work ()
+  "Uncommitted files, commits on the branch and on a detached HEAD all stay.
+So does what an earlier Emacs left, and the next one goes beside it."
+  (skip-unless (and (featurep 'cmacs-brigade-isolation) (executable-find "git")))
+  (cmacs-brigade-run-tests--with-repos
+    (setq default-directory (file-name-as-directory repo))
+    (let ((work
+           `(("dirty" . ,(lambda (dir)
+                           (with-temp-file (expand-file-name "n" dir)
+                             (insert "x"))))
+             ("commit" . ,(lambda (dir)
+                            (cmacs-brigade-run-tests--git
+                             dir "commit" "--allow-empty" "-qm" "agentwork")))
+             ("detached" . ,(lambda (dir)
+                              (cmacs-brigade-run-tests--git
+                               dir "checkout" "-q" "--detach")
+                              (cmacs-brigade-run-tests--git
+                               dir "commit" "--allow-empty" "-qm" "loose"))))))
+      (pcase-dolist (`(,id . ,do) work)
+        (ert-info (id)
+          (let ((cwd (plist-get (cmacs-brigade-isolation-prepare 'worktree id)
+                                :cwd))
+                (said nil))
+            (funcall do cwd)
+            (cl-letf (((symbol-function 'message)
+                       (lambda (&rest args)
+                         (push (apply #'format-message args) said))))
+              (cmacs-brigade-isolation-teardown 'worktree id)
+              (cmacs-brigade-isolation-teardown 'worktree id))
             (should (file-directory-p cwd))
-            (should (file-exists-p (expand-file-name "f.txt" cwd)))
-            (with-temp-file (expand-file-name "dirty" cwd) (insert "x"))
-            (cmacs-brigade-isolation-teardown 'worktree "ag1")
-            (should-not (file-directory-p cwd))
-            ;; twice is safe: teardown runs from an unwind path
-            (cmacs-brigade-isolation-teardown 'worktree "ag1")))
-      (delete-directory repo t))))
+            (should (equal (concat "brigade/" id)
+                           (cmacs-brigade-run-tests--git
+                            repo "for-each-ref" "--format=%(refname:short)"
+                            (concat "refs/heads/brigade/" id))))
+            ;; Told once, with the place, and in the log as well.
+            (should (= 1 (length said)))
+            (should (string-match-p (regexp-quote
+                                     (directory-file-name
+                                      (abbreviate-file-name cwd)))
+                                    (car said)))
+            (should (cl-find "worktree-kept" (cmacs-brigade-log-read id)
+                             :key (lambda (e) (alist-get 'state e))
+                             :test #'equal))
+            ;; A new Emacs, the same agent id.
+            (clrhash cmacs-brigade-isolation--worktrees)
+            (let ((next (plist-get (cmacs-brigade-isolation-prepare
+                                    'worktree id)
+                                   :cwd)))
+              (should-not (equal next cwd))
+              (should (file-directory-p cwd))
+              (cmacs-brigade-isolation-teardown 'worktree id)
+              (should-not (file-exists-p next))
+              (should (file-directory-p cwd)))))))
+    ;; Merged, so on another branch: now it can go.
+    (cmacs-brigade-run-tests--git repo "merge" "-q" "--ff-only"
+                                  "brigade/commit")
+    (clrhash cmacs-brigade-isolation--worktrees)
+    (cmacs-brigade-isolation-teardown 'worktree "commit")
+    (should-not (file-exists-p (expand-file-name "agent-commit"
+                                                 cmacs-brigade-worktree-root)))
+    (should (string-match-p "agentwork" (cmacs-brigade-run-tests--git
+                                         repo "log" "--oneline")))))
+
+(ert-deftest cmacs-brigade-isolation-worktree-leaves-other-worktrees ()
+  "Another worktree whose directory is away is not forgotten by git."
+  (skip-unless (and (featurep 'cmacs-brigade-isolation) (executable-find "git")))
+  (cmacs-brigade-run-tests--with-repos
+    (setq default-directory (file-name-as-directory repo))
+    (let ((mine (expand-file-name "mine" top)))
+      (cmacs-brigade-run-tests--git repo "worktree" "add" "-q" "-b" "mine" mine)
+      (rename-file mine (concat mine "-away"))
+      (let ((cwd (plist-get (cmacs-brigade-isolation-prepare 'worktree "gone")
+                            :cwd)))
+        ;; Deleted by hand: git still has a record of the path.
+        (delete-directory cwd t)
+        (clrhash cmacs-brigade-isolation--worktrees)
+        (should (cmacs-brigade-isolation-prepare 'worktree "gone"))
+        (cmacs-brigade-isolation-teardown 'worktree "gone"))
+      (should (string-match-p "/mine " (cmacs-brigade-run-tests--git
+                                        repo "worktree" "list"))))))
 
 (ert-deftest cmacs-brigade-isolation-teardown-never-signals ()
   "A failing teardown reports and continues.
@@ -512,6 +620,181 @@ a `delete-process' aimed at whatever it did return."
             (cmacs-brigade-cancel-task id)
             (should (equal cancelled id)))
         (ignore-errors (cmacs-brigade-task-forget id))))))
+
+(defmacro cmacs-brigade-run-tests--with-agent-task (agent &rest body)
+  "Run BODY with task `id' of AGENT queued and the hook's calls in `ended'.
+AGENT is what `cmacs-brigade-register-agent' takes after :name."
+  (declare (indent 1))
+  `(let* ((top (make-temp-file "brigade-task" t))
+          (cmacs-brigade-output-dir top)
+          (cmacs-brigade-runtime-dir (expand-file-name "run" top))
+          (cmacs-brigade-max-concurrent 0)
+          (cmacs-brigade--runs (make-hash-table :test 'equal))
+          (cmacs-brigade--conversations (make-hash-table :test 'equal))
+          (cmacs-brigade--finishing (make-hash-table :test 'equal))
+          (ended nil)
+          (cmacs-brigade-run-finished-functions
+           (list (lambda (_id state output) (push (cons state output) ended))))
+          (id (format "life-%s" (random 1000000))))
+     (cmacs-brigade-register-agent :name 'life-agent :prompt "p" ,@agent)
+     (cmacs-brigade-task-adopt id "plan.org" "life-agent" "t")
+     (cmacs-brigade-task-transition id 'queued)
+     (unwind-protect (progn ,@body)
+       (when (timerp cmacs-brigade--sweep-timer)
+         (cancel-timer cmacs-brigade--sweep-timer)
+         (setq cmacs-brigade--sweep-timer nil))
+       (ignore-errors (cmacs-brigade-task-forget id))
+       (delete-directory top t))))
+
+(ert-deftest cmacs-brigade-first-turn-that-cannot-start-fails ()
+  "A missing CLI ends the task, once, with nothing left behind."
+  (skip-unless (cmacs-brigade-run-tests--available-p))
+  (let ((torn 0))
+    (cmacs-brigade-register-isolation
+     :name 'test-counts
+     :prepare (lambda (_id) (list :cwd default-directory))
+     :teardown (lambda (_id) (cl-incf torn)))
+    (cmacs-brigade-run-tests--with-agent-task
+        (:worker 'claude-code :isolation 'test-counts)
+      (cl-letf (((symbol-function 'cmacs-brigade-host-provision)
+                 (lambda (&rest _) nil))
+                ((symbol-function 'cmacs-brigade--claude-argv-prefix)
+                 (lambda (&rest _) (list "/nonexistent/claude"))))
+        (should-not (cmacs-brigade-start-task id)))
+      (should (eq 'failed (plist-get (cmacs-brigade-task-get id) :state)))
+      (should (equal '(failed) (mapcar #'car ended)))
+      (should (= 1 torn))
+      (should-not (cmacs-brigade-conversation-p id))
+      (should-not (cl-find-if (lambda (b)
+                                (string-prefix-p (format " *brigade-%s" id)
+                                                 (buffer-name b)))
+                              (buffer-list))))))
+
+(ert-deftest cmacs-brigade-cancelled-process-is-cancelled ()
+  "Killing the worker does not get to report the task as failed first."
+  (skip-unless (cmacs-brigade-run-tests--available-p))
+  (cmacs-brigade-run-tests--with-agent-task
+      (:worker 'shell :isolation 'none)
+    (cl-letf (((symbol-function 'cmacs-brigade-host-provision)
+               (lambda (&rest _) nil))
+              ((symbol-function 'cmacs-brigade--build-prompt)
+               (lambda (&rest _) "echo partial; exec sleep 30\n")))
+      (should (cmacs-brigade-start-task id)))
+    (let* ((proc (plist-get (gethash id cmacs-brigade--runs) :process))
+           (limit (+ (float-time) 10)))
+      (while (and (zerop (buffer-size (process-buffer proc)))
+                  (< (float-time) limit))
+        (accept-process-output proc 0.1))
+      (should (cmacs-brigade-cancel-task id))
+      (should-not (process-live-p proc))
+      (should-not (buffer-live-p (process-buffer proc))))
+    (should (eq 'cancelled (plist-get (cmacs-brigade-task-get id) :state)))
+    (should (equal '(cancelled) (mapcar #'car ended)))
+    (should (string-match-p "partial" (cmacs-brigade-output-get id)))
+    (should (zerop (hash-table-count cmacs-brigade--finishing)))))
+
+(ert-deftest cmacs-brigade-isolation-is-prepared-from-the-tasks-directory ()
+  "Not from wherever the buffer that drained the queue happens to be."
+  (skip-unless (cmacs-brigade-run-tests--available-p))
+  (let ((seen nil))
+    (cmacs-brigade-register-isolation
+     :name 'test-where
+     :prepare (lambda (_id) (setq seen default-directory)
+                (list :cwd default-directory))
+     :teardown #'ignore)
+    (cmacs-brigade-register-worker
+     :name 'test-idle :start (lambda (&rest _) (list :fake t))
+     :cancel #'ignore)
+    (cmacs-brigade-run-tests--with-agent-task
+        (:worker 'test-idle :isolation 'test-where)
+      (cl-letf (((symbol-function 'cmacs-brigade-host-provision)
+                 (lambda (&rest _) nil))
+                ((symbol-function 'cmacs-brigade--task-cwd)
+                 (lambda (_r) (file-name-as-directory top))))
+        (let ((default-directory "/"))
+          (should (cmacs-brigade-start-task id))))
+      (should (equal seen (file-name-as-directory top)))
+      (cmacs-brigade-cancel-task id))))
+
+(ert-deftest cmacs-brigade-inproc-gets-named-destructive-tools ()
+  "A tool the definition names reaches an in-process agent, writes or not."
+  (skip-unless (and (cmacs-brigade-run-tests--available-p)
+                    (fboundp 'cmacs-ai-tools-run-async)))
+  (cmacs-brigade-run-tests--with-agent-task (:isolation 'none)
+    (let ((installed nil))
+      (cl-letf (((symbol-function 'cmacs-ai-make-session)
+                 (lambda (&rest _) (cons 1 2)))
+                ((symbol-function 'cmacs-ai-tools-new) (lambda () 99))
+                ((symbol-function 'cmacs-ai-tools-register)
+                 (lambda (_ex wire &rest _) (push wire installed)))
+                ((symbol-function 'cmacs-ai-session-append-message) #'ignore)
+                ((symbol-function 'cmacs-ai-tools-run-async) #'ignore))
+        (cmacs-brigade--worker-inproc
+         id (list :name 'life-agent :prompt "p" :model "ollama/x"
+                  :tools '("project_write_file" "agent_spawn" "memory"))
+         "p" nil nil nil))
+      (should (member "project_write_file" installed))
+      ;; What an in-process orchestrator needs.
+      (should (member "agent_spawn" installed))
+      (should (member "memory_search" installed)))))
+
+(ert-deftest cmacs-brigade-idle-conversations-are-swept ()
+  "A parked conversation arms the sweep that releases it."
+  (skip-unless (cmacs-brigade-run-tests--available-p))
+  (cmacs-brigade-run-tests--with-agent-task (:isolation 'none)
+    (let ((cmacs-brigade-conversation-ttl 1)
+          (cmacs-brigade--sweep-timer nil))
+      (cmacs-brigade-conversation-put id :isolation 'none)
+      (should (timerp cmacs-brigade--sweep-timer))
+      (cancel-timer cmacs-brigade--sweep-timer)
+      ;; A usage limit that has yet to lift is not idleness.
+      (cmacs-brigade-conversation-put id :limit-until (+ (float-time) 600))
+      (plist-put (cmacs-brigade-conversation-get id) :last-activity 0)
+      (cmacs-brigade--sweep-tick)
+      (should (cmacs-brigade-conversation-p id))
+      (should (timerp cmacs-brigade--sweep-timer))
+      (cancel-timer cmacs-brigade--sweep-timer)
+      (plist-put (cmacs-brigade-conversation-get id) :limit-until nil)
+      (cmacs-brigade--sweep-tick)
+      (should-not (cmacs-brigade-conversation-p id))
+      (should-not cmacs-brigade--sweep-timer))))
+
+(ert-deftest cmacs-brigade-codex-overlay-goes-with-its-turn ()
+  "The directory with the socket and token does not outlive the run."
+  (skip-unless (cmacs-brigade-run-tests--available-p))
+  (cmacs-brigade-run-tests--with-agent-task (:worker 'codex :isolation 'none)
+    (let* ((home (expand-file-name "codex-home" top))
+           (config (expand-file-name "c.toml" top))
+           (process-environment (cons (concat "CODEX_HOME=" home)
+                                      process-environment))
+           (cmacs-ai-cli-config-dirs nil)
+           (overlays (lambda ()
+                       (and (file-directory-p cmacs-brigade-runtime-dir)
+                            (directory-files cmacs-brigade-runtime-dir nil
+                                             "codex")))))
+      (make-directory home)
+      (with-temp-file (expand-file-name "auth.json" home) (insert "{}"))
+      (with-temp-file config (insert "x = 1\n"))
+      (cl-letf (((symbol-function 'cmacs-brigade-host-provision)
+                 (lambda (&rest _) (list :path config)))
+                ((symbol-function 'cmacs-brigade--worker-command)
+                 (lambda (&rest _) (list "sleep" "30"))))
+        (should (cmacs-brigade-start-task id))
+        (should (= 1 (length (funcall overlays))))
+        (cmacs-brigade-cancel-task id)
+        (should-not (funcall overlays))
+        ;; One a crash left behind goes at the next start.
+        (let ((stale (expand-file-name "cmacs-brigade-codex-999999999-abc"
+                                       cmacs-brigade-runtime-dir))
+              (cmacs-brigade-host--swept nil)
+              (cmacs-brigade-host-stale-age -10))
+          (make-directory stale)
+          (make-symbolic-link (expand-file-name "auth.json" home)
+                              (expand-file-name "auth.json" stale))
+          (cmacs-brigade-host-sweep-stale)
+          (should-not (file-exists-p stale))))
+      ;; What the links point at is the user's own.
+      (should (file-exists-p (expand-file-name "auth.json" home))))))
 
 (ert-deftest cmacs-brigade-unknown-worker-says-what-is-known ()
   "An unknown worker fails the task with a message naming the real ones."

@@ -78,7 +78,6 @@
 (declare-function gowl-client-set-geometry "cmacs-gowl.c" (client x y w h))
 (declare-function cmacs-gsurf--open "cmacs-gsurf" (url &optional container opener))
 (declare-function cmacs-gsurf-supported-p "cmacs-gsurf" ())
-(declare-function cmacs-gsurf-get-uri "cmacs-gsurf-defuns.c" (buffer))
 (declare-function cmacs-voice-define-command "cmacs-voice-commands"
                   (regexp function &optional doc append &rest props))
 (declare-function cmacs-voice-confirm "cmacs-voice-commands" (prompt action))
@@ -616,11 +615,12 @@ name is Tramp's business, which a plan must not start."
 (defun cmacs-journal-restore--open-urls ()
   "The URLs gsurf buffers show right now."
   (when (fboundp 'cmacs-gsurf-get-uri)
+    ;; A page that holds a secret is open too, at its last known address.
     (delq nil
           (mapcar (lambda (buffer)
                     (and (eq (buffer-local-value 'major-mode buffer)
                              'cmacs-gsurf-mode)
-                         (ignore-errors (cmacs-gsurf-get-uri buffer))))
+                         (cmacs-journal--gsurf-uri buffer)))
                   (buffer-list)))))
 
 (defun cmacs-journal-restore--url-items (entries)
@@ -1259,8 +1259,7 @@ to their buffers), then by name."
                        (lambda (b)
                          (and (eq (buffer-local-value 'major-mode b)
                                   'cmacs-gsurf-mode)
-                              (equal (ignore-errors (cmacs-gsurf-get-uri b))
-                                     url)))
+                              (equal (cmacs-journal--gsurf-uri b) url)))
                        (buffer-list)))))
         (and (stringp name) (null file) (null url) (get-buffer name)))))
 

@@ -127,6 +127,17 @@ message the model cannot act on."
         (t nil))))
    (cmacs-brigade-tool-params tool)))
 
+(defun cmacs-brigade--null->nil (value)
+  "VALUE, parsed JSON, with every `:null' inside it made nil."
+  (cond ((eq value :null) nil)
+        ((consp value)
+         ;; Also alist cells, whose cdr need not be a list.
+         (let ((out nil))
+           (while (consp value)
+             (push (cmacs-brigade--null->nil (pop value)) out))
+           (nconc (nreverse out) (cmacs-brigade--null->nil value))))
+        (t value)))
+
 (defun cmacs-brigade--parse-args (json)
   "Parse JSON, a tool-call argument object, into an alist of (NAME . VALUE)."
   (cond
@@ -135,9 +146,15 @@ message the model cannot act on."
     (condition-case err
         (let ((parsed (json-parse-string json :object-type 'alist
                                          :array-type 'list
-                                         :null-object nil
+                                         :null-object :null
                                          :false-object :false)))
-          (mapcar (lambda (c) (cons (format "%s" (car c)) (cdr c))) parsed))
+          ;; `null' for an argument is how some clients leave it out, so
+          ;; it is dropped and the default applies, as over D-Bus.  Not
+          ;; told by the value being nil: that is also an empty array.
+          (cl-loop for (key . value) in parsed
+                   unless (eq value :null)
+                   collect (cons (format "%s" key)
+                                 (cmacs-brigade--null->nil value))))
       (json-parse-error
        (signal 'cmacs-brigade-tool-call-error
                (list "tool arguments were not valid JSON"
@@ -478,13 +495,18 @@ action log (cmacs-brigade-undo.el) and the handler runs with
 
 INCLUDE-DESTRUCTIVE nil filters out tools marked destructive even when
 the allowlist would admit them, which is what makes a read-only agent
-read-only without having to enumerate every tool it must not have."
-  (cl-loop for n in (cmacs-brigade-registry-list 'tool)
+read-only without having to enumerate every tool it must not have.
+`named' lets one through only when ALLOWLIST has it by its own name, not
+through `*' or a group.  Any other value lets them all through."
+  (cl-loop with named = (split-string (or allowlist "") "[, \t\n]+" t)
+           for n in (cmacs-brigade-registry-list 'tool)
            for tool = (cmacs-brigade-registry-get 'tool n)
            for wire = (cmacs-brigade-tool-wire-name tool)
            when (and (cmacs-brigade-tool-on-surface-p tool 'agents)
                      (or (null (cmacs-brigade-tool-destructive tool))
-                         include-destructive)
+                         (if (eq include-destructive 'named)
+                             (member wire named)
+                           include-destructive))
                      (or (not (fboundp 'cmacs-brigade-tool-allowed-p))
                          (cmacs-brigade-tool-allowed-p allowlist wire)))
            collect tool))
@@ -496,6 +518,7 @@ read-only without having to enumerate every tool it must not have."
 EXECUTOR is a `cmacs-ai-tools-new' handle.  Only permitted tools are
 installed, so the agent cannot call anything else -- the allowlist is
 enforced by construction here rather than by a check at call time.
+INCLUDE-DESTRUCTIVE is as in `cmacs-brigade-tools-for-allowlist'.
 
 TASK, when given, is the brigade task this executor belongs to; every
 call made through it is attributed to that task in the transaction log.

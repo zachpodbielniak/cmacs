@@ -729,7 +729,9 @@ nothing.  This never signals: it runs on the compositor's hooks."
   (condition-case nil
       (when (cmacs-journal-filter-ready-p)
         (let ((case-fold-search cmacs-journal-filter-case-fold)
-              (matched nil) (excluded nil))
+              ;; Whoever made the event could not say enough about it for
+              ;; the rules to judge (`cmacs-journal--held-page-event').
+              (matched nil) (excluded (plist-get event :withheld)))
           ;; Every rule is matched against the event as it arrived, so
           ;; one rule's `drop' cannot blind another rule's `exclude'.
           (dolist (rule cmacs-journal-filter--rules)

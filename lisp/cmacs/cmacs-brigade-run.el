@@ -272,6 +272,7 @@ Meaningful only for the CLI workers; `inproc\=' keeps a handle instead."
       (setq c (plist-put c (pop fields) (pop fields))))
     (setq c (plist-put c :last-activity (float-time)))
     (puthash id c cmacs-brigade--conversations)
+    (cmacs-brigade--arm-sweep)
     c))
 
 (defun cmacs-brigade-task-supports-session-p (id)
@@ -360,6 +361,8 @@ pending."
           (when (and c
                      (null (gethash id cmacs-brigade--runs))
                      (null (gethash id cmacs-brigade--finishing))
+                     ;; Waiting for a usage limit to lift is not idling.
+                     (or force (not (cmacs-brigade--limited-p id)))
                      (or force (< (or (plist-get c :last-activity) 0) cutoff)))
             ;; Undelivered mail is reported, never dropped quietly.  A
             ;; message somebody queued and nobody ever saw is exactly the
@@ -390,8 +393,34 @@ pending."
       (message "cmacs-brigade: swept %d conversation(s)" n))
     n))
 
+(defvar cmacs-brigade--sweep-timer nil
+  "Timer of the idle sweep, or nil while nothing is parked.")
+
+(defun cmacs-brigade--arm-sweep ()
+  "See that the idle sweep runs while there are conversations to sweep.
+Every ten minutes, or sooner for a shorter time to live; it stops itself
+when none is left."
+  (when (and cmacs-brigade-conversation-ttl
+             (null cmacs-brigade--sweep-timer))
+    (setq cmacs-brigade--sweep-timer
+          (run-at-time (max 1 (min 600 cmacs-brigade-conversation-ttl)) nil
+                       #'cmacs-brigade--sweep-tick))))
+
+(defun cmacs-brigade--sweep-tick ()
+  "Sweep idle conversations and re-arm while any are left."
+  (setq cmacs-brigade--sweep-timer nil)
+  (with-demoted-errors "cmacs-brigade: sweep: %S"
+    (cmacs-brigade-sweep-conversations))
+  (unless (zerop (hash-table-count cmacs-brigade--conversations))
+    (cmacs-brigade--arm-sweep)))
+
 (defun cmacs-brigade--teardown-all-conversations ()
   "Release every parked conversation.  For `kill-emacs-hook\='."
+  ;; What still runs is stopped first: a worktree is judged by what is in
+  ;; it, and an agent at work could commit between the look and the
+  ;; removal.
+  (dolist (id (hash-table-keys cmacs-brigade--runs))
+    (cmacs-brigade--stop-run id))
   (dolist (id (hash-table-keys cmacs-brigade--conversations))
     (ignore-errors (cmacs-brigade--teardown-conversation id "editor exiting"))))
 
@@ -527,7 +556,10 @@ Returns the overlay directory, or nil when there is nothing to deliver."
            ;; and the runtime directory is 0700 and already where this
            ;; agent's other credentials live.
            (temporary-file-directory (file-name-as-directory parent))
-           (dir (make-temp-file "cmacs-brigade-codex" t))
+           ;; The pid lets `cmacs-brigade-host-sweep-stale' tell one a
+           ;; crash left behind from one in use.
+           (dir (make-temp-file (format "cmacs-brigade-codex-%d-" (emacs-pid))
+                                t))
            (real (cmacs-brigade--codex-home)))
       (set-file-modes dir #o700)
       (when (file-directory-p real)
@@ -577,28 +609,52 @@ CODEX_HOME rather than as a file path."
                 worker agent prompt-file endpoint
                 (cmacs-brigade-conversation-session-id task-id)))
          (default-directory (or cwd default-directory))
+         (worker-env (cmacs-brigade--worker-env worker env endpoint))
+         ;; Made for this turn, with a socket and a token in it, so it
+         ;; goes when the turn does.
+         (overlay (and (eq worker 'codex) (not (eq worker-env env))
+                       (cdr (assoc "CODEX_HOME" worker-env))))
          (process-environment
           (append (mapcar (lambda (c) (format "%s=%s" (car c) (cdr c)))
-                          (cmacs-brigade--worker-env worker env endpoint))
+                          worker-env)
                   process-environment))
          (buf (generate-new-buffer (format " *brigade-%s*" task-id)))
          proc)
-    (with-temp-file prompt-file (insert prompt))
-    (setq proc (make-process
-                :name (format "brigade-%s" task-id)
-                :buffer buf
-                :command argv
-                :noquery t
-                :connection-type 'pipe
-                :sentinel (lambda (p _event)
-                            (unless (process-live-p p)
-                              (cmacs-brigade--on-exit task-id p)))))
-    (process-put proc 'brigade-prompt-file prompt-file)
-    ;; stdin, not argv: prompts exceed ARG_MAX and argv is readable
-    ;; through /proc by anything on the machine.
-    (process-send-string proc prompt)
-    (process-send-eof proc)
-    proc))
+    (condition-case err
+        (progn
+          (with-temp-file prompt-file (insert prompt))
+          (setq proc (make-process
+                      :name (format "brigade-%s" task-id)
+                      :buffer buf
+                      :command argv
+                      :noquery t
+                      :connection-type 'pipe
+                      :sentinel (lambda (p _event)
+                                  (unless (process-live-p p)
+                                    (cmacs-brigade--on-exit task-id p)))))
+          (process-put proc 'brigade-prompt-file prompt-file)
+          (process-put proc 'brigade-overlay overlay)
+          ;; stdin, not argv: prompts exceed ARG_MAX and argv is readable
+          ;; through /proc by anything on the machine.
+          (process-send-string proc prompt)
+          (process-send-eof proc)
+          proc)
+      (error
+       ;; The caller reports the failure.  A sentinel left on a process
+       ;; that did start would report it a second time.
+       (when (processp proc)
+         (set-process-sentinel proc #'ignore)
+         (delete-process proc))
+       (kill-buffer buf)
+       (cmacs-brigade--delete-run-files prompt-file overlay)
+       (signal (car err) (cdr err))))))
+
+(defun cmacs-brigade--delete-run-files (prompt-file overlay)
+  "Delete what one CLI turn needed: PROMPT-FILE and the directory OVERLAY."
+  (when prompt-file (ignore-errors (delete-file prompt-file)))
+  ;; Its entries are links into the user's own ~/.codex; the links go,
+  ;; what they point at does not.
+  (when overlay (ignore-errors (delete-directory overlay t))))
 
 (defun cmacs-brigade--finish (task-id state output &optional reason)
   "End a turn of TASK-ID in STATE, having produced OUTPUT.
@@ -932,8 +988,8 @@ before, but says why."
          (output (when (buffer-live-p buf)
                    (with-current-buffer buf (buffer-string))))
          (state (if (zerop status) 'done 'failed)))
-    (when-let* ((f (process-get proc 'brigade-prompt-file)))
-      (ignore-errors (delete-file f)))
+    (cmacs-brigade--delete-run-files (process-get proc 'brigade-prompt-file)
+                                     (process-get proc 'brigade-overlay))
     (when (buffer-live-p buf)
       (with-current-buffer buf (set-buffer-modified-p nil))
       (kill-buffer buf))
@@ -946,6 +1002,14 @@ before, but says why."
       (when (and parse output)
         (setq output (or (ignore-errors (funcall parse output task-id))
                          output)))
+      ;; Stopped by `cmacs-brigade--stop-run', whose caller settles the
+      ;; task.  What it had written so far is still worth reading.
+      (when (and (gethash task-id cmacs-brigade--finishing)
+                 output (not (string-empty-p output)))
+        (ignore-errors
+          (cmacs-brigade-output-put
+           task-id output
+           (1+ (or (cmacs-brigade-conversation-turn task-id) 0)))))
       ;; A CLI turned away by its account's usage limit exits non-zero
       ;; like any other failure.  Its output is read with the parser
       ;; ai-glib uses for the same condition -- its own notice line, or
@@ -1034,9 +1098,12 @@ follow-up with no idea what it is following up on."
             ;; Built from the allowlist, so the agent cannot call a tool
             ;; that was not installed -- enforcement by construction
             ;; rather than a check at call time.  The task id goes in so
-            ;; the transaction log can attribute each call.
+            ;; the transaction log can attribute each call.  A
+            ;; destructive tool only when the definition names it: `*'
+            ;; or a group is no decision about that one.
             (cmacs-brigade-install-tools executor allowlist
-                                         (plist-get agent :name) nil task-id))
+                                         (plist-get agent :name) 'named
+                                         task-id))
           (cmacs-ai-session-append-message (cdr pair) 'user prompt)
           (cmacs-ai-tools-run-async
            (cdr pair) executor
@@ -1069,17 +1136,22 @@ later."
         (err (plist-get payload :error))
         (kind (plist-get payload :kind))
         (reset (plist-get payload :reset)))
-    (if (and err (cmacs-brigade--limit-kind-p kind))
-        ;; A usage or rate limit is not a failed run: nothing was wrong
-        ;; with the task, and retrying before the reset cannot succeed.
-        ;; Parked rather than failed, so the conversation -- and for an
-        ;; isolated agent, its worktree and everything it edited -- is
-        ;; still there when the account can be used again.
-        (cmacs-brigade--park-limited task-id kind reset err)
+    (cond
+     ;; Cancelled while the request was in flight: the task has ended and
+     ;; been announced, and this is only the request saying it stopped.
+     ((eq 'cancelled (plist-get (cmacs-brigade-task-get task-id) :state)))
+     ((and err (cmacs-brigade--limit-kind-p kind))
+      ;; A usage or rate limit is not a failed run: nothing was wrong
+      ;; with the task, and retrying before the reset cannot succeed.
+      ;; Parked rather than failed, so the conversation -- and for an
+      ;; isolated agent, its worktree and everything it edited -- is
+      ;; still there when the account can be used again.
+      (cmacs-brigade--park-limited task-id kind reset err))
+     (t
       (cmacs-brigade--finish task-id (if err 'failed 'done)
                              (or text err)
                              (and err (cmacs-brigade--error-reason
-                                       err kind reset))))))
+                                       err kind reset)))))))
 
 (defun cmacs-brigade--cancel-inproc (_task-id run)
   "Stop an in-process run described by RUN.
@@ -1296,8 +1368,8 @@ warning on stdout before its report."
      ((null record)
       (user-error "cmacs-brigade: no such task %s" task-id))
      ((null agent)
-      (cmacs-brigade-task-transition
-       task-id 'failed (format "no agent definition named %s" agent-name))
+      (cmacs-brigade--start-refused
+       task-id (format "no agent definition named %s" agent-name))
       nil)
      ((not (cmacs-brigade-can-start-p))
       ;; Left queued on purpose: silently starting it anyway would make
@@ -1311,17 +1383,17 @@ warning on stdout before its report."
          (allowlist (cmacs-brigade-agent-allowlist agent))
          (worker-name (cmacs-brigade-resolve-worker agent))
          (worker (cmacs-brigade-registry-get 'worker worker-name))
-         prepared endpoint proc)
+         prepared endpoint proc resumed)
     (unless worker
-      (cmacs-brigade-task-transition
-       task-id 'failed
+      (cmacs-brigade--start-refused
+       task-id
        (format "unknown worker %s (known: %s)" worker-name
                (mapconcat #'symbol-name
                           (cmacs-brigade-registry-list 'worker) ", ")))
       (cl-return-from cmacs-brigade--start-now nil))
     (unless (cmacs-brigade-isolation-available-p isolation)
-      (cmacs-brigade-task-transition
-       task-id 'failed (format "%s isolation is unavailable here" isolation))
+      (cmacs-brigade--start-refused
+       task-id (format "%s isolation is unavailable here" isolation))
       (cl-return-from cmacs-brigade--start-now nil))
     ;; Checked, not assumed.  `cmacs-brigade-task-transition' returns
     ;; `:rejected' rather than signalling, so discarding it meant an
@@ -1344,25 +1416,23 @@ warning on stdout before its report."
                ;; task text; every turn after takes its prompt from the
                ;; mailbox.
                (message-in (and conv (fboundp 'cmacs-brigade-mailbox-peek)
-                                (cmacs-brigade-mailbox-peek task-id)))
-               (resumed (and conv message-in t)))
+                                (cmacs-brigade-mailbox-peek task-id))))
+          (setq resumed (and conv message-in t))
           (if resumed
               ;; Reused wholesale, not re-prepared.  The agent has been
               ;; working in this directory and possibly editing files in
               ;; it; preparing again would hand it a pristine tree while
               ;; its conversation still believes it made those changes.
               (setq prepared (plist-get conv :prepared))
-            (setq prepared (cmacs-brigade-isolation-prepare isolation task-id))
-            ;; A :CWD: recorded when the task was created wins over
-            ;; whatever `default-directory' the isolation backend saw.  By
-            ;; the time a task starts the current buffer is whatever the
-            ;; main loop happens to be in, so `none' isolation was picking
-            ;; up an unrelated project -- a spawn from a chat ran in the
-            ;; wrong tree.  A real sandbox still decides its own cwd.
-            (when (eq isolation 'none)
-              (when-let* ((recorded (cmacs-brigade--task-cwd record)))
-                (setq prepared (plist-put (copy-sequence prepared)
-                                          :cwd recorded))))
+            ;; Prepared from the :CWD: recorded when the task was
+            ;; created.  By the time a task starts the current buffer is
+            ;; whatever the main loop happens to be in, so a backend left
+            ;; to look at `default-directory' ran the agent in -- and
+            ;; `worktree' branched -- an unrelated project.
+            (let ((default-directory (or (cmacs-brigade--task-cwd record)
+                                         default-directory)))
+              (setq prepared (cmacs-brigade-isolation-prepare isolation
+                                                              task-id)))
             ;; Resolved once, here, and never again.  A resumed turn that
             ;; re-resolved would pick up whatever `default-directory' the
             ;; sentinel happened to fire in -- and for a CLI worker that
@@ -1443,11 +1513,28 @@ warning on stdout before its report."
        (cmacs-brigade-host-revoke task-id)
        (unless (cmacs-brigade-conversation-get task-id)
          (cmacs-brigade-isolation-teardown isolation task-id))
-       (cmacs-brigade--start-failed task-id (error-message-string err))
+       (if resumed
+           (cmacs-brigade--start-failed task-id (error-message-string err))
+         ;; Nothing to resume: the conversation, if there is one, was
+         ;; made by this very call and holds no message to retry.  Parked,
+         ;; it would wait for ever and nobody would be told.
+         (cmacs-brigade--teardown-conversation task-id
+                                               (error-message-string err))
+         (cmacs-brigade--start-refused task-id (error-message-string err)))
        nil))))
 
+(defun cmacs-brigade--start-refused (task-id reason)
+  "End TASK-ID as failed for REASON: it cannot run at all.
+The finished hook runs as for any other end, so whoever waits for the
+task -- a parent, the notifier -- hears of it."
+  (cmacs-brigade-log-append task-id "state" :state "failed" :reason reason)
+  (unless (plist-get (cmacs-brigade-task-transition task-id 'failed reason)
+                     :rejected)
+    (run-hook-with-args 'cmacs-brigade-run-finished-functions
+                        task-id 'failed reason)))
+
 (defun cmacs-brigade--start-failed (task-id reason)
-  "Record that TASK-ID could not start, and give up if it keeps happening.
+  "Record that a resumed turn of TASK-ID could not start.  Give up in time.
 
 A conversation whose sandbox was deleted out from under it fails the same
 way on every kick.  Without a bound it would retry forever with its
@@ -1541,6 +1628,23 @@ hashes."
         (when (cmacs-brigade-can-start-p)
           (cmacs-brigade-start-task (plist-get rec :id)))))))
 
+(defun cmacs-brigade--stop-run (task-id)
+  "Stop TASK-ID's worker, if one is running, without ending the task.
+
+Marked as finishing first: stopping a process runs its sentinel at once,
+and the turn it then reports would settle -- and announce -- the task as
+failed before the caller gets to say what happened.  The caller clears
+the mark when it has."
+  (when-let* ((run (gethash task-id cmacs-brigade--runs)))
+    (puthash task-id t cmacs-brigade--finishing)
+    ;; Through the registry, so a user-registered worker gets to stop
+    ;; its own kind of run rather than having a `delete-process' aimed
+    ;; at something that is not a process.
+    (when-let* ((w (cmacs-brigade-registry-get 'worker
+                                               (plist-get run :worker)))
+                (cancel (plist-get w :cancel)))
+      (ignore-errors (funcall cancel task-id run)))))
+
 (defun cmacs-brigade-cancel-task (task-id)
   "Stop TASK-ID, whether it is running or parked mid-conversation.
 
@@ -1556,14 +1660,7 @@ asked for this to stop, and the least useful outcome is stopping nothing
 and saying so quietly."
   (interactive "sTask id: ")
   (let ((run (gethash task-id cmacs-brigade--runs)))
-    (when run
-      ;; Through the registry, so a user-registered worker gets to stop
-      ;; its own kind of run rather than having a `delete-process' aimed
-      ;; at something that is not a process.
-      (when-let* ((w (cmacs-brigade-registry-get 'worker
-                                                 (plist-get run :worker)))
-                  (cancel (plist-get w :cancel)))
-        (ignore-errors (funcall cancel task-id run))))
+    (cmacs-brigade--stop-run task-id)
     (when (fboundp 'cmacs-brigade-mailbox-drop)
       (cmacs-brigade-mailbox-drop task-id))
     ;; Covers the credential, the parked isolation and the session

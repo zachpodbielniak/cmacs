@@ -477,6 +477,98 @@ entry is a build nobody ever completes."
   (should (fboundp 'cmacs-brigade-memory-build-progress))
   (should (fboundp 'cmacs-brigade-memory-build-running-p)))
 
+(ert-deftest cmacs-brigade-chunk-overlap-cannot-stall ()
+  "An overlap as long as the target still leaves a split that ends."
+  (skip-unless (cmacs-brigade-memory-tests--available-p))
+  (dolist (sizes '((200 200) (200 100000) (3 200) (1 1)))
+    (let ((chunks (cmacs-brigade-chunk-string
+                   (concat (make-string 2500 ?a) "\n\n" (make-string 2500 ?b))
+                   "x.org" (nth 0 sizes) (nth 1 sizes))))
+      (should (> (length chunks) 5))
+      (should (< (apply #'+ (mapcar (lambda (c) (length (plist-get c :text)))
+                                    chunks))
+                 (* 3 5002))))))
+
+(ert-deftest cmacs-brigade-index-search-bounds-k ()
+  "Asking for more rows than there are allocates for the ones there are."
+  (skip-unless (cmacs-brigade-memory-tests--available-p))
+  (cmacs-brigade-memory-tests--with-index 2
+    (let ((w (cmacs-brigade-index-writer-new dir 2)))
+      (cmacs-brigade-index-writer-add w [1.0 0.0])
+      (cmacs-brigade-index-writer-add w [0.0 1.0])
+      (cmacs-brigade-index-writer-commit w))
+    (let ((ix (cmacs-brigade-index-open dir)))
+      (unwind-protect
+          (progn
+            (should (= 2 (length (cmacs-brigade-index-search
+                                  ix [1.0 0.0] most-positive-fixnum))))
+            (should (= 1 (length (cmacs-brigade-index-search
+                                  ix [1.0 0.0] 1)))))
+        (cmacs-brigade-index-close ix))))
+  (let ((asked nil))
+    (cl-letf (((symbol-function 'cmacs-brigade-memory-search)
+               (lambda (_q k) (push k asked) nil)))
+      (dolist (k '("1000000000" "-3" "null" "5"))
+        (cmacs-brigade-call-tool "memory_search"
+                                 (format "{\"query\":\"q\",\"k\":%s}" k))))
+    (should (equal '(5 8 1 50) asked))))
+
+(ert-deftest cmacs-brigade-index-full-disk-keeps-the-old-index ()
+  "A commit whose data did not reach the disk replaces nothing."
+  (skip-unless (and (cmacs-brigade-memory-tests--available-p)
+                    (file-exists-p "/dev/full")))
+  (cmacs-brigade-memory-tests--with-index 2
+    (let ((w (cmacs-brigade-index-writer-new dir 2)))
+      (cmacs-brigade-index-writer-add w [1.0 0.0])
+      (cmacs-brigade-index-writer-commit w))
+    (make-symbolic-link "/dev/full" (expand-file-name "vectors.f16.new" dir))
+    (let ((w (cmacs-brigade-index-writer-new dir 2)))
+      (cmacs-brigade-index-writer-add w [0.0 1.0])
+      (should-error (cmacs-brigade-index-writer-commit w)))
+    (should-not (file-symlink-p (expand-file-name "vectors.f16" dir)))
+    (let ((ix (cmacs-brigade-index-open dir)))
+      (unwind-protect
+          (should (= 1 (plist-get (cmacs-brigade-index-info ix) :count)))
+        (cmacs-brigade-index-close ix)))))
+
+(ert-deftest cmacs-brigade-memory-changes-during-a-build-are-indexed ()
+  "A file handed over while a build runs is re-read when it ends."
+  (skip-unless (and (cmacs-brigade-memory-tests--available-p)
+                    (executable-find "sh")))
+  (cmacs-brigade-memory-tests--with-corpus 3
+    (let ((cmacs-brigade-embed-dim 4)
+          (cmacs-brigade-memory--handle nil)
+          (cmacs-brigade-memory--meta nil)
+          (told 'nothing))
+      (cmacs-brigade-memory-tests--with-stub-embedder
+        (cmacs-brigade-memory-build-sync t)
+        (should (cmacs-brigade-memory-index-exists-p))
+        (dolist (end '(finish fail cancel))
+          (ert-info ((symbol-name end))
+            (setq told 'nothing)
+            (should (cmacs-brigade-memory-build t))
+            (let ((file (expand-file-name "n-001.org" corpus)))
+              (with-temp-file file (insert (format "* New\n  %s text.\n" end)))
+              (should (cmacs-brigade-memory-update-files
+                       file (lambda (n) (setq told n)))))
+            (pcase end
+              ('fail (cmacs-brigade-memory--build-failed "test"))
+              ('cancel (cmacs-brigade-memory-build-cancel))
+              (_ (cmacs-brigade-memory-tests--drain)))
+            (let ((limit (+ (float-time) 30)))
+              (while (and (eq told 'nothing) (< (float-time) limit))
+                (accept-process-output nil 0.05)))
+            (should (equal told 1))
+            (cmacs-brigade-memory-close)
+            (let ((meta (cmacs-brigade-memory--load-meta)))
+              (should (= 3 (length meta)
+                         (plist-get (cmacs-brigade-memory-manifest) :count)))
+              (should (cl-some (lambda (m)
+                                 (string-search (format "%s text" end)
+                                                (plist-get m :text)))
+                               meta)))))
+        (cmacs-brigade-memory-close)))))
+
 (provide 'cmacs-brigade-memory-tests)
 
 ;;; cmacs-brigade-memory-tests.el ends here

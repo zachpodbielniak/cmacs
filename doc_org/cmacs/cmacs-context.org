@@ -240,11 +240,11 @@ The bare "switch to NAME" is only claimed for names that are contexts — "switc
 |-------------------+---------------------------------------------------------|
 | =context_list=    | the contexts, one per line                              |
 | =context_current= | the one you are in, or =none=                           |
-| =context_switch=  | switch; =:destructive=, and the person is asked first   |
+| =context_switch=  | ask the person to switch; =:destructive=                |
 
 A context's name is your own text, so every name shown to a caller goes through =cmacs-redact-text=, and =context_switch= accepts a name in the form it was shown: a model can switch to a context without being told what it is really called. A name your rules withhold is not listed and cannot be switched to through a tool — with the answer a name that does not exist gets.
 
-An agent or a remote caller cannot call =cmacs-context-switch= or =cmacs-context-save= directly: a switch starts programs, and the tool's confirmation is what stands in for the person. A switch reached through the tool never shows the plan buffer, because nothing on that path may prompt.
+An agent or a remote caller cannot call =cmacs-context-switch= or =cmacs-context-save= directly: a switch starts programs, so it takes the person's yes, and no setting of the brigade's (=cmacs-brigade-auto-approve=) stands in for it. =context_switch= returns at once and, once the call is over, shows the plan buffer; the switch happens when you confirm it there and not otherwise. One question is open at a time, and where nobody can be asked — batch — the tool refuses. An agent that wants to know what you decided asks =context_current=. It cannot undo its way back either: that is a switch too.
 
 * Options
 

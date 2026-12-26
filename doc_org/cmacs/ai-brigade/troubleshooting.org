@@ -159,12 +159,11 @@ elsewhere. Check the =:CWD:= property against where the agent actually ran.
 They should not: isolation is parked with the conversation and reused, precisely
 so an agent's uncommitted work survives a turn boundary. If it did happen, check
 whether the run *failed* rather than finishing — a failed turn releases the
-conversation, and with it the worktree.
+conversation, and with it the worktree. Even then nothing is lost: a worktree with
+uncommitted files or commits of its own is kept, and the task's log says where.
 
-Separately: retrying a worktree task used to fail outright with "a branch named
-=brigade/…= already exists", because teardown removed the worktree and left the
-branch. Fixed, but a branch left behind by an older cmacs may still be lying
-around; =git branch -D brigade/<id>= clears it.
+=git worktree list= shows what is still there. An older cmacs removed them by
+force.
 
 * The cost on a long conversation looks too low
 

@@ -533,6 +533,27 @@ default.  @code{cmacs-ai-call} takes the same thing as
 @code{:directory}.
 @end defun
 
+@subsection What happens to a worktree
+
+@vindex cmacs-brigade-worktree-root
+A @code{worktree} is made from the repository of the task's
+@code{:CWD:}, under @code{cmacs-brigade-worktree-root}.  Teardown never
+destroys work: the worktree and its branch, @file{brigade/@var{id}}, are
+removed only when the tree is clean and every commit made there is also
+reachable from another branch, tag or checkout.  Otherwise both stay, and
+a message and the task's log say where.  This holds for a closed,
+cancelled, failed or swept conversation and for Emacs exiting.  Files git
+ignores do not count as work.  When a task with a kept worktree is run
+again, the new one gets a number: @file{agent-@var{id}-2} on
+@file{brigade/@var{id}-2}.
+
+@subsection Destructive tools in-process
+
+An @code{inproc} agent is given a tool marked @code{:destructive} only
+when its @code{tools:} list names that tool.  @samp{*} and a group such
+as @code{project} give it the others.  A CLI agent gets everything its
+list admits.
+
 @defun cmacs-brigade-register-worker &rest plist
 Keys: @code{:name}, @code{:start} (called with task id, agent, prompt,
 cwd, env and endpoint; returns a plist describing the run), and
@@ -1023,11 +1044,24 @@ from checking itself; the three that change things are
 commits the user to spend on a timer.  @code{schedule_create} cannot name
 tools its caller lacks.
 
+@subsection Intervals and clock changes
+
+@code{@@every} is counted from the last run, or from when the schedule
+was first seen, and goes on across a restart.
+
+When the clock changes, a time of day neither loses its run nor repeats
+it: @samp{30 2 * * *} runs at the moment the clock jumps over 02:30, and
+@samp{30 1 * * *} once on the night that has two 01:30s.  An expression
+whose hour is @samp{*} goes by the hours that pass, so both of a repeated
+hour count.  A date that never comes, such as @samp{0 0 30 2 *}, is
+accepted and shown as @samp{never}.
+
 @subsection Missed runs
 
 @code{:CATCHUP:} decides what happens to a fire missed while cmacs was
-not running: @code{skip} (the default) forgets it, @code{run} fires it
-once at startup.  @code{cmacs-brigade-schedule-catchup-grace} bounds it
+not running: @code{skip} (the default) forgets it for good, @code{run}
+fires it once at startup.  What came due while a schedule was disabled is
+not made up for either.  @code{cmacs-brigade-schedule-catchup-grace} bounds it
 either way, so a machine off for a month does not wake up and fire a
 month of backlog.
 

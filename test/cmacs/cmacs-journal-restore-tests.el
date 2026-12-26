@@ -1179,6 +1179,53 @@ a client or monitor object is its :id or :name."
               (should (= plan 999900.0))))
         (kill-buffer "*cmacs-journal-at*")))))
 
+(ert-deftest cmacs-journal-restore-test-checkpoint-survives-any-name ()
+  "Accents and raw bytes in a name are written, and read back."
+  (cmacs-journal-restore-tests--with-journal
+    (dolist (name '("café.txt" "caf\351.txt"))
+      (let* ((snapshot (list :buffers (list (list :buffer name
+                                                  :file (concat "/x/" name)))))
+             (event (list :kind 'checkpoint :time 1000000.0 :end 1000000.0
+                          :duration 0
+                          :detail (cmacs-journal-checkpoint-encode snapshot)))
+             (back (cmacs-journal--decode (cmacs-journal--encode event)))
+             (entry (car (plist-get (cmacs-journal-checkpoint-decode back)
+                                    :buffers))))
+        (should (equal (plist-get entry :buffer)
+                       (string-replace "\351" "\ufffd"
+                                       (string-to-multibyte name))))))))
+
+(ert-deftest cmacs-journal-restore-test-url-inside-an-option ()
+  "A page the rules exclude is found wherever in the argument it is."
+  (cmacs-journal-restore-tests--with-journal
+    (setq cmacs-journal-filters '((:match ((:url . "bank")) :exclude t)
+                                  (:match ((:url . "\\`https://clinic\\."))
+                                   :exclude t)))
+    (cmacs-journal-filters-reload)
+    (dolist (arg '("https://bank.example/" "--app=https://bank.example/"
+                   "--app=HTTPS://bank.example/"
+                   "--urls=http://a.example,https://clinic.example/x"))
+      (should-not (cmacs-journal-checkpoint--url-arg-ok-p arg)))
+    (dolist (arg '("--new-window" "https://example.org/"
+                   "--app=https://example.org/" "/home/x/bank.txt"))
+      (should (cmacs-journal-checkpoint--url-arg-ok-p arg)))))
+
+(ert-deftest cmacs-journal-restore-test-a-held-page-is-already-open ()
+  "A page holding a secret is found by the address from before the hold."
+  (cmacs-journal-restore-tests--with-journal
+    (let ((page (generate-new-buffer "held")))
+      (unwind-protect
+          (cl-letf (((symbol-function 'cmacs-gsurf-known-uri)
+                     (lambda (_b) "https://a.example/"))
+                    ((symbol-function 'cmacs-gsurf-get-uri)
+                     (lambda (&rest _) (error "Held"))))
+            (with-current-buffer page (setq major-mode 'cmacs-gsurf-mode))
+            (should (member "https://a.example/"
+                            (cmacs-journal-restore--open-urls)))
+            (should (eq page (cmacs-journal-restore--buffer-for
+                              '(:url "https://a.example/") nil))))
+        (kill-buffer page)))))
+
 (provide 'cmacs-journal-restore-tests)
 
 ;;; cmacs-journal-restore-tests.el ends here

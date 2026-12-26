@@ -1001,6 +1001,91 @@ with a task must still find the journal closed."
                                 :app)
                      "foot")))))
 
+(ert-deftest cmacs-journal-test-one-bad-event-costs-only-itself ()
+  "A name with a raw byte is written; what cannot be is left out alone."
+  (cmacs-journal-tests--with-journal
+    (dolist (title '("before" "caf\351.txt" "after"))
+      (cmacs-journal-tests--focus "foot" title)
+      (cmacs-journal-tests--advance 60))
+    (cmacs-journal-tests--focus "foot" "last")
+    ;; Nothing can make this one a number JSON has.
+    (push (list :kind 'focus :time 1000200.0 :end 1000201.0
+                :duration 1.0e+NaN :title "nan")
+          cmacs-journal--queue)
+    (cmacs-journal-flush)
+    (should-not cmacs-journal--queue)
+    (let ((titles (mapcar (lambda (e) (plist-get e :title))
+                          (cmacs-journal--read-file
+                           (cmacs-journal--day-file
+                            (cmacs-journal--day 1000000.0))))))
+      (should (member "before" titles))
+      (should (member "after" titles))
+      (should (member "caf\ufffd.txt" titles))
+      (should-not (member "nan" titles)))))
+
+(ert-deftest cmacs-journal-test-clean-string ()
+  "Text stays as it is; bytes that are no text do not reach JSON."
+  (should (equal "é ok" (cmacs-journal--clean-string "é ok")))
+  (should (equal "é" (cmacs-journal--clean-string "\303\251")))
+  (dolist (bad (list "\351" (string #x3fffe9) (string #xd800)
+                     (string #x110000)))
+    (should (equal "\ufffd" (cmacs-journal--clean-string bad)))))
+
+(require 'cmacs-journal-checkpoint)
+(defvar cmacs-gsurf--page-title)
+
+(defmacro cmacs-journal-tests--with-held-page (uri title &rest body)
+  "Run BODY in a gsurf buffer `page' that holds a secret.
+URI and TITLE are what was known before.  Its live address and title
+signal, as the C primitives do under a hold."
+  (declare (indent 2))
+  `(let ((page (generate-new-buffer "*gsurf: My Bank 12345*")))
+     (unwind-protect
+         (cl-letf (((symbol-function 'cmacs-gsurf-secret-hold-p)
+                    (lambda (b) (eq b page)))
+                   ((symbol-function 'cmacs-gsurf-known-uri)
+                    (lambda (_b) ,uri))
+                   ((symbol-function 'cmacs-gsurf-get-uri)
+                    (lambda (&rest _) (error "Held")))
+                   ((symbol-function 'cmacs-gsurf-get-title)
+                    (lambda (&rest _) (error "Held")))
+                   ((symbol-function 'cmacs-gsurf-container-id) #'ignore))
+           (with-current-buffer page
+             (setq major-mode 'cmacs-gsurf-mode)
+             (setq-local cmacs-gsurf--page-title ,title))
+           ,@body)
+       (kill-buffer page))))
+
+(ert-deftest cmacs-journal-test-held-page-is-still-a-page ()
+  "Under a secret hold the address before it is what the rules see."
+  (cmacs-journal-tests--with-journal
+    (cmacs-journal-tests--with-held-page "https://shop.example/" "My Bank 12345"
+      (let ((event (cmacs-journal--buffer-event page)))
+        (should (eq 'url (plist-get event :kind)))
+        (should (equal "https://shop.example/" (plist-get event :url)))
+        (should-not (plist-get event :title))
+        (should-not (plist-get event :withheld)))
+      (cmacs-journal--observe (cmacs-journal--buffer-event page))
+      (should cmacs-journal--open)
+      ;; A rule on the address, and one on the title it had.
+      (dolist (rule '((:url . "shop\\.example") (:title . "Bank")))
+        (setq cmacs-journal-filters `((:match (,rule) :exclude t)))
+        (cmacs-journal-filters-reload)
+        (setq cmacs-journal--open nil)
+        (cmacs-journal--observe (cmacs-journal--buffer-event page))
+        (should-not cmacs-journal--open)
+        (should-not (cmacs-journal-checkpoint--buffer-entry page))))))
+
+(ert-deftest cmacs-journal-test-held-page-with-no-address-is-dropped ()
+  "With nothing known about whose page it is, nothing is recorded."
+  (cmacs-journal-tests--with-journal
+    (dolist (uri '(nil ""))
+      (cmacs-journal-tests--with-held-page uri nil
+        (cmacs-journal--observe (cmacs-journal--buffer-event page))
+        (should-not cmacs-journal--open)
+        (should-not cmacs-journal--queue)
+        (should-not (cmacs-journal-checkpoint--buffer-entry page))))))
+
 (provide 'cmacs-journal-tests)
 
 ;;; cmacs-journal-tests.el ends here

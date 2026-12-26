@@ -55,6 +55,9 @@
 (declare-function gowl-locked-p "cmacs-gowl.c" ())
 (declare-function cmacs-gsurf-get-uri "cmacs-gsurf-defuns.c" (buffer))
 (declare-function cmacs-gsurf-get-title "cmacs-gsurf-defuns.c" (buffer))
+(declare-function cmacs-gsurf-known-uri "cmacs-gsurf" (buffer))
+(declare-function cmacs-gsurf-secret-hold-p "cmacs-gsurf-control.c" (buffer))
+(defvar cmacs-gsurf--page-title)
 (declare-function cmacs-gsurf-container-id "cmacs-gsurf-control.c" (buffer))
 (declare-function cmacs-gsurf-containers "cmacs-gsurf-control.c" ())
 (declare-function cmacs-brigade-task-get "cmacs-brigade-state.c" (id))
@@ -351,6 +354,49 @@ remote directory: a journal must not open a Tramp connection."
                         ((plist-get spec :name))
                         (t id))))))))
 
+(defun cmacs-journal--gsurf-held-p (buffer)
+  "Non-nil while the page of gsurf BUFFER holds a secret typed into it.
+Reading the page's address or title signals then."
+  (and (fboundp 'cmacs-gsurf-secret-hold-p)
+       (ignore-errors (cmacs-gsurf-secret-hold-p buffer))))
+
+(defun cmacs-journal--gsurf-uri (buffer)
+  "The address of gsurf BUFFER's page, or nil.
+Under a secret hold the one from before it, which still says whose page
+it is."
+  (let ((uri (ignore-errors
+               (cond ((fboundp 'cmacs-gsurf-known-uri)
+                      (cmacs-gsurf-known-uri buffer))
+                     ((fboundp 'cmacs-gsurf-get-uri)
+                      (cmacs-gsurf-get-uri buffer))))))
+    (and (stringp uri) (not (string-empty-p uri)) uri)))
+
+(defun cmacs-journal--held-page-event (event buffer)
+  "EVENT, a gsurf page in BUFFER under a secret hold, made safe to filter.
+
+It has no title: the page may have put anything in there since.  But the
+title it had before still counts for the rules, or one written on titles
+would let the page through just now.  An event with `:withheld' is
+excluded whatever the rules are: here, a page nobody can say anything
+about, or one whose earlier title is excluded."
+  (let* ((title (and (boundp 'cmacs-gsurf--page-title)
+                     (buffer-local-value 'cmacs-gsurf--page-title buffer)))
+         (kept (cmacs-journal-filter-apply
+                (append (list :title title) event))))
+    (cond
+     ((or (null kept) (null (plist-get event :url)))
+      (append (list :withheld t) event))
+     ;; The buffer is named after the page, so what a rule does to the
+     ;; title is done to the name.
+     ((and (stringp title) (not (string-empty-p title))
+           (not (equal title (plist-get kept :title))))
+      (append (list :buffer (string-replace
+                             title (format "%s" (or (plist-get kept :title)
+                                                    ""))
+                             (plist-get event :buffer)))
+              event))
+     (t event))))
+
 (defun cmacs-journal--buffer-event (buffer &optional with-project)
   "The raw event for BUFFER being the selected buffer.
 WITH-PROJECT non-nil means look its project up, which may touch the
@@ -359,15 +405,21 @@ disk; only a timer passes it."
     (with-current-buffer buffer
       (let* ((name (buffer-name))
              (mode (symbol-name major-mode))
-             (uri (and (eq major-mode 'cmacs-gsurf-mode)
-                       (fboundp 'cmacs-gsurf-get-uri)
-                       (ignore-errors (cmacs-gsurf-get-uri buffer)))))
-        (if (and (stringp uri) (not (string-empty-p uri)))
-            (list :kind 'url :app "gsurf"
-                  :title (and (fboundp 'cmacs-gsurf-get-title)
-                              (ignore-errors (cmacs-gsurf-get-title buffer)))
-                  :buffer name :mode mode :url uri
-                  :detail (cmacs-journal--gsurf-container buffer))
+             (gsurf (eq major-mode 'cmacs-gsurf-mode))
+             (held (and gsurf (cmacs-journal--gsurf-held-p buffer)))
+             (uri (and gsurf (cmacs-journal--gsurf-uri buffer))))
+        (if (or uri held)
+            (let ((event
+                   (list :kind 'url :app "gsurf"
+                         :title (and (not held)
+                                     (fboundp 'cmacs-gsurf-get-title)
+                                     (ignore-errors
+                                       (cmacs-gsurf-get-title buffer)))
+                         :buffer name :mode mode :url uri
+                         :detail (cmacs-journal--gsurf-container buffer))))
+              (if held
+                  (cmacs-journal--held-page-event event buffer)
+                event))
           (let* ((file (and buffer-file-name
                             (cmacs-journal--abbreviate buffer-file-name)))
                  (para (cmacs-journal--para-project buffer-file-name)))
@@ -631,6 +683,18 @@ so this is the moment the decision is made."
          (float-time (or (ignore-errors (parse-iso8601-time-string value))
                          (date-to-time value))))))
 
+(defun cmacs-journal--clean-string (string)
+  "STRING as text that JSON can hold.
+A file or buffer name may have a byte in it that is no character, and
+JSON has no way to write one; it becomes the replacement character.
+Unibyte text is read as UTF-8, which is what `json-serialize' returns."
+  (let ((text (substring-no-properties string)))
+    (unless (multibyte-string-p text)
+      (setq text (string-to-multibyte
+                  (decode-coding-string text 'utf-8-unix t))))
+    (replace-regexp-in-string "[^\0-\U0010FFFF]\\|[\uD800-\uDFFF]"
+                              "\uFFFD" text t t)))
+
 (defun cmacs-journal--encode (event)
   "EVENT as one line of JSON, without the newline."
   (let (object)
@@ -643,10 +707,10 @@ so this is the moment the decision is made."
                         ((or :time :end) (cmacs-journal--iso value))
                         (:duration (/ (fround (* 10.0 value)) 10.0))
                         (:tags (vconcat value))
-                        (_ (cond ((stringp value)
-                                  (substring-no-properties value))
-                                 ((numberp value) value)
-                                 (t (format "%s" value))))))
+                        (_ (if (numberp value) value
+                             (cmacs-journal--clean-string
+                              (if (stringp value) value
+                                (format "%s" value)))))))
                 object))))
     (json-serialize (nreverse object))))
 
@@ -672,11 +736,21 @@ so this is the moment the decision is made."
     (error nil)))
 
 (defun cmacs-journal--write-lines (file events append)
-  "Write EVENTS to FILE as JSON Lines, mode 0600.  APPEND non-nil appends."
+  "Write EVENTS to FILE as JSON Lines, mode 0600.  APPEND non-nil appends.
+An event that cannot be written as JSON is left out, and only that one:
+kept for another try it would take every later one down with it."
   (let ((coding-system-for-write 'utf-8-unix)
         (write-region-inhibit-fsync nil)
-        (text (mapconcat (lambda (e) (concat (cmacs-journal--encode e) "\n"))
-                         events "")))
+        (text (mapconcat
+               (lambda (e)
+                 (condition-case err
+                     (concat (cmacs-journal--encode e) "\n")
+                   (error
+                    ;; What it held is not repeated: this is the journal.
+                    (message "cmacs-journal: one %s event left out: %s"
+                             (plist-get e :kind) (car err))
+                    "")))
+               events "")))
     (with-file-modes #o600
       (write-region text nil file append 'silent))
     (unless (= (logand (file-modes file) #o777) #o600)

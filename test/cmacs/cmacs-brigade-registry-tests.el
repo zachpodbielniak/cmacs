@@ -299,6 +299,45 @@ that side would match nothing -- silently."
     (should (equal "*" (cmacs-brigade-allowlist-expand "*")))
     (should (equal "" (cmacs-brigade-allowlist-expand "")))))
 
+(ert-deftest cmacs-brigade-destructive-tools-need-their-own-name ()
+  "`named' admits a destructive tool by name, never by `*' or a group."
+  (skip-unless (featurep 'cmacs-brigade-tools))
+  (let ((has (lambda (allow)
+               (and (member "project_write_file"
+                            (mapcar #'cmacs-brigade-tool-wire-name
+                                    (cmacs-brigade-tools-for-allowlist
+                                     allow 'named)))
+                    t))))
+    (should (funcall has "project_read_file, project_write_file"))
+    (should-not (funcall has "*"))
+    (should-not (funcall has "project"))
+    (should-not (funcall has "project_read_file"))
+    ;; And the ordinary ones still come with a group.
+    (should (member "project_read_file"
+                    (mapcar #'cmacs-brigade-tool-wire-name
+                            (cmacs-brigade-tools-for-allowlist
+                             "project" 'named))))))
+
+(ert-deftest cmacs-brigade-null-argument-takes-the-default ()
+  "JSON null leaves an argument out; false and [] are values."
+  (skip-unless (featurep 'cmacs-brigade-tools))
+  (should (equal '(("b" . :false) ("c") ("d" (e) (f 1 nil)))
+                 (cmacs-brigade--parse-args
+                  "{\"a\":null,\"b\":false,\"c\":[],\"d\":{\"e\":null,\"f\":[1,null]}}")))
+  (let ((cmacs-brigade--registries (make-hash-table :test 'eq))
+        (cmacs-brigade-tool-registered-functions nil))
+    (cl-letf (((symbol-function 'cmacs-brigade--mirror-put) #'ignore))
+      (cmacs-brigade-register-tool
+       :name 'null-probe :description "d"
+       :params '((x string "x" :optional t :default "dflt")
+                 (y string "y"))
+       :handler (lambda (x y) (format "%s %s" x y)))
+      (should (equal "dflt z" (cmacs-brigade-call-tool
+                               "null_probe" "{\"x\":null,\"y\":\"z\"}")))
+      (should (string-match-p "missing required argument"
+                              (cmacs-brigade-call-tool
+                               "null_probe" "{\"y\":null}"))))))
+
 (ert-deftest cmacs-brigade-tools-for-allowlist-filters-destructive ()
   "A read-only agent does not receive destructive tools it could name."
   (skip-unless (cmacs-brigade-registry-tests--available-p))

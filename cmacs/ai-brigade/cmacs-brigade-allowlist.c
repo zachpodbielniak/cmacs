@@ -395,8 +395,8 @@ ALLOWLIST is a comma-separated string of tool names and/or group names.
 The literal "*" grants every ordinary tool.  Whether it also grants the
 privileged set \(`eval', `bash', the C-patching tools and friends) is
 decided by `cmacs-brigade-restrict-privileged-tools': nil, the default,
-lets "*" cover them; t puts them back behind being named outright.  A
-group grant never reaches a privileged tool.  While
+lets "*" and a group that holds them cover them; t puts them back behind
+being named outright.  While
 `cmacs-brigade-block-recursive-tools' is non-nil (the default), tools
 whose names begin with "ai_" or "brigade_" are refused unconditionally,
 so an agent cannot spawn agents outside the orchestrator's budget

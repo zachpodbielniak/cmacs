@@ -100,6 +100,7 @@
 (declare-function gowl-list-monitors "cmacs-gowl.c" ())
 (declare-function gowl-monitor-info "cmacs-gowl.c" (&optional monitor))
 (declare-function cmacs-gsurf--mcp-target "cmacs-gsurf" (&optional name))
+(declare-function project-name "project" (project))
 
 (defgroup cmacs-redact nil
   "One redaction table for everything a model is shown."
@@ -510,15 +511,41 @@ is not model-facing."
            ;; A killed buffer object: nothing to show either way.
            (t nil))))))
 
+(defvar cmacs-redact--file-projects nil
+  "Directory -> project name, as (TIME . TABLE); see the function below.")
+
+(defun cmacs-redact--file-project (file)
+  "The name of the project FILE is in, or nil.  Never asks a remote host.
+Named as the journal names a buffer's.  One directory is looked up once
+in five seconds: a search asks about thousands of files."
+  (let ((dir (file-name-directory file))
+        (now (float-time)))
+    (when (and dir cmacs-redact-resolve-projects (not (file-remote-p dir)))
+      (unless (and cmacs-redact--file-projects
+                   (< 0 (- now (car cmacs-redact--file-projects)) 5))
+        (setq cmacs-redact--file-projects
+              (cons now (make-hash-table :test #'equal))))
+      (let* ((table (cdr cmacs-redact--file-projects))
+             (known (gethash dir table 'unknown)))
+        (if (not (eq known 'unknown))
+            known
+          (puthash dir
+                   (ignore-errors
+                     (let* ((inhibit-message t)
+                            (default-directory dir)
+                            (project (project-current nil dir)))
+                       (and project (project-name project))))
+                   table))))))
+
 ;;;###autoload
 (defun cmacs-redact-file-p (file)
   "Non-nil when FILE must not be read for a model.
 
 A buffer visiting FILE decides, with everything known about it.  With no
-such buffer the file is judged by its name -- as given and, for a local
-file, with symbolic links resolved, so a link into a hidden directory is
-as hidden as the directory.  Non-nil too when the rules are not usable;
-always nil when the caller is not model-facing."
+such buffer the file is judged by its name and its project -- as given
+and, for a local file, with symbolic links resolved, so a link into a
+hidden directory is as hidden as the directory.  Non-nil too when the
+rules are not usable; always nil when the caller is not model-facing."
   (and (cmacs-redact-active-p)
        (stringp file)
        (let* ((path (expand-file-name file))
@@ -537,7 +564,8 @@ always nil when the caller is not model-facing."
                         (list :kind 'buffer :app "emacs"
                               :buffer (file-name-nondirectory name)
                               :file (cmacs-journal--abbreviate name)
-                              :project (car para)
+                              :project (or (car para)
+                                           (cmacs-redact--file-project name))
                               :detail (and para
                                            (concat "para:" (cdr para))))))))))
               names)))))
@@ -981,7 +1009,10 @@ withheld and never why."
              (or (not (cmacs-redact-ready-p))
                  (pcase kind
                    ("buffer" (cmacs-redact-buffer-p (or name "")))
-                   ("file" (cmacs-redact-file-p (or name "")))
+                   ;; Whoever reads a relative name may start from
+                   ;; another directory than this buffer's.
+                   ("file" (or (not (file-name-absolute-p (or name "")))
+                               (cmacs-redact-file-p name)))
                    ("messages" (cmacs-redact-buffer-p "*Messages*"))
                    ("process"
                     (let* ((process (and name (get-process name)))

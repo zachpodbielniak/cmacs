@@ -42,6 +42,7 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <errno.h>
 #include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -526,6 +527,7 @@ cmacs_brigade_index_writer_commit (CmacsBrigadeIndexWriter *w, GError **error)
   g_autofree gchar *final = NULL;
   IndexHeader hdr;
   gboolean ok;
+  int saved_errno;
 
   if (w == NULL) return FALSE;
 
@@ -535,15 +537,37 @@ cmacs_brigade_index_writer_commit (CmacsBrigadeIndexWriter *w, GError **error)
   hdr.version = INDEX_FORMAT_VERSION;
   hdr.dim     = w->dim;
   hdr.count   = w->count;
-  fseek (w->vec_fp, 0, SEEK_SET);
-  fwrite (&hdr, sizeof hdr, 1, w->vec_fp);
-  fflush (w->vec_fp);
-  /* fsync before rename: the rename is what makes the index visible, so
+  /* Every step is checked, and `ferror' answers for the rows already
+   * written: stdio may only find out that the disk is full when it
+   * flushes, and what is renamed below replaces an index that works.
+   *
+   * fsync before rename: the rename is what makes the index visible, so
    * the data has to be on disk first or a power cut leaves a valid-
-   * looking header over garbage. */
-  fsync (fileno (w->vec_fp));
-  fclose (w->vec_fp);
+   * looking header over garbage.  Some file systems have no fsync; that
+   * is not a failed write. */
+  errno = 0;
+  ok = fseek (w->vec_fp, 0, SEEK_SET) == 0
+    && fwrite (&hdr, sizeof hdr, 1, w->vec_fp) == 1
+    && fflush (w->vec_fp) == 0
+    && !ferror (w->vec_fp)
+    && (fsync (fileno (w->vec_fp)) == 0
+        || errno == EINVAL || errno == ENOTSUP || errno == ENOSYS);
+  saved_errno = errno;
+  if (fclose (w->vec_fp) != 0 && ok)
+    {
+      saved_errno = errno;
+      ok = FALSE;
+    }
   w->vec_fp = NULL;
+
+  if (!ok)
+    {
+      g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_FAILED,
+                   "cannot write the index at %s: %s", w->dir,
+                   g_strerror (saved_errno != 0 ? saved_errno : EIO));
+      g_unlink (w->vec_tmp);
+      return FALSE;
+    }
 
   final = index_path (w->dir, "vectors.f16");
   ok = g_rename (w->vec_tmp, final) == 0;

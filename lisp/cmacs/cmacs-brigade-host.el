@@ -51,10 +51,16 @@ Defaults to this cmacs binary with `--mcp-relay'."
   :group 'cmacs-brigade)
 
 (defcustom cmacs-brigade-token-ttl 3600
-  "Seconds an agent's capability token remains valid.
-Zero means it lasts as long as the run."
+  "Has no effect.  An agent's credential lives as long as its turn.
+
+The scoped socket and the token are made for one turn and revoked when
+it ends, by whatever path.  A clock of its own could only take a long
+run's tools away in the middle."
   :type 'integer
   :group 'cmacs-brigade)
+(make-obsolete-variable 'cmacs-brigade-token-ttl
+                        "it has no effect; a credential lasts one turn."
+                        "32.1")
 
 (defvar cmacs-brigade--provisions (make-hash-table :test 'equal)
   "AGENT-ID -> plist of :path and :token for live provisions.")
@@ -524,15 +530,19 @@ judge by."
       (when (file-directory-p dir)
         ;; Configs and scoped sockets share the mcp-<pid>-<uuid> shape;
         ;; a socket whose owner is gone has nobody listening on it.
-        (dolist (f (directory-files dir t "\\`mcp-[0-9]+-.*\\.\\(?:json\\|sock\\)\\'"))
-          (when (string-match "mcp-\\([0-9]+\\)-" (file-name-nondirectory f))
+        ;; A codex overlay is a directory holding such a config.
+        (dolist (f (directory-files dir t "\\`\\(?:mcp-[0-9]+-.*\\.\\(?:json\\|sock\\)\\|cmacs-brigade-codex-[0-9]+-.*\\)\\'"))
+          (when (string-match "\\(?:mcp\\|codex\\)-\\([0-9]+\\)-" (file-name-nondirectory f))
             (let ((pid (string-to-number (match-string 1 (file-name-nondirectory f))))
                   (age (- now (float-time (file-attribute-modification-time
                                            (file-attributes f))))))
               (when (and (/= pid (emacs-pid))
                          (null (process-attributes pid))
                          (> age cmacs-brigade-host-stale-age))
-                (ignore-errors (delete-file f))
+                (ignore-errors
+                  (if (and (file-directory-p f) (not (file-symlink-p f)))
+                      (delete-directory f t)
+                    (delete-file f)))
                 (setq n (1+ n)))))))
       n)))
 

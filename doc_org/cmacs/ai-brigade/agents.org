@@ -70,6 +70,13 @@ in your init is referenced from a plan exactly like a file-defined one.
 | librarian  | Answers strictly from your own notes. Read-only       |
 | critic     | Argues against a plan or a piece of work              |
 
+* Destructive tools in-process
+
+An in-process agent (any HTTP provider) is given a tool marked =:destructive= —
+=project_write_file=, =agent_spawn=, =desktop_click= — only when its =tools:= list
+names that tool. =*= and a group such as =project= give it the others. A CLI agent
+gets everything its list admits.
+
 * Workers
 
 A worker decides /how/ an agent runs.
@@ -101,8 +108,18 @@ Worktrees go *outside* the repo being worked on. One under the repo is walked by
 every other agent's =rg= and =find=, which turns every search into duplicate
 hits across sibling checkouts and quietly degrades everything.
 
-Teardown forces removal, because an agent's worktree is dirty by definition —
-that is what it is for — and =git worktree remove= refuses a dirty checkout.
+A worktree is made from the repository of the task's =:CWD:=, whatever buffer is
+current when the task starts.
+
+Teardown never destroys work. The worktree and its branch, =brigade/<id>=, are
+removed only when the tree is clean and every commit made there is also reachable
+from another branch, tag or checkout. Otherwise both stay, and a message and the
+task's log say where: merge or copy what you want, then =git worktree remove
+<path>= and =git branch -D brigade/<id>=. This holds for a closed, cancelled,
+failed or swept conversation and for Emacs exiting. Files git ignores do not
+count as work. When a task with a kept worktree is run again, the new one is
+=agent-<id>-2= on =brigade/<id>-2=.
+
 Every teardown tolerates being called twice and being called after a prepare
 that failed halfway: it runs from an unwind path, which is exactly when the
 state is least predictable.

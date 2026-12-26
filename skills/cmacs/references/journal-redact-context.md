@@ -7,7 +7,7 @@ The privacy-shaped trio: the opt-in activity journal, the redaction policy it le
 - **You are a model-facing caller.** Every brigade tool call and everything over MCP, D-Bus, `emacsctl` and bacon (`inhibit-interaction` bound) is redacted. You will not see excluded windows/buffers/files, and you will not be told that anything was left out. Do not try to infer the rule set; never print it.
 - **The journal is off by default and agents get no rows** unless the user sets `cmacs-journal-expose-to-agents`. Never turn it on, never flip that variable, never read the day files directly to get around it.
 - **Restore and the daily note are human-only.** `cmacs-journal-restore`, `cmacs-journal-restore-execute`, `cmacs-journal-daily*` signal for an agent/RPC caller. There is no tool. Tell the user the `M-x` command instead.
-- **Contexts: switch only via the `context_switch` tool**, which is `:destructive` and asks the person. Calling `cmacs-context-switch`/`cmacs-context-save` over `eval` is refused for remote callers.
+- **Contexts: switch only via the `context_switch` tool**, which shows the person the plan and returns at once; it happens only if they confirm. Calling `cmacs-context-switch`/`cmacs-context-save` over `eval` is refused for remote callers.
 - **Sensitive variables** (the filter rules, keys, anything named like a secret) answer one fixed sentence (`cmacs-redact-variable-refusal`). Treat that as final.
 
 ## Journal (`lisp/cmacs/cmacs-journal*.el`)
@@ -159,7 +159,7 @@ MCP (names reach you redacted; pass back the name as shown):
 
 `context_switch` is destructive, so it is not on D-Bus or `emacsctl`; the read-only ones are (`emacsctl tool context list`).
 
-`context_current` returns the current name or `none`. Expect the person to be asked before `context_switch` runs.
+`context_current` returns the current name or `none`. `context_switch` answers before the person has: check `context_current` later to see whether they agreed, and do not ask twice.
 
 ## Read more
 

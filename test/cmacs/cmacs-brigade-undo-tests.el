@@ -835,16 +835,26 @@ spawn closes the spawned windows."
 (ert-deftest cmacs-brigade-undo-test-capture-context-switch ()
   "context_switch's inverse switches back, approved."
   (skip-unless (cmacs-brigade-undo-tests--available-p))
-  (let ((current "home") (approved nil))
+  (let ((current "home") (approved nil) (agent t))
     (cl-letf (((symbol-function 'cmacs-context-current)
                (lambda (&rest _) current))
+              ((symbol-function 'cmacs-context-tools--resolve) #'identity)
+              ((symbol-function 'cmacs-context--agent-p) (lambda () agent))
               ((symbol-function 'cmacs-context-switch)
                (lambda (name &rest _)
                  (setq approved cmacs-context--approved current name))))
-      (cl-progv '(features) (list (cons 'cmacs-context features))
+      (cl-progv '(features) (list `(cmacs-context cmacs-context-tools
+                                                  ,@features))
         (let ((rec (cmacs-brigade-undo-capture-context-switch "work")))
-          (setq current "work")
           (setq rec (cmacs-brigade-undo-tests--cycle rec t))
+          ;; The user has not agreed to it yet, or did not.
+          (should (cmacs-brigade-undo-tests--stale-p rec))
+          (setq current "work")
+          (should-not (cmacs-brigade-undo-tests--stale-p rec))
+          ;; Its own action, but not its decision.
+          (should-error (cmacs-brigade-undo-tests--undo rec))
+          (should (equal current "work"))
+          (setq agent nil)
           (cmacs-brigade-undo-tests--undo rec)
           (should (equal current "home"))
           (should approved))))))
@@ -936,6 +946,15 @@ spawn closes the spawned windows."
               (setq rec (cmacs-brigade-undo-tests--cycle rec uri))
               (cmacs-brigade-undo-tests--undo rec)
               (should (equal uri "https://a.example/")))
+            ;; A page that holds a secret: the address before the hold.
+            (cl-letf (((symbol-function 'cmacs-gsurf-known-uri)
+                       (lambda (_b) "https://held.example/"))
+                      ((symbol-function 'cmacs-gsurf-get-uri)
+                       (lambda (&rest _) (error "Held"))))
+              (should (equal "https://held.example/"
+                             (plist-get
+                              (cmacs-brigade-undo-capture-gsurf-navigate "b" nil)
+                              :prev))))
             (let ((rec (cmacs-brigade-undo-capture-gsurf-zoom 2.0 nil)))
               (setq zoom 2.0)
               (setq rec (cmacs-brigade-undo-tests--cycle rec "2.0"))

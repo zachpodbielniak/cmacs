@@ -316,6 +316,11 @@ rules.
 @tab yes
 @tab Refused while an excluded window or buffer is on screen; a
 single-window capture asks about that window.
+@item Super+Ctrl+a on a text field (@code{cmacs-gowl-ai-field}), gabbrev's @samp{;reword} and @samp{;fix}
+Covered, although they run from your own keys: nothing is sent for a
+window the rules exclude, or while the rules are not ready.  The text of
+a window that is not excluded is sent as it is.
+
 @item Tool @code{lrgterm_dump_screen}
 @tab yes
 @tab Refused while a visible buffer of the frame is excluded.

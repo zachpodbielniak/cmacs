@@ -24,7 +24,7 @@ Publish capabilities, run agents, search memory, schedule work and undo agent ac
 | Key | Rule |
 |-----|------|
 | `:group` | allowlist vocabulary; an agent can be granted a whole group (`memory`, `agent`, `buffer`, `project`, `action` ...) |
-| `:destructive` | excluded from read-only agents; kept off `dbus`/`cli` surfaces unless `:surfaces` lists them |
+| `:destructive` | an in-process agent gets it only when its `tools:` names it, never through `*` or a group; kept off `dbus`/`cli` surfaces unless `:surfaces` lists them |
 | `:confirm` | `ask` or `always`; resolved by `cmacs-brigade-auto-approve` (default `t` = approve all) or an approval handler. RPC dispatch binds `inhibit-interaction`, so it never prompts — it refuses |
 | `:async` | body gets `done` in scope; call `(funcall done RESULT-STRING)` |
 | array/object params | body receives a list / an alist with symbol keys |
@@ -91,6 +91,7 @@ Irreversible variant (shape of shipped CAD/gnuseye tools):
 - `M-x cmacs-brigade-agent-reload` rescans; `M-x cmacs-brigade-new-agent` scaffolds; `M-x cmacs-brigade-list-tools` lists the registry.
 - From Lisp: `cmacs-brigade-register-agent` (`:name :prompt :model :tools :isolation :worker :budget-usd :max-turns :emits ...`), `cmacs-brigade-register-worker` (`:start :poll :cancel ...`), `cmacs-brigade-register-isolation` (`:prepare :teardown`). Other registries: `-memory-source`, `-deliverable`, `-panel`, `-notifier`, `-client`, `-context-provider`.
 - Workers: `claude-code` (default, `cmacs-brigade-claude-program`), `opencode`, `codex` (`cmacs-brigade-codex-program`, `cmacs-brigade-codex-sandbox`), `inproc`. Defaults: `cmacs-brigade-default-model`, `cmacs-brigade-default-budget-usd`, `cmacs-brigade-max-concurrent`. Unpriced spend is shown as unpriced, never as free.
+- `worktree` isolation branches the repository of the task's `:CWD:`. Teardown keeps the worktree and its `brigade/ID` branch when the tree is dirty or has commits no other branch has, and says where in the task's log; otherwise both go. Merge the branch to have the work and let it be cleaned up.
 
 ## Scoped sockets and the MCP relay
 

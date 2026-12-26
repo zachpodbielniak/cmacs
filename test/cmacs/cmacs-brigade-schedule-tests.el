@@ -47,6 +47,7 @@
           (cmacs-brigade-schedule-log-file (expand-file-name "runs.org" dir))
           (cmacs-brigade-schedule-state-file (expand-file-name "s.eld" dir))
           (cmacs-brigade-schedule--last nil)
+          (cmacs-brigade-schedule--settled nil)
           (cmacs-brigade-schedule--timer nil))
      (unwind-protect (progn ,@body)
        (dolist (f (directory-files dir t "\\.\\(org\\|eld\\)\\'"))
@@ -479,6 +480,7 @@ intersection instead would make \"1 * * 1 mon\" fire almost never."
                 (- (float-time) (* 365 86400)))
           (cmacs-brigade-schedule--catch-up)
           (should (= fired 0))
+          (setq cmacs-brigade-schedule--settled nil)
           ;; Two hours ago, with an hourly schedule: inside the window.
           (setf (alist-get id cmacs-brigade-schedule--last nil nil #'equal)
                 (- (float-time) 7200))
@@ -647,6 +649,235 @@ shape of thing that has to be confirmed rather than merely logged."
           ;; The user, and a client that is no task, choose freely.
           (setq task nil held "")
           (should (string-prefix-p "Created" (funcall create "eval"))))))))
+
+(defvar cmacs-brigade-current-call)
+
+(defun cmacs-brigade-schedule-tests--group-passes (id)
+  "Whether task ID may hand on a group, `cmacs-brigade-allowlist-expand' willing."
+  (cl-letf (((symbol-function 'cmacs-brigade-subagent-caller)
+             (lambda () id)))
+    (cmacs-brigade-schedule--check-tools '("deleg-group"))))
+
+(ert-deftest cmacs-brigade-naming-an-agent-is-delegation ()
+  "Another agent runs with its own tools, more than the caller's or not.
+Naming tools outright is the caller's own grant, and is held to its own."
+  (skip-unless (cmacs-brigade-schedule-tests--available-p))
+  (skip-unless (fboundp 'cmacs-brigade-allowlist-expand))
+  (require 'cmacs-brigade-subagent)
+  (cmacs-brigade-register-agent
+   :name 'deleg-self :prompt "p" :model "ollama/x"
+   :tools '("agent_spawn" "schedule_create" "agent_status"))
+  (cmacs-brigade-register-agent
+   :name 'deleg-wide :prompt "p" :model "claude-code/x" :tools '("eval"))
+  (cmacs-brigade-schedule-tests--with-tmp
+    (let* ((cmacs-brigade-auto-approve t)
+           (cmacs-brigade-subagent-plan (expand-file-name "sub.org" dir))
+           (id "deleg-self-1")
+           (call (lambda (tool args)
+                   (cmacs-brigade-call-tool tool (json-serialize args)
+                                            "deleg-self" nil id)))
+           (job '((title . "t") (cron . "@daily") (prompt . "p"))))
+      (cmacs-brigade-task-adopt id "p.org" "deleg-self" "t")
+      (unwind-protect
+          (cl-letf (((symbol-function 'cmacs-brigade-start-task) #'ignore))
+            (should (string-match-p
+                     "do not have these tools yourself: eval"
+                     (funcall call "schedule_create"
+                              `(,@job (agent . "deleg-wide")
+                                      (tools . "eval")))))
+            ;; A group brings its privileged tools along, unless they are
+            ;; restricted; then it is asked for the others only.
+            (let ((cmacs-brigade-restrict-privileged-tools nil))
+              (cl-letf (((symbol-function 'cmacs-brigade-allowlist-expand)
+                         (lambda (_) "agent_status,eval")))
+                (should-error (cmacs-brigade-schedule-tests--group-passes id)
+                              :type 'cmacs-brigade-schedule-error)))
+            (should-not (cmacs-brigade-schedule-list))
+            (cl-letf (((symbol-function 'cmacs-brigade-allowlist-expand)
+                       (lambda (_) "agent_status,eval")))
+              (let ((cmacs-brigade-restrict-privileged-tools t))
+                (should (cmacs-brigade-schedule-tests--group-passes id))))
+            (should (string-prefix-p
+                     "Created" (funcall call "schedule_create"
+                                        `(,@job (agent . "deleg-wide")))))
+            (should (string-prefix-p
+                     "Spawned" (funcall call "agent_spawn"
+                                        '((task . "x")
+                                          (agent . "deleg-wide")))))
+            (mapc #'cmacs-brigade-task-forget
+                  (cmacs-brigade-subagent-children id)))
+        (cmacs-brigade-task-forget id)))))
+
+
+;;;; The clock and the calendar
+
+(defmacro cmacs-brigade-schedule-tests--in-zone (zone &rest body)
+  "Run BODY with ZONE as the local time zone."
+  (declare (indent 1))
+  `(let ((old (getenv "TZ")))
+     (unwind-protect (progn (set-time-zone-rule ,zone) ,@body)
+       (set-time-zone-rule old))))
+
+(defun cmacs-brigade-schedule-tests--runs (expr n from)
+  "The next N runs of EXPR after FROM, an ISO time, as local strings."
+  (mapcar (lambda (time) (format-time-string "%m-%d %H:%M %Z" time))
+          (cmacs-brigade-schedule-next-runs expr n (date-to-time from))))
+
+(ert-deftest cmacs-brigade-schedule-spring-forward-loses-no-run ()
+  "A time the clock skips runs when it jumps, once."
+  (skip-unless (cmacs-brigade-schedule-tests--available-p))
+  (cmacs-brigade-schedule-tests--in-zone "EST5EDT,M3.2.0,M11.1.0"
+    (should (equal '("03-07 02:30 EST" "03-08 03:00 EDT" "03-09 02:30 EDT")
+                   (cmacs-brigade-schedule-tests--runs
+                    "30 2 * * *" 3 "2026-03-07T00:00:00-0500")))
+    (should (equal '("03-08 03:00 EDT" "03-09 02:00 EDT")
+                   (cmacs-brigade-schedule-tests--runs
+                    "*/15 2 * * *" 2 "2026-03-08T00:00:00-0500")))
+    (should (equal '("03-08 01:00 EST" "03-08 03:00 EDT")
+                   (cmacs-brigade-schedule-tests--runs
+                    "0 * * * *" 2 "2026-03-08T00:30:00-0500")))))
+
+(ert-deftest cmacs-brigade-schedule-autumn-repeats-no-run ()
+  "A time shown twice runs once; every hour means both; never the past."
+  (skip-unless (cmacs-brigade-schedule-tests--available-p))
+  (cmacs-brigade-schedule-tests--in-zone "EST5EDT,M3.2.0,M11.1.0"
+    (should (equal '("11-01 01:30 EDT" "11-02 01:30 EST")
+                   (cmacs-brigade-schedule-tests--runs
+                    "30 1 * * *" 2 "2026-11-01T00:00:00-0400")))
+    (should (equal '("11-01 01:00 EDT" "11-01 01:00 EST" "11-01 02:00 EST")
+                   (cmacs-brigade-schedule-tests--runs
+                    "0 * * * *" 3 "2026-11-01T00:30:00-0400")))
+    ;; From every minute of both hours, the answer is after the question.
+    (dolist (expr '("*/20 * * * *" "10 1 * * *" "5 0-3 * * *" "0 3 * * *"))
+      (let ((spec (cmacs-brigade-schedule-parse expr))
+            (at (date-to-time "2026-11-01T00:00:00-0400")))
+        (dotimes (_ 240)
+          (should (time-less-p at (cmacs-brigade-schedule-next spec at)))
+          (setq at (time-add at 61)))))))
+
+(ert-deftest cmacs-brigade-schedule-impossible-date-is-quick ()
+  "The 30th of February is never, and saying so takes no time."
+  (skip-unless (cmacs-brigade-schedule-tests--available-p))
+  (let ((start (float-time)))
+    (should-not (cmacs-brigade-schedule-next-runs "0 0 30 2 *" 100000))
+    (should-not (cmacs-brigade-schedule-next-runs "0 0 31 2,4,6,9,11 *" 5))
+    (should (< (- (float-time) start) 1.0)))
+  ;; And a model's count is bounded.
+  (should (string-match-p "Next 50:"
+                          (cmacs-brigade-call-tool
+                           "schedule_preview"
+                           "{\"cron\":\"@hourly\",\"count\":1000000}"))))
+
+(ert-deftest cmacs-brigade-schedule-month-ends ()
+  "Day 31 runs only in months that have one, and the year turns over."
+  (skip-unless (cmacs-brigade-schedule-tests--available-p))
+  (cmacs-brigade-schedule-tests--in-zone "UTC0"
+    (should (equal '("01-31 00:00 UTC" "03-31 00:00 UTC" "05-31 00:00 UTC")
+                   (cmacs-brigade-schedule-tests--runs
+                    "0 0 31 * *" 3 "2026-01-30T12:00:00Z")))
+    (should (equal '("12-31 23:59 UTC" "01-01 00:00 UTC")
+                   (append (cmacs-brigade-schedule-tests--runs
+                            "59 23 31 12 *" 1 "2026-12-30T00:00:00Z")
+                           (cmacs-brigade-schedule-tests--runs
+                            "0 0 1 1 *" 1 "2026-12-31T23:59:30Z"))))))
+
+
+;;;; Due, missed and skipped
+
+(defmacro cmacs-brigade-schedule-tests--with-clock (&rest body)
+  "Run BODY with `now' as the time; collects ids fired in `fired'."
+  (declare (indent 0))
+  `(let ((now (float-time)) (fired nil))
+     (cl-letf (((symbol-function 'current-time)
+                (lambda () (seconds-to-time now)))
+               ((symbol-function 'float-time)
+                (let ((real (symbol-function 'float-time)))
+                  (lambda (&optional time) (funcall real (or time now)))))
+               ((symbol-function 'run-at-time) (lambda (&rest _) nil))
+               ((symbol-function 'cmacs-brigade-schedule-fire)
+                (lambda (s)
+                  (push (plist-get s :title) fired)
+                  (cmacs-brigade-schedule--record-fire (plist-get s :id)))))
+       ,@body)))
+
+(ert-deftest cmacs-brigade-schedule-every-fires ()
+  "An @every schedule that has never fired does, each interval."
+  (skip-unless (cmacs-brigade-schedule-tests--available-p))
+  (cmacs-brigade-schedule-tests--with-tmp
+    (cmacs-brigade-schedule-tests--with-clock
+      (cmacs-brigade-schedule-add "E" "@every 30m" "x")
+      (cmacs-brigade-schedule--rearm)
+      (dotimes (_ 10)
+        ;; Something else re-arming in between does not push it back.
+        (setq now (+ now 601))
+        (cmacs-brigade-schedule--rearm)
+        (cmacs-brigade-schedule--tick))
+      (should (= 3 (length fired)))
+      ;; The interval survives a restart.
+      (cmacs-brigade-schedule--load-state)
+      (setq now (+ now 1201))
+      (cmacs-brigade-schedule--catch-up)
+      (setq fired nil now (+ now 900))
+      (cmacs-brigade-schedule--tick)
+      (should (<= (length fired) 1)))))
+
+(ert-deftest cmacs-brigade-schedule-skipped-run-stays-skipped ()
+  "A run missed while cmacs was off does not fire at another's tick."
+  (skip-unless (cmacs-brigade-schedule-tests--available-p))
+  (cmacs-brigade-schedule-tests--with-tmp
+    (cmacs-brigade-schedule-tests--with-clock
+      (let ((daily (cmacs-brigade-schedule-add "daily" "0 0 * * *" "x"
+                                               :catchup "skip")))
+        (cmacs-brigade-schedule-add "minutely" "* * * * *" "x")
+        (setf (alist-get daily cmacs-brigade-schedule--last nil nil #'equal)
+              (- now (* 40 86400)))
+        (cmacs-brigade-schedule--catch-up)
+        (cmacs-brigade-schedule--rearm)
+        ;; Two minutes on, wherever in the day the test runs.
+        (let ((midnight (cmacs-brigade-schedule-next
+                         (cmacs-brigade-schedule-parse "0 0 * * *")
+                         (seconds-to-time now))))
+          (when (< (- (float-time midnight) now) 180)
+            (setq now (+ now 600))
+            (cmacs-brigade-schedule--catch-up)
+            (setq fired nil)))
+        (setq now (+ now 120))
+        (cmacs-brigade-schedule--tick)
+        (should (equal '("minutely") fired))))))
+
+(ert-deftest cmacs-brigade-schedule-re-enabled-owes-nothing ()
+  "What came due while a schedule was disabled is not made up for."
+  (skip-unless (cmacs-brigade-schedule-tests--available-p))
+  (cmacs-brigade-schedule-tests--with-tmp
+    (cmacs-brigade-schedule-tests--with-clock
+      (let ((id (cmacs-brigade-schedule-add "E" "@every 1h" "x"))
+            (cmacs-brigade-schedule-mode t))
+        (cmacs-brigade-schedule--rearm)
+        (cmacs-brigade-schedule-set-enabled id nil)
+        (setq now (+ now 36000))
+        (cmacs-brigade-schedule-set-enabled id t)
+        (cmacs-brigade-schedule--tick)
+        (should-not fired)
+        (setq now (+ now 3601))
+        (cmacs-brigade-schedule--tick)
+        (should (= 1 (length fired)))))))
+
+(ert-deftest cmacs-brigade-schedule-failed-run-is-not-due-again ()
+  "A schedule that cannot fire has had its turn; no loop."
+  (skip-unless (cmacs-brigade-schedule-tests--available-p))
+  (cmacs-brigade-schedule-tests--with-tmp
+    (cmacs-brigade-schedule-tests--with-clock
+      (cmacs-brigade-schedule-add "E" "@every 5m" "x")
+      (cmacs-brigade-schedule--rearm)
+      (let ((tries 0))
+        (cl-letf (((symbol-function 'cmacs-brigade-schedule-fire)
+                   (lambda (_s) (setq tries (1+ tries)) (error "No"))))
+          (setq now (+ now 301))
+          (cmacs-brigade-schedule--tick)
+          (cmacs-brigade-schedule--tick)
+          (should (= 1 tries))
+          (should (time-less-p (seconds-to-time now)
+                               (cmacs-brigade-schedule--rearm))))))))
 
 (provide 'cmacs-brigade-schedule-tests)
 

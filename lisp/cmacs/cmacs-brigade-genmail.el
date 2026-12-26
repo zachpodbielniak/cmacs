@@ -1930,7 +1930,11 @@ mail_search."
       (format "From: %s\nSubject: %s\n\n%s"
               (cmacs-brigade-genmail--format-addr (car (plist-get m :from)))
               (or (plist-get m :subject) "")
-              (or (cmacs-brigade-genmail-body (plist-get m :path)) "")))))
+              ;; Not `cmacs-brigade-genmail-body', which cuts quotes and
+              ;; signatures off, and everything below them.
+              (string-trim (or (cmacs-brigade-genmail-message-text
+                                (plist-get m :path))
+                               ""))))))
 
 (provide 'cmacs-brigade-genmail)
 

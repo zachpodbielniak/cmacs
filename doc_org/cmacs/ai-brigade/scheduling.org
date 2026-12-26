@@ -83,7 +83,9 @@ Names work for months and days, matched as a prefix of at least three letters: =
 | =@reboot= | once, when the mode is turned on |
 | =@every N<s\vert m\vert h\vert d\vert w>= | a plain interval, e.g. =@every 30m= |
 
-=@every= exists for things that do not fit a wall-clock grid. A bare number means minutes, so =@every 90= is an hour and a half.
+=@every= exists for things that do not fit a wall-clock grid. A bare number means minutes, so =@every 90= is an hour and a half. The interval is counted from the last run, or from when the schedule was first seen, and goes on across a restart.
+
+When the clock changes, a time of day neither loses its run nor repeats it: =30 2 * * *= runs at the moment the clock jumps over 02:30, and =30 1 * * *= once on the night that has two 01:30s. An expression whose hour is =*= goes by the hours that pass, so both of a repeated hour count. A date that never comes, such as =0 0 30 2 *=, is accepted and shown as =never=.
 
 ** The day-of-month / day-of-week trap
 
@@ -154,10 +156,12 @@ Any agent with the =schedule= tool group can do the same thing:
 
 When cmacs was not running at 3am, the 3am job did not run. What happens next is =:CATCHUP:=, or =cmacs-brigade-schedule-catchup= for the default:
 
-- =skip= (the default) forgets it. The common missed run is an overnight one whose moment has passed; an 8am briefing delivered at 6pm is noise.
+- =skip= (the default) forgets it, for good: the next run is the next one due from now. The common missed run is an overnight one whose moment has passed; an 8am briefing delivered at 6pm is noise.
 - =run= fires it once at startup, however many were missed.
 
 =cmacs-brigade-schedule-catchup-grace= (default one day) bounds it either way: a machine that was off for a month does not wake up and fire a month of backlog.
+
+What came due while a schedule was disabled, or before its expression was changed, is not made up for either.
 
 Last-fire times are persisted to =cmacs-brigade-schedule-state-file=, so this survives a restart rather than either re-running everything or silently losing the fact that anything was missed.
 
