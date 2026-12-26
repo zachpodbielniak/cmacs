@@ -24,6 +24,11 @@
 # `./build-container 24.04 --push' lands at :24.04 and
 # `./build-container arch --push' at :arch.
 #
+# That is the x86_64 image.  Any other architecture is named after it --
+# `./build-container 45 --push' on an ARM machine lands at :45-aarch64 --
+# so it never overwrites the x86_64 one.  The image is built for the
+# machine this runs on unless --platform says otherwise.
+#
 # Why several distros: the image is a scratch stage holding only /usr
 # and /etc, so a machine installs cmacs by unpacking it (see
 # ./install-from-container) instead of building it.  On a two- or four-core
@@ -51,6 +56,7 @@ set -euo pipefail
 DO_BUILD=1
 DO_PUSH=0
 VERSION="44"
+PLATFORM=""
 EXTRA_ARGS=()
 
 # Bundled-model defaults (overridable via env or --build-arg).
@@ -86,6 +92,9 @@ Usage: ./build-container [TARGET] [--push] [--only-push] [-- BUILDAH ARGS]
   --jobs N     Cap build parallelism (default: every core).  Lower it
                when building several images at once, or on a small
                machine -- native compilation is memory-hungry per job
+  --platform P Build for another architecture, e.g. linux/arm64
+               (default: this machine's).  Anything but x86_64 is
+               named in the tag: 45 on linux/arm64 -> :45-aarch64
   --only-push  Push without building
   -h, --help   Show this help
 
@@ -96,6 +105,7 @@ Examples:
   ./build-container 26.04 --push    # Ubuntu 26.04 -> :26.04
   ./build-container arch --push     # Arch Linux   -> :arch
   ./build-container freebsd-15.1    # FreeBSD 15.1 -> :freebsd-15.1
+  ./build-container 45 --platform linux/arm64   # -> :45-aarch64
 
 Anything after `--' is passed straight to buildah, e.g.
   ./build-container arch -- --build-arg WLROOTS_VERSION=0.20
@@ -157,12 +167,33 @@ resolve_target () {
 	fi
 }
 
+# arch_suffix <machine or platform architecture>
+#
+# What the tag gets for an architecture: nothing for x86_64, `-aarch64'
+# for ARM, `-<name>' for anything else.
+arch_suffix () {
+	if [[ $# -ne 1 ]]
+	then
+		echo 'arch_suffix() requires 1 positional argument' >&2
+		echo 'arch_suffix <architecture>' >&2
+		exit 1
+	fi
+
+	case "${1}" in
+		x86_64|amd64)  echo "" ;;
+		aarch64|arm64) echo "-aarch64" ;;
+		*)             echo "-${1}" ;;
+	esac
+}
+
 while [[ $# -gt 0 ]]
 do
 	case "${1}" in
 		-h|--help)   usage; exit 0 ;;
 		--push)      DO_PUSH=1 ;;
 		--jobs)      JOBS="${2:-}"; shift ;;
+		--platform)  PLATFORM="${2:-}"; shift ;;
+		--platform=*) PLATFORM="${1#--platform=}" ;;
 		--only-push) DO_PUSH=1; DO_BUILD=0 ;;
 		--)          shift; EXTRA_ARGS+=("$@"); break ;;
 		--*)         EXTRA_ARGS+=("${1}") ;;
@@ -180,13 +211,29 @@ then
 	exit 1
 fi
 
-IMAGE="${REGISTRY}:${VERSION}"
+# <os>/<arch>[/<variant>]: only the second field names the architecture.
+# Without --platform buildah builds for this machine, so the tag follows it.
+PLATFORM_ARGS=()
+IMAGE_ARCH="$(uname -m)"
+if [[ -n "${PLATFORM}" ]]
+then
+	if [[ ! "${PLATFORM}" =~ ^[a-z]+/([a-z0-9_]+)(/[a-z0-9]+)?$ ]]
+	then
+		echo "--platform takes <os>/<arch>, e.g. linux/arm64; got: ${PLATFORM}" >&2
+		exit 1
+	fi
+	IMAGE_ARCH="${BASH_REMATCH[1]}"
+	PLATFORM_ARGS=(--platform "${PLATFORM}")
+fi
+
+IMAGE="${REGISTRY}:${VERSION}$(arch_suffix "${IMAGE_ARCH}")"
 
 if [[ "${DO_BUILD}" -eq 1 ]]
 then
 	echo "==> Building ${IMAGE}"
 	echo "    Base image:    ${BASE_IMAGE}"
 	echo "    Distro:        ${DISTRO} ${RELEASE}"
+	echo "    Architecture:  ${IMAGE_ARCH}"
 	echo "    Whisper model: ${WHISPER_MODEL_NAME}"
 	echo "    Piper voice:   ${PIPER_VOICE_NAME}"
 	# .containerignore strips .git, so buildah copies only the
@@ -233,6 +280,7 @@ then
 	fi
 	buildah build \
 		--no-cache \
+		${PLATFORM_ARGS[@]+"${PLATFORM_ARGS[@]}"} \
 		--ignorefile .containerignore \
 		--build-arg=BASE_IMAGE="${BASE_IMAGE}" \
 		--build-arg=CMACS_DISTRO="${DISTRO}" \
