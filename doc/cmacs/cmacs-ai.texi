@@ -313,7 +313,8 @@ Send the compose region.
 @item C-c C-k
 Cancel an in-flight request.
 @item C-c C-l
-Clear conversation history (server-side and visible).
+Clear conversation history (server-side and visible).  A command-line
+agent starts a new session at the next message.
 @item C-c C-s
 Archive the chat history to @code{cmacs-ai-chat-dir} (the editable
 @code{* Compose} region is excluded).  Always writes, regardless of
@@ -822,8 +823,18 @@ optional @code{prompt} extraction)
 
 Per the project default, all tools are enabled (full trust).
 Set @code{cmacs-ai-tool-confirm} to @code{'destructive} for a
-prompt before bash/write/edit, or to a function for per-call
-custom approval.
+prompt before bash/write/edit and every other tool that does not
+declare itself read-only, or to a function @code{(FN TOOL-NAME ARGS)},
+@var{args} being the arguments as JSON text, that returns nil to
+refuse.  @code{cmacs-ai-enabled-tools} takes built-ins away altogether:
+one it does not name is not advertised and cannot be run.
+@code{multi_edit} goes with @code{edit}, @code{ls} with @code{glob},
+and a harness's subagents (@code{task}) with any of them.
+
+A chat and a harness ask, and wait for you.  Where nobody can be
+asked---an agent in the background, @code{cmacs-ai-call}, batch---the
+call is refused and the model is told so.  Neither option reaches a
+command-line agent's own tools, which run in its process.
 
 @code{web_fetch} is model-aware: HTML responses are converted to
 readable markdown-style text (scripts and styles stripped, headings
@@ -1535,7 +1546,8 @@ name.
 @item generate_image
 Generate an image and insert it into a cmacs buffer.  Args:
 @code{prompt} (required), @code{references} (comma-separated
-@code{PATH} or @code{PATH::ROLE}), @code{provider}, @code{model},
+@code{PATH} or @code{PATH::ROLE}, files of the workspace only),
+@code{provider}, @code{model},
 @code{aspect}, @code{size}, @code{quality}, @code{buffer}.  Blocks the
 cmacs main thread for the tens of seconds generation takes.  Named
 without the @code{ai_} prefix on purpose --- see @ref{Image Chat
@@ -1672,7 +1684,7 @@ its list exist, and that the editor it is acting on is live.
 @item cmacs-ai-max-tokens
 Default max output tokens.  Default @code{4096}.
 @item cmacs-ai-enabled-tools
-Built-in tools advertised to the model.
+Built-in tools a model is given and can run.
 @item cmacs-ai-tool-confirm
 @code{nil} (never prompt) / @code{'destructive} / function.
 @item cmacs-ai-image-provider

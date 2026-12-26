@@ -2386,10 +2386,17 @@ And refuses, with a `user-error', where there is nothing to fork."
 
 ;;;; Images from a chat
 
+(defvar cmacs-mcp-workspace-root)
+
 (ert-deftest cmacs-ai-image-chat-does-not-wait ()
   "The tool starts the image and leaves; the model hears when it is there."
   (skip-unless (fboundp 'cmacs-ai-image-chat--start))
-  (let ((client nil) (options nil) (deliver nil) (answers nil))
+  (let* ((client nil) (options nil) (deliver nil) (answers nil)
+         (cmacs-mcp-workspace-root (make-temp-file "cmacs-ai-ws" t)))
+    (let ((coding-system-for-write 'binary))
+      (write-region cmacs-ai-tests--png nil
+                    (expand-file-name "a.png" cmacs-mcp-workspace-root)
+                    nil 'quiet))
     (cl-letf (((symbol-function 'cmacs-ai-image--client)
                (lambda (&rest args) (setq client args) 7))
               ((symbol-function 'cmacs-ai-client-free) #'ignore)
@@ -2447,6 +2454,268 @@ And refuses, with a `user-error', where there is nothing to fork."
                       (and (string-search "old.png" (buffer-string)) t)))
           (should (eq (and images t)
                       (and (string-search "new.png" (buffer-string)) t))))))))
+
+
+;;;; What a model may run
+
+(defvar cmacs-ai-tool-confirm)
+(defvar cmacs-ai-enabled-tools)
+(declare-function cmacs-ai--tool-ask "cmacs-ai")
+(declare-function cmacs-ai--tool-verdict "cmacs-ai")
+(declare-function cmacs-ai-tools-apply-enabled "cmacs-ai-tools.c")
+
+(ert-deftest cmacs-ai-enabled-tools-is-what-an-executor-has ()
+  "`cmacs-ai-enabled-tools' takes tools away; its default takes none."
+  (skip-unless (fboundp 'cmacs-ai-tools-new))
+  (let* ((tools (lambda (enabled)
+                  (let* ((cmacs-ai-enabled-tools enabled)
+                         (ex (cmacs-ai-tools-new)))
+                    (prog1 (cmacs-ai-tools-list ex)
+                      (cmacs-ai-tools-free ex)))))
+         (all (funcall tools (eval (car (get 'cmacs-ai-enabled-tools
+                                             'standard-value))
+                                   t))))
+    (dolist (tool '("bash" "read" "write" "edit" "multi_edit" "glob" "grep"
+                    "ls" "web_fetch"))
+      (should (member tool all)))
+    (should-not (member "bash" (funcall tools '(read write edit glob grep))))
+    (should (equal '("read" "todo_write") (funcall tools '(read))))
+    ;; One that exists already, whose buffer has changed its mind.
+    (let ((ex (cmacs-ai-tools-new)))
+      (let ((cmacs-ai-enabled-tools '(read)))
+        (cmacs-ai-tools-apply-enabled ex))
+      (should-not (member "bash" (cmacs-ai-tools-list ex)))
+      (cmacs-ai-tools-free ex))))
+
+(ert-deftest cmacs-ai-enabled-tools-holds-for-a-harness ()
+  "And with the set cut, no subagent that would have all of it."
+  (skip-unless (fboundp 'cmacs-ai-harness-new))
+  (let* ((cmacs-ai-enabled-tools '(read glob grep web_fetch write edit))
+         (h (cmacs-ai-harness-new 'ollama nil temporary-file-directory))
+         (tools (cmacs-ai-tools-list (cmacs-ai-harness-executor h))))
+    (cmacs-ai-harness-free h)
+    (should (member "read" tools))
+    (should-not (member "bash" tools))
+    (should-not (member "task" tools))))
+
+(ert-deftest cmacs-ai-tool-confirm-decides ()
+  "Each value of `cmacs-ai-tool-confirm', where a person can be asked or not."
+  (let ((asked 0) (answer t))
+    (cl-letf (((symbol-function 'y-or-n-p)
+               (lambda (_) (cl-incf asked) answer))
+              ((symbol-function 'cmacs-ai-tools-mcp-read-only-p)
+               (lambda (name) (equal name "list_buffers"))))
+      (let ((v (lambda (name may-ask)
+                 (cmacs-ai--tool-verdict name "{}" "id" may-ask))))
+        (let ((cmacs-ai-tool-confirm nil))
+          (should (eq t (funcall v "bash" nil))))
+        (let ((cmacs-ai-tool-confirm 'destructive))
+          (dolist (name '("read" "ls" "list_buffers"))
+            (should (eq t (funcall v name nil))))
+          (dolist (name '("bash" "write" "edit" "multi_edit" "task" "eval"
+                          "made_up"))
+            (should (stringp (funcall v name nil))))
+          (should (= 0 asked))
+          (should (eq t (funcall v "bash" t)))
+          (should (= 1 asked))
+          (setq answer nil)
+          (should (stringp (funcall v "bash" t))))
+        ;; A function that would prompt where it cannot: refused.
+        (let ((cmacs-ai-tool-confirm
+               (lambda (_n _a) (if inhibit-interaction (error "no") t))))
+          (should (eq t (funcall v "read" t)))
+          (should (stringp (funcall v "read" nil))))))))
+
+(ert-deftest cmacs-ai-tool-confirm-in-a-chat ()
+  "A chat asks, later, runs what it may and tells the model of the rest."
+  (skip-unless (and (fboundp 'cmacs-ai-chat-open)
+                    (fboundp 'cmacs-ai-tools-execute-into-session-async)))
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-ai-ask" t)))
+         (cmacs-ai-chat-enable-tools t)
+         (cmacs-ai-chat-show-tool-calls t)
+         (cmacs-ai-tool-confirm 'destructive)
+         (noninteractive nil)
+         (asked nil) (continued nil) (buf nil))
+    (unwind-protect
+        (progn
+          (setq buf (cmacs-ai-chat-open 'claude nil dir))
+          (cl-letf (((symbol-function 'cmacs-ai-chat-continue-stream)
+                     (lambda (&rest _) (setq continued t)))
+                    ((symbol-function 'y-or-n-p)
+                     (lambda (q) (push q asked)
+                       (and (string-search "touch yes" q) t))))
+            (with-current-buffer buf
+              (setq cmacs-ai-chat--pending-tool-uses
+                    (reverse '(("bash" "{\"command\":\"touch no\"}" "b1")
+                               ("bash" "{\"command\":\"touch yes\"}" "b2"))))
+              ;; This is reached inside a GLib callback.
+              (let ((inhibit-interaction t))
+                (cmacs-ai-chat--drive-tool-loop buf))
+              (should-not asked)
+              (should cmacs-ai-chat--tool-job)
+              (should (cmacs-ai-tests--wait-for (lambda () continued)))
+              (should (= 2 (length asked)))
+              (should (string-search "refused" (buffer-string)))
+              (should-not (file-exists-p (expand-file-name "no" dir)))
+              (should (file-exists-p (expand-file-name "yes" dir)))
+              ;; Cancelled with the question still to come: not asked.
+              (setq asked nil continued nil
+                    cmacs-ai-chat--pending-tool-uses
+                    '(("bash" "{\"command\":\"touch late\"}" "b3")))
+              (cmacs-ai-chat--drive-tool-loop buf)
+              (cmacs-ai-chat-cancel-stream)
+              (accept-process-output nil 0.1)
+              (should-not asked)
+              (should-not continued)
+              (should-not cmacs-ai-chat--busy)
+              (should-not (file-exists-p (expand-file-name "late" dir))))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-ai-image-references-are-the-projects-images ()
+  "A model's `generate_image' sends images of the project and nothing else."
+  (skip-unless (and (fboundp 'cmacs-ai-image-chat--start)
+                    (fboundp 'cmacs-ai-image-parts)))
+  (require 'cmacs-ai-tools)
+  (let* ((outside (file-name-as-directory (make-temp-file "cmacs-ai-out" t)))
+         (cmacs-mcp-workspace-root
+          (file-name-as-directory (make-temp-file "cmacs-ai-ws" t)))
+         (coding-system-for-write 'binary)
+         (sent nil))
+    (dolist (d (list outside cmacs-mcp-workspace-root))
+      (write-region cmacs-ai-tests--png nil (expand-file-name "a.png" d)
+                    nil 'quiet))
+    (write-region "-----BEGIN OPENSSH PRIVATE KEY-----\n" nil
+                  (expand-file-name "key.png" cmacs-mcp-workspace-root)
+                  nil 'quiet)
+    (make-symbolic-link (expand-file-name "a.png" outside)
+                        (expand-file-name "link.png" cmacs-mcp-workspace-root))
+    (cl-letf (((symbol-function 'cmacs-ai-image--client) (lambda (&rest _) 7))
+              ((symbol-function 'cmacs-ai-client-free) #'ignore)
+              ((symbol-function 'cmacs-ai-image-generate-async)
+               (lambda (_h _p _cb opts) (push (plist-get opts :references) sent)
+                 1)))
+      (with-temp-buffer
+        (dolist (bad (list (expand-file-name "a.png" outside)
+                           "key.png" "link.png" "missing.png" "."
+                           "a.png,key.png::style" "/dev/zero"))
+          (should-error
+           (cmacs-ai-image-chat--start
+            (json-serialize `((prompt . "x") (references . ,bad)))
+            (current-buffer) #'ignore)))
+        (should-not sent)
+        (cmacs-ai-image-chat--start
+         "{\"prompt\":\"x\",\"references\":\"a.png::style\"}"
+         (current-buffer) #'ignore)
+        (should (equal (list (cons (expand-file-name
+                                    "a.png" cmacs-mcp-workspace-root)
+                                   "style"))
+                       (car sent)))))
+    (delete-directory outside t)
+    (delete-directory cmacs-mcp-workspace-root t)))
+
+(ert-deftest cmacs-ai-image-references-are-regular-files ()
+  "The primitive reads no device and no FIFO, whoever names it."
+  (skip-unless (and (fboundp 'cmacs-ai-image-generate-async)
+                    (executable-find "mkfifo")))
+  (let* ((dir (make-temp-file "cmacs-ai-fifo" t))
+         (fifo (expand-file-name "f.png" dir))
+         (client (cmacs-ai-client-new 'gemini)))
+    (call-process "mkfifo" nil nil nil fifo)
+    (dolist (options (list (list :references (list fifo))
+                           (list :references (list "/dev/zero"))
+                           (list :mask fifo)))
+      (let ((err (should-error (cmacs-ai-image-generate-async
+                                client "x" #'ignore options))))
+        (should (string-search "not a regular file"
+                               (error-message-string err)))))
+    (cmacs-ai-client-free client)
+    (delete-directory dir t)))
+
+;;;; Agent, clear, images
+
+(ert-deftest cmacs-ai-agent-keeps-its-project ()
+  "The agent's prompt outlives the first send, and it works in its project."
+  (skip-unless (fboundp 'cmacs-ai-client-cli-option))
+  (require 'cmacs-ai-agent)
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-ai-proj" t)))
+         (cmacs-ai-default-provider 'claude-code)
+         (cmacs-ai-chat-enable-tools nil)
+         (cmacs-ai-chat-autosave nil)
+         (buf nil))
+    (make-directory (expand-file-name ".git" dir))
+    (write-region "CONTRACT-XYZ" nil (expand-file-name "AGENTS.md" dir)
+                  nil 'quiet)
+    (unwind-protect
+        (progn
+          (with-temp-buffer
+            (setq default-directory dir)
+            (save-window-excursion (cmacs-ai-agent-open)
+                                   (setq buf (current-buffer))))
+          (with-current-buffer buf
+            (let ((client (car cmacs-ai-chat-session-pair)))
+              (should (equal dir (file-name-as-directory
+                                  (cmacs-ai-client-working-directory client))))
+              (should-not (cmacs-ai-chat--apply-system-prompt))
+              (should (string-search
+                       "CONTRACT-XYZ"
+                       (cmacs-ai-client-cli-option client "system-prompt"))))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-ai-chat-clear-ends-the-cli-session ()
+  "A cleared chat does not go on where the CLI left off."
+  (skip-unless (fboundp 'cmacs-ai-client-session-id))
+  (let* ((cmacs-ai-chat-enable-tools nil) (cmacs-ai-chat-autosave nil)
+         (buf (save-window-excursion (cmacs-ai-chat-open 'claude-code))))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((client (car cmacs-ai-chat-session-pair)))
+            (cmacs-ai-client-set-cli-option client "session-id" "abc-123")
+            (should (equal "abc-123" (cmacs-ai-client-session-id client)))
+            (cmacs-ai-chat-clear-history)
+            (should-not (cmacs-ai-client-session-id client))))
+      (kill-buffer buf))))
+
+(ert-deftest cmacs-ai-image-block-keeps-every-image ()
+  "Each image of `:count N' is stored and linked."
+  (skip-unless (fboundp 'org-babel-execute:ai-image))
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-ai-count" t)))
+         (default-directory dir))
+    (cmacs-ai-tests--with-stub-image
+        (list (list :data cmacs-ai-tests--png :mime "image/png")
+              (list :mime "image/png")
+              (list :data cmacs-ai-tests--png :mime "image/png"))
+      (should (equal "[[file:out.png]]\n[[file:out-2.png]]"
+                     (org-babel-execute:ai-image
+                      "x" '((:count . "3") (:file . "out.png")))))
+      (should (file-exists-p (expand-file-name "out.png" dir)))
+      (should (file-exists-p (expand-file-name "out-2.png" dir))))
+    (delete-directory dir t)))
+
+(ert-deftest cmacs-ai-image-lands-where-it-was-asked-for ()
+  "Typing above while the image is made does not move it into the text."
+  (skip-unless (fboundp 'cmacs-ai-image))
+  (dolist (ask (list (lambda () (cmacs-ai-image "p"))
+                     (lambda () (cmacs-ai-image-edit "p" '("/x.png")))
+                     (lambda () (cmacs-ai-image-variations "p" 2))))
+    (let ((deliver nil))
+      (cl-letf (((symbol-function 'cmacs-ai-image--ensure) #'ignore)
+                ((symbol-function 'cmacs-ai-image--client) (lambda (&rest _) 7))
+                ((symbol-function 'cmacs-ai-client-free) #'ignore)
+                ((symbol-function 'cmacs-ai-image--link-for)
+                 (lambda (_) "IMAGE"))
+                ((symbol-function 'cmacs-ai-image-generate-async)
+                 (lambda (_h _p cb _o) (setq deliver cb) 1)))
+        (with-temp-buffer
+          (insert "first line\n\nlast line\n")
+          (goto-char 12)
+          (funcall ask)
+          (goto-char (point-min))
+          (insert "typed meanwhile\n")
+          (funcall deliver (list :images (cmacs-ai-tests--one-image)))
+          (should (equal "typed meanwhile\nfirst line\nIMAGE\n\nlast line\n"
+                         (buffer-string))))))))
 
 (provide 'cmacs-ai-tests)
 ;;; cmacs-ai-tests.el ends here

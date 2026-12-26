@@ -233,6 +233,33 @@ extern AiToolExecutor *cmacs_ai_tools_lookup      (guint handle);
 extern guint           cmacs_ai_tools_adopt       (AiToolExecutor *exec);
 extern void            cmacs_ai_tools_drop        (guint handle);
 
+/* Hold EXEC to `cmacs-ai-enabled-tools' and `cmacs-ai-tool-confirm'.
+ * cmacs_ai_tools_new_default does both; an executor made any other way
+ * needs them called.  Main thread only. */
+extern void            cmacs_ai_tools_apply_enabled  (AiToolExecutor *exec);
+extern void            cmacs_ai_tools_watch_approval (AiToolExecutor *exec);
+
+/* Qt when the call may run, else a string for the model saying why not.
+ * MAY_ASK only where a command is running: see cmacs-ai-tools.c. */
+extern Lisp_Object     cmacs_ai_tool_verdict (const char *name,
+                                              const char *input_json,
+                                              const char *id, bool may_ask);
+
+/* The built-ins that may leave the main thread, NULL-terminated. */
+extern const char *const *cmacs_ai_tools_offloadable (void);
+
+/* A call the harness ran before ai-glib's loop asked for it.  TEXT NULL
+ * says only that the loop may run it.  _get_answer returns FALSE when there is none; every tool callback asks it first. */
+extern void     cmacs_ai_tool_use_set_answer (AiToolUse *tool_use,
+                                              const gchar *text,
+                                              gboolean is_error);
+extern gboolean cmacs_ai_tool_use_get_answer (AiToolUse *tool_use,
+                                              gchar **result,
+                                              GError **error);
+
+/* Where an executor's AiSearchProvider is kept, as object data. */
+#define CMACS_AI_SEARCH_KEY "cmacs-ai-search-provider"
+
 /* The Emacs main GThread, captured in init_cmacs_ai (defined in
  * cmacs-ai-tools.c).  A tool callback fired on this thread may safely
  * call back into Lisp and return the result to the model; a callback on

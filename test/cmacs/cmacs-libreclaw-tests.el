@@ -18,6 +18,15 @@
 (require 'cmacs-libreclaw nil t)
 (require 'cmacs-ai-view nil t)
 
+;; Loaded by the tests that need them.  Without these a compiled `let' of
+;; one binds nothing, and a room's history goes to the real directory.
+(defvar cmacs-libreclaw-cmacs-channel-history-dir)
+(defvar cmacs-libreclaw-cmacs-channel-autosave-history)
+(defvar cmacs-libreclaw-cmacs-channel-bot-name-fallback)
+(defvar cmacs-libreclaw-cmacs-channel-sender)
+(defvar cmacs-libreclaw-cmacs-channel-rooms)
+(defvar cmacs-libreclaw-remote--save-token)
+
 (defvar cmacs-libreclaw-tests--fixture-dir
   (expand-file-name "fixtures"
                     (file-name-directory
@@ -601,6 +610,89 @@ channel → done → no podomation → no audit → finalize."
       (cmacs-libreclaw-tests--cmacs-channel-reset)
       (when (file-directory-p hist-dir)
         (delete-directory hist-dir t)))))
+
+(ert-deftest cmacs-libreclaw-cmacs-channel-one-basename-two-rooms ()
+  "Two projects called the same have a room each, and a file each."
+  (skip-unless (featurep 'cmacs-libreclaw))
+  (require 'cmacs-libreclaw-cmacs-channel)
+  (cmacs-libreclaw-tests--cmacs-channel-reset)
+  (let* ((hist-dir (make-temp-file "cmacs-libreclaw-same-" t))
+         (cmacs-libreclaw-cmacs-channel-history-dir hist-dir)
+         (cmacs-libreclaw-cmacs-channel-autosave-history t))
+    (unwind-protect
+        (let ((a (cmacs-libreclaw-cmacs-channel--ensure-buffer "/client-a/api")))
+          (with-current-buffer a
+            (goto-char (point-max))
+            (insert "a draft for A"))
+          (cmacs-libreclaw--on-cmacs-response "cmacs" "/client-a/api" "for A")
+          (let ((b (cmacs-libreclaw-cmacs-channel--ensure-buffer
+                    "/client-b/api")))
+            (should-not (eq a b))
+            (cmacs-libreclaw--on-cmacs-response "cmacs" "/client-a/api" "more A")
+            (with-current-buffer b
+              (should-not (string-search "for A" (buffer-string)))
+              (should-not (string-search "more A" (buffer-string))))
+            (with-current-buffer a
+              (should (string-search "for A" (buffer-string)))
+              (should (string-search "a draft for A" (buffer-string))))
+            ;; Found again, not made again.
+            (should (eq a (cmacs-libreclaw-cmacs-channel--ensure-buffer
+                           "/client-a/api")))))
+      (cmacs-libreclaw-tests--cmacs-channel-reset)
+      (delete-directory hist-dir t))))
+
+(ert-deftest cmacs-libreclaw-cmacs-channel-history-survives-exit ()
+  "What was said is on disk at once, and is not written over by less.
+Leaving Emacs kills no buffer, so nothing used to write it."
+  (skip-unless (featurep 'cmacs-libreclaw))
+  (require 'cmacs-libreclaw-cmacs-channel)
+  (cmacs-libreclaw-tests--cmacs-channel-reset)
+  (let* ((hist-dir (make-temp-file "cmacs-libreclaw-exit-" t))
+         (cmacs-libreclaw-cmacs-channel-history-dir hist-dir)
+         (cmacs-libreclaw-cmacs-channel-autosave-history t)
+         (file (cmacs-libreclaw-cmacs-channel--history-file "/exit/room"))
+         (contents (lambda () (with-temp-buffer (insert-file-contents file)
+                                                (buffer-string)))))
+    (unwind-protect
+        (progn
+          (write-region "\n** then  me\nold words\n\n" nil file nil 'quiet)
+          (let ((buf (cmacs-libreclaw-cmacs-channel--ensure-buffer "/exit/room")))
+            (cmacs-libreclaw--on-cmacs-response "cmacs" "/exit/room" "new words")
+            (should (string-search "old words" (funcall contents)))
+            (should (string-search "new words" (funcall contents)))
+            ;; Something no message wrote, and then Emacs goes.
+            (should (memq 'cmacs-libreclaw-cmacs-channel--save-all
+                          kill-emacs-hook))
+            (cmacs-libreclaw--insert-heading buf "me" "last words" "now")
+            (cmacs-libreclaw-cmacs-channel--save-all)
+            (should (string-search "last words" (funcall contents)))
+            ;; An empty room takes nothing away, and leaves no litter.
+            (let ((was (funcall contents)) (inhibit-read-only t))
+              (with-current-buffer buf
+                (cmacs-libreclaw-cmacs-channel--init-buffer buf "/exit/room"))
+              (cmacs-libreclaw-cmacs-channel--save-all)
+              (should (equal was (funcall contents))))
+            (should (equal (list (file-name-nondirectory file))
+                           (directory-files hist-dir nil "\\`[^.]")))))
+      (cmacs-libreclaw-tests--cmacs-channel-reset)
+      (delete-directory hist-dir t))))
+
+(ert-deftest cmacs-libreclaw-remote-saves-a-token-that-worked ()
+  "The token that was typed is offered for saving once, when it has worked."
+  (require 'cmacs-libreclaw-remote)
+  (let ((saved 0) (cmacs-libreclaw-remote--save-token nil)
+        (inhibit-message t))
+    (cl-letf (((symbol-function 'auth-source-search)
+               (lambda (&rest _)
+                 (list (list :secret (lambda () "tok")
+                             :save-function (lambda () (cl-incf saved)))))))
+      (should (equal "tok" (cmacs-libreclaw-remote--read-token
+                            "ws://host:7077/api/v1/bridge")))
+      (should (= 0 saved))
+      (cmacs-libreclaw-remote--on-connected)
+      (cmacs-libreclaw-remote--on-connected)
+      (accept-process-output nil 0.05)
+      (should (= 1 saved)))))
 
 (ert-deftest cmacs-libreclaw-cmacs-channel-persistence-round-trip ()
   "History written on kill is restored on reopen."

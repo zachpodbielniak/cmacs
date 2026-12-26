@@ -101,6 +101,13 @@ Repeated `:ref' args accumulate, and each may be PATH or PATH::ROLE:
       (setq opts (append opts (list :references refs))))
     opts))
 
+(defun cmacs-ai-image-block--nth-file (file n)
+  "FILE for the first image, FILE with -N before its extension for others."
+  (if (= n 1)
+      file
+    (concat (file-name-sans-extension file) (format "-%d" n)
+            (if-let* ((ext (file-name-extension file))) (concat "." ext) ""))))
+
 (defun org-babel-execute:ai-image (body params)
   "Generate an image from BODY and return a link to it.
 
@@ -108,12 +115,13 @@ PARAMS header args:
 
   :provider    gemini / openai / grok
   :model       model id
-  :file        write here instead of attaching to the node
+  :file        write here instead of attaching to the node; with more
+               than one image the second goes to NAME-2.EXT and so on
   :ref         reference image, as PATH or PATH::ROLE; repeatable
   :aspect      aspect ratio, e.g. 16:9
   :size        pixel size, e.g. 1024x1024
   :resolution  1k / 2k / 4k
-  :count       how many images
+  :count       how many images; each is stored and linked
   :quality :style :background :format :compression
   :negative :seed :guidance :steps :strength
   :moderation :fidelity :operation
@@ -136,23 +144,35 @@ protocol.  `cmacs-ai-image-timeout' bounds the wait."
                        handle body opts cmacs-ai-image-timeout))
       (ignore-errors (cmacs-ai-client-free handle)))
     (let* ((images (plist-get payload :images))
-           (first  (car images)))
+           ;; One whose bytes could not be retrieved costs only itself.
+           (usable (seq-filter (lambda (i) (plist-get i :data)) images))
+           (total  (length usable))
+           (index  0))
       (cond
-       ((null first) (error "cmacs-ai-image: no images returned"))
-       ((null (plist-get first :data))
+       ((null images) (error "cmacs-ai-image: no images returned"))
+       ((null usable)
         (error "cmacs-ai-image: image bytes could not be retrieved"))
-       (t
-        (let* ((mime (or (plist-get first :mime) "image/png"))
-               (tmp  (cmacs-ai-image--write-temp
-                      (plist-get first :data) mime 0 1)))
-          (if file
-              ;; An explicit :file is the caller taking charge of where
-              ;; the image lives, so honour it exactly.
-              (let ((dest (expand-file-name file)))
-                (make-directory (file-name-directory dest) t)
-                (rename-file tmp dest t)
-                (format "[[file:%s]]" file))
-            (cmacs-ai-image--link-for tmp))))))))
+       ((< total (length images))
+        (message "cmacs-ai-image: %d of %d images could not be retrieved"
+                 (- (length images) total) (length images))))
+      (mapconcat
+       (lambda (image)
+         (let ((tmp (cmacs-ai-image--write-temp
+                     (plist-get image :data)
+                     (or (plist-get image :mime) "image/png")
+                     index total)))
+           (setq index (1+ index))
+           (if file
+               ;; An explicit :file is the caller taking charge of where
+               ;; the image lives, so honour it exactly.
+               (let* ((name (cmacs-ai-image-block--nth-file
+                             (format "%s" file) index))
+                      (dest (expand-file-name name)))
+                 (make-directory (file-name-directory dest) t)
+                 (rename-file tmp dest t)
+                 (format "[[file:%s]]" name))
+             (cmacs-ai-image--link-for tmp))))
+       usable "\n"))))
 
 ;;;###autoload
 (defun cmacs-ai-image-block-register ()

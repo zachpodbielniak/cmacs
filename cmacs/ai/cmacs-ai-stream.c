@@ -859,8 +859,11 @@ failure.  Optional PROVIDER (symbol: claude / openai / ...) overrides
 the default; optional SYSTEM is a string system prompt; optional
 MODEL is a model name string overriding the provider's default
 \(e.g. "claude-opus-5", "fable").  This is a stateless single-shot
-wrapper (`ai_simple_prompt') -- it does not maintain conversation
-history.  */)
+wrapper -- it does not maintain conversation history.
+
+When the answer was cut short, its text carries the property
+`cmacs-ai-stop', `max-tokens' or `content-filter': do not put such an
+answer in place of anything.  */)
   (Lisp_Object prompt, Lisp_Object provider, Lisp_Object system,
    Lisp_Object model)
 {
@@ -868,20 +871,50 @@ history.  */)
   if (!NILP (system))
     CHECK_STRING (system);
   g_autoptr (AiSimple) ai = cmacs_ai__simple_for (provider, model);
-  if (!NILP (system))
-    ai_simple_set_system_prompt (ai, SSDATA (system));
+  GObject *prov = G_OBJECT (ai_simple_get_provider (ai));
+  const gchar *sys = NILP (system) ? NULL : SSDATA (system);
   g_autoptr (GError) err = NULL;
-  g_autofree gchar *out = ai_simple_prompt (ai, SSDATA (prompt), NULL, &err);
+  g_autoptr (AiResponse) resp = NULL;
+  g_autofree gchar *out = NULL;
+  AiMessage *ask = ai_message_new_user (SSDATA (prompt));
+  GList *messages = g_list_append (NULL, ask);
+
+  /* What `ai_simple_prompt' does, which returns the text and drops why
+   * it ended. */
+  if (AI_IS_CLI_CLIENT (prov))
+    {
+      ai_cli_client_set_system_prompt (AI_CLI_CLIENT (prov), sys);
+      resp = ai_cli_client_chat_sync (AI_CLI_CLIENT (prov), messages, NULL,
+                                      &err);
+    }
+  else
+    {
+      ai_client_set_system_prompt (AI_CLIENT (prov), sys);
+      resp = ai_client_chat_sync (AI_CLIENT (prov), messages, NULL, &err);
+    }
+  g_list_free (messages);
+  g_object_unref (ask);
+  if (resp != NULL)
+    out = ai_response_get_text (resp);
   if (out == NULL)
     {
       /* xsignal jumps past the g_autoptr cleanups -- free here. */
       Lisp_Object msg = cmacs_ai__error_message (err,
-                                                 "ai_simple_prompt failed");
+                                                 "the model sent no text");
       g_clear_error (&err);
+      g_clear_object (&resp);
       g_clear_object (&ai);
       xsignal1 (intern ("cmacs-ai-error"), msg);
     }
-  return build_string (out);
+  Lisp_Object text = build_string (out);
+  AiStopReason stop = ai_response_get_stop_reason (resp);
+  if ((stop == AI_STOP_REASON_MAX_TOKENS
+       || stop == AI_STOP_REASON_CONTENT_FILTER)
+      && SCHARS (text) > 0)
+    Fput_text_property (make_fixnum (0), make_fixnum (SCHARS (text)),
+                        intern_c_string ("cmacs-ai-stop"),
+                        cmacs_ai__stop_reason_sym (stop), text);
+  return text;
 }
 
 DEFUN ("cmacs-ai--call", Fcmacs_ai_call,

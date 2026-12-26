@@ -70,6 +70,7 @@
 (declare-function cmacs-project-tools--hidden-p "cmacs-project-tools"
                   (file root))
 (defvar cmacs-ai-image-max-bytes)
+(declare-function cmacs-ai-image-chat--model-refs "cmacs-ai-image-chat" (raw))
 (declare-function cmacs-ai-tools-new "cmacs-ai-tools.c" ())
 (declare-function cmacs-ai-tools-free "cmacs-ai-tools.c" (handle))
 (declare-function cmacs-ai-tools-run-async "cmacs-ai-tools.c"
@@ -131,7 +132,21 @@ new symbol on the way to finding out that it names nothing."
 ;; refused when it escapes it (true names compared, so a symlink out
 ;; counts), refused when the redaction rules exclude it -- one answer for
 ;; "excluded" and "unreadable".  Bytes the agent sends itself are its
-;; own; they pass the same size and type checks in C.
+;; own; they pass the same size and type checks in C.  The references of
+;; `generate_image' leave the machine the same way and are held to the
+;; same (`cmacs-ai-tools-image-file').
+
+(defun cmacs-ai-tools-image-file (path)
+  "Return PATH, an image file a model named, or nil when it may not have it.
+It has to be a readable regular file of the workspace that the redaction
+rules do not exclude; signals when it lies outside the workspace."
+  (require 'cmacs-project-tools)
+  (require 'cmacs-core-tools)
+  (pcase-let ((`(,root . ,target) (cmacs-project-tools--resolve path)))
+    (and (file-regular-p target)
+         (file-readable-p target)
+         (not (cmacs-project-tools--hidden-p target root))
+         target)))
 
 (defun cmacs-ai-tools--images (images)
   "Turn the tool argument IMAGES into image plists for the C primitives.
@@ -146,14 +161,9 @@ Signals, naming the offending element, for anything refused."
              (mime (alist-get 'mime entry)))
          (cond
           ((and (cmacs-ai-tools--text path) (null data))
-           (require 'cmacs-project-tools)
-           (require 'cmacs-core-tools)
-           (pcase-let ((`(,root . ,target) (cmacs-project-tools--resolve path)))
-             (unless (and (file-regular-p target)
-                          (file-readable-p target)
-                          (not (cmacs-project-tools--hidden-p target root)))
-               (error "images[%d]: file not readable: %s" n path))
-             (list :file target)))
+           (list :file (or (cmacs-ai-tools-image-file path)
+                           (error "images[%d]: file not readable: %s"
+                                  n path))))
           ((and (cmacs-ai-tools--text data) (null path))
            ;; Bounded before decoding: base64 is 4 characters per 3 bytes.
            (when (> (* 3 (/ (length data) 4))
@@ -356,7 +366,7 @@ previewed inline; elsewhere it is saved under cmacs-ai-image-dir.  \
 Optional 'references' is a comma-separated list of input images to \
 condition on, each PATH or PATH::ROLE (e.g. \
 \"logo.png::style,cat.jpg::subject\") -- roles tell the model what each \
-reference is for.  Optional 'provider' (gemini / openai / grok), \
+reference is for; the files are read as project_read_file reads them.  Optional 'provider' (gemini / openai / grok), \
 'model', 'aspect' (e.g. 16:9), 'size' (e.g. 1024x1024) and 'quality'.  \
 Optional 'buffer' names the target buffer; the current one is used \
 otherwise.  Generation takes tens of seconds."
@@ -393,7 +403,7 @@ otherwise.  Generation takes tens of seconds."
            (and (cmacs-ai-tools--text quality) (list :quality quality))
            (and (cmacs-ai-tools--text references)
                 (list :references
-                      (cmacs-ai-image-chat--parse-refs references)))))
+                      (cmacs-ai-image-chat--model-refs references)))))
          (handle (cmacs-ai-image--client (cmacs-ai-tools--provider provider)
                                          (cmacs-ai-tools--text model))))
     (condition-case err

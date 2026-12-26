@@ -21,7 +21,9 @@ Key properties:
 - Multi-room: a single channel instance tracks many rooms.  Each
   Emacs project directory becomes its own room, with its own AI
   session context.
-- Persistent: buffer history is saved per project under
+- One buffer per project: two projects whose directories have the same
+  name are =*libreclaw: api*= and =*libreclaw: api*<2>=
+- Persistent: buffer history is saved after each message, per project, under
   =~/.libreclaw/cmacs-sessions/<sha>.org=, and libreclaw's own
   session manager persists the AI context under the key
   =cmacs:<project-root>:<user>=, so both the visible conversation

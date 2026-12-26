@@ -845,8 +845,22 @@ without manual cut-and-paste.
 ai-glib's built-ins pre-registered: =bash=, =read=, =write=,
 =edit=, =glob=, =grep=, =ls=, =web_fetch=.  Per the project default
 all tools are enabled (full trust).  Set =cmacs-ai-tool-confirm=
-to ='destructive= for a per-call prompt on bash/write/edit, or to a
-function for custom approval.
+to ='destructive= for a per-call prompt on bash/write/edit and on every
+other tool that does not declare itself read-only, or to a function
+=(FN TOOL-NAME ARGS)=, =ARGS= being the arguments as JSON text, that
+returns nil to refuse.  =cmacs-ai-enabled-tools= takes built-ins away
+altogether: one it does not name is not advertised and cannot be run.
+=multi_edit= goes with =edit=, =ls= with =glob=, and a harness's
+subagents (=task=), which would have the whole set, with any of them;
+=web_search= is =cmacs-ai-search-provider='s.
+
+A chat and a harness ask, and wait for you; a refused call is answered
+to the model in words.  *Where nobody can be asked the call is refused*:
+an agent in the background, =cmacs-ai-call=, batch.  A confirmation
+function is still called there, but one that prompts counts as a
+refusal.  Neither option reaches a command-line agent's own tools
+(=claude-code= and the like), which run in its process: see
+=cmacs-ai-cli-skip-permissions=.
 
 The =web_fetch= built-in is model-aware: HTML responses are converted
 to readable markdown-style text (scripts and styles stripped, headings
@@ -1105,7 +1119,7 @@ table, never in the C job.
 | =cmacs-ai--libresearch-default-endpoint=    | ai-glib's built-in URL                      |
 
 The primitives check every argument before a thread starts: =:pages=
-1-20, =:count= 1-100, =:max-chars= 100-1000000, =:archive= one of
+1-20, =:count= 1-100, =:page= from 1, =:max-chars= 100-1000000, =:archive= one of
 never/fallback/only, =:category= one of web/images/videos/news/code.
 Without =:endpoint= they read =LIBRESEARCH_URL=, then use ai-glib's
 default; without =:token=, =LIBRESEARCH_TOKEN=.
@@ -1387,7 +1401,8 @@ the =ai= block:
 | =:file=      | write here instead of attaching to the node          |
 | =:ref=       | reference image, =PATH= or =PATH::ROLE=; repeatable  |
 | =:aspect= =:size= =:resolution= | geometry                          |
-| =:count= =:quality= =:style= =:background= =:format= =:compression= | as above |
+| =:count=     | how many images; each is stored and linked, the second of a =:file out.png= as =out-2.png= |
+| =:quality= =:style= =:background= =:format= =:compression= | as above |
 | =:negative= =:seed= =:guidance= =:steps= =:strength= | as above           |
 | =:moderation= =:fidelity= =:operation= | as above                       |
 
@@ -1409,6 +1424,10 @@ mid-conversation.  It is on by default; set
 =cmacs-ai-chat-enable-image-tool= to nil to withhold it.  Generated
 images are attached to the chat node, so the existing end-of-turn preview
 renders them.
+
+The reference images a model names are sent to the provider, so they are
+held to what =project_read_file= would read: files of the workspace that
+the redaction rules do not exclude, and images by their bytes.
 
 The tool is deliberately *not* named =ai_generate_image=.  The MCP bridge
 hides every tool matching =^ai_= from in-process chat buffers to stop the
@@ -1703,7 +1722,8 @@ to prevent the in-process AI from invoking =ai_open_chat= /
 ** Trust
 
 Bridged MCP tools obey =cmacs-ai-tool-confirm= the same way ai-glib's
-built-ins do (see /Tool use/).  Default nil = full trust.
+built-ins do (see /Tool use/): ='destructive= asks about every one
+without the MCP read-only hint.  Default nil = full trust.
 
 * Configuration
 
@@ -1784,6 +1804,8 @@ A chat's built-in file, shell and web tools -- =bash=, =read=, =write=, =edit=, 
 Everything else stays on the main thread: a tool registered from Lisp (=cmacs-ai-define-tool=, the brigade's tools, =generate_image=) or bridged from cmacs's MCP surface evaluates Lisp, which only the main thread may do. A Lisp tool that takes a built-in's name (say =glob=) is a Lisp tool -- ai-glib's =ai_tool_executor_is_builtin= is what tells them apart, not the name.
 
 =C-c C-k= (=cmacs-ai-chat-cancel-stream=) reaches a running tool too: =glob= and =grep= stop at the next directory entry, =bash= kills its command, and any calls still queued in that turn are answered "cancelled by the user" without running. Every call the model made gets a tool_result either way, because a provider rejects the next request on a session that leaves one unanswered. Killing the buffer cancels the running call.
+
+A harness does the same on an HTTP provider, and runs its subagents (=task=) off the command loop as well.  There the loop is ai-glib's, which would run a tool where the reply arrives; cmacs gives it a provider that has run the tools before it hands the reply over (=CmacsAiRelay= in =cmacs/ai/cmacs-ai-harness.c=).
 
 A chat has one request at a time.  A second send is refused until the first ends or is cancelled, and what you typed stays in the compose area.  Cancelling stops the tool loop as well as the request, so nothing more runs and you can send again at once.
 

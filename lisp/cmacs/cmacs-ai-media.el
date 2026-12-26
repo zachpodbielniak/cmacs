@@ -255,14 +255,18 @@ nobody could find, and a row that looks unsent."
   "Keep the list."
   (when cmacs-ai-media--loaded
     (let* ((finished 0)
+           ;; Merged first: the ones taken off now are still in the file,
+           ;; and would come straight back.  In order of age, because what
+           ;; another Emacs has is put at the end.
            (jobs (cl-remove-if
                   (lambda (j)
                     (and (memq (cmacs-ai-media-job-state j)
                                '(done failed cancelled refused))
                          (> (cl-incf finished) cmacs-ai-media-keep)))
-                  cmacs-ai-media--jobs)))
+                  (cl-stable-sort
+                   (copy-sequence (cmacs-ai-media--merge cmacs-ai-media--jobs))
+                   #'> :key (lambda (j) (or (cmacs-ai-media-job-created j) 0))))))
       (setq cmacs-ai-media--jobs jobs)
-      (setq jobs (cmacs-ai-media--merge jobs))
       (condition-case err
           (let ((dir (file-name-directory cmacs-ai-media-state-file))
                 (coding-system-for-write 'utf-8-unix)
@@ -308,6 +312,7 @@ nobody could find, and a row that looks unsent."
             (when (and (eq (cmacs-ai-media-job-state job) 'submitting)
                        (not (cmacs-ai-media--sender-lives-p job)))
               (cmacs-ai-media--unknown job "Emacs stopped before the answer came"))
+            (cmacs-ai-media--shed-pictures job)
             (setf (cmacs-ai-media-job-due job) (float-time))
             (push job cmacs-ai-media--jobs))
         (error (message "cmacs-ai-media: the job list could not be read: %s"
@@ -320,11 +325,36 @@ nobody could find, and a row that looks unsent."
                               t)))))
     (cmacs-ai-media--arm)))
 
+(defun cmacs-ai-media--shed-pictures (job)
+  "Take the pictures out of JOB's parameters, once nothing will send them.
+Meshy and PixelLab take one inside the request, up to 20 MB of it, and
+the list is written at every change of any job."
+  (when-let* ((json (cmacs-ai-media-job-params job))
+              ((> (length json) 4096))
+              ((not (memq (cmacs-ai-media-job-state job)
+                          '(pending submitting))))
+              (params (ignore-errors (json-parse-string json)))
+              ((hash-table-p params)))
+    (let (shed)
+      (maphash (lambda (key value)
+                 (let ((text (if (stringp value) value
+                               (json-serialize value))))
+                   (when (string-match-p "[A-Za-z0-9+/]\\{2048\\}" text)
+                     (push (cons key (length text)) shed))))
+               params)
+      (when shed
+        (pcase-dolist (`(,key . ,size) shed)
+          (puthash key (format "(a picture, %d kB, not kept)"
+                               (/ (* 3 size) 4096))
+                   params))
+        (setf (cmacs-ai-media-job-params job) (json-serialize params))))))
+
 (defun cmacs-ai-media--changed (job state &optional message)
   "Put JOB in STATE, with MESSAGE, and tell everyone."
   (setf (cmacs-ai-media-job-state job) state
         (cmacs-ai-media-job-updated job) (float-time))
   (when message (setf (cmacs-ai-media-job-message job) message))
+  (cmacs-ai-media--shed-pictures job)
   (cmacs-ai-media--save)
   (cmacs-ai-media--redraw))
 

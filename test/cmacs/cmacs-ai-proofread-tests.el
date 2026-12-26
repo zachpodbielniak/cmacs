@@ -233,4 +233,31 @@ definition from THIS tree's source and evaluate its value instead."
 
 (provide 'cmacs-ai-proofread-tests)
 
+
+(ert-deftest cmacs-ai-proofread-test-a-cut-off-answer-changes-nothing ()
+  "An answer that is not whole is a failure, and the text stays."
+  (dolist (end '((:end :text "Half of" :stop max-tokens)
+                 (:end :text "" :stop end-turn)
+                 (:end :text "Part" :stop content-filter)))
+    (cmacs-ai-proofread-tests--with-model calls
+      (with-temp-buffer
+        (insert "Half of teh text is not all of teh text.\n")
+        (let ((was (buffer-string)) (inhibit-message t))
+          (cmacs-ai-proofread-in-place (point-min) (1- (point-max)))
+          (funcall (car (car calls)) end)
+          (should (equal was (buffer-string))))))))
+
+(ert-deftest cmacs-ai-proofread-test-rewrite-refuses-half-an-answer ()
+  "`cmacs-ai-rewrite-region' keeps the region over a truncated rewrite."
+  (require 'cmacs-ai-region)
+  (dolist (answer (list "" (propertize "int x" 'cmacs-ai-stop 'max-tokens)))
+    (cl-letf (((symbol-function 'cmacs-ai--ensure) #'ignore)
+              ((symbol-function 'cmacs-ai-prompt-sync) (lambda (&rest _) answer))
+              ((symbol-function 'use-region-p) (lambda () t)))
+      (with-temp-buffer
+        (insert "int x = 1;")
+        (set-mark (point-min))
+        (should-error (cmacs-ai-rewrite-region "tidy") :type 'user-error)
+        (should (equal "int x = 1;" (buffer-string)))))))
+
 ;;; cmacs-ai-proofread-tests.el ends here

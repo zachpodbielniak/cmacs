@@ -26,8 +26,9 @@
 ;;   `lc_channel_send_message_async' (which would round-trip
 ;;   externally).
 ;;
-;; - Per-project persistence: when a room buffer is saved or
-;;   killed, its org history is written to a stable file under
+;; - Per-project persistence: after each message, and when a room
+;;   buffer is killed or Emacs exits, its org history is written to a
+;;   stable file under
 ;;   `cmacs-libreclaw-cmacs-channel-history-dir' (by default
 ;;   ~/.libreclaw/cmacs-sessions/<sha>.org where <sha> is a
 ;;   deterministic hash of the absolute project root).  When the
@@ -64,10 +65,9 @@ the same project's libreclaw buffer restores prior messages."
   "*libreclaw: %s*"
   "Format string for native cmacs channel buffer names.
 %s is replaced with a short label derived from the project root
-(typically its basename).  Conflicts between two projects that
-share a basename are disambiguated by the full project path in
-the buffer's `default-directory' and persistence file hash, not
-the name itself — so collisions are harmless."
+(typically its basename).  Two projects that share a basename get a
+buffer each, the second one's name ending in <2>; which project a buffer
+is for is in its `#+PROPERTY: project-root' line."
   :type 'string
   :group 'cmacs-libreclaw-cmacs-channel)
 
@@ -82,7 +82,9 @@ context for that project."
   :group 'cmacs-libreclaw-cmacs-channel)
 
 (defcustom cmacs-libreclaw-cmacs-channel-autosave-history t
-  "When non-nil, persist room buffer history on save and on kill.
+  "When non-nil, persist room buffer history.
+It is written after each message, and when the buffer is killed or Emacs
+exits.
 Disabling this is useful for ephemeral sessions or when you don't
 want cross-Emacs-session memory — libreclaw's AI session manager
 still persists independently unless you also clear
@@ -247,7 +249,9 @@ room with the C-side cmacs channel."
      ((and existing (buffer-live-p existing))
       existing)
      (t
-      (let ((buf (get-buffer-create
+      ;; A new one always: a buffer that has this name is another
+      ;; project's room, and is about to be erased.
+      (let ((buf (generate-new-buffer
                   (cmacs-libreclaw-cmacs-channel--buffer-name room-id))))
         (cmacs-libreclaw-cmacs-channel--init-buffer buf room-id)
         (cmacs-libreclaw-cmacs-channel--restore-history buf room-id)
@@ -308,12 +312,46 @@ No-op when called outside a cmacs channel room buffer, or when
                   cmacs-libreclaw-cmacs-channel-room-id))
            (body (cmacs-libreclaw-cmacs-channel--extract-history
                   (current-buffer))))
-      (when body
+      ;; A room nothing was said in has nothing worth a file, and still
+      ;; less worth writing over one.
+      (when (and body (not (string-blank-p body)))
         (make-directory (file-name-directory file) t)
-        (with-temp-file file
-          (insert body))
+        ;; Then it was not restored either, and is not in BODY.
+        (when (and (file-exists-p file) (not (file-readable-p file)))
+          (error "%s cannot be read, so it is left alone" file))
+        ;; Beside it and then over it, so that a write that is cut short
+        ;; does not take the history there was with it.
+        (let ((tmp (make-temp-file (concat file ".")))
+              (coding-system-for-write 'utf-8-unix))
+          (unwind-protect
+              (progn
+                (write-region body nil tmp nil 'quiet)
+                (set-file-modes tmp (or (file-modes file)
+                                        (default-file-modes)))
+                (rename-file tmp (file-truename file) t)
+                (setq tmp nil))
+            (when tmp (delete-file tmp))))
         (when (called-interactively-p 'interactive)
           (message "libreclaw: persisted history to %s" file))))))
+
+(defun cmacs-libreclaw-cmacs-channel--save-quietly (&optional buffer)
+  "Persist the history of the room BUFFER, by default the current one.
+Never signals: this runs after a message and while Emacs is exiting, and
+neither may fail because a disk is full.  It is said instead."
+  (with-current-buffer (or buffer (current-buffer))
+    (condition-case err
+        (cmacs-libreclaw-cmacs-channel-save-history)
+      (error (message "libreclaw: history of %s not saved: %s"
+                      (buffer-name) (error-message-string err))))))
+
+(defun cmacs-libreclaw-cmacs-channel--save-all ()
+  "Persist the history of every open room.  On `kill-emacs-hook'.
+Exiting kills no buffer, so their `kill-buffer-hook' does not run."
+  (dolist (cell cmacs-libreclaw-cmacs-channel-rooms)
+    (when (buffer-live-p (cdr cell))
+      (cmacs-libreclaw-cmacs-channel--save-quietly (cdr cell)))))
+
+(add-hook 'kill-emacs-hook #'cmacs-libreclaw-cmacs-channel--save-all)
 
 ;;;; Send path (overrides the parent mode's send-compose) ----------
 
@@ -372,6 +410,7 @@ of user-message headings."
        cmacs-libreclaw-cmacs-channel-sender
        body
        (format-time-string cmacs-libreclaw-timestamp-format))
+      (cmacs-libreclaw-cmacs-channel--save-quietly)
       ;; Push into libreclaw's inbound pipeline.  libreclaw's
       ;; command handlers (built-in !help, !version, plugin
       ;; commands, etc.) fire synchronously during this call; any
@@ -426,7 +465,8 @@ a restart."
        buf
        sender
        (or body "")
-       (format-time-string cmacs-libreclaw-timestamp-format)))
+       (format-time-string cmacs-libreclaw-timestamp-format))
+      (cmacs-libreclaw-cmacs-channel--save-quietly buf))
     (run-hook-with-args 'cmacs-libreclaw-message-hook
                         channel room-id
                         (list :sender-name sender :body body))))
@@ -451,7 +491,8 @@ an edit to history."
                (if (and (stringp message-id) (not (string-empty-p message-id)))
                    (format " (to %s)" message-id)
                  ""))
-       (format-time-string cmacs-libreclaw-timestamp-format)))
+       (format-time-string cmacs-libreclaw-timestamp-format))
+      (cmacs-libreclaw-cmacs-channel--save-quietly buf))
     (run-hook-with-args 'cmacs-libreclaw-message-hook
                         "cmacs" room-id
                         (list :sender-name sender :reaction key

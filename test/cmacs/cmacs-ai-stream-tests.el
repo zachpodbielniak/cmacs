@@ -36,6 +36,16 @@
 (declare-function cmacs-ai-tools-register "cmacs-ai-tools.c")
 (declare-function cmacs-ai-tools-run-async "cmacs-ai-tools.c")
 (declare-function cmacs-ai-tools-register-mcp-bridge "cmacs-ai-tools.c")
+(declare-function cmacs-ai-tools-set-working-directory "cmacs-ai-tools.c")
+(declare-function cmacs-ai-harness-new "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-executor "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-set-local-tools "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-send-input "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-busy-p "cmacs-ai-harness.c")
+(declare-function cmacs-ai-harness-cancel "cmacs-ai-harness.c")
+(declare-function cmacs-ai-tools-execute-into-session "cmacs-ai-tools.c")
+(declare-function cmacs-ai-prompt-sync "cmacs-ai-stream.c")
+(declare-function cmacs-ai-config-set-base-url "cmacs-ai-config.c")
 (defvar cmacs-ai-history-limit)
 
 (defconst cmacs-ai-stream-tests--file
@@ -336,6 +346,323 @@ MISSING is how many bytes of the promised length never come."
         (list .input_schema.properties.args.type
               .input_schema.properties.args.items.type)))))
 
+;;;; A harness's tools
+
+(defun cmacs-ai-stream-tests--calls (&rest calls)
+  "Claude's events for a reply that makes CALLS, each (ID NAME INPUT)."
+  (append
+   `(((type . "message_start")
+      (message . ((id . "m1") (role . "assistant") (model . "claude-test")
+                  (content . []) (usage . ((input_tokens . 1)
+                                           (output_tokens . 1)))))))
+   (cl-loop for (id name input) in calls and n from 0
+            append
+            `(((type . "content_block_start") (index . ,n)
+               (content_block . ((type . "tool_use") (id . ,id) (name . ,name)
+                                 (input . ,(make-hash-table)))))
+              ((type . "content_block_delta") (index . ,n)
+               (delta . ((type . "input_json_delta")
+                         (partial_json . ,(json-serialize input)))))
+              ((type . "content_block_stop") (index . ,n))))
+   '(((type . "message_delta") (delta . ((stop_reason . "tool_use")))
+      (usage . ((output_tokens . 2))))
+     ((type . "message_stop")))))
+
+(defun cmacs-ai-stream-tests--results ()
+  "What the newest request says of the tools: (ID TEXT) in order."
+  (let (out)
+    (cl-loop for m across (alist-get 'messages
+                                     (json-parse-string
+                                      (car cmacs-ai-stream-tests--bodies)
+                                      :object-type 'alist))
+             for content = (alist-get 'content m)
+             when (vectorp content)
+             do (cl-loop for b across content
+                         when (equal "tool_result" (alist-get 'type b))
+                         do (push (list (alist-get 'tool_use_id b)
+                                        (alist-get 'content b))
+                                  out)))
+    (nreverse out)))
+
+(defun cmacs-ai-stream-tests--harness (dir &rest rounds)
+  "A harness in DIR whose model answers with ROUNDS and then says `fin'.
+Each round is a list of calls for `cmacs-ai-stream-tests--calls'.
+Returns (HANDLE . EXECUTOR)."
+  (setq cmacs-ai-stream-tests--answers
+        (append (mapcar (lambda (calls)
+                          (cmacs-ai-stream-tests--sse
+                           (apply #'cmacs-ai-stream-tests--calls calls)))
+                        rounds)
+                (list (cmacs-ai-stream-tests--sse
+                       (cmacs-ai-stream-tests--said "fin")))))
+  (let* ((handle (cmacs-ai-harness-new 'claude nil dir))
+         (executor (cmacs-ai-harness-executor handle)))
+    (cmacs-ai-harness-set-local-tools handle t)
+    (cons handle executor)))
+
+(defun cmacs-ai-stream-tests--harness-turn (handle &optional seconds)
+  "Run one turn of HANDLE; return the longest Emacs did not come round.
+Waits at most SECONDS (10)."
+  (let ((last (float-time)) (longest 0.0))
+    (cmacs-ai-harness-send-input handle "go")
+    (cmacs-ai-stream-tests--spin
+     (lambda ()
+       (setq longest (max longest (- (float-time) last))
+             last (float-time))
+       (not (cmacs-ai-harness-busy-p handle)))
+     (or seconds 10))
+    longest))
+
+(defun cmacs-ai-stream-tests--case-harness-tools ()
+  "Slow built-ins, and a Lisp tool between two of them."
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-ai-h" t)))
+         (h (cmacs-ai-stream-tests--harness
+             dir
+             '(("t1" "bash" ((command . "sleep 1.5; echo one > f; echo ran")))
+               ("t2" "probe" ((x . 1)))
+               ("t3" "bash" ((command . "cat f; pwd")))
+               ("t4" "read" ((path . "no-such-file"))))))
+         seen longest)
+    (cmacs-ai-tools-register
+     (cdr h) "probe" "Probe"
+     (cons '(("x" "number" "x" nil))
+           (lambda (&rest _)
+             (push (file-exists-p (expand-file-name "f" dir)) seen)
+             (write-region "two\n" nil (expand-file-name "f" dir) t 'quiet)
+             "probed")))
+    (setq longest (cmacs-ai-stream-tests--harness-turn (car h)))
+    (let ((results (cmacs-ai-stream-tests--results)))
+      (list (< longest 0.7)
+            seen
+            (mapcar #'car results)
+            (mapcar (lambda (r) (string-trim (cadr r))) (seq-take results 2))
+            (equal (cadr (nth 2 results))
+                   (format "one\ntwo\n%s\n" (directory-file-name dir)))
+            (and (string-prefix-p "Error: " (cadr (nth 3 results)))
+                 (not (string-prefix-p "Error: Error: "
+                                       (cadr (nth 3 results)))))
+            (length cmacs-ai-stream-tests--bodies)))))
+
+(defun cmacs-ai-stream-tests--case-harness-cancel ()
+  "A turn cancelled while its tool sleeps, and the next one."
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-ai-h" t)))
+         (h (cmacs-ai-stream-tests--harness
+             dir '(("t1" "bash" ((command . "touch began; sleep 4; touch late"))))))
+         (start (float-time)) idle)
+    (cmacs-ai-harness-send-input (car h) "go")
+    (cmacs-ai-stream-tests--spin
+     (lambda () (file-exists-p (expand-file-name "began" dir))))
+    (cmacs-ai-harness-cancel (car h))
+    (setq idle (cmacs-ai-stream-tests--spin
+                (lambda () (not (cmacs-ai-harness-busy-p (car h)))) 2))
+    ;; The answer still in the queue is the next turn's.
+    (cmacs-ai-stream-tests--harness-turn (car h))
+    (cmacs-ai-stream-tests--spin #'ignore (max 0 (- (+ start 5) (float-time))))
+    (list idle
+          (file-exists-p (expand-file-name "late" dir))
+          (length cmacs-ai-stream-tests--bodies))))
+
+(defvar cmacs-ai-tool-confirm)
+(defvar cmacs-ai-enabled-tools)
+(defvar cmacs-ai-harness--question)
+(declare-function cmacs-ai-harness--start "cmacs-ai-harness")
+
+(defun cmacs-ai-stream-tests--case-harness-confirm ()
+  "What `cmacs-ai-tool-confirm' refuses is not run, and the model is told."
+  (require 'cmacs-ai)
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-ai-h" t)))
+         (asked nil)
+         (calls '(("t1" "bash" ((command . "touch ran")))
+                  ("t2" "ls" ((path . "."))) ("t3" "probe" ((x . 1)))))
+         (turn
+          (lambda (confirm)
+            (setq cmacs-ai-tool-confirm confirm
+                  cmacs-ai-stream-tests--bodies nil)
+            (let ((h (cmacs-ai-stream-tests--harness dir calls)))
+              (cmacs-ai-tools-register
+               (cdr h) "probe" "Probe"
+               (cons nil (lambda (&rest _) (push 'probed asked) "probed")))
+              (cmacs-ai-stream-tests--harness-turn (car h))
+              (mapcar (lambda (r) (and (string-search "Not run" (cadr r)) t))
+                      (cmacs-ai-stream-tests--results))))))
+    (list
+     (funcall turn (lambda (name json) (push (list name json) asked)
+                     (not (equal name "bash"))))
+     (nreverse asked)
+     ;; Batch: nobody can be asked.
+     (progn (setq asked nil) (funcall turn 'destructive))
+     asked
+     (file-exists-p (expand-file-name "ran" dir)))))
+
+(defun cmacs-ai-stream-tests--case-harness-asks-later ()
+  "A harness buffer asks outside the callback, and not once cancelled."
+  (require 'cmacs-ai-harness)
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-ai-h" t)))
+         (asked nil) (noninteractive nil) (out nil))
+    (setq cmacs-ai-tool-confirm 'destructive)
+    (cl-letf (((symbol-function 'y-or-n-p)
+               (lambda (q)
+                 (push (list inhibit-interaction
+                             (and (string-search "touch yes" q) t))
+                       asked)
+                 (cadar asked))))
+      (dolist (cancel '(nil t))
+        (setq asked nil cmacs-ai-stream-tests--bodies nil)
+        (pcase-let ((`(,handle . ,_)
+                     (cmacs-ai-stream-tests--harness
+                      dir '(("t1" "bash" ((command . "touch no")))
+                            ("t2" "bash" ((command . "touch yes")))))))
+          (with-current-buffer (cmacs-ai-harness--start 'claude nil dir handle)
+            (if (not cancel)
+                (cmacs-ai-stream-tests--harness-turn handle)
+              (let ((executing-kbd-macro t))  ; a question has to wait
+                (cmacs-ai-harness-send-input handle "go")
+                (cmacs-ai-stream-tests--spin
+                 (lambda () cmacs-ai-harness--question))
+                (cmacs-ai-harness-cancel handle)
+                (cmacs-ai-stream-tests--spin
+                 (lambda () (not (cmacs-ai-harness-busy-p handle)))))
+              (cmacs-ai-stream-tests--spin #'ignore 0.7))
+            (push (list (nreverse asked)
+                        (file-exists-p (expand-file-name "no" dir))
+                        (file-exists-p (expand-file-name "yes" dir))
+                        (length cmacs-ai-stream-tests--bodies))
+                  out)))))
+    (nreverse out)))
+
+(defun cmacs-ai-stream-tests--case-run-confirm ()
+  "The background loop refuses what it would have to ask about."
+  (require 'cmacs-ai)
+  (let ((dir (file-name-as-directory (make-temp-file "cmacs-ai-h" t)))
+        out)
+    (dolist (confirm '(destructive nil))
+      (setq cmacs-ai-tool-confirm confirm
+            cmacs-ai-stream-tests--bodies nil
+            cmacs-ai-stream-tests--answers
+            (list (cmacs-ai-stream-tests--json
+                   `((id . "m") (type . "message") (role . "assistant")
+                     (model . "claude-test")
+                     (content . [((type . "tool_use") (id . "t1") (name . "bash")
+                                  (input . ((command . "touch ran"))))])
+                     (stop_reason . "tool_use")
+                     (usage . ((input_tokens . 1) (output_tokens . 1)))))
+                  (cmacs-ai-stream-tests--json
+                   '((id . "m") (type . "message") (role . "assistant")
+                     (model . "claude-test")
+                     (content . [((type . "text") (text . "fin"))])
+                     (stop_reason . "end_turn")
+                     (usage . ((input_tokens . 1) (output_tokens . 1)))))))
+      (let ((session (cmacs-ai-session-new (cmacs-ai-client-new 'claude)))
+            (executor (cmacs-ai-tools-new))
+            result)
+        (cmacs-ai-tools-set-working-directory executor dir)
+        (cmacs-ai-session-append-message session 'user "go")
+        (cmacs-ai-tools-run-async session executor
+                                  (lambda (r) (setq result r)))
+        (cmacs-ai-stream-tests--spin (lambda () result))
+        (push (list (cadr result) (file-exists-p (expand-file-name "ran" dir))
+                    (and (string-search
+                          "denied"
+                          (format "%S" (cmacs-ai-stream-tests--results)))
+                         t))
+              out)))
+    (nreverse out)))
+
+(defun cmacs-ai-stream-tests--case-truncated ()
+  "A one-shot answer that hit the token limit says so."
+  (cl-loop
+   for stop in '("max_tokens" "end_turn")
+   ;; The call blocks, so another process has to be the server.
+   collect
+   (let* ((answer (cmacs-ai-stream-tests--json
+                   `((id . "m") (type . "message") (role . "assistant")
+                     (model . "claude-test")
+                     (content . [((type . "text") (text . "half"))])
+                     (stop_reason . ,stop)
+                     (usage . ((input_tokens . 1) (output_tokens . 1))))))
+          (file (make-temp-file "cmacs-ai-answer" nil nil answer))
+          (probe (make-network-process
+                  :name "port" :server t :host "127.0.0.1" :service t
+                  :family 'ipv4 :noquery t))
+          (port (process-contact probe :service))
+          (server
+           (progn
+             (delete-process probe)
+             (start-process
+              "server" nil
+              (expand-file-name invocation-name invocation-directory)
+              "-Q" "--batch" "--eval"
+              (format "%S"
+                      `(progn
+                         (make-network-process
+                          :name "s" :server t :host "127.0.0.1" :service ,port
+                          :family 'ipv4 :coding 'binary
+                          :filter
+                          (lambda (p _)
+                            (unless (process-get p 'done)
+                              (process-put p 'done t)
+                              (process-send-string
+                               p (with-temp-buffer
+                                   (insert-file-contents-literally ,file)
+                                   (buffer-string))))))
+                         (sleep-for 20)))))))
+     (cmacs-ai-config-set-base-url 'claude (format "http://127.0.0.1:%d" port))
+     (unwind-protect
+         (let (text)
+           (cmacs-ai-stream-tests--spin
+            (lambda ()
+              (setq text (ignore-errors (cmacs-ai-prompt-sync "hi" 'claude))))
+            15)
+           (list (substring-no-properties text)
+                 (get-text-property 0 'cmacs-ai-stop text)))
+       (delete-process server)))))
+
+(defun cmacs-ai-stream-tests--case-freed-session ()
+  "A tool that frees the session it was called in, as killing a chat does."
+  (let* ((session (cmacs-ai-session-new (cmacs-ai-client-new 'claude)))
+         (executor (cmacs-ai-tools-new)))
+    (cmacs-ai-tools-register
+     executor "probe" "Probe"
+     (cons nil (lambda (&rest _) (cmacs-ai-session-free session) "done")))
+    (prog1 (cmacs-ai-tools-execute-into-session session executor "probe" "{}"
+                                                "t1")
+      (dotimes (_ 50) (cmacs-ai-session-new (cmacs-ai-client-new 'claude)))
+      (garbage-collect))))
+
+(defun cmacs-ai-stream-tests--case-harness-subagent ()
+  "A subagent runs elsewhere too, and each of its calls runs once."
+  (let* ((dir (file-name-as-directory (make-temp-file "cmacs-ai-h" t)))
+         (agents (expand-file-name ".claude/agents" dir))
+         h longest)
+    (make-directory agents t)
+    (write-region "---\nname: helper\ndescription: helps\ntools: Bash\n---\nHelp.\n"
+                  nil (expand-file-name "helper.md" agents) nil 'quiet)
+    (setq h (cmacs-ai-stream-tests--harness
+             dir '(("t1" "task" ((agent . "helper") (prompt . "do it"))))))
+    ;; What the subagent is told in between: one call, then its answer.
+    (setq cmacs-ai-stream-tests--answers
+          (list (car cmacs-ai-stream-tests--answers)
+                (cmacs-ai-stream-tests--json
+                 `((id . "m") (type . "message") (role . "assistant")
+                   (model . "claude-test")
+                   (content . [((type . "tool_use") (id . "s1") (name . "bash")
+                                (input . ((command . "sleep 1; echo x >> n"))))])
+                   (stop_reason . "tool_use")
+                   (usage . ((input_tokens . 1) (output_tokens . 1)))))
+                (cmacs-ai-stream-tests--json
+                 '((id . "m") (type . "message") (role . "assistant")
+                   (model . "claude-test")
+                   (content . [((type . "text") (text . "helped"))])
+                   (stop_reason . "end_turn")
+                   (usage . ((input_tokens . 1) (output_tokens . 1)))))
+                (cadr cmacs-ai-stream-tests--answers)))
+    (setq longest (cmacs-ai-stream-tests--harness-turn (car h)))
+    (list (< longest 0.7)
+          (cmacs-ai-stream-tests--results)
+          (with-temp-buffer
+            (insert-file-contents (expand-file-name "n" dir))
+            (buffer-string)))))
+
 ;;;; In the suite
 
 (defun cmacs-ai-stream-tests--run (case)
@@ -427,6 +754,68 @@ They set the shared configuration and each client had one of its own."
   (should (equal '("array" "string")
                  (cmacs-ai-stream-tests--run
                   'cmacs-ai-stream-tests--case-array-items))))
+
+(ert-deftest cmacs-ai-stream-a-harness-runs-its-tools-elsewhere ()
+  "A harness's slow tools leave Emacs alone, and keep the model's order.
+ai-glib's loop runs a tool where the reply arrives, on Emacs's thread."
+  (skip-unless (fboundp 'cmacs-ai-harness-new))
+  (should (equal '(t (t) ("t1" "t2" "t3" "t4") ("ran" "probed") t t 2)
+                 (cmacs-ai-stream-tests--run
+                  'cmacs-ai-stream-tests--case-harness-tools))))
+
+(ert-deftest cmacs-ai-stream-a-harness-runs-a-subagent-elsewhere ()
+  "`task' does not hold Emacs up, and its commands run once each."
+  (skip-unless (fboundp 'cmacs-ai-harness-new))
+  (should (equal '(t (("t1" "helped")) "x\n")
+                 (cmacs-ai-stream-tests--run
+                  'cmacs-ai-stream-tests--case-harness-subagent))))
+
+(ert-deftest cmacs-ai-stream-a-tool-may-free-its-session ()
+  "A tool that kills the chat it was called from ends no Emacs."
+  (skip-unless (fboundp 'cmacs-ai-tools-execute-into-session))
+  (let ((process-environment (cons "MALLOC_PERTURB_=85" process-environment)))
+    (should (equal "done"
+                   (cmacs-ai-stream-tests--run
+                    'cmacs-ai-stream-tests--case-freed-session)))))
+
+(ert-deftest cmacs-ai-stream-a-harness-cancel-reaches-its-tool ()
+  "Cancelling stops the command that runs, and the next turn works."
+  (skip-unless (fboundp 'cmacs-ai-harness-new))
+  (should (equal '(t nil 2)
+                 (cmacs-ai-stream-tests--run
+                  'cmacs-ai-stream-tests--case-harness-cancel))))
+
+(ert-deftest cmacs-ai-stream-a-harness-asks-before-a-tool ()
+  "`cmacs-ai-tool-confirm' holds for a harness."
+  (skip-unless (fboundp 'cmacs-ai-harness-new))
+  (should (equal '((t nil nil)
+                   (("bash" "{\"command\":\"touch ran\"}")
+                    ("ls" "{\"path\":\".\"}") ("probe" "{\"x\":1}") probed)
+                   (t nil t) nil nil)
+                 (cmacs-ai-stream-tests--run
+                  'cmacs-ai-stream-tests--case-harness-confirm))))
+
+(ert-deftest cmacs-ai-stream-a-harness-asks-where-it-can ()
+  "The question comes from a timer, where Emacs can be asked one."
+  (skip-unless (fboundp 'cmacs-ai-harness-new))
+  (should (equal '((((nil nil) (nil t)) nil t 2)
+                   (nil nil t 1))
+                 (cmacs-ai-stream-tests--run
+                  'cmacs-ai-stream-tests--case-harness-asks-later))))
+
+(ert-deftest cmacs-ai-stream-a-background-run-asks-nobody ()
+  "A tool loop on a worker refuses a call the user has to confirm."
+  (skip-unless (fboundp 'cmacs-ai-tools-run-async))
+  (should (equal '(("fin" nil t) ("fin" t nil))
+                 (cmacs-ai-stream-tests--run
+                  'cmacs-ai-stream-tests--case-run-confirm))))
+
+(ert-deftest cmacs-ai-stream-a-one-shot-says-it-was-cut-short ()
+  "`cmacs-ai-prompt-sync' marks an answer that hit the token limit."
+  (skip-unless (fboundp 'cmacs-ai-prompt-sync))
+  (should (equal '(("half" max-tokens) ("half" nil))
+                 (cmacs-ai-stream-tests--run
+                  'cmacs-ai-stream-tests--case-truncated))))
 
 (provide 'cmacs-ai-stream-tests)
 ;;; cmacs-ai-stream-tests.el ends here

@@ -26,11 +26,15 @@
 
 (require 'cmacs-ai)
 (require 'cmacs-ai-image)
+(eval-when-compile (require 'cmacs-redact))
 
 (declare-function cmacs-ai-chat--insert-heading "cmacs-ai-chat"
                   (buf label body &optional level))
 (declare-function cmacs-ai-define-tool "cmacs-ai-call"
                   (name description params callback))
+(declare-function cmacs-ai-image-parts "cmacs-ai-vision.c" (images))
+(declare-function cmacs-ai-tools-image-file "cmacs-ai-tools" (path))
+(declare-function cmacs-project-tools--root "cmacs-project-tools" ())
 (declare-function cmacs-ai--register-tool "cmacs-ai-call" (executor spec))
 
 (declare-function cmacs-ai-chat--history-end "cmacs-ai-chat" ())
@@ -67,6 +71,28 @@ parameter has to be flat."
                        (t (expand-file-name s)))))
                   (split-string raw "," t)))))
 
+;; Both `generate_image' tools, this file's and the registry's, send what
+;; a model named to a remote service.
+(defun cmacs-ai-image-chat--model-refs (raw)
+  "Return RAW's reference list, as `cmacs-ai-image-chat--parse-refs' does.
+RAW comes from a model, so each file has to be an image of the workspace
+that it could have read: see `cmacs-ai-tools-image-file'.  Signals,
+naming the file, when one is not; nothing is sent then."
+  (require 'cmacs-ai-tools)
+  (require 'cmacs-project-tools)
+  (require 'cmacs-redact)
+  (cmacs-redact-as-model
+    (mapcar
+     (lambda (ref)
+       (let* ((path (if (consp ref) (car ref) ref))
+              (file (or (cmacs-ai-tools-image-file path)
+                        (error "reference not readable: %s" path))))
+         ;; Size and type, by the bytes.
+         (cmacs-ai-image-parts (list :file file))
+         (if (consp ref) (cons file (cdr ref)) file)))
+     (let ((default-directory (cmacs-project-tools--root)))
+       (cmacs-ai-image-chat--parse-refs raw)))))
+
 (defconst cmacs-ai-image-chat--providers '("gemini" "openai" "grok")
   "The providers a model may ask for by name.")
 
@@ -79,7 +105,7 @@ Returns (PROMPT PROVIDER MODEL . OPTIONS), or signals what is wrong."
                    (and (stringp v) (not (string-blank-p v)) v))))
          (prompt (funcall text 'prompt))
          (provider (funcall text 'provider))
-         (refs (cmacs-ai-image-chat--parse-refs (funcall text 'references)))
+         (refs (cmacs-ai-image-chat--model-refs (funcall text 'references)))
          (opts nil))
     (unless prompt
       (error "missing 'prompt'"))
@@ -183,7 +209,8 @@ objects, so the reference list is a comma-separated string."
    '(("prompt" "string" "What the image should depict." t)
      ("references" "string"
       "Optional comma-separated reference images to condition on, \
-each PATH or PATH::ROLE, e.g. \"logo.png::style,cat.jpg::subject\"."
+each PATH or PATH::ROLE, e.g. \"logo.png::style,cat.jpg::subject\". \
+Files of the project only."
       nil)
      ("provider" "string" "gemini, openai or grok. Omit for the default."
       nil)

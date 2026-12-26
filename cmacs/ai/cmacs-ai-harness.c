@@ -132,6 +132,745 @@ cmacs_ai_harness__free (gpointer data)
   g_free (h);
 }
 
+/* ── Tools off Emacs's thread ───────────────────────────────────────
+ *
+ * ai-glib's asynchronous tool loop calls a tool where the model's reply
+ * arrives, which is this process's main thread: a `bash' that ran for a
+ * minute, or a `grep' over a dead mount, stopped the editor for as long,
+ * with C-c C-k unread, and under `emacs --gowl' everything Emacs does
+ * for the desktop with it.
+ *
+ * The loop itself cannot be told to do otherwise, so it is given a
+ * provider that has already done the work.  CmacsAiRelay stands between
+ * the loop and an HTTP client.  It passes every request on, and when a
+ * reply asks for tools it runs them -- in the model's order, the
+ * built-ins on a worker thread -- before handing the reply over.  Each
+ * answer travels on its AiToolUse (cmacs_ai_tool_use_set_answer), so the
+ * loop, reaching the call, gets it at once.
+ *
+ * On the worker the built-in runs in a tool loop of its own, because
+ * that is the only way ai-glib gives a tool the provider it may need
+ * (`task' runs an agent on it, `web_fetch' summarizes with it).  A relay
+ * is that loop's provider too: it opens with a reply that asks for the
+ * one call, then ends.  */
+
+typedef struct
+{
+  GObject          parent_instance;
+  GObject         *real;        /* owned: the client that talks */
+  AiToolExecutor  *exec;        /* borrowed: whose requests are the loop's.
+                                 * Whoever holds this relay holds it.  */
+  guint            handle;      /* the harness, for its questions */
+  guint            turns;       /* replies this turn, as ai-glib counts */
+  GHashTable      *overrides;   /* owned: built-ins answered by us */
+  gulong           event_id;
+  AiToolUse       *script;      /* owned; on a worker, the call to make */
+  gboolean         served;      /* SCRIPT has been handed out */
+} CmacsAiRelay;
+
+typedef struct { GObjectClass parent_class; } CmacsAiRelayClass;
+
+/* ai-glib's MAX_TURNS: past it the loop reports an error instead of
+ * running what the reply asks for, so neither may this.  */
+#define CMACS_AI_TURN_LIMIT 20
+
+static GType cmacs_ai_relay_get_type (void);
+#define CMACS_TYPE_AI_RELAY (cmacs_ai_relay_get_type ())
+#define CMACS_AI_RELAY(o) \
+  (G_TYPE_CHECK_INSTANCE_CAST ((o), CMACS_TYPE_AI_RELAY, CmacsAiRelay))
+#define CMACS_IS_AI_RELAY(o) \
+  (G_TYPE_CHECK_INSTANCE_TYPE ((o), CMACS_TYPE_AI_RELAY))
+
+static void cmacs_ai_relay_provider_init (AiProviderInterface *iface);
+static void cmacs_ai_relay_streamable_init (AiStreamableInterface *iface);
+
+static void
+cmacs_ai_relay_event_source_init (AiEventSourceInterface *iface)
+{
+  (void) iface;
+}
+
+G_DEFINE_TYPE_WITH_CODE (CmacsAiRelay, cmacs_ai_relay, G_TYPE_OBJECT,
+  G_IMPLEMENT_INTERFACE (AI_TYPE_PROVIDER, cmacs_ai_relay_provider_init)
+  G_IMPLEMENT_INTERFACE (AI_TYPE_STREAMABLE, cmacs_ai_relay_streamable_init)
+  G_IMPLEMENT_INTERFACE (AI_TYPE_EVENT_SOURCE,
+                         cmacs_ai_relay_event_source_init))
+
+static void
+cmacs_ai_relay_finalize (GObject *object)
+{
+  CmacsAiRelay *self = CMACS_AI_RELAY (object);
+
+  if (self->event_id != 0)
+    g_signal_handler_disconnect (self->real, self->event_id);
+  g_clear_object (&self->real);
+  g_clear_object (&self->script);
+  g_clear_pointer (&self->overrides, g_hash_table_unref);
+  G_OBJECT_CLASS (cmacs_ai_relay_parent_class)->finalize (object);
+}
+
+static void
+cmacs_ai_relay_class_init (CmacsAiRelayClass *klass)
+{
+  G_OBJECT_CLASS (klass)->finalize = cmacs_ai_relay_finalize;
+}
+
+static void
+cmacs_ai_relay_init (CmacsAiRelay *self)
+{
+  self->overrides = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                           g_free, NULL);
+}
+
+/* The client's own narration.  Only from the main thread: a subagent
+ * uses the same client on a worker, and what listens here draws.  */
+static void
+cmacs_ai_relay__on_event (AiEventSource *source, AiEvent *event,
+                          gpointer user_data)
+{
+  (void) source;
+  if (g_thread_self () == cmacs_ai__main_gthread)
+    ai_event_source_emit (AI_EVENT_SOURCE (user_data), event);
+}
+
+/* What a harness gives its conversation in place of PROV: PROV itself
+ * for a CLI, whose tools run in its own process.  Transfer full.  */
+static GObject *
+cmacs_ai_relay_wrap (GObject *prov)
+{
+  CmacsAiRelay *self;
+
+  if (AI_IS_CLI_CLIENT (prov) || CMACS_IS_AI_RELAY (prov))
+    return g_object_ref (prov);
+  self = g_object_new (CMACS_TYPE_AI_RELAY, NULL);
+  self->real = g_object_ref (prov);
+  if (AI_IS_EVENT_SOURCE (prov))
+    self->event_id = g_signal_connect (prov, "event",
+                                       G_CALLBACK (cmacs_ai_relay__on_event),
+                                       self);
+  return G_OBJECT (self);
+}
+
+/* ── One tool on a worker ─────────────────────────────────────────── */
+
+typedef struct
+{
+  AiToolExecutor *exec;       /* owned: a private one */
+  CmacsAiRelay   *relay;      /* owned: scripted with the call */
+  AiToolUse      *tool_use;   /* owned */
+  gchar          *directory;  /* owned, may be NULL */
+  gboolean        subagent;
+  gchar          *text;       /* out, owned */
+  gboolean        is_error;
+} CmacsAiToolWork;
+
+static void
+cmacs_ai_tool_work__free (gpointer data)
+{
+  CmacsAiToolWork *w = data;
+
+  g_clear_object (&w->exec);
+  g_clear_object (&w->relay);
+  g_clear_object (&w->tool_use);
+  g_free (w->directory);
+  g_free (w->text);
+  g_free (w);
+}
+
+/* EXEC's built-in NAME, ready to be called by TOOL_USE off this thread. */
+static CmacsAiToolWork *
+cmacs_ai_tool_work__new (AiToolExecutor *exec, GObject *real,
+                         AiToolUse *tool_use)
+{
+  CmacsAiToolWork *w = g_new0 (CmacsAiToolWork, 1);
+  AiSearchProvider *search = g_object_get_data (G_OBJECT (exec),
+                                                CMACS_AI_SEARCH_KEY);
+
+  /* Not cmacs_ai_tools_new_default: what may run has been decided. */
+  w->exec = ai_tool_executor_new ();
+  w->tool_use = g_object_ref (tool_use);
+  w->directory = g_strdup (ai_tool_executor_get_working_directory (exec));
+  w->subagent = g_strcmp0 (ai_tool_use_get_name (tool_use), "task") == 0;
+  ai_tool_executor_set_working_directory (w->exec, w->directory);
+  if (search != NULL)
+    ai_tool_executor_set_search_provider (w->exec, search);
+  w->relay = g_object_new (CMACS_TYPE_AI_RELAY, NULL);
+  w->relay->real = g_object_ref (real);
+  w->relay->exec = w->exec;
+  w->relay->script = g_object_ref (tool_use);
+  return w;
+}
+
+/* Run W, on whatever thread this is. */
+static void
+cmacs_ai_tool_work__run (CmacsAiToolWork *w, GCancellable *cancellable)
+{
+  GMainContext *ctx = g_main_context_new ();
+  AiMessage *opening = ai_message_new_user ("Run the tool.");
+  GList *messages = g_list_append (NULL, opening);
+  GList *produced = NULL;
+  g_autoptr (GError) gerror = NULL;
+  g_autofree gchar *end = NULL;
+
+  /* A private context, for the reason `cmacs_ai_tools__worker' gives. */
+  g_main_context_push_thread_default (ctx);
+  if (w->subagent)
+    {
+      /* One of its own: the harness's is read by completion meanwhile. */
+      g_autoptr (AiResourceRegistry) registry = ai_resource_registry_new ();
+
+      if (w->directory != NULL)
+        ai_resource_registry_set_working_directory (registry, w->directory);
+      ai_resource_registry_scan (registry);
+      ai_tool_executor_set_resource_registry (w->exec, registry);
+    }
+  end = ai_tool_executor_run_full (w->exec, AI_PROVIDER (w->relay), messages,
+                                   NULL, 0, cancellable, &produced, &gerror);
+  for (GList *l = produced; l != NULL && w->text == NULL; l = l->next)
+    for (GList *b = ai_message_get_content_blocks (l->data); b != NULL;
+         b = b->next)
+      if (AI_IS_TOOL_RESULT (b->data))
+        {
+          const gchar *text = ai_tool_result_get_content (b->data);
+
+          w->is_error = ai_tool_result_get_is_error (b->data);
+          /* The harness's own loop says it again. */
+          if (w->is_error && text != NULL && g_str_has_prefix (text, "Error: "))
+            text += strlen ("Error: ");
+          w->text = g_strdup (text != NULL ? text : "");
+          break;
+        }
+  if (w->text == NULL)
+    {
+      w->is_error = TRUE;
+      w->text = g_strdup (gerror != NULL ? gerror->message
+                          : "tool execution failed");
+    }
+  g_list_free_full (produced, g_object_unref);
+  g_list_free (messages);
+  g_object_unref (opening);
+  g_main_context_pop_thread_default (ctx);
+  g_main_context_unref (ctx);
+}
+
+/* ── The built-ins the relay answers ──────────────────────────────── */
+
+typedef struct
+{
+  GHashTable *names;    /* owned ref: the relay's overrides */
+  gchar      *name;     /* owned */
+} CmacsAiOverride;
+
+/* Also when Lisp registers its own tool of that name, which is then the
+ * one to run.  */
+static void
+cmacs_ai_override__free (gpointer data)
+{
+  CmacsAiOverride *o = data;
+
+  g_hash_table_remove (o->names, o->name);
+  g_hash_table_unref (o->names);
+  g_free (o->name);
+  g_free (o);
+}
+
+static gchar *
+cmacs_ai_relay__on_tool (AiToolUse *tool_use, GCancellable *cancellable,
+                         GError **error, gpointer user_data)
+{
+  gchar *result = NULL;
+
+  (void) cancellable;
+  (void) user_data;
+  if (!cmacs_ai_tool_use_get_answer (tool_use, &result, error))
+    /* The relay answers every call it lets through, so this is a call
+     * made around it.  Refused: running it here would be on Emacs's
+     * thread, and nobody has asked whether it may.  */
+    g_set_error_literal (error, AI_ERROR, AI_ERROR_TOOL_ERROR,
+                         "this tool can only be called by the model");
+  return result;
+}
+
+/* Take over EXEC's slow built-ins.  At each request, because web_search
+ * arrives when a search backend is set.  */
+static void
+cmacs_ai_relay__override (CmacsAiRelay *self, AiToolExecutor *exec)
+{
+  const char *const *slow = cmacs_ai_tools_offloadable ();
+
+  for (GList *l = ai_tool_executor_get_tools (exec); l != NULL; l = l->next)
+    {
+      const gchar *name = ai_tool_get_name (l->data);
+      g_autoptr (AiTool) tool = NULL;
+      CmacsAiOverride *o;
+
+      if (name == NULL || !ai_tool_executor_is_builtin (exec, name)
+          || (strcmp (name, "task") != 0
+              && !g_strv_contains ((const gchar *const *) slow, name)))
+        continue;
+      /* Registering drops the list's reference before taking its own. */
+      tool = g_object_ref (l->data);
+      o = g_new0 (CmacsAiOverride, 1);
+      o->names = g_hash_table_ref (self->overrides);
+      o->name = g_strdup (name);
+      ai_tool_executor_register_callback (exec, tool, cmacs_ai_relay__on_tool,
+                                          o, cmacs_ai_override__free);
+      g_hash_table_add (self->overrides, g_strdup (o->name));
+    }
+}
+
+/* ── A reply's tools, one after another ───────────────────────────── */
+
+typedef struct
+{
+  CmacsAiRelay   *relay;        /* owned */
+  AiToolExecutor *exec;         /* owned */
+  AiResponse     *response;     /* owned; owns the calls */
+  GTask          *task;         /* owned: the loop's request */
+  GList          *uses;         /* owned container */
+  GList          *next;         /* in USES */
+  gboolean        approved;     /* NEXT may run */
+  guint           ticket;       /* non-zero while the user is asked */
+} CmacsAiPrerun;
+
+/* Questions with the user, by ticket: a number that no longer looks
+ * anything up is all an answer that comes too late amounts to.  Main
+ * thread only.  */
+static GHashTable *cmacs_ai__questions;
+static guint       cmacs_ai__next_question = 1;
+
+static void
+cmacs_ai_prerun__free (CmacsAiPrerun *p)
+{
+  if (p->ticket != 0)
+    g_hash_table_remove (cmacs_ai__questions, GUINT_TO_POINTER (p->ticket));
+  g_list_free (p->uses);
+  g_clear_object (&p->task);
+  g_clear_object (&p->response);
+  g_clear_object (&p->exec);
+  g_clear_object (&p->relay);
+  g_free (p);
+}
+
+static void cmacs_ai_prerun__step (CmacsAiPrerun *p);
+
+static void
+cmacs_ai_prerun__on_worked (GObject *source, GAsyncResult *res,
+                            gpointer user_data)
+{
+  CmacsAiPrerun *p = user_data;
+  CmacsAiToolWork *w = g_task_get_task_data (G_TASK (res));
+
+  (void) source;
+  cmacs_ai_tool_use_set_answer (p->next->data, w->text, w->is_error);
+  p->next = p->next->next;
+  p->approved = FALSE;
+  cmacs_ai_prerun__step (p);
+}
+
+static void
+cmacs_ai_prerun__work (GTask *task, gpointer source, gpointer data,
+                       GCancellable *cancellable)
+{
+  (void) source;
+  cmacs_ai_tool_work__run (data, cancellable);
+  g_task_return_boolean (task, TRUE);
+}
+
+/* Ask whether the call may run: Qt, a string saying why not, or the
+ * symbol `wait' when `cmacs-ai-harness--answer-tool' will say.  */
+static Lisp_Object
+cmacs_ai_prerun__ask (CmacsAiPrerun *p, const gchar *name,
+                      const gchar *json, const gchar *id)
+{
+  Lisp_Object fn = intern_c_string ("cmacs-ai-harness--approve");
+  Lisp_Object args[5], v;
+
+  if (NILP (Ffboundp (fn)))
+    return cmacs_ai_tool_verdict (name, json, id, false);
+  if (cmacs_ai__questions == NULL)
+    cmacs_ai__questions = g_hash_table_new (g_direct_hash, g_direct_equal);
+  p->ticket = cmacs_ai__next_question++;
+  if (p->ticket == 0)
+    p->ticket = cmacs_ai__next_question++;
+  g_hash_table_insert (cmacs_ai__questions, GUINT_TO_POINTER (p->ticket), p);
+  args[0] = make_uint (p->relay->handle);
+  args[1] = build_string (name);
+  args[2] = build_string (json);
+  args[3] = build_string (id);
+  args[4] = make_uint (p->ticket);
+  v = cmacs_dispatch_safe_callN_value (fn, 5, args);
+  if (EQ (v, intern_c_string ("wait")))
+    return v;
+  g_hash_table_remove (cmacs_ai__questions, GUINT_TO_POINTER (p->ticket));
+  p->ticket = 0;
+  if (EQ (v, Qt) || STRINGP (v))
+    return v;
+  return build_string ("Not run: `cmacs-ai-tool-confirm' could not be asked");
+}
+
+/* Deal with calls until one has to be waited for. */
+static void
+cmacs_ai_prerun__step (CmacsAiPrerun *p)
+{
+  GCancellable *cancellable = g_task_get_cancellable (p->task);
+
+  for (;;)
+    {
+      AiToolUse *use;
+      JsonNode *in;
+      const gchar *name, *id;
+      g_autofree gchar *json = NULL;
+      gint plan = AI_TOOL_APPROVAL_DEFAULT;
+
+      if (g_cancellable_is_cancelled (cancellable))
+        {
+          g_task_return_new_error (p->task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                   "Operation was cancelled");
+          cmacs_ai_prerun__free (p);
+          return;
+        }
+      if (p->next == NULL)
+        {
+          g_task_return_pointer (p->task, g_object_ref (p->response),
+                                 g_object_unref);
+          cmacs_ai_prerun__free (p);
+          return;
+        }
+
+      use = p->next->data;
+      name = ai_tool_use_get_name (use);
+      id = ai_tool_use_get_id (use);
+      name = name != NULL ? name : "";
+      id = id != NULL ? id : "";
+
+      if (!p->approved)
+        {
+          Lisp_Object v;
+
+          /* What the conversation itself forbids, plan mode, it forbids
+           * again when its loop gets there.  With the empty answer on
+           * the call our own handler has no opinion.  */
+          cmacs_ai_tool_use_set_answer (use, NULL, FALSE);
+          g_signal_emit_by_name (p->exec, "approval-requested", use, &plan);
+          if (plan == AI_TOOL_APPROVAL_DENY
+              || plan == AI_TOOL_APPROVAL_DENY_ALL)
+            {
+              p->next = p->next->next;
+              continue;
+            }
+
+          in = ai_tool_use_get_input (use);
+          json = in != NULL ? json_to_string (in, FALSE) : g_strdup ("{}");
+          v = cmacs_ai_prerun__ask (p, name, json, id);
+          if (STRINGP (v))
+            {
+              cmacs_ai_tool_use_set_answer (use, SSDATA (v), TRUE);
+              p->next = p->next->next;
+              continue;
+            }
+          if (!EQ (v, Qt))
+            return;             /* until the user has answered */
+          p->approved = TRUE;
+          /* That was Lisp, which can have cancelled the turn. */
+          continue;
+        }
+
+      /* The quick ones that keep their state in the loop's executor --
+       * `todo_write', `skill' -- are left to it.  */
+      if (ai_tool_executor_is_builtin (p->exec, name))
+        {
+          p->next = p->next->next;
+          p->approved = FALSE;
+          continue;
+        }
+
+      /* Announced now, not when the loop comes to it.  A client that
+       * streams has said so already; the transcript merges the two by
+       * id, so one without an id is left to the loop.  */
+      if (*id != '\0')
+        {
+          g_autoptr (AiEvent) event = ai_event_new_tool_started (use);
+          ai_event_source_emit (AI_EVENT_SOURCE (p->relay), event);
+        }
+
+      if (g_hash_table_contains (p->relay->overrides, name))
+        {
+          g_autoptr (GTask) work = g_task_new (NULL, cancellable,
+                                               cmacs_ai_prerun__on_worked, p);
+
+          g_task_set_task_data (work,
+                                cmacs_ai_tool_work__new (p->exec,
+                                                         p->relay->real, use),
+                                cmacs_ai_tool_work__free);
+          g_task_run_in_thread (work, cmacs_ai_prerun__work);
+          return;
+        }
+
+      /* Lisp, or an MCP handler, which is Lisp: here, in its turn. */
+      {
+        g_autoptr (GError) gerror = NULL;
+        g_autofree gchar *text = ai_tool_executor_execute (p->exec, use,
+                                                           cancellable,
+                                                           &gerror);
+
+        cmacs_ai_tool_use_set_answer (use, text != NULL ? text
+                                      : gerror != NULL ? gerror->message
+                                      : "tool execution failed",
+                                      text == NULL);
+        p->next = p->next->next;
+        p->approved = FALSE;
+      }
+    }
+}
+
+/* ── Passing requests on ──────────────────────────────────────────── */
+
+typedef struct
+{
+  GTask          *task;     /* owned: what the caller waits for */
+  AiToolExecutor *exec;     /* owned when it is the harness's loop */
+} CmacsAiRelayCall;
+
+static void
+cmacs_ai_relay__on_reply (GObject *source, GAsyncResult *res,
+                          gpointer user_data)
+{
+  CmacsAiRelayCall *call = user_data;
+  CmacsAiRelay *self = g_task_get_source_object (call->task);
+  g_autoptr (AiResponse) response = NULL;
+  g_autoptr (GError) gerror = NULL;
+  bool streamed = g_task_get_task_data (call->task) != NULL;
+
+  response = streamed
+    ? ai_streamable_chat_stream_finish (AI_STREAMABLE (source), res, &gerror)
+    : ai_provider_chat_finish (AI_PROVIDER (source), res, &gerror);
+
+  if (response == NULL)
+    {
+      if (gerror != NULL)
+        g_task_return_error (call->task, g_steal_pointer (&gerror));
+      else
+        g_task_return_new_error (call->task, AI_ERROR,
+                                 AI_ERROR_INVALID_RESPONSE,
+                                 "the provider produced no response");
+    }
+  else if (call->exec != NULL && ++self->turns < CMACS_AI_TURN_LIMIT
+           && ai_response_has_tool_use (response))
+    {
+      CmacsAiPrerun *p = g_new0 (CmacsAiPrerun, 1);
+
+      p->relay = g_object_ref (self);
+      p->exec = g_object_ref (call->exec);
+      p->response = g_steal_pointer (&response);
+      p->task = g_object_ref (call->task);
+      p->uses = ai_response_get_tool_uses (p->response);
+      p->next = p->uses;
+      cmacs_ai_prerun__step (p);
+    }
+  else
+    g_task_return_pointer (call->task, g_steal_pointer (&response),
+                           g_object_unref);
+
+  g_clear_object (&call->exec);
+  g_object_unref (call->task);
+  g_free (call);
+}
+
+static void
+cmacs_ai_relay__call (CmacsAiRelay *self, bool stream, GList *messages,
+                      const gchar *system_prompt, gint max_tokens,
+                      GList *tools, GCancellable *cancellable,
+                      GAsyncReadyCallback callback, gpointer user_data)
+{
+  GTask *task = g_task_new (self, cancellable, callback, user_data);
+  CmacsAiRelayCall *call;
+  /* A subagent of the loop, and `web_fetch' asking for a summary, come
+   * through here with a tool list of their own or none.  */
+  bool looping = (self->exec != NULL && tools != NULL
+                  && tools == ai_tool_executor_get_tools (self->exec));
+
+  if (looping && self->script != NULL)
+    {
+      AiResponse *response = ai_response_new ("cmacs", "cmacs");
+
+      if (!self->served)
+        {
+          ai_response_add_content_block (response,
+                                         AI_CONTENT_BLOCK (g_object_ref (
+                                           self->script)));
+          ai_response_set_stop_reason (response, AI_STOP_REASON_TOOL_USE);
+        }
+      else
+        ai_response_set_stop_reason (response, AI_STOP_REASON_END_TURN);
+      self->served = TRUE;
+      g_task_return_pointer (task, response, g_object_unref);
+      g_object_unref (task);
+      return;
+    }
+
+  if (looping)
+    cmacs_ai_relay__override (self, self->exec);
+
+  call = g_new0 (CmacsAiRelayCall, 1);
+  call->task = task;
+  call->exec = looping ? g_object_ref (self->exec) : NULL;
+  stream = stream && AI_IS_STREAMABLE (self->real);
+  g_task_set_task_data (task, stream ? self : NULL, NULL);
+  if (stream)
+    ai_streamable_chat_stream_async (AI_STREAMABLE (self->real), messages,
+                                     system_prompt, max_tokens, tools,
+                                     cancellable, cmacs_ai_relay__on_reply,
+                                     call);
+  else
+    ai_provider_chat_async (AI_PROVIDER (self->real), messages,
+                            system_prompt, max_tokens, tools, cancellable,
+                            cmacs_ai_relay__on_reply, call);
+}
+
+static void
+cmacs_ai_relay_chat_async (AiProvider *self, GList *messages,
+                           const gchar *system_prompt, gint max_tokens,
+                           GList *tools, GCancellable *cancellable,
+                           GAsyncReadyCallback callback, gpointer user_data)
+{
+  cmacs_ai_relay__call (CMACS_AI_RELAY (self), false, messages, system_prompt,
+                        max_tokens, tools, cancellable, callback, user_data);
+}
+
+static AiResponse *
+cmacs_ai_relay_chat_finish (AiProvider *self, GAsyncResult *result,
+                            GError **error)
+{
+  (void) self;
+  return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+static void
+cmacs_ai_relay_chat_stream_async (AiStreamable *self, GList *messages,
+                                  const gchar *system_prompt, gint max_tokens,
+                                  GList *tools, GCancellable *cancellable,
+                                  GAsyncReadyCallback callback,
+                                  gpointer user_data)
+{
+  cmacs_ai_relay__call (CMACS_AI_RELAY (self), true, messages, system_prompt,
+                        max_tokens, tools, cancellable, callback, user_data);
+}
+
+static AiResponse *
+cmacs_ai_relay_chat_stream_finish (AiStreamable *self, GAsyncResult *result,
+                                   GError **error)
+{
+  (void) self;
+  return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+static AiProviderType
+cmacs_ai_relay_get_provider_type (AiProvider *self)
+{
+  return ai_provider_get_provider_type (
+    AI_PROVIDER (CMACS_AI_RELAY (self)->real));
+}
+
+static const gchar *
+cmacs_ai_relay_get_name (AiProvider *self)
+{
+  return ai_provider_get_name (AI_PROVIDER (CMACS_AI_RELAY (self)->real));
+}
+
+static const gchar *
+cmacs_ai_relay_get_default_model (AiProvider *self)
+{
+  return ai_provider_get_default_model (
+    AI_PROVIDER (CMACS_AI_RELAY (self)->real));
+}
+
+/* No list_models: models are listed on a client of their own. */
+static void
+cmacs_ai_relay_provider_init (AiProviderInterface *iface)
+{
+  iface->get_provider_type = cmacs_ai_relay_get_provider_type;
+  iface->get_name = cmacs_ai_relay_get_name;
+  iface->get_default_model = cmacs_ai_relay_get_default_model;
+  iface->chat_async = cmacs_ai_relay_chat_async;
+  iface->chat_finish = cmacs_ai_relay_chat_finish;
+}
+
+static void
+cmacs_ai_relay_streamable_init (AiStreamableInterface *iface)
+{
+  iface->chat_stream_async = cmacs_ai_relay_chat_stream_async;
+  iface->chat_stream_finish = cmacs_ai_relay_chat_stream_finish;
+}
+
+DEFUN ("cmacs-ai-harness--answer-tool", Fcmacs_ai_harness__answer_tool,
+       Scmacs_ai_harness__answer_tool, 2, 2, 0,
+       doc: /* Say whether the tool call waiting under TICKET may run.
+VERDICT is t, or a string for the model saying why it was not run.
+Returns nil when nothing waits under TICKET any more.  */)
+  (Lisp_Object ticket, Lisp_Object verdict)
+{
+  CmacsAiPrerun *p;
+
+  CHECK_FIXNAT (ticket);
+  if (cmacs_ai__questions == NULL)
+    return Qnil;
+  p = g_hash_table_lookup (cmacs_ai__questions,
+                           GUINT_TO_POINTER ((guint) XFIXNUM (ticket)));
+  if (p == NULL)
+    return Qnil;
+  g_hash_table_remove (cmacs_ai__questions, GUINT_TO_POINTER (p->ticket));
+  p->ticket = 0;
+  if (EQ (verdict, Qt))
+    p->approved = TRUE;
+  else
+    {
+      cmacs_ai_tool_use_set_answer (p->next->data,
+                                    STRINGP (verdict) ? SSDATA (verdict)
+                                    : "Not run: the user refused this call",
+                                    TRUE);
+      p->next = p->next->next;
+    }
+  cmacs_ai_prerun__step (p);
+  return Qt;
+}
+
+/* The provider HARNESS talks to, never the relay in front of it: what
+ * kind it is, its model and its CLI settings are the provider's.  */
+static GObject *
+cmacs_ai_harness__provider (CmacsAiHarness *h)
+{
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+
+  return (prov != NULL && CMACS_IS_AI_RELAY (prov)
+          ? CMACS_AI_RELAY (prov)->real : prov);
+}
+
+/* Tell the relay, if there is one, whose it is. */
+static void
+cmacs_ai_harness__own_relay (CmacsAiHarness *h)
+{
+  GObject *prov = ai_conversation_get_provider (h->conversation);
+
+  if (prov != NULL && CMACS_IS_AI_RELAY (prov))
+    {
+      CMACS_AI_RELAY (prov)->exec =
+        ai_conversation_get_executor (h->conversation);
+      CMACS_AI_RELAY (prov)->handle = h->handle;
+    }
+}
+
+/* Hold a new conversation of H's to the user's tool options. */
+static void
+cmacs_ai_harness__own_conversation (CmacsAiHarness *h)
+{
+  AiToolExecutor *exec = ai_conversation_get_executor (h->conversation);
+
+  cmacs_ai_tools_apply_enabled (exec);
+  cmacs_ai_tools_watch_approval (exec);
+  cmacs_ai_harness__own_relay (h);
+}
+
 static void
 cmacs_ai_harness__table_init (void)
 {
@@ -223,6 +962,15 @@ on_busy_notify (GObject *obj, GParamSpec *pspec, gpointer user)
   CmacsAiHarness *h = user;
 
   (void) pspec;
+
+  /* Before the turn's first request goes out. */
+  if (ai_conversation_get_busy (AI_CONVERSATION (obj)))
+    {
+      GObject *prov = ai_conversation_get_provider (AI_CONVERSATION (obj));
+
+      if (prov != NULL && CMACS_IS_AI_RELAY (prov))
+        CMACS_AI_RELAY (prov)->turns = 0;
+    }
 
   cmacs_ai_harness__emit (h,
     list2 (intern (":busy"),
@@ -409,6 +1157,7 @@ cmacs_ai_harness__adopt (AiConversation *conversation,
   h->handle = cmacs_ai__next_harness++;
   h->conversation = conversation;
   h->provider_name = g_strdup (provider_name);
+  cmacs_ai_harness__own_conversation (h);
 
   /* The harness layer: the commands, skills and agents other tools keep
    * on disk, plus completion over them.  Scanning reads the user's
@@ -450,6 +1199,7 @@ Free with `cmacs-ai-harness-free'.  */)
 {
   AiConversation *conversation;
   g_autoptr (GObject) prov = NULL;
+  g_autoptr (GObject) relay = NULL;
   guint handle;
 
   if (!NILP (provider)) CHECK_SYMBOL (provider);
@@ -461,7 +1211,8 @@ Free with `cmacs-ai-harness-free'.  */)
   if (prov == NULL)
     error ("cmacs-ai-harness: could not build that provider");
 
-  conversation = ai_conversation_new (prov);
+  relay = cmacs_ai_relay_wrap (prov);
+  conversation = ai_conversation_new (relay);
 
   if (!NILP (directory))
     {
@@ -670,7 +1421,7 @@ Otherwise the provider is asked directly; for claude-code that needs
     }
   else
     {
-      GObject *prov = ai_conversation_get_provider (h->conversation);
+      GObject *prov = cmacs_ai_harness__provider (h);
 
       /* can_steer answers for the instance where the class needs it
        * to: a codex client says yes only on its app-server transport.  */
@@ -699,7 +1450,7 @@ DEFUN ("cmacs-ai-harness-cancel", Fcmacs_ai_harness_cancel,
   /* A CLI given a cgroup (`cmacs-ai-cli-cgroup') is ended whole: what it
    * started in a session of its own too.  After the cancel, so the run
    * reads as cancelled rather than as a CLI that died. */
-  cmacs_ai_cli_cgroup_kill (ai_conversation_get_provider (h->conversation));
+  cmacs_ai_cli_cgroup_kill (cmacs_ai_harness__provider (h));
   return Qt;
 }
 
@@ -1002,7 +1753,7 @@ spellings of one.  */)
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   return (prov != NULL && AI_IS_CLI_CLIENT (prov)) ? Qt : Qnil;
 }
@@ -1293,7 +2044,7 @@ DEFUN ("cmacs-ai-harness-provider-name", Fcmacs_ai_harness_provider_name,
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
   const gchar *name;
 
   if (prov == NULL || !AI_IS_PROVIDER (prov)) return Qnil;
@@ -1309,7 +2060,7 @@ DEFUN ("cmacs-ai-harness-model", Fcmacs_ai_harness_model,
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
   const gchar *model = NULL;
 
   if (prov == NULL) return Qnil;
@@ -1343,6 +2094,7 @@ left untouched in both cases.  */)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
   g_autoptr (GObject) prov = NULL;
+  g_autoptr (GObject) relay = NULL;
   g_autoptr (GError) gerror = NULL;
 
   CHECK_SYMBOL (provider);
@@ -1352,9 +2104,11 @@ left untouched in both cases.  */)
   if (prov == NULL)
     error ("cmacs-ai-harness: could not build that provider");
 
-  if (!ai_conversation_set_provider (h->conversation, prov, &gerror))
+  relay = cmacs_ai_relay_wrap (prov);
+  if (!ai_conversation_set_provider (h->conversation, relay, &gerror))
     error ("cmacs-ai-harness: %s",
            gerror ? gerror->message : "could not switch provider");
+  cmacs_ai_harness__own_relay (h);
 
   g_free (h->provider_name);
   h->provider_name = g_strdup (SSDATA (SYMBOL_NAME (provider)));
@@ -1461,7 +2215,7 @@ answer, not a failure.  */)
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
   g_autoptr (AiNativeSession) session = NULL;
   g_autoptr (GError) gerror = NULL;
   Lisp_Object kind, name, id, path;
@@ -1510,7 +2264,7 @@ showing the user what would be carried, before carrying it.  */)
   (Lisp_Object handle, Lisp_Object max_bytes)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
   g_autoptr (AiNativeSession) session = NULL;
   g_autoptr (GError) gerror = NULL;
   g_autofree gchar *text = NULL;
@@ -1554,7 +2308,7 @@ spawns nothing to carry an environment.  */)
   (Lisp_Object handle, Lisp_Object name, Lisp_Object value)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   CHECK_STRING (name);
   if (!NILP (value)) CHECK_STRING (value);
@@ -1585,7 +2339,7 @@ no subprocess to put a deadline on.  */)
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   if (prov == NULL || !AI_IS_CLI_CLIENT (prov))
     error ("cmacs-ai-harness: not a CLI session");
@@ -1607,7 +2361,7 @@ Signals an error when HANDLE is not a CLI session.  */)
   (Lisp_Object handle, Lisp_Object milliseconds)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   CHECK_FIXNAT (milliseconds);
 
@@ -1629,7 +2383,7 @@ is not a CLI session.  */)
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   if (prov == NULL || !AI_IS_CLI_CLIENT (prov))
     error ("cmacs-ai-harness: not a CLI session");
@@ -1651,7 +2405,7 @@ Signals an error when HANDLE is not a CLI session.  */)
   (Lisp_Object handle, Lisp_Object milliseconds)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   CHECK_FIXNAT (milliseconds);
 
@@ -1674,7 +2428,7 @@ nil for any other CLI and for an HTTP provider.  */)
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   return (prov != NULL && AI_IS_CLI_CLIENT (prov)
           && ai_cli_client_supports_fork (AI_CLI_CLIENT (prov))) ? Qt : Qnil;
@@ -1688,7 +2442,7 @@ nil before the CLI's first answer and for an HTTP provider.  */)
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
   const gchar *id;
 
   if (prov == NULL || !AI_IS_CLI_CLIENT (prov))
@@ -1718,7 +2472,7 @@ flight.  */)
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
   g_autoptr (GObject) fresh = NULL;
   g_autoptr (GError) gerror = NULL;
   g_autofree gchar *id = NULL;
@@ -1794,7 +2548,7 @@ DEFUN ("cmacs-ai-harness-fork-pending-p", Fcmacs_ai_harness_fork_pending_p,
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   return (prov != NULL && AI_IS_CLI_CLIENT (prov)
           && ai_cli_client_get_fork_session (AI_CLI_CLIENT (prov)))
@@ -1812,7 +2566,7 @@ HANDLE is not a CLI session.  */)
   (Lisp_Object handle, Lisp_Object suffix)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   if (!NILP (suffix))
     CHECK_STRING (suffix);
@@ -1832,7 +2586,7 @@ nil for an HTTP provider.  */)
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
 
   if (prov == NULL || !AI_IS_CLI_CLIENT (prov))
     return Qnil;
@@ -1849,7 +2603,7 @@ See `cmacs-ai-cli-cgroup'.  */)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
   const gchar *dir =
-    cmacs_ai_cli_cgroup (ai_conversation_get_provider (h->conversation));
+    cmacs_ai_cli_cgroup (cmacs_ai_harness__provider (h));
 
   return dir != NULL ? DECODE_FILE (build_unibyte_string (dir)) : Qnil;
 }
@@ -1874,7 +2628,8 @@ turn is in flight.  */)
   (Lisp_Object handle)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
+  g_autoptr (GObject) relay = NULL;
   AiConversation *fresh;
   const gchar *system_prompt;
   const gchar *directory;
@@ -1916,7 +2671,8 @@ turn is in flight.  */)
   system_prompt = ai_conversation_get_system_prompt (h->conversation);
   directory = ai_conversation_get_working_directory (h->conversation);
 
-  fresh = ai_conversation_new (prov);
+  relay = cmacs_ai_relay_wrap (prov);
+  fresh = ai_conversation_new (relay);
 
   if (system_prompt != NULL)
     ai_conversation_set_system_prompt (fresh, system_prompt);
@@ -1938,6 +2694,7 @@ turn is in flight.  */)
   cmacs_ai_harness__disconnect_signals (h);
   g_clear_object (&h->conversation);
   h->conversation = fresh;
+  cmacs_ai_harness__own_conversation (h);
   cmacs_ai_harness__connect_signals (h);
 
   g_object_unref (prov);
@@ -2020,7 +2777,7 @@ an error through the callback.  */)
   (Lisp_Object handle, Lisp_Object kind, Lisp_Object limit)
 {
   CmacsAiHarness *h = cmacs_ai_harness__lookup (handle);
-  GObject *prov = ai_conversation_get_provider (h->conversation);
+  GObject *prov = cmacs_ai_harness__provider (h);
   AiCliReportKind report_kind = AI_CLI_REPORT_USAGE;
   guint n = 0;
 
@@ -2110,6 +2867,7 @@ syms_of_cmacs_ai_harness (void)
   defsubr (&Scmacs_ai_harness_background_wait);
   defsubr (&Scmacs_ai_harness_set_background_wait);
   defsubr (&Scmacs_ai_harness_set_env);
+  defsubr (&Scmacs_ai_harness__answer_tool);
 }
 
 #endif /* HAVE_CMACS_AI */

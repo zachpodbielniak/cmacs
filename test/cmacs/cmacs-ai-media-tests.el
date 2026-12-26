@@ -1037,4 +1037,59 @@ can be probed and cancelled, and its submit needs no token."
 
 (provide 'cmacs-ai-media-tests)
 
+
+;;;; The list stays small
+
+(cmacs-ai-media-tests--deftest list-is-trimmed-for-good
+  "Jobs past `cmacs-ai-media-keep' do not come back from the file.
+What another Emacs added since is taken in all the same."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
+    (let* ((cmacs-ai-media-keep 3)
+           (cmacs-ai-media--loaded t)
+           (job (lambda (n state)
+                  (cmacs-ai-media-job--make
+                   :id (format "m%02d" n) :service 'comfyui :state state
+                   :created (float n) :updated (float n))))
+           (ids (lambda (jobs) (mapcar #'cmacs-ai-media-job-id jobs))))
+      (setq cmacs-ai-media--jobs
+            (nreverse (cl-loop for n from 1 to 10 collect (funcall job n 'done))))
+      (let ((cmacs-ai-media-keep 100)) (cmacs-ai-media--save))
+      (push (funcall job 11 'queued) cmacs-ai-media--jobs)
+      (cmacs-ai-media--save)
+      (cmacs-ai-media--save)
+      (should (equal '("m11" "m10" "m09" "m08") (funcall ids cmacs-ai-media--jobs)))
+      (should (equal '("m11" "m10" "m09" "m08")
+                     (funcall ids (cmacs-ai-media--read-list))))
+      ;; Another Emacs's newer job is in the file and not here.
+      (let ((mine cmacs-ai-media--jobs))
+        (let ((cmacs-ai-media--jobs (cons (funcall job 12 'done) mine)))
+          (cmacs-ai-media--save))
+        (setq cmacs-ai-media--jobs mine)
+        (cmacs-ai-media--save)
+        (should (equal '("m12" "m11" "m10" "m09")
+                       (funcall ids cmacs-ai-media--jobs)))))))
+
+(cmacs-ai-media-tests--deftest a-sent-picture-is-not-kept
+  "A job's picture leaves the list once nothing will send it again."
+  (cmacs-ai-media-tests--with-server #'cmacs-ai-media-tests--meshy
+    (let* ((cmacs-ai-media--loaded t)
+           (picture (concat "data:image/png;base64," (make-string 50000 ?A)))
+           (job (cmacs-ai-media-job--make
+                 :id "m1" :service 'meshy :model "image-to-3d" :state 'pending
+                 :created 1.0 :updated 1.0
+                 :params (json-serialize `((image_url . ,picture)
+                                           (topology . "quad"))))))
+      (setq cmacs-ai-media--jobs (list job))
+      ;; What is still to be approved is approved as it is.
+      (cmacs-ai-media--changed job 'submitting)
+      (should (string-search picture (string-replace "\\/" "/"
+                                                     (cmacs-ai-media-job-params job))))
+      (cmacs-ai-media--changed job 'queued)
+      (let ((params (json-parse-string (cmacs-ai-media-job-params job))))
+        (should (string-search "not kept" (gethash "image_url" params)))
+        (should (equal "quad" (gethash "topology" params))))
+      (should (< (file-attribute-size
+                  (file-attributes cmacs-ai-media-state-file))
+                 2000)))))
+
 ;;; cmacs-ai-media-tests.el ends here

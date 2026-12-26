@@ -85,6 +85,7 @@
                   (&optional provider model directory))
 (declare-function cmacs-ai-chat--insert-heading "cmacs-ai-chat"
                   (buf role body &optional level))
+(declare-function cmacs-ai-chat--wire-cli-tools "cmacs-ai-chat" ())
 (declare-function cmacs-ai-chat--user-label "cmacs-ai-chat" ())
 (declare-function cmacs-ai-chat--assistant-label "cmacs-ai-chat" ())
 (declare-function cmacs-ai-view-attach "cmacs-ai-view" (&optional arg))
@@ -670,6 +671,9 @@ so the model keeps the context it already has and nothing is re-sent."
                  (not (eq cmacs-ai-chat-session-pair pair)))
         (ignore-errors (cmacs-ai-free-session cmacs-ai-chat-session-pair)))
       (setq-local cmacs-ai-chat-session-pair pair)
+      ;; A CLI takes its tools through its client, and the one that was
+      ;; given them on open is gone.
+      (cmacs-ai-chat--wire-cli-tools)
       ;; The promoted session already carries a system prompt -- the
       ;; action's, which is the one this conversation has been held
       ;; under.  Do not let the first send replace it.

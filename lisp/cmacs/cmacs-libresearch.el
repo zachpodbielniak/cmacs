@@ -72,8 +72,9 @@
   :type 'natnum)
 
 (defcustom cmacs-libresearch-categories
-  '("general" "news" "code" "science" "images" "videos" "files" "it" "social")
-  "Categories `cmacs-libresearch-search' offers with a prefix argument."
+  '("web" "news" "code" "images" "videos")
+  "Categories `cmacs-libresearch-search' offers with a prefix argument.
+The server has these five and refuses any other."
   :type '(repeat string))
 
 (defcustom cmacs-libresearch-inbox-directory nil

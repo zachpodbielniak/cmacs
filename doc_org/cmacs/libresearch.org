@@ -47,7 +47,7 @@ Secrets never go in a customize file.  auth-source handles =.authinfo.gpg= decry
 
 * Searching
 
-=M-x cmacs-libresearch-search= reads a query and opens =*Search: QUERY*=.  The query can use the server's own syntax: bangs (=!gh=), =site:=, quoted phrases.  With a prefix argument it also asks for a category (=cmacs-libresearch-categories=).  The request asks for =cmacs-libresearch-count= results.
+=M-x cmacs-libresearch-search= reads a query and opens =*Search: QUERY*=.  The query can use the server's own syntax: bangs (=!gh=), =site:=, quoted phrases.  With a prefix argument it also asks for a category (=cmacs-libresearch-categories=: web, news, code, images, videos).  The request asks for =cmacs-libresearch-count= results.
 
 The grid shows title, URL, engines and score.  =snippet=, =author= and =category= start hidden; =c= shows them.
 
@@ -110,7 +110,7 @@ The AI tools share the same resolver:
 | =cmacs-ai-libresearch-timeout=        | nil             | Seconds for non-research requests               |
 | =cmacs-ai-libresearch-research-timeout= | 900           | Seconds for research                            |
 | =cmacs-libresearch-count=             | 30              | Results per search                              |
-| =cmacs-libresearch-categories=        | general, news, code, ... | Offered with a prefix argument          |
+| =cmacs-libresearch-categories=        | web, news, code, images, videos | Offered with a prefix argument          |
 | =cmacs-libresearch-inbox-directory=   | nil (PARA inbox) | Where =E= writes                               |
 
 * Troubleshooting

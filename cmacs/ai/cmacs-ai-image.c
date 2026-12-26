@@ -25,6 +25,9 @@
 
 #include <ai-glib.h>
 #include <glib.h>
+#include <glib/gstdio.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 /* In-flight jobs, so `cmacs-ai-image-cancel' has something to cancel.
  * Generation is slow enough that being unable to stop it is a real
@@ -216,6 +219,26 @@ cmacs_ai_image__signal (GError *err, const char *fallback)
   error ("cmacs-ai: %s", SSDATA (msg));
 }
 
+/* The largest picture sent as a reference or a mask.  No service takes
+ * one near this; it is here so that a wrong file is refused from its
+ * size and not read whole on the main thread.  */
+#define CMACS_AI_IMAGE_FILE_MAX (64 * 1024 * 1024)
+
+/* Signal unless PATH is a regular file of a bounded size: ai-glib reads
+ * it to its end, which a FIFO or /dev/zero has not got.  */
+static void
+cmacs_ai_image__check_file (Lisp_Object path)
+{
+  GStatBuf st;
+
+  if (g_stat (SSDATA (path), &st) != 0)
+    error ("cmacs-ai: cannot read %s: %s", SSDATA (path), strerror (errno));
+  if (!S_ISREG (st.st_mode))
+    error ("cmacs-ai: %s is not a regular file", SSDATA (path));
+  if (st.st_size > CMACS_AI_IMAGE_FILE_MAX)
+    error ("cmacs-ai: %s is too large for an image", SSDATA (path));
+}
+
 /* Add one reference: either "PATH" or (PATH . "role") / (PATH "role"). */
 static void
 cmacs_ai_image__add_reference (AiImageRequest *req, Lisp_Object entry)
@@ -235,6 +258,7 @@ cmacs_ai_image__add_reference (AiImageRequest *req, Lisp_Object entry)
     }
 
   CHECK_STRING (path);
+  cmacs_ai_image__check_file (path);
 
   if (!ai_image_request_add_reference_file (req, SSDATA (path), role, &err))
     cmacs_ai_image__signal (err, "could not read reference");
@@ -323,6 +347,7 @@ cmacs_ai_image__apply_options (AiImageRequest *req, Lisp_Object options)
                 AiImage *mask;
 
                 CHECK_STRING (val);
+                cmacs_ai_image__check_file (val);
                 mask = ai_image_new_from_file (SSDATA (val), &err);
                 if (mask == NULL)
                   cmacs_ai_image__signal (err, "could not read mask");

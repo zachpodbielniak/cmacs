@@ -219,8 +219,14 @@ Examples:
 
 ;;;; Token storage via auth-source
 
+(defvar cmacs-libreclaw-remote--save-token nil
+  "Function that puts the token just typed into auth-source, or nil.
+Called once the server has taken the token.")
+
 (defun cmacs-libreclaw-remote--read-token (url)
   "Look up the bearer token for URL in `auth-source', prompting if absent.
+One that was typed is offered for saving when it has worked: see
+`cmacs-libreclaw-remote--on-connected'.
 URL should already be normalised (call
 `cmacs-libreclaw-remote--normalize-url' first if needed)."
   (let* ((parsed (url-generic-parse-url url))
@@ -231,6 +237,7 @@ URL should already be normalised (call
                                          :max 1
                                          :create t)))
          (secret (plist-get entry :secret)))
+    (setq cmacs-libreclaw-remote--save-token (plist-get entry :save-function))
     (when (functionp secret) (setq secret (funcall secret)))
     (or secret
         (read-passwd (format "Bridge token for %s: " host)))))
@@ -268,6 +275,8 @@ via the `cmacs-libreclaw-remote--on-connected' hook."
   (let* ((normalised (cmacs-libreclaw-remote--normalize-url url))
          (tok (or token
                   (cmacs-libreclaw-remote--read-token normalised))))
+    ;; Nothing was typed, whatever an earlier try left.
+    (when token (setq cmacs-libreclaw-remote--save-token nil))
     (setq cmacs-libreclaw-remote--last-url normalised)
     (message "cmacs-libreclaw-remote: connecting to %s" normalised)
     (cmacs-libreclaw-remote--connect-internal
@@ -394,6 +403,10 @@ substitutes time-of-arrival, so the org heading never renders
 
 (defun cmacs-libreclaw-remote--on-connected (&rest _)
   "Hook: bridge handshake completed."
+  (when-let* ((save cmacs-libreclaw-remote--save-token))
+    (setq cmacs-libreclaw-remote--save-token nil)
+    ;; Later, for it asks, and this runs inside a GLib callback.
+    (run-at-time 0 nil save))
   (message "cmacs-libreclaw-remote: connected to %s"
            (or cmacs-libreclaw-remote--last-url "bridge")))
 

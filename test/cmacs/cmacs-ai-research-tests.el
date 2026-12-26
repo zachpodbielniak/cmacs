@@ -343,5 +343,32 @@ that blocks the Lisp thread's process I/O."
                                              :timeout 10))
                 :error))))
 
+
+(ert-deftest cmacs-ai-research-late-answer-is-not-the-next-ones ()
+  "A question asked again in the same buffer is not answered by the first."
+  (require 'cmacs-ai-research)
+  (let ((callbacks nil) (cancelled nil))
+    (cl-letf (((symbol-function 'cmacs-ai-research--ensure) #'ignore)
+              ((symbol-function 'cmacs-ai-research-request)
+               (lambda (_k _a cb &rest _) (push cb callbacks) (length callbacks)))
+              ((symbol-function 'cmacs-ai--libresearch-cancel)
+               (lambda (id) (push id cancelled) t))
+              ((symbol-function 'cmacs-ai-research-org-body)
+               (lambda (payload) (format "%s\n" (cadr payload)))))
+      (save-window-excursion
+        (cmacs-ai-research "Question ONE")
+        (cmacs-ai-research "Question TWO")
+        (should (equal '(1) cancelled))
+        (with-current-buffer "*cmacs-ai research*"
+          (unwind-protect
+              (progn
+                (funcall (cadr callbacks) '(:ok "answer one"))
+                (should-not (string-search "answer one" (buffer-string)))
+                (should (= 2 cmacs-ai-research--request))
+                (funcall (car callbacks) '(:ok "answer two"))
+                (should (string-search "answer two" (buffer-string)))
+                (should-not cmacs-ai-research--request))
+            (kill-buffer)))))))
+
 (provide 'cmacs-ai-research-tests)
 ;;; cmacs-ai-research-tests.el ends here

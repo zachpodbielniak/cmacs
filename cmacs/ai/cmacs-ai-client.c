@@ -1142,6 +1142,30 @@ provider.  */)
   return (id != NULL && *id != '\0') ? build_string (id) : Qnil;
 }
 
+DEFUN ("cmacs-ai-client-forget-session", Fcmacs_ai_client_forget_session,
+       Scmacs_ai_client_forget_session, 1, 1, 0,
+       doc: /* Have HANDLE's next turn start a session of its own.
+
+A CLI keeps the conversation itself and resumes it by id, so emptying
+the session here is not enough to make it forget.  Returns t, or nil for
+an HTTP provider, which keeps nothing.  */)
+  (Lisp_Object handle)
+{
+  gpointer c = cmacs_ai__client_arg (handle);
+  GParamSpec *spec;
+
+  if (!AI_IS_CLI_CLIENT (c))
+    return Qnil;
+  ai_cli_client_set_session_id (AI_CLI_CLIENT (c), NULL);
+  ai_cli_client_set_fork_session (AI_CLI_CLIENT (c), FALSE);
+  /* It would find the last session by itself. */
+  spec = g_object_class_find_property (G_OBJECT_GET_CLASS (c),
+                                       "continue-session");
+  if (spec != NULL && (spec->flags & G_PARAM_WRITABLE) != 0)
+    g_object_set (c, "continue-session", FALSE, NULL);
+  return Qt;
+}
+
 DEFUN ("cmacs-ai-client-fork-from", Fcmacs_ai_client_fork_from,
        Scmacs_ai_client_fork_from, 2, 2, 0,
        doc: /* Make HANDLE's next turn continue a copy of SOURCE's CLI session.
@@ -1276,6 +1300,7 @@ syms_of_cmacs_ai_client_defuns (void)
   defsubr (&Scmacs_ai_client_cli_option);
   defsubr (&Scmacs_ai_client_supports_fork_p);
   defsubr (&Scmacs_ai_client_session_id);
+  defsubr (&Scmacs_ai_client_forget_session);
   defsubr (&Scmacs_ai_client_fork_from);
   defsubr (&Scmacs_ai_client_fork_pending_p);
   defsubr (&Scmacs_ai_client_set_turn_suffix);

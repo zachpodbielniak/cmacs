@@ -1012,8 +1012,11 @@ If CHANNEL is non-nil, filter to that channel."
            for buf = (cdr entry)
            when (or (null channel) (equal channel ch))
            collect (list ch room
-                         (with-current-buffer buf
-                           cmacs-libreclaw-room-name))))
+                         ;; A room outlives its buffer.
+                         (if (buffer-live-p buf)
+                             (buffer-local-value 'cmacs-libreclaw-room-name
+                                                 buf)
+                           room))))
 
 (defun cmacs-libreclaw-show-room (channel room-id)
   "Switch to the room buffer for CHANNEL / ROOM-ID, creating if needed."

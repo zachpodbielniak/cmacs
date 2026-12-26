@@ -511,18 +511,13 @@ piece of text ask for this as well."
    (require 'cmacs-libreclaw)
    (let* ((rooms (ignore-errors (cmacs-libreclaw-list-rooms)))
           (choices
-           ;; `cmacs-libreclaw-list-rooms' yields per-channel room
-           ;; descriptors; accept both the plist and bare-string shapes
-           ;; rather than assume one, since the channel plugins differ.
-           (mapcar (lambda (r)
-                     (cond
-                      ((stringp r) (cons r (list :channel nil :room r)))
-                      ((consp r)
-                       (cons (format "%s / %s"
-                                     (or (plist-get r :channel) "?")
-                                     (or (plist-get r :name)
-                                         (plist-get r :id) "?"))
-                             r))))
+           ;; (CHANNEL-ID ROOM-ID NAME) each.
+           (mapcar (pcase-lambda (`(,channel ,id ,name))
+                     (cons (if (member name (list nil "" id))
+                               (format "%s / %s" channel id)
+                             ;; Two rooms can have one name.
+                             (format "%s / %s (%s)" channel name id))
+                           (cons channel id)))
                    rooms)))
      (unless choices
        (user-error "cmacs-ai: no libreclaw rooms available"))
@@ -531,8 +526,7 @@ piece of text ask for this as well."
             (text (read-string "Message (RET to send the context alone): "
                                nil nil "")))
        (cmacs-libreclaw-send-message
-        (plist-get room :channel)
-        (or (plist-get room :id) (plist-get room :room))
+        (car room) (cdr room)
         (if (string-empty-p (string-trim text))
             (cmacs-ai-actions--chat-payload target)
           (concat text "\n\n" (cmacs-ai-actions--chat-payload target))))

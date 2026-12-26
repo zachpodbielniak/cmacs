@@ -96,6 +96,174 @@ cmacs_ai_tools__cb_forget (guint exec_id)
     Fremhash (XCAR (doomed), Vcmacs_ai__tool_callbacks);
 }
 
+/* ── What the user lets a model do ──────────────────────────────── */
+
+/* The value of `cmacs-ai-enabled-tools' or `cmacs-ai-tool-confirm' where
+ * the caller is, Qnil when nobody set one: cmacs-ai.el, whose defcustoms
+ * they are, need not be loaded.  Main thread only. */
+static Lisp_Object
+cmacs_ai_tools__option (const char *name, bool *bound)
+{
+  Lisp_Object v = find_symbol_value (intern_c_string (name));
+
+  *bound = !BASE_EQ (v, Qunbound);
+  return *bound ? v : Qnil;
+}
+
+/* Whether NAME is in LIST, a list of symbols or strings. */
+static bool
+cmacs_ai_tools__listed_p (Lisp_Object list, const char *name)
+{
+  FOR_EACH_TAIL_SAFE (list)
+    {
+      Lisp_Object e = XCAR (list);
+
+      if (SYMBOLP (e))
+        e = SYMBOL_NAME (e);
+      if (STRINGP (e) && strcmp (SSDATA (e), name) == 0)
+        return true;
+    }
+  return false;
+}
+
+/* Take off EXEC every built-in `cmacs-ai-enabled-tools' does not name.
+ *
+ * Removed, not refused: a tool that is not advertised and cannot be
+ * executed is not there.  `ls' and `multi_edit' are not in the option's
+ * default, which has always meant "all of them", so each follows the
+ * tool it is a variant of.  A subagent (`task') is built by ai-glib with
+ * the whole set, so it goes as soon as anything does. */
+void
+cmacs_ai_tools_apply_enabled (AiToolExecutor *exec)
+{
+  static const struct { const char *name; const char *with; } builtins[] = {
+    { "bash", NULL }, { "read", NULL }, { "write", NULL }, { "edit", NULL },
+    { "multi_edit", "edit" }, { "glob", NULL }, { "grep", NULL },
+    { "ls", "glob" }, { "web_fetch", NULL },
+  };
+  bool bound, all = true;
+  Lisp_Object enabled = cmacs_ai_tools__option ("cmacs-ai-enabled-tools",
+                                                &bound);
+
+  if (exec == NULL || !bound)
+    return;
+  for (size_t i = 0; i < G_N_ELEMENTS (builtins); i++)
+    {
+      const char *name = builtins[i].name;
+
+      if (cmacs_ai_tools__listed_p (enabled, name)
+          || (builtins[i].with != NULL
+              && cmacs_ai_tools__listed_p (enabled, builtins[i].with)))
+        continue;
+      all = false;
+      /* Only the built-in: a tool registered from Lisp under the same
+       * name is the registrant's decision. */
+      if (ai_tool_executor_is_builtin (exec, name))
+        ai_tool_executor_unregister (exec, name);
+    }
+  if (!all)
+    ai_tool_executor_set_features (
+      exec, ai_tool_executor_get_features (exec)
+            & ~AI_TOOL_FEATURE_SUBAGENTS);
+}
+
+/* Whether `cmacs-ai-tool-confirm' held anything when a tool loop was last
+ * started, for its worker thread, which may not read a Lisp variable. */
+static gint cmacs_ai_tools__confirm_set;
+
+static bool
+cmacs_ai_tools__confirm_p (void)
+{
+  bool bound;
+  bool set = !NILP (cmacs_ai_tools__option ("cmacs-ai-tool-confirm", &bound));
+
+  g_atomic_int_set (&cmacs_ai_tools__confirm_set, set);
+  return set;
+}
+
+/* May the model's call of NAME with INPUT_JSON run?  Qt, or a string
+ * saying why not, for the model to read.
+ *
+ * MAY_ASK says that a person can be prompted here, which is so only for
+ * a DEFUN called from a command: from a GLib callback, a worker or batch
+ * a question would wedge the editor or reach nobody, and the call is
+ * refused.  Anything but Qt from Lisp is a refusal.  Main thread only. */
+Lisp_Object
+cmacs_ai_tool_verdict (const char *name, const char *input_json,
+                       const char *id, bool may_ask)
+{
+  Lisp_Object fn = intern_c_string ("cmacs-ai--tool-verdict");
+  Lisp_Object args[4], v;
+
+  if (!cmacs_ai_tools__confirm_p ())
+    return Qt;
+  if (NILP (Ffboundp (fn)))
+    cmacs_dispatch_safe_call1 (intern_c_string ("require"),
+                               intern_c_string ("cmacs-ai"));
+  args[0] = build_string (name);
+  args[1] = build_string (input_json);
+  args[2] = build_string (id);
+  args[3] = may_ask ? Qt : Qnil;
+  v = (may_ask
+       ? calln (fn, args[0], args[1], args[2], args[3])
+       : cmacs_dispatch_safe_callN_value (fn, 4, args));
+  if (EQ (v, Qt) || STRINGP (v))
+    return v;
+  return build_string ("Not run: `cmacs-ai-tool-confirm' could not be asked");
+}
+
+/* ── Answers made before they are asked for ─────────────────────── */
+
+/* The harness runs its tools before ai-glib's loop gets to them (see
+ * cmacs-ai-harness.c), and leaves each answer on the call itself.  The
+ * loop then finds it there instead of running the tool on Emacs's
+ * thread. */
+typedef struct
+{
+  gchar    *text;       /* owned; NULL: it may run, and has not yet */
+  gboolean  is_error;
+} CmacsAiAnswer;
+
+#define CMACS_AI_ANSWER_KEY "cmacs-ai-answer"
+
+static void
+cmacs_ai_answer__free (gpointer data)
+{
+  CmacsAiAnswer *a = data;
+
+  g_free (a->text);
+  g_free (a);
+}
+
+void
+cmacs_ai_tool_use_set_answer (AiToolUse *tool_use, const gchar *text,
+                              gboolean is_error)
+{
+  CmacsAiAnswer *a = g_new0 (CmacsAiAnswer, 1);
+
+  a->text = g_strdup (text);
+  a->is_error = is_error;
+  g_object_set_data_full (G_OBJECT (tool_use), CMACS_AI_ANSWER_KEY, a,
+                          cmacs_ai_answer__free);
+}
+
+/* If TOOL_USE was answered already, return true with *RESULT the text, or
+ * NULL and *ERROR set for a call that failed. */
+gboolean
+cmacs_ai_tool_use_get_answer (AiToolUse *tool_use, gchar **result,
+                              GError **error)
+{
+  CmacsAiAnswer *a = g_object_get_data (G_OBJECT (tool_use),
+                                        CMACS_AI_ANSWER_KEY);
+
+  if (a == NULL || a->text == NULL)
+    return FALSE;
+  *result = a->is_error ? NULL : g_strdup (a->text);
+  if (a->is_error)
+    g_set_error_literal (error, AI_ERROR, AI_ERROR_TOOL_ERROR, a->text);
+  return TRUE;
+}
+
 /* ── Executor handle registry ───────────────────────────────────── */
 
 static GHashTable *cmacs_ai__executors = NULL;   /* guint -> AiToolExecutor* */
@@ -116,7 +284,11 @@ cmacs_ai__executor_registry_init (void)
 AiToolExecutor *
 cmacs_ai_tools_new_default (void)
 {
-  return ai_tool_executor_new ();
+  AiToolExecutor *exec = ai_tool_executor_new ();
+
+  cmacs_ai_tools_apply_enabled (exec);
+  cmacs_ai_tools_watch_approval (exec);
+  return exec;
 }
 
 AiToolExecutor *
@@ -164,6 +336,7 @@ typedef struct
   gchar    *tool_id;       /* owned */
   gchar    *result;        /* out, owned; NULL when error is set */
   gchar    *error;         /* out, owned */
+  gboolean  gate;          /* only ask whether it may run */
   gboolean  done;
   gboolean  abandoned;     /* the worker has stopped waiting */
   GMutex    lock;
@@ -225,10 +398,22 @@ cmacs_ai_tool__call_on_main (gpointer user)
       return G_SOURCE_REMOVE;
     }
 
-  Lisp_Object key = cmacs_ai_tools__cb_key (c->exec_id, c->tool_name);
-  Lisp_Object cb  = Fgethash (key, Vcmacs_ai__tool_callbacks, Qnil);
+  Lisp_Object key, cb = Qnil;
 
-  if (NILP (cb))
+  if (!c->gate)
+    {
+      key = cmacs_ai_tools__cb_key (c->exec_id, c->tool_name);
+      cb  = Fgethash (key, Vcmacs_ai__tool_callbacks, Qnil);
+    }
+
+  if (c->gate)
+    {
+      Lisp_Object v = cmacs_ai_tool_verdict (c->tool_name, c->input_json,
+                                             c->tool_id, false);
+      if (STRINGP (v))
+        c->error = g_strdup (SSDATA (v));
+    }
+  else if (NILP (cb))
     c->error = g_strdup_printf ("cmacs-ai: no callback registered for tool %s",
                                 c->tool_name);
   else
@@ -275,12 +460,97 @@ cmacs_ai_tool__on_cancelled (GCancellable *cancellable, gpointer user)
   g_mutex_unlock (&c->lock);
 }
 
+/* Hand CALL to the main thread and wait for it, on a worker. */
+static void
+cmacs_ai_tool__wait (CmacsAiToolCall *call, GCancellable *cancellable,
+                     gboolean *timed_out, gboolean *cancelled)
+{
+  gint64 deadline = g_get_monotonic_time ()
+    + cmacs_ai_tool_call_timeout * G_TIME_SPAN_SECOND;
+  gulong cancel_id = cancellable == NULL ? 0
+    : g_cancellable_connect (cancellable,
+                             G_CALLBACK (cmacs_ai_tool__on_cancelled),
+                             call, NULL);
+
+  g_main_context_invoke (cmacs_glib_get_context (),
+                         cmacs_ai_tool__call_on_main, call);
+
+  g_mutex_lock (&call->lock);
+  while (!call->done && !*timed_out && !*cancelled)
+    {
+      if (g_cancellable_is_cancelled (cancellable))
+        *cancelled = TRUE;
+      else if (!g_cond_wait_until (&call->cond, &call->lock, deadline))
+        *timed_out = !call->done;
+    }
+  call->abandoned = !call->done;
+  g_mutex_unlock (&call->lock);
+  /* Waits for a handler that is running, so not under the lock. */
+  g_cancellable_disconnect (cancellable, cancel_id);
+}
+
+/* `approval-requested': ai-glib's own loop is about to run TOOL_USE.
+ *
+ * The loop of `cmacs-ai-tools-run-async' asks from its worker, which may
+ * read no Lisp, so the question goes to the main thread -- where it is
+ * inside a GLib callback and nobody can be prompted.  ai-glib tells the
+ * model only that permission was denied; the reason goes to *Messages*,
+ * where whoever set the option will look. */
+static gint
+cmacs_ai_tools__on_approval (AiToolExecutor *exec, AiToolUse *tool_use,
+                             gpointer user_data)
+{
+  CmacsAiToolCall *call;
+  CmacsAiAnswer *answer;
+  JsonNode *in;
+  g_autofree gchar *input_str = NULL;
+  const gchar *name = ai_tool_use_get_name (tool_use);
+  gboolean on_main = (cmacs_ai__main_gthread == NULL
+                      || g_thread_self () == cmacs_ai__main_gthread);
+  gboolean timed_out = FALSE, cancelled = FALSE, refused;
+
+  (void) user_data;
+  /* Decided when it was answered.  A callback gives the answer itself,
+   * but a built-in left to the loop would run. */
+  answer = g_object_get_data (G_OBJECT (tool_use), CMACS_AI_ANSWER_KEY);
+  if (answer != NULL)
+    return (answer->is_error && ai_tool_executor_is_builtin (exec, name)
+            ? AI_TOOL_APPROVAL_DENY : AI_TOOL_APPROVAL_DEFAULT);
+  if (on_main ? !cmacs_ai_tools__confirm_p ()
+      : !g_atomic_int_get (&cmacs_ai_tools__confirm_set))
+    return AI_TOOL_APPROVAL_DEFAULT;
+
+  in = ai_tool_use_get_input (tool_use);
+  input_str = in ? json_to_string (in, FALSE) : g_strdup ("{}");
+  call = cmacs_ai_tool_call_new (0, name ? name : "", input_str,
+                                 ai_tool_use_get_id (tool_use));
+  call->gate = TRUE;
+  if (on_main)
+    cmacs_ai_tool__call_on_main (call);
+  else
+    cmacs_ai_tool__wait (call, NULL, &timed_out, &cancelled);
+  refused = timed_out || call->error != NULL;
+  cmacs_ai_tool_call_unref (call);
+  return refused ? AI_TOOL_APPROVAL_DENY : AI_TOOL_APPROVAL_DEFAULT;
+}
+
+void
+cmacs_ai_tools_watch_approval (AiToolExecutor *exec)
+{
+  g_signal_connect (exec, "approval-requested",
+                    G_CALLBACK (cmacs_ai_tools__on_approval), NULL);
+}
+
 static gchar *
 cmacs_ai_tool__elisp_dispatch (AiToolUse    *tool_use,
                                GCancellable *cancellable,
                                GError      **error,
                                gpointer      user_data)
 {
+  gchar *result = NULL;
+
+  if (cmacs_ai_tool_use_get_answer (tool_use, &result, error))
+    return result;
   if (g_cancellable_set_error_if_cancelled (cancellable, error))
     return NULL;
 
@@ -291,7 +561,6 @@ cmacs_ai_tool__elisp_dispatch (AiToolUse    *tool_use,
   CmacsAiToolCall *call =
     cmacs_ai_tool_call_new (ctx->exec_id, ctx->tool_name, input_str,
                             ai_tool_use_get_id (tool_use));
-  gchar *result = NULL;
   gboolean timed_out = FALSE;
   gboolean cancelled = FALSE;
 
@@ -304,36 +573,13 @@ cmacs_ai_tool__elisp_dispatch (AiToolUse    *tool_use,
       cmacs_ai_tool__call_on_main (call);
     }
   else
-    {
-      /* From `cmacs-ai-tools-run-async''s worker.  Hand the call to the
-       * main thread and wait for its answer, so the model gets what the
-       * tool actually returned.  This used to return the placeholder
-       * string "(cmacs-ai tool dispatched)" and discard the real result,
-       * which made every Elisp tool -- so every brigade tool -- useless
-       * to an in-process agent. */
-      gint64 deadline = g_get_monotonic_time ()
-        + cmacs_ai_tool_call_timeout * G_TIME_SPAN_SECOND;
-      gulong cancel_id = cancellable == NULL ? 0
-        : g_cancellable_connect (cancellable,
-                                 G_CALLBACK (cmacs_ai_tool__on_cancelled),
-                                 call, NULL);
-
-      g_main_context_invoke (cmacs_glib_get_context (),
-                             cmacs_ai_tool__call_on_main, call);
-
-      g_mutex_lock (&call->lock);
-      while (!call->done && !timed_out && !cancelled)
-        {
-          if (g_cancellable_is_cancelled (cancellable))
-            cancelled = TRUE;
-          else if (!g_cond_wait_until (&call->cond, &call->lock, deadline))
-            timed_out = !call->done;
-        }
-      call->abandoned = !call->done;
-      g_mutex_unlock (&call->lock);
-      /* Waits for a handler that is running, so not under the lock. */
-      g_cancellable_disconnect (cancellable, cancel_id);
-    }
+    /* From `cmacs-ai-tools-run-async''s worker.  Hand the call to the
+     * main thread and wait for its answer, so the model gets what the
+     * tool actually returned.  This used to return the placeholder
+     * string "(cmacs-ai tool dispatched)" and discard the real result,
+     * which made every Elisp tool -- so every brigade tool -- useless
+     * to an in-process agent. */
+    cmacs_ai_tool__wait (call, cancellable, &timed_out, &cancelled);
 
   if (cancelled)
     {
@@ -525,6 +771,24 @@ several registered under one name it is the last, the one that runs.  */)
                    Vcmacs_ai__tool_callbacks, Qnil);
 }
 
+/* Append a tool_result for TOOL_ID to the session with handle
+ * SESSION_ID, if it still exists.  Every tool_use the model emitted
+ * needs one, or the provider rejects the next request on the session --
+ * so a cancelled or skipped call still gets an answer.  */
+static void
+cmacs_ai_tools__append_result (guint session_id, const gchar *tool_id,
+                               const gchar *tool_name, const gchar *content,
+                               gboolean is_error)
+{
+  CmacsAiSession *sess = cmacs_ai_session_lookup (session_id);
+  if (sess == NULL)
+    return;
+  AiMessage *rm = ai_message_new_tool_result_with_name (tool_id, tool_name,
+                                                        content, is_error);
+  cmacs_ai_session_append_message_obj (sess, rm);
+  g_object_unref (rm);
+}
+
 /* ── Async tool-loop runner ─────────────────────────────────────── */
 
 /* Read once, on the main thread, at the point of use.  DEFVAR_INT
@@ -704,6 +968,8 @@ rather than restarting it.  The session is then trimmed to
   j->session_id = XFIXNUM (session);
   j->cb_cookie  = cmacs_dispatch_callback_register (callback);
   j->cancellable = g_object_ref (cmacs_ai_session_install_cancellable (sess));
+  /* For the worker, which asks before each tool. */
+  cmacs_ai_tools__confirm_p ();
 
   GThread *t = g_thread_new ("cmacs-ai-tools", cmacs_ai_tools__worker, j);
   g_thread_unref (t);
@@ -719,6 +985,11 @@ and TOOL-ID identify the tool_use block emitted by the model.  The
 tool is executed synchronously on the calling thread; the result
 text (or an error string prefixed with the failure) is appended to
 SESSION's message history as a tool_result message keyed by TOOL-ID.
+A tool that frees SESSION is allowed: its result is then only returned.
+
+`cmacs-ai-tool-confirm' is obeyed: a call the user has to be asked about
+is asked about here when this is called from a command, and answered as
+refused, without running, when it is called from anywhere else.
 
 Returns the result text on success or an error description (string)
 on failure.  Use `cmacs-ai-chat-continue-stream' after this to ask
@@ -731,8 +1002,25 @@ the model to continue with the new context.  */)
   CHECK_STRING (tool_name);
   CHECK_STRING (tool_input_json);
   CHECK_STRING (tool_id);
-  CmacsAiSession *sess = cmacs_ai_session_lookup (XFIXNUM (session));
-  if (sess == NULL) error ("cmacs-ai: bad session handle");
+  if (cmacs_ai_session_lookup (XFIXNUM (session)) == NULL)
+    error ("cmacs-ai: bad session handle");
+  if (cmacs_ai_tools_lookup (XFIXNUM (executor)) == NULL)
+    error ("cmacs-ai: bad executor handle");
+
+  /* Before anything is held: a question can be quit out of. */
+  Lisp_Object verdict =
+    cmacs_ai_tool_verdict (SSDATA (tool_name), SSDATA (tool_input_json),
+                           SSDATA (tool_id),
+                           !noninteractive
+                           && !cmacs_dispatch_asked_from_aside_p ());
+  if (STRINGP (verdict))
+    {
+      cmacs_ai_tools__append_result (XFIXNUM (session), SSDATA (tool_id),
+                                     SSDATA (tool_name), SSDATA (verdict),
+                                     TRUE);
+      return verdict;
+    }
+
   cmacs_ai__executor_registry_init ();
   g_mutex_lock (&cmacs_ai__executor_mutex);
   AiToolExecutor *exec =
@@ -755,12 +1043,10 @@ the model to continue with the new context.  */)
     ? result
     : (err ? err->message : "tool execution failed");
 
-  /* Append a tool_result message keyed by ID + name (the _with_name
-   * variant round-trips through Gemini's wire format). */
-  AiMessage *rm = ai_message_new_tool_result_with_name (
-    SSDATA (tool_id), SSDATA (tool_name), content, is_error);
-  cmacs_ai_session_append_message_obj (sess, rm);
-  g_object_unref (rm);
+  /* The session is looked up again, by handle: the tool can be Lisp, and
+   * killing the chat buffer from it frees the session. */
+  cmacs_ai_tools__append_result (XFIXNUM (session), SSDATA (tool_id),
+                                 SSDATA (tool_name), content, is_error);
 
   return build_string (content);
 }
@@ -964,6 +1250,12 @@ static const char *const cmacs_ai_tools__offloadable[] = {
   "glob", "grep", "ls", "web_fetch", "web_search", NULL
 };
 
+const char *const *
+cmacs_ai_tools_offloadable (void)
+{
+  return cmacs_ai_tools__offloadable;
+}
+
 typedef struct
 {
   guint           job_id;
@@ -995,24 +1287,6 @@ cmacs_ai_tool_job__free (CmacsAiToolJob *j)
   g_free (j->result);
   if (j->error) g_error_free (j->error);
   g_free (j);
-}
-
-/* Append a tool_result for TOOL_ID to the session with handle
- * SESSION_ID, if it still exists.  Every tool_use the model emitted
- * needs one, or the provider rejects the next request on the session --
- * so a cancelled or skipped call still gets an answer.  */
-static void
-cmacs_ai_tools__append_result (guint session_id, const gchar *tool_id,
-                               const gchar *tool_name, const gchar *content,
-                               gboolean is_error)
-{
-  CmacsAiSession *sess = cmacs_ai_session_lookup (session_id);
-  if (sess == NULL)
-    return;
-  AiMessage *rm = ai_message_new_tool_result_with_name (tool_id, tool_name,
-                                                        content, is_error);
-  cmacs_ai_session_append_message_obj (sess, rm);
-  g_object_unref (rm);
 }
 
 static gboolean
@@ -1094,8 +1368,9 @@ answerable.
 
 Only EXECUTOR's own built-in filesystem, shell and web tools are run
 this way.  For any other tool -- one registered from Lisp, or bridged
-from MCP, which must run on the main thread -- this returns nil and
-does nothing; use `cmacs-ai-tools-execute-into-session' for it.
+from MCP, which must run on the main thread -- and for a call that
+`cmacs-ai-tool-confirm' has not approved, this returns nil and does
+nothing; use `cmacs-ai-tools-execute-into-session' for it.
 Otherwise returns a job id for `cmacs-ai-tools-cancel-job'.  */)
   (Lisp_Object session, Lisp_Object executor, Lisp_Object tool_name,
    Lisp_Object tool_input_json, Lisp_Object tool_id, Lisp_Object callback)
@@ -1125,6 +1400,11 @@ Otherwise returns a job id for `cmacs-ai-tools-cancel-job'.  */)
           offload = TRUE;
           break;
         }
+  if (offload
+      && !EQ (cmacs_ai_tool_verdict (SSDATA (tool_name),
+                                     SSDATA (tool_input_json),
+                                     SSDATA (tool_id), false), Qt))
+    offload = FALSE;
   if (!offload)
     {
       g_object_unref (exec);
@@ -1268,6 +1548,46 @@ Returns the integer count of tools successfully registered.  */)
 }
 #endif /* HAVE_CMACS_MCP */
 
+DEFUN ("cmacs-ai-tools-apply-enabled", Fcmacs_ai_tools_apply_enabled,
+       Scmacs_ai_tools_apply_enabled, 1, 1, 0,
+       doc: /* Take off EXECUTOR the built-ins `cmacs-ai-enabled-tools' omits.
+Every new executor starts that way; this is for one whose buffer has
+changed the option since.  It only removes: a tool named again comes back
+with the next executor.  Returns nil.  */)
+  (Lisp_Object executor)
+{
+  CHECK_FIXNAT (executor);
+  AiToolExecutor *exec = cmacs_ai_tools_lookup (XFIXNUM (executor));
+  if (exec == NULL) error ("cmacs-ai: bad executor handle");
+  cmacs_ai_tools_apply_enabled (exec);
+  return Qnil;
+}
+
+DEFUN ("cmacs-ai-tools-mcp-read-only-p", Fcmacs_ai_tools_mcp_read_only_p,
+       Scmacs_ai_tools_mcp_read_only_p, 1, 1, 0,
+       doc: /* Return t if cmacs's MCP tool NAME says it changes nothing.
+Nil for one that does not say so, and for a name that is no MCP tool.  */)
+  (Lisp_Object name)
+{
+  Lisp_Object found = Qnil;
+
+  CHECK_STRING (name);
+#ifdef HAVE_CMACS_MCP
+  McpServer *server = cmacs_mcp_get_internal_server ();
+  GList *tools = server != NULL ? mcp_server_list_tools (server) : NULL;
+
+  for (GList *l = tools; l != NULL; l = l->next)
+    if (g_strcmp0 (mcp_tool_get_name (l->data), SSDATA (name)) == 0)
+      {
+        if (mcp_tool_get_read_only_hint (l->data))
+          found = Qt;
+        break;
+      }
+  g_list_free_full (tools, g_object_unref);
+#endif
+  return found;
+}
+
 /* ── web_search provider wiring ─────────────────────────────────── */
 
 DEFUN ("cmacs-ai-tools-set-working-directory",
@@ -1396,6 +1716,10 @@ reads `cmacs-ai-libresearch-url' and the auth-source token first.  */)
     error ("cmacs-ai: failed to create search provider");
 
   ai_tool_executor_set_search_provider (exec, sp);
+  /* ai-glib has no getter, and the harness runs the search on a second
+   * executor. */
+  g_object_set_data_full (G_OBJECT (exec), CMACS_AI_SEARCH_KEY,
+                          g_object_ref (sp), g_object_unref);
   g_object_unref (sp);   /* the executor took its own ref */
   return Qt;
 }
@@ -1475,6 +1799,8 @@ are watching the cost yourself.  */);
   defsubr (&Scmacs_ai_tools_set_search_provider);
   defsubr (&Scmacs_ai_tools_set_working_directory);
   defsubr (&Scmacs_ai_tools_list);
+  defsubr (&Scmacs_ai_tools_apply_enabled);
+  defsubr (&Scmacs_ai_tools_mcp_read_only_p);
 #ifdef HAVE_CMACS_MCP
   defsubr (&Scmacs_ai_tools_register_mcp_bridge);
 #endif

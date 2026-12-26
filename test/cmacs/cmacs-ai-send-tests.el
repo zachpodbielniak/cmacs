@@ -827,5 +827,104 @@ otherwise send everything typed since the last response."
         (should-not (string-search "ai:" (buffer-string)))
         (should (string-search "int x = 1;" (buffer-string)))))))
 
+
+;;;; Undo while an answer streams
+
+(defun cmacs-ai-send-tests--undo-all ()
+  "Undo everything recorded in this buffer."
+  (let ((pending-undo-list buffer-undo-list) (inhibit-message t))
+    (while (and pending-undo-list (not (eq pending-undo-list t)))
+      (undo-more 1))))
+
+(defun cmacs-ai-send-tests--undo-one ()
+  "Undo one step of `pending-undo-list'."
+  (while (and pending-undo-list (null (car pending-undo-list)))
+    (pop pending-undo-list))
+  (undo-more 1))
+
+(ert-deftest cmacs-ai-send-typing-meanwhile-can-be-undone ()
+  "What was typed below a streaming answer is undone where it is."
+  (with-temp-buffer
+    (buffer-enable-undo)
+    (delay-mode-hooks (org-mode))
+    (insert "Question?\nAlpha Beta Gamma Delta\n")
+    (undo-boundary)
+    (let* ((fmt (cmacs-ai-send-format-at-point))
+           (was (buffer-string))
+           (open (cmacs-ai-send--silently 11
+                   (cmacs-ai-send--open-block fmt 11 "m"))))
+      (goto-char (point-max))
+      (insert "TYPED\n")
+      (undo-boundary)
+      (cmacs-ai-send--silently (cdr open)
+        (save-excursion (goto-char (cdr open)) (insert "streamed answer")))
+      ;; Now, while more is to come.
+      (let ((before (buffer-string)) (pending-undo-list buffer-undo-list))
+        (cmacs-ai-send-tests--undo-one)
+        (should-not (string-search "TYPED" (buffer-string)))
+        (should (string-search "streamed answer" (buffer-string)))
+        (should (string-search "Alpha Beta Gamma Delta" (buffer-string)))
+        (undo-boundary)
+        (goto-char (point-max))
+        (insert "TYPED\n")
+        (undo-boundary)
+        (should (equal before (buffer-string))))
+      (cmacs-ai-send--settle fmt (car open) (cdr open) "streamed answer" 15)
+      ;; And afterwards: the answer in one step, then the typing.
+      (let ((pending-undo-list buffer-undo-list))
+        (cmacs-ai-send-tests--undo-one)
+        (should (equal (concat was "TYPED\n") (buffer-string)))
+        (cmacs-ai-send-tests--undo-one)
+        (should (equal was (buffer-string)))))))
+
+(ert-deftest cmacs-ai-send-undo-survives-any-editing ()
+  "Whatever is typed, killed or changed around an answer, undo gets back.
+The edits and their places are made up, the same ones each time."
+  (random "cmacs-ai-send")
+  (unwind-protect
+      (dotimes (round 60)
+        (with-temp-buffer
+          (buffer-enable-undo)
+          (delay-mode-hooks (org-mode))
+          (let ((edit
+                 (lambda (beg end)
+                   ;; Not across the answer: only the text on one side.
+                   (goto-char (+ beg (random (1+ (- end beg)))))
+                   (pcase (random 4)
+                     (0 (insert (make-string (1+ (random 5)) (+ ?a (random 26)))))
+                     (1 (delete-region (point) (min end (+ (point) (random 6)))))
+                     (2 (delete-region (max beg (- (point) (random 6))) (point)))
+                     (3 (let ((e (min end (+ (point) 3))))
+                          (when (< (point) e)
+                            (put-text-property (point) e 'face 'bold)))))
+                   (undo-boundary)))
+                (open nil) (fmt nil) (middle nil))
+            (dotimes (_ 12) (insert "some words on a line\n"))
+            (undo-boundary)
+            (setq middle 106)
+            (dotimes (_ 4) (funcall edit 1 (point-max)))
+            (setq fmt (cmacs-ai-send-format-at-point)
+                  middle (min middle (point-max))
+                  open (cmacs-ai-send--silently middle
+                         (cmacs-ai-send--open-block fmt middle "m")))
+            (dotimes (_ 6)
+              (if (zerop (random 2))
+                  (funcall edit 1 (max 1 (1- (marker-position (car open)))))
+                (funcall edit (min (point-max)
+                                   (1+ (marker-position (cdr open))))
+                         (point-max)))
+              (cmacs-ai-send--silently (cdr open)
+                (save-excursion
+                  (goto-char (cdr open))
+                  (insert "piece of the answer "))))
+            (cmacs-ai-send--settle fmt (car open) (cdr open)
+                                   (apply #'concat
+                                          (make-list 6 "piece of the answer "))
+                                   120)
+            (ert-info ((format "round %d" round))
+              (cmacs-ai-send-tests--undo-all)
+              (should (equal "" (buffer-string)))))))
+    (random t)))
+
 (provide 'cmacs-ai-send-tests)
 ;;; cmacs-ai-send-tests.el ends here

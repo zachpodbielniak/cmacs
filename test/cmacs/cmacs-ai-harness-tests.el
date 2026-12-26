@@ -22,6 +22,12 @@
 (when (locate-library "cmacs-ai-harness")
   (require 'cmacs-ai-harness nil t))
 
+;; So that a compiled `let' of one binds the option.
+(defvar cmacs-ai-harness-provider)
+(defvar cmacs-ai-harness-enable-tools)
+(defvar cmacs-ai-harness-import-native-context)
+(defvar cmacs-ai-harness-native-context-limit)
+
 (defmacro cmacs-ai-harness-tests--with-session (&rest body)
   "Run BODY in a live harness buffer, freed afterwards.
 
@@ -978,6 +984,25 @@ ai-glib refuses leaves the session working without one."
               (keymap-lookup cmacs-ai-harness-mode-map "C-c C-f"))))
 
 ;;;; Credentials and sessions that are given back
+
+(ert-deftest cmacs-ai-harness-default-provider-is-known-by-its-symbol ()
+  "A session on the configured default gets that provider's MCP dialect."
+  (skip-unless (and (fboundp 'cmacs-ai-harness-new)
+                    (require 'cmacs-brigade-host nil 'noerror)))
+  (let ((was (cmacs-ai-config-default-provider))
+        (cmacs-ai-harness-provider nil)
+        (format nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'cmacs-brigade-host-provision)
+                   (lambda (_id _allow &rest keys)
+                     (setq format (plist-get keys :format)) nil)))
+          (cmacs-ai-config-set-default-provider 'opencode)
+          (let ((buf (save-window-excursion
+                       (cmacs-ai-harness--start nil nil
+                                                temporary-file-directory))))
+            (should (eq 'opencode format))
+            (kill-buffer buf)))
+      (cmacs-ai-config-set-default-provider was))))
 
 (ert-deftest cmacs-ai-harness-renamed-buffer-revokes-its-own-credential ()
   "The MCP credential revoked is the one made, whatever the name is now."

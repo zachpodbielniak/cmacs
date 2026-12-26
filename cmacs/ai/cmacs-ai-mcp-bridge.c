@@ -10,6 +10,7 @@
 #if defined(HAVE_CMACS_AI) && defined(HAVE_CMACS_MCP)
 
 #include "cmacs-ai-mcp-bridge.h"
+#include "cmacs-ai.h"
 
 #include <ai-glib.h>
 #include <mcp.h>
@@ -198,6 +199,10 @@ cmacs_ai_mcp_bridge_callback (AiToolUse    *tool_use,
                               GError      **error,
                               gpointer      user_data)
 {
+  gchar *answer = NULL;
+
+  if (cmacs_ai_tool_use_get_answer (tool_use, &answer, error))
+    return answer;
   if (g_cancellable_set_error_if_cancelled (cancellable, error))
     return NULL;
 

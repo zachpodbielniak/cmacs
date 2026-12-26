@@ -237,7 +237,7 @@ docs for which fields can change at runtime.
 - =cmacs-libreclaw-cmacs-channel-buffer-name-format= — printf
   format for chat buffer names; =%s= is the project basename
 - =cmacs-libreclaw-cmacs-channel-autosave-history= — if non-nil,
-  persist on kill/save (default =t=)
+  persist after each message, on kill and when Emacs exits (default =t=)
 
 Set these via =M-x customize-group cmacs-libreclaw RET= /
 =cmacs-libreclaw-cmacs-channel RET= or with =setq= in your init

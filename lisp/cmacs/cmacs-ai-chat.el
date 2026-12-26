@@ -35,6 +35,7 @@
                   "cmacs-ai-client.c" (handle))
 (declare-function cmacs-ai-client-provider-name
                   "cmacs-ai-client.c" (handle))
+(declare-function cmacs-ai-client-forget-session "cmacs-ai-client.c" (handle))
 (declare-function cmacs-ai-tools-new "cmacs-ai-tools.c" ())
 (declare-function cmacs-ai-vision-compose-images "cmacs-ai-vision"
                   (text &optional directory))
@@ -54,6 +55,7 @@
                   (executor &optional allowlist denylist readonly-only))
 (declare-function cmacs-ai-chat-continue-stream
                   "cmacs-ai-stream.c" (session callback &optional executor))
+(declare-function cmacs-ai-tools-apply-enabled "cmacs-ai-tools.c" (executor))
 (declare-function cmacs-ai-tools-execute-into-session
                   "cmacs-ai-tools.c"
                   (session executor tool-name tool-input-json tool-id))
@@ -899,31 +901,68 @@ are answered as cancelled without running and the turn is closed."
        (cmacs-ai-chat--stream-callback
         buf (list :error (error-message-string err))))))
    (t
-    (let* ((tu (car pending))
-           (name (nth 0 tu))
-           (input (nth 1 tu))
-           (id (nth 2 tu))
-           (finished (lambda (payload)
-                       (cmacs-ai-chat--tool-finished
-                        buf session executor (cdr pending)
-                        name id payload)))
-           (job (or (cmacs-ai-chat--start-async-tool
-                     buf session executor name input id finished)
-                    (and (fboundp 'cmacs-ai-tools-execute-into-session-async)
-                         (condition-case nil
-                             (cmacs-ai-tools-execute-into-session-async
-                              session executor name input id finished)
-                           (error nil))))))
-      (if job
-          (with-current-buffer buf
-            (setq cmacs-ai-chat--tool-job job))
-        ;; Not one of the built-ins that may leave the main thread.
-        (let ((result (condition-case err
-                          (cmacs-ai-tools-execute-into-session
-                           session executor name input id)
-                        (error (format "tool error: %S" err)))))
+    (pcase-let ((`(,name ,input ,id) (car pending)))
+      (with-current-buffer buf
+        (when-let* ((cancel (cmacs-ai--tool-ask
+                             name input id
+                             (lambda (verdict)
+                               (cmacs-ai-chat--tool-decided
+                                buf session executor pending verdict)))))
+          ;; The user is being asked.
+          (setq cmacs-ai-chat--tool-job cancel)))))))
+
+(defun cmacs-ai-chat--tool-decided (buf session executor pending verdict)
+  "Run or refuse the first call in PENDING, by VERDICT, and go on.
+BUF, SESSION and EXECUTOR are those of `cmacs-ai-chat--run-tools';
+VERDICT is as `cmacs-ai--tool-verdict' returns it."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf (setq cmacs-ai-chat--tool-job nil))
+    (cond
+     ;; Cancelled while the question was up.
+     ((buffer-local-value 'cmacs-ai-chat--tools-cancelled buf)
+      (cmacs-ai-chat--run-tools buf session executor pending))
+     ((eq verdict t)
+      ;; What the tool does is done for the model, as it is when nobody
+      ;; had to be asked and this runs inside a GLib callback.
+      (let ((cmacs-ai--tool-approved (nth 2 (car pending)))
+            (inhibit-interaction t))
+        (cmacs-ai-chat--run-tool buf session executor pending)))
+     (t
+      (cmacs-ai-chat--answer-unrun session (list (car pending)) verdict)
+      (cmacs-ai-chat--render-tool-result
+       buf (nth 0 (car pending)) (nth 2 (car pending)) verdict)
+      (cmacs-ai-chat--run-tools buf session executor (cdr pending))))))
+
+(defun cmacs-ai-chat--run-tool (buf session executor pending)
+  "Run the first call in PENDING, which may run, and go on with the rest.
+BUF, SESSION and EXECUTOR are those of `cmacs-ai-chat--run-tools'."
+  (let* ((tu (car pending))
+         (name (nth 0 tu))
+         (input (nth 1 tu))
+         (id (nth 2 tu))
+         (finished (lambda (payload)
+                     (cmacs-ai-chat--tool-finished
+                      buf session executor (cdr pending)
+                      name id payload)))
+         (job (or (cmacs-ai-chat--start-async-tool
+                   buf session executor name input id finished)
+                  (and (fboundp 'cmacs-ai-tools-execute-into-session-async)
+                       (condition-case nil
+                           (cmacs-ai-tools-execute-into-session-async
+                            session executor name input id finished)
+                         (error nil))))))
+    (if job
+        (with-current-buffer buf
+          (setq cmacs-ai-chat--tool-job job))
+      ;; Not one of the built-ins that may leave the main thread.
+      (let ((result (condition-case err
+                        (cmacs-ai-tools-execute-into-session
+                         session executor name input id)
+                      (error (format "tool error: %S" err)))))
+        ;; What it ran can have killed the chat.
+        (when (buffer-live-p buf)
           (cmacs-ai-chat--render-tool-result buf name id result)
-          (cmacs-ai-chat--run-tools buf session executor (cdr pending))))))))
+          (cmacs-ai-chat--run-tools buf session executor (cdr pending)))))))
 
 (defun cmacs-ai-chat--start-async-tool (buf session executor name input id
                                             finished)
@@ -1503,7 +1542,11 @@ ask the chat's model nothing, still work."
       (cmacs-ai-chat--begin-turn)
       (let* ((receiver (cmacs-ai-chat--receiver (current-buffer)))
              (session (cdr cmacs-ai-chat-session-pair))
-             (executor cmacs-ai-chat-tool-executor)
+             (executor
+              (when cmacs-ai-chat-tool-executor
+                ;; `cmacs-ai-enabled-tools' may have been set here since.
+                (cmacs-ai-tools-apply-enabled cmacs-ai-chat-tool-executor)
+                cmacs-ai-chat-tool-executor))
              ;; Before the first request only, and invisible in the
              ;; buffer.  Returns the file it injected, if any.
              (bootstrapped (cmacs-ai-chat--apply-system-prompt))
@@ -1550,7 +1593,9 @@ ask the chat's model nothing, still work."
   ;; The answer on its way would be the start of the new conversation.
   (cmacs-ai-chat--check-idle)
   (when-let* ((session (cdr cmacs-ai-chat-session-pair)))
-    (cmacs-ai-session-clear session))
+    (cmacs-ai-session-clear session)
+    ;; A CLI remembers by itself, and would resume.
+    (cmacs-ai-client-forget-session (car cmacs-ai-chat-session-pair)))
   (let ((inhibit-read-only t)
         (cmacs-ai-chat--allow-history-edit t))
     (save-excursion

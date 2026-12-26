@@ -962,18 +962,82 @@ being edited meanwhile."
     (insert (cmacs-ai-send-format-end fmt) "\n")
     (point)))
 
-(defmacro cmacs-ai-send--silently (&rest body)
-  "Run BODY with undo recording off in the current buffer.
+;; An answer arrives over a minute, in pieces, while you type.  Recorded
+;; as they come, the pieces would be what `undo' takes away instead of
+;; your typing; unrecorded, they move the text the undo list talks about.
+;; So they are not recorded, and the list is told where everything went.
+
+(defun cmacs-ai-send--rebase-undo (lo hi delta)
+  "Move what the undo list says of the text from HI on by DELTA.
+HI = LO: DELTA characters were just put at LO.  HI > LO: the list is to
+read as if the text from LO to HI were not there, DELTA being LO - HI,
+and entries about that text alone go.
+
+An entry speaks of the buffer as it was once every newer one had been
+undone, so LO and HI are carried back from entry to entry.  The list
+keeps its conses, which `undo' remembers its place by."
+  (let ((cell (and (listp buffer-undo-list) buffer-undo-list)))
+    (cl-flet* ((start (p) (cond ((>= p hi) (+ p delta))
+                                ((> p lo) lo)
+                                (t p)))
+               (end (p) (cond ((> p hi) (+ p delta))
+                              ((> p lo) lo)
+                              (t p)))
+               ;; Where X was before the text from A to B came.
+               (before (x a b) (cond ((>= x b) (- x (- b a)))
+                                     ((> x a) a)
+                                     (t x))))
+      (while cell
+        (pcase (car cell)
+          ((and (pred integerp) p)
+           (setcar cell (start p)))
+          (`(,(and (pred integerp) a) . ,(and (pred integerp) b))
+           (setcar cell (if (and (< lo hi) (>= a lo) (<= b hi))
+                            (list 'apply #'ignore)
+                          (cons (start a) (end b))))
+           (setq lo (before lo a b)
+                 hi (before hi a b)))
+          (`(,(and (pred stringp) text) . ,(and (pred integerp) at))
+           (let ((p (abs at))
+                 (n (length text)))
+             (setcar cell (if (< lo p hi)
+                              (list 'apply #'ignore)
+                            (cons text (if (< at 0) (- (start p)) (start p)))))
+             ;; At LO the text is in front of the block; with no block
+             ;; it is behind the place.
+             (when (or (< p lo) (and (= p lo) (< lo hi))) (setq lo (+ lo n)))
+             (when (< p hi) (setq hi (+ hi n)))))
+          (`(nil ,prop ,value ,(and (pred integerp) a)
+                 . ,(and (pred integerp) b))
+           (setcar cell `(nil ,prop ,value ,(start a) . ,(end b))))
+          (`(apply ,(and (pred integerp) change)
+                   ,(and (pred integerp) a) ,(and (pred integerp) b)
+                   . ,call)
+           (setcar cell `(apply ,change ,(start a) ,(end b) . ,call))
+           (when (>= lo b) (setq lo (+ lo change)))
+           (when (>= hi b) (setq hi (+ hi change)))))
+        (setq cell (cdr cell))))))
+
+(defmacro cmacs-ai-send--silently (pos &rest body)
+  "Run BODY, which inserts at POS, with undo recording off.
+What the undo list says of the text behind POS is kept true; see
+`cmacs-ai-send--rebase-undo'.
 
 Pair it with `cmacs-ai-send--record-undo', which pushes the whole
 response as one entry once it is complete, so `undo' removes an answer
 in one step instead of forty.  The two cannot be combined: the binding
 here is a `let', so a `setq' of `buffer-undo-list' inside BODY would be
 thrown away when it unwinds."
-  (declare (indent 0) (debug t))
-  `(let ((buffer-undo-list t)
-         (inhibit-read-only t))
-     ,@body))
+  (declare (indent 1) (debug t))
+  (let ((from (gensym "from")) (size (gensym "size")))
+    `(let ((,from (let ((pos ,pos))
+                    (if (markerp pos) (marker-position pos) pos)))
+           (,size (buffer-size)))
+       (prog1 (let ((buffer-undo-list t)
+                    (inhibit-read-only t))
+                ,@body)
+         (cmacs-ai-send--rebase-undo ,from ,from
+                                     (- (buffer-size) ,size))))))
 
 (defun cmacs-ai-send--record-undo (beg end)
   "Record BEG..END as a single undoable insertion.
@@ -983,6 +1047,8 @@ one that has had `buffer-disable-undo' called on it -- because
 `buffer-undo-list' is then the symbol t and consing onto it produces an
 improper list that breaks undo for the whole buffer."
   (when (listp buffer-undo-list)
+    ;; It will be undone first: to what is older it was never there.
+    (cmacs-ai-send--rebase-undo beg end (- beg end))
     (undo-boundary)
     (setq buffer-undo-list (cons (cons beg end) buffer-undo-list))
     (undo-boundary)))
@@ -992,7 +1058,7 @@ improper list that breaks undo for the whole buffer."
 (defun cmacs-ai-send--remove-block (fmt beg end)
   "Delete the empty block of FMT between BEG and END.
 Only the block: between the blank line it opened with and its delimiter
-somebody may have typed, and that is theirs."
+somebody may have typed, and that is theirs.  Returns where it was."
   (save-excursion
     (goto-char end)
     ;; From the closing line back to the nearest opening one.
@@ -1001,7 +1067,8 @@ somebody may have typed, and that is theirs."
                  (progn (beginning-of-line) (> (point) beg))
                  (not (string-blank-p (buffer-substring beg (point)))))
       (goto-char beg))
-    (delete-region (point) end)))
+    (delete-region (point) end)
+    (point)))
 
 (defun cmacs-ai-send--settle (fmt beg body acc streamed)
   "Close the response block and make it one undo step.
@@ -1015,7 +1082,7 @@ the :end payload carries the provider's authoritative full text, and
 when that outruns the deltas the missing tail still has to reach the
 buffer, not just the byte count in the completion message.  An empty
 answer leaves no empty block behind."
-  (let ((end (cmacs-ai-send--silently
+  (let ((end (cmacs-ai-send--silently body
                (cond
                 ((zerop streamed)
                  (save-excursion
@@ -1027,7 +1094,10 @@ answer leaves no empty block behind."
                    (insert (substring acc streamed)))))
                (cmacs-ai-send--close-block fmt body))))
     (if (string-empty-p (string-trim acc))
-        (cmacs-ai-send--silently (cmacs-ai-send--remove-block fmt beg end))
+        (let ((from (let ((buffer-undo-list t)
+                          (inhibit-read-only t))
+                      (cmacs-ai-send--remove-block fmt beg end))))
+          (cmacs-ai-send--rebase-undo from end (- from end)))
       (cmacs-ai-send--record-undo (marker-position beg) end))
     ;; The markers have done their job; a marker left pointing into the
     ;; buffer taxes every subsequent edit in it.
@@ -1051,7 +1121,7 @@ BEG and BODY as for `cmacs-ai-send--settle') is taken out again."
   "Stream REQUEST for FMT into BUFFER at POS using session PAIR."
   (let* ((annotation (cmacs-ai-send--annotation pair))
          (opened (with-current-buffer buffer
-                   (cmacs-ai-send--silently
+                   (cmacs-ai-send--silently pos
                      (cmacs-ai-send--open-block fmt pos annotation))))
          (beg (car opened))
          (body (cdr opened))
@@ -1077,7 +1147,7 @@ BEG and BODY as for `cmacs-ai-send--settle') is taken out again."
                   (setq acc (concat acc chunk))
                   (when cmacs-ai-send-stream
                     (setq streamed (+ streamed (length chunk)))
-                    (cmacs-ai-send--silently
+                    (cmacs-ai-send--silently body
                       (save-excursion (goto-char body) (insert chunk)))))))
              (:tool-use nil)
              (:end

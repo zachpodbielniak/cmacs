@@ -1365,4 +1365,88 @@ not expand macros."
 
 (provide 'cmacs-ai-menu-tests)
 
+
+(ert-deftest cmacs-ai-menu-tests-term-sends-the-command ()
+  "The command goes to the terminal, not the window's title."
+  (require 'cmacs-ai-term)
+  (require 'cmacs-ai-output)
+  (let ((origin (generate-new-buffer "term")) (sent nil)
+        (buf (cmacs-ai-output-buffer "fix command" "a subtitle")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t))
+                  ((symbol-function 'cmacs-ai-term--send)
+                   (lambda (_ text) (setq sent text)))
+                  ((symbol-function 'pop-to-buffer) #'ignore))
+          (cmacs-ai-output-append buf "\nls -la /tmp\nmore\n")
+          (with-current-buffer buf
+            (setq-local cmacs-ai-term--origin origin)
+            (cmacs-ai-term-send-to-terminal))
+          (should (equal "ls -la /tmp" sent)))
+      (kill-buffer buf)
+      (kill-buffer origin))))
+
+(ert-deftest cmacs-ai-menu-tests-libreclaw-rooms-are-sent-to ()
+  "The rooms are offered by name and the message goes to the one picked."
+  (skip-unless (require 'cmacs-libreclaw nil 'noerror))
+  (require 'cmacs-ai-actions)
+  (let ((sent nil) (offered nil)
+        (run (plist-get (gethash 'cmacs-ai-libreclaw-send cmacs-ai--actions)
+                        :run)))
+    (cl-letf (((symbol-function 'cmacs-libreclaw-list-rooms)
+               (lambda (&optional _) '(("matrix" "!a:x" "Lab")
+                                       ("matrix" "!b:x" "Lab")
+                                       ("cmacs" "/p/api" nil))))
+              ((symbol-function 'cmacs-libreclaw-send-message)
+               (lambda (&rest args) (setq sent args) t))
+              ((symbol-function 'completing-read)
+               (lambda (_ choices &rest _) (setq offered choices)
+                 (cadr choices)))
+              ((symbol-function 'read-string) (lambda (&rest _) ""))
+              ((symbol-function 'cmacs-ai-actions--chat-payload)
+               (lambda (_) "payload")))
+      (funcall run nil)
+      (should (equal '("matrix" "!b:x" "payload") sent))
+      (should (= 3 (length (delete-dups (copy-sequence offered)))))
+      (should (string-search "Lab" (car offered))))))
+
+(ert-deftest cmacs-ai-menu-tests-mail-is-text ()
+  "A message reaches the model decoded: transfer encoding and charset."
+  (let* ((dir (make-temp-file "cmacs-ai-mail-enc" t))
+         (coding-system-for-write 'binary)
+         (long (concat "Zo\u00eb schrieb: " (make-string 6000 ?x)))
+         (write (lambda (name &rest parts)
+                  (write-region (apply #'concat parts) nil
+                                (expand-file-name name dir) nil 'quiet)
+                  (cmacs-ai-targets--mail-file-text
+                   (expand-file-name name dir)))))
+    (unwind-protect
+        (let ((qp (funcall write "qp"
+                           "From: a\nSubject: =?utf-8?Q?Caf=C3=A9?=\n"
+                           "Content-Type: text/plain; charset=\"utf-8\"\n"
+                           "Content-Transfer-Encoding: quoted-printable\n\n"
+                           "Un caf=C3=A9 s'il vous pla=C3=AEt\n"))
+              (latin (funcall write "latin"
+                              "From: a\nSubject: s\n"
+                              "Content-Type: text/plain; charset=iso-8859-1\n"
+                              "Content-Transfer-Encoding: 8bit\n\ncaf\351\n"))
+              (b64 (funcall write "b64"
+                            "From: a\nSubject: s\nContent-Type: multipart/mixed;"
+                            " boundary=B\n\n--B\n"
+                            "Content-Transfer-Encoding: base64\n"
+                            "Content-Type: text/plain; charset=utf-8\n\n"
+                            (base64-encode-string
+                             (encode-coding-string (concat long long long)
+                                                   'utf-8))
+                            "\n--B--\n")))
+          (should (string-search "Un caf\u00e9 s'il vous pla\u00eet" qp))
+          (should (string-search "Subject: Caf\u00e9" qp))
+          (should (string-search "caf\u00e9" latin))
+          (should (string-search "Zo\u00eb schrieb: xxx" b64))
+          (should (< (length b64) (+ 200 cmacs-ai-target-mail-body-chars)))
+          (dolist (text (list qp latin b64))
+            (should (equal text (decode-coding-string
+                                 (encode-coding-string text 'utf-8) 'utf-8)))
+            (should-not (string-match-p "[\x3fff80-\x3fffff]" text))))
+      (delete-directory dir t))))
+
 ;;; cmacs-ai-menu-tests.el ends here

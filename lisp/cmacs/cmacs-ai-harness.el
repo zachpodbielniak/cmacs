@@ -83,6 +83,9 @@
 (declare-function cmacs-ai-harness-todos "cmacs-ai-harness.c")
 (declare-function cmacs-ai-tools-list "cmacs-ai-tools.c")
 (declare-function cmacs-ai--configure-executor "cmacs-ai" (executor))
+(declare-function cmacs-ai--tool-ask "cmacs-ai" (name json id callback))
+(declare-function cmacs-ai-harness--answer-tool "cmacs-ai-harness.c"
+                  (ticket verdict))
 (declare-function cmacs-brigade-host-provision "cmacs-brigade-host")
 (declare-function cmacs-brigade-host-revoke "cmacs-brigade-host")
 (declare-function cmacs-brigade-host-format-for-provider "cmacs-brigade-host")
@@ -406,6 +409,9 @@ away from correct the moment the separator's shape changed.")
 (defvar-local cmacs-ai-harness--activity nil "What the current turn is doing.")
 (defvar-local cmacs-ai-harness--busy nil "Non-nil while a run is in flight.")
 
+(defvar-local cmacs-ai-harness--question nil
+  "Function that calls off the last question about a tool call, or nil.")
+
 (defvar-local cmacs-ai-harness--steers nil
   "Steers sent and not yet answered, as an alist of (TICKET . TEXT).
 The ticket is what `cmacs-ai-harness-steer' returned and what the
@@ -598,6 +604,10 @@ characters would shift every face after the notice."
 
           (`(:busy ,flag)
            (setq cmacs-ai-harness--busy flag)
+           ;; Cancelled with a question still to be put: do not put it.
+           (when (and (null flag) cmacs-ai-harness--question)
+             (run-at-time 0 nil cmacs-ai-harness--question)
+             (setq cmacs-ai-harness--question nil))
            (force-mode-line-update)
            ;; Going idle is what releases anything a steer could not
            ;; deliver.  Deferred a tick: this event arrives from inside
@@ -1577,6 +1587,29 @@ invisible from the transcript."
         (message "cmacs-ai-harness: %s would not take local tools"
                  (or cmacs-ai-harness--provider "this provider"))))))
 
+(defun cmacs-ai-harness--approve (handle name json id ticket)
+  "Decide on a tool call of the harness HANDLE.  Called from C.
+NAME, JSON and ID describe the call as `cmacs-ai--tool-verdict' takes it.
+Return t or a string saying why not, or `wait' when the user has to be
+asked first; `cmacs-ai-harness--answer-tool' then gets the answer for
+TICKET."
+  (let ((buf (seq-find (lambda (b)
+                         (eql handle (buffer-local-value
+                                      'cmacs-ai-harness--handle b)))
+                       (buffer-list)))
+        (verdict 'wait))
+    (with-current-buffer (or buf (current-buffer))
+      (when-let* ((cancel
+                   (cmacs-ai--tool-ask
+                    name json id
+                    (lambda (answer)
+                      (if (eq verdict 'asked)
+                          (cmacs-ai-harness--answer-tool ticket answer)
+                        (setq verdict answer))))))
+        (setq verdict 'asked
+              cmacs-ai-harness--question cancel))
+      (if (eq verdict 'asked) 'wait verdict))))
+
 (defun cmacs-ai-harness--cleanup ()
   "Free this buffer's harness, cancelling anything in flight.
 
@@ -1616,11 +1649,14 @@ buffer adopts it instead of making one."
                 (cmacs-ai-harness-new (or provider cmacs-ai-harness-provider)
                                       (or model cmacs-ai-harness-model)
                                       dir)))
-      ;; The provider symbol may have been nil ("use the default"); ask
-      ;; what was actually built so the export file name says so.
+      ;; The provider symbol may have been nil ("use the default"): say
+      ;; which one that is.  The symbol, not the library's display name:
+      ;; the tool wiring below looks the MCP dialect up by it, and
+      ;; "OpenCode" is in no table.
       (unless cmacs-ai-harness--provider
         (setq cmacs-ai-harness--provider
-              (or (cmacs-ai-harness-provider-name cmacs-ai-harness--handle)
+              (or (ignore-errors (cmacs-ai-config-default-provider))
+                  (cmacs-ai-harness-provider-name cmacs-ai-harness--handle)
                   "ai")))
       ;; After the provider is known, because which half of the tool
       ;; wiring applies is decided by provider kind.

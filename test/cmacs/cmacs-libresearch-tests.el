@@ -146,4 +146,55 @@
 
 (provide 'cmacs-libresearch-tests)
 
+
+(ert-deftest cmacs-libresearch-offers-what-the-server-takes ()
+  "Every category offered is one the primitive accepts."
+  (skip-unless (fboundp 'cmacs-ai--libresearch-search))
+  (should (eval (car (get 'cmacs-libresearch-categories 'standard-value)) t))
+  (dolist (category (eval (car (get 'cmacs-libresearch-categories
+                                    'standard-value))
+                          t))
+    (let ((id (cmacs-ai--libresearch-search
+               "x" #'ignore (list :endpoint "http://127.0.0.1:9"
+                                  :category category))))
+      (should (integerp id))
+      (cmacs-ai--libresearch-cancel id))))
+
+(ert-deftest cmacs-libresearch-next-page-asks-for-it ()
+  "The page reaches the server."
+  (skip-unless (fboundp 'cmacs-ai--libresearch-search))
+  (let* ((seen nil)
+         (server
+          (make-network-process
+           :name "libresearch-page" :server t :host "127.0.0.1" :service t
+           :family 'ipv4 :coding 'binary :noquery t
+           :filter (lambda (proc text)
+                     (when (string-match "\\`GET \\([^ ]+\\)" text)
+                       (push (match-string 1 text) seen))
+                     (process-send-string
+                      proc (concat "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n"
+                                   "Content-Type: application/json\r\n"
+                                   "Connection: close\r\n\r\n{\"results\":[]}")))))
+         (cmacs-ai-libresearch-url
+          (format "http://127.0.0.1:%d" (process-contact server :service)))
+         (cmacs-ai-libresearch-token-function #'ignore)
+         (cmacs-libresearch-count 20))
+    (unwind-protect
+        (save-window-excursion
+          (cmacs-libresearch-search "glib")
+          (with-current-buffer "*Search: glib*"
+            (cmacs-libresearch-next-page)
+            (cmacs-libresearch-next-page))
+          (with-timeout (10 (ert-fail (list "never asked" seen)))
+            (while (< (length seen) 3) (accept-process-output nil 0.05)))
+          (let ((pages (sort (mapcar (lambda (url)
+                                       (if (string-match "[?&]page=\\([0-9]+\\)" url)
+                                           (match-string 1 url)
+                                         "1"))
+                                     seen)
+                             #'string<)))
+            (should (equal '("1" "2" "3") pages))))
+      (when (get-buffer "*Search: glib*") (kill-buffer "*Search: glib*"))
+      (delete-process server))))
+
 ;;; cmacs-libresearch-tests.el ends here

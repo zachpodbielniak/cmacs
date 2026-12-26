@@ -164,7 +164,8 @@ src/emacsctl tool ai call --prompt 'What is in ./README.org?' --tools
 ## Tools inside chats
 
 - **Executors:** `cmacs-ai-tools-new` gives an executor with the built-ins. `cmacs-ai-tools-register` adds an Elisp tool; `(cmacs-ai-tools-callback EXECUTOR NAME)` returns its function.
-- **Confirmation:** `cmacs-ai-tool-confirm` is nil (full trust) by default. Setting it to `'destructive` prompts before bash, write and edit.
+- **Confirmation:** `cmacs-ai-tool-confirm` is nil (full trust) by default. Setting it to `'destructive` prompts before bash, write, edit and every tool without the MCP read-only hint; a function `(FN NAME ARGS-JSON)` returns nil to refuse. Chats and harnesses ask; an in-process agent in the background, `cmacs-ai-call` and batch have nobody to ask, so the call is refused. CLI agents' own tools are not covered.
+- **Taking tools away:** `cmacs-ai-enabled-tools` lists the built-ins an executor has; one left out is not advertised and cannot run (`multi_edit` goes with `edit`, `ls` with `glob`, a harness's `task` with any).
 - **MCP bridge:** `cmacs-ai-mcp-bridge-allowlist` holds PCRE patterns, not Emacs regexps. `cmacs-ai-mcp-bridge-readonly-only` limits the bridge to read-only tools.
 - **History cap:** `cmacs-ai-history-limit` (200 messages) caps the quadratic cost of re-sending the session.
 
@@ -188,7 +189,7 @@ src/emacsctl tool ai call --prompt 'What is in ./README.org?' --tools
 
 - **Generating:** the `cmacs-ai-image-menu` transient, `cmacs-ai-image`, `cmacs-ai-image-from-selected-text`, `cmacs-ai-image-edit`, `cmacs-ai-image-regenerate`, `cmacs-ai-image-variations`, `cmacs-ai-image-list-models`. In an Org buffer the image is attached to the current node and previewed.
 - **Image settings:** `cmacs-ai-image-provider` (`'gemini`), `cmacs-ai-image-model`, `cmacs-ai-image-aspect`.
-- **Generating from outside:** MCP `generate_image` (`references` is a comma-separated `PATH::ROLE` string), or `emacsctl ai generate-image -p gemini -a 16:9 "PROMPT"`. Both block the main thread for tens of seconds.
+- **Generating from outside:** MCP `generate_image` (`references` is a comma-separated `PATH::ROLE` string; workspace image files only, anything else is refused), or `emacsctl ai generate-image -p gemini -a 16:9 "PROMPT"`. It takes tens of seconds and does not block Emacs.
 - **Vision input:** the `:images` argument on `cmacs-ai-call`, `ai_prompt` and `ai_call`. If the model cannot take images the call is refused, never silently stripped (`cmacs-ai-vision-*` defcustoms).
 - **Image, video, 3D and music jobs** (ComfyUI, ACE-Step, Higgsfield, Meshy, PixelLab) go through the C spend gate; see [ai-media.md](ai-media.md).
 

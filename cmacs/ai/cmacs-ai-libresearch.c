@@ -105,6 +105,7 @@ typedef struct
   gchar          *site;           /* search */
   gchar          *archive;        /* fetch: never / fallback / only */
   guint           count;          /* search */
+  guint           page;           /* search; 0 is the first */
   guint           max_chars;      /* fetch */
   guint           pages;          /* research */
   guint           max_rows;       /* formatter cap for search/lql */
@@ -235,6 +236,10 @@ cmacs_ai_lr__start (CmacsAiLrJob *job, AiLibresearchSearch *client,
 
         if (job->count > 0)
           ai_search_options_set_count (opts, job->count);
+        /* ai-glib counts results where the server counts pages. */
+        if (job->page > 1)
+          ai_search_options_set_offset (
+            opts, (job->page - 1) * ai_search_options_get_count (opts));
         if (job->site != NULL)
           ai_search_options_set_site (opts, job->site);
         ai_libresearch_search_web_async (client, job->arg, opts,
@@ -606,6 +611,7 @@ OPTIONS is a plist:
   :token STRING    bearer token; default LIBRESEARCH_TOKEN
   :category CAT    web, images, videos, news or code
   :count N         results to ask for, 1-100
+  :page N          which page of COUNT results, from 1 (default 1)
   :site HOST       restrict to one site
   :max-rows N      results shown in TEXT (0 = all)
   :timeout SECS    give up after SECS (default: ai-glib's own)  */)
@@ -615,7 +621,7 @@ OPTIONS is a plist:
     { "web", "images", "videos", "news", "code", NULL };
   CmacsAiLrJob *job;
   gchar *category, *site;
-  guint count, max_rows;
+  guint count, page, max_rows;
 
   CHECK_STRING (query);
   if (SCHARS (query) == 0)
@@ -624,6 +630,7 @@ OPTIONS is a plist:
   cmacs_ai_lr__check_common (options);
 
   count = cmacs_ai_lr__opt_nat (options, ":count", 1, 100);
+  page = cmacs_ai_lr__opt_nat (options, ":page", 1, 10000);
   max_rows = cmacs_ai_lr__opt_nat (options, ":max-rows", 1, 1000);
   category = cmacs_ai_lr__opt_string (options, ":category");
   if (category != NULL && !cmacs_ai_lr__one_of (category, categories))
@@ -650,6 +657,7 @@ OPTIONS is a plist:
   job->category = category;
   job->site = site;
   job->count = count;
+  job->page = page;
   job->max_rows = max_rows;
   return cmacs_ai_lr__launch (job, callback);
 }

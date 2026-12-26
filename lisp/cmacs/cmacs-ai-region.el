@@ -38,7 +38,12 @@ the right syntax.  One undo step reverts the change."
 rewritten code -- no commentary, no fences, no headers." mode))
            (prompt (format "Instruction: %s\n\nCode:\n%s"
                            instruction text))
-           (out (cmacs-ai-prompt-sync prompt nil system)))
+           (out (cmacs-ai-prompt-sync prompt nil system))
+           (why (cmacs-ai-unusable-answer
+                 out (and (> (length out) 0)
+                          (get-text-property 0 'cmacs-ai-stop out)))))
+      (when why
+        (user-error "cmacs-ai: region left as it was: %s" why))
       (save-excursion
         (delete-region beg end)
         (goto-char beg)

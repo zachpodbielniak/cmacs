@@ -261,9 +261,21 @@ only the provider name is shown -- the format string is bypassed."
 
 (defcustom cmacs-ai-enabled-tools
   '(bash read write edit glob grep web_fetch)
-  "Built-in ai-glib tools advertised to the model.
+  "Built-in ai-glib tools a model is given, and can run.
 Per the project default the full set is enabled (full trust).
-Per-buffer override via `(setq-local cmacs-ai-enabled-tools ...)'."
+
+A tool left out is taken off every tool executor cmacs makes: chats,
+harnesses, `cmacs-ai-call' and in-process agents.  `multi_edit' goes with
+`edit', and `ls' with `glob' unless it is listed itself; a harness's
+subagents (`task'), which would have the whole set, go with any of them.
+`web_search' is not here: `cmacs-ai-search-provider' decides it.  A
+command-line agent (claude-code and the like) runs tools of its own,
+which this does not reach.
+
+Per-buffer override via `(setq-local cmacs-ai-enabled-tools ...)'.  In a
+chat that is already open, removing a tool takes effect at the next
+message, and adding one needs a new chat; a harness reads it when its
+session starts or is reset."
   :type '(repeat symbol)
   :group 'cmacs-ai)
 
@@ -759,12 +771,115 @@ before opening the chat."
 
 (defcustom cmacs-ai-tool-confirm nil
   "If non-nil, prompt before each tool call.
-A function is called as (FN TOOL-NAME ARGS); return nil to abort.
-The symbol \\='destructive prompts only for bash/write/edit."
+A function is called as (FN TOOL-NAME ARGS), ARGS being the arguments as
+JSON text; return nil to abort.
+The symbol \\='destructive prompts only for bash/write/edit, for a
+subagent, and for every other tool that does not say it changes nothing
+\(the MCP read-only hint).
+
+This covers the tools cmacs runs for a model.  A command-line agent runs
+tools of its own: see `cmacs-ai-cli-skip-permissions'.
+
+A chat or a harness asks and waits.  Where nobody can be asked -- an
+agent in the background, `cmacs-ai-call', batch -- the call is refused
+and the model is told so; a function is still called there, but one that
+prompts is a refusal too."
   :type '(choice (const :tag "Never prompt" nil)
                  (const :tag "Destructive only" destructive)
                  function)
   :group 'cmacs-ai)
+
+;; The gate behind `cmacs-ai-tool-confirm'.  C asks `cmacs-ai--tool-verdict'
+;; before every call it runs, and can prompt only when a command is
+;; running.  A chat's or a harness's calls come up inside a GLib callback,
+;; where a prompt would wedge Emacs, so those two ask first, from a timer,
+;; through `cmacs-ai--tool-ask'.
+
+(defvar cmacs-ai--tool-approved nil
+  "Id of the tool call the user has just approved, around running it.")
+
+(defconst cmacs-ai--tools-that-only-look
+  '("read" "glob" "grep" "ls" "web_fetch" "web_search" "todo_write" "skill"
+    "agent_status" "agent_result" "agent_wait")
+  "Built-in tools `destructive' does not ask about.")
+
+(defun cmacs-ai--tool-changes-things-p (name)
+  "Whether the tool NAME may do more than look."
+  (cond ((member name '("bash" "write" "edit" "multi_edit" "task")) t)
+        ((member name cmacs-ai--tools-that-only-look) nil)
+        ((fboundp 'cmacs-ai-tools-mcp-read-only-p)
+         (not (cmacs-ai-tools-mcp-read-only-p name)))
+        (t t)))
+
+(defun cmacs-ai--tool-verdict (name json id may-ask)
+  "Whether the model's call of the tool NAME with arguments JSON may run.
+Return t, or a string for the model saying why not.  ID is the call's.
+MAY-ASK non-nil means the user can be prompted here."
+  (let ((how cmacs-ai-tool-confirm))
+    (cond
+     ((null how) t)
+     ((and cmacs-ai--tool-approved (equal id cmacs-ai--tool-approved)) t)
+     ((and (eq how 'destructive) (not (cmacs-ai--tool-changes-things-p name)))
+      t)
+     ((and (not (eq how 'destructive)) (functionp how))
+      (condition-case err
+          (if (let ((inhibit-interaction (or inhibit-interaction
+                                             (not may-ask))))
+                (funcall how name json))
+              t
+            "Not run: the user's rules refused this call")
+        ((error quit)
+         (format "Not run: the user could not be asked about it (%s)"
+                 (error-message-string err)))))
+     ((not may-ask)
+      (message "cmacs-ai: %s refused: `cmacs-ai-tool-confirm' wants to ask, \
+and nobody can be asked there" name)
+      "Not run: this call needs the user's approval, and the user cannot \
+be asked from here.  Do not try it again; say what you wanted to do")
+     ((condition-case nil
+          (y-or-n-p
+           (format "The model wants to run %s%s: %s  Allow it? " name
+                   (if (equal name "task")
+                       " (a subagent, whose own calls are not asked about)"
+                     "")
+                   (truncate-string-to-width json 300 nil nil "...")))
+        ((error quit) nil))
+      t)
+     (t "Not run: the user refused this call"))))
+
+(defun cmacs-ai--tool-ask (name json id callback)
+  "Call CALLBACK with the verdict on a tool call, now or once it is known.
+NAME, JSON and ID are as in `cmacs-ai--tool-verdict', and the options are
+the current buffer's.  Returns nil when CALLBACK has been called, else a
+function that calls the question off, answering it itself."
+  (if (or noninteractive
+          (null cmacs-ai-tool-confirm)
+          (and (eq cmacs-ai-tool-confirm 'destructive)
+               (not (cmacs-ai--tool-changes-things-p name))))
+      (progn (funcall callback (cmacs-ai--tool-verdict name json id nil)) nil)
+    (let ((timer (timer-create)))
+      (timer-set-function timer #'cmacs-ai--tool-ask-now
+                          (list timer (current-buffer) name json id callback))
+      (timer-set-time timer (current-time))
+      (timer-activate timer)
+      (lambda ()
+        (when (memq timer timer-list)
+          (cancel-timer timer)
+          (funcall callback "Not run: cancelled by the user"))))))
+
+(defun cmacs-ai--tool-ask-now (timer buffer name json id callback)
+  "The part of `cmacs-ai--tool-ask' that can prompt, in BUFFER.
+TIMER is what called it; NAME, JSON, ID and CALLBACK are its arguments."
+  (cond
+   ((not (buffer-live-p buffer))
+    (funcall callback "Not run: the conversation was closed"))
+   ;; In the middle of another question: wait for the end of that.
+   ((or (active-minibuffer-window) executing-kbd-macro)
+    (timer-set-time timer (time-add nil 0.3))
+    (timer-activate timer))
+   (t (funcall callback
+               (with-current-buffer buffer
+                 (cmacs-ai--tool-verdict name json id t))))))
 
 (defcustom cmacs-ai-chat-dir
   (expand-file-name "cmacs-ai/"
@@ -867,6 +982,16 @@ handles (use `cmacs-ai-free-session')."
       (cmacs-ai-client-set-system-prompt client sys))
     (cmacs-ai-client-set-max-tokens client cmacs-ai-max-tokens)
     (cons client session)))
+
+(defun cmacs-ai-unusable-answer (text stop)
+  "Say why TEXT cannot stand in for the text it was asked to replace.
+STOP is why the model stopped, a symbol as in the `:stop' of a stream's
+`:end'.  Returns nil when TEXT is a whole answer."
+  (cond ((eq stop 'max-tokens)
+         "the answer was cut off at the token limit (`cmacs-ai-max-tokens')")
+        ((eq stop 'content-filter) "the provider withheld part of the answer")
+        ((eq stop 'error) "the answer ended in an error")
+        ((string-blank-p (or text "")) "the model sent no text")))
 
 (defun cmacs-ai-free-session (pair)
   "Free a (CLIENT . SESSION) pair previously made by `cmacs-ai-make-session'."

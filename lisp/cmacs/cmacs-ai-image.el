@@ -342,10 +342,15 @@ bytes could not be retrieved."
 
 (defun cmacs-ai-image--run (prompt options buffer position on-done)
   "Generate PROMPT with OPTIONS, then call ON-DONE with the images.
+ON-DONE is called with the images, BUFFER and POSITION as a marker.
 The client is freed whichever way the request ends."
   (cmacs-ai-image--ensure)
   (let* ((handle (cmacs-ai-image--client (plist-get options :provider)
                                          (plist-get options :model)))
+         ;; It takes tens of seconds, and the buffer is yours meanwhile.
+         (position (if (integerp position)
+                       (with-current-buffer buffer (copy-marker position))
+                     position))
          (opts   (cmacs-ai-image--options
                   (append
                    (list :model
@@ -369,9 +374,11 @@ The client is freed whichever way the request ends."
                    (if (null images)
                        (message "cmacs-ai-image: no images returned")
                      (funcall on-done images buffer position)))))
+             (when (markerp position) (set-marker position nil))
              (ignore-errors (cmacs-ai-client-free handle))))
          opts)
       (error
+       (when (markerp position) (set-marker position nil))
        (ignore-errors (cmacs-ai-client-free handle))
        (signal (car err) (cdr err))))))
 

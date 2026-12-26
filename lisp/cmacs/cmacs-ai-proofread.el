@@ -42,6 +42,7 @@
                   (session prompt callback))
 (declare-function cmacs-ai-free-session "cmacs-ai" (pair))
 
+(declare-function cmacs-ai-unusable-answer "cmacs-ai" (text stop))
 (defvar cmacs-ai-textops-provider)
 (defvar cmacs-ai-textops-model)
 
@@ -81,7 +82,8 @@ with.  Anything else is left exactly as the model wrote it."
 
 CALLBACK is called once, on Emacs's thread, as (CALLBACK RESULT ERROR):
 RESULT is the corrected string and ERROR nil on success, RESULT nil and
-ERROR a message string on failure.  PROVIDER and MODEL default to
+ERROR a message string on failure, which an answer that is empty or was
+cut off counts as.  PROVIDER and MODEL default to
 `cmacs-ai-textops-provider' and `cmacs-ai-textops-model'; SYSTEM to
 `cmacs-ai-proofread-system-prompt'.
 
@@ -117,14 +119,18 @@ call from an RPC surface (emacsctl, D-Bus, MCP) and under `--gowl'."
                (pcase (car-safe payload)
                  (:delta (when (cadr payload) (push (cadr payload) acc)))
                  (:end
-                  (let ((streamed (apply #'concat (nreverse acc)))
-                        (final (plist-get (cdr payload) :text)))
-                    (finish (cmacs-ai-proofread--strip-wrapping
-                             (if (string-empty-p streamed)
-                                 (or final "")
-                               streamed)
-                             text)
-                            nil)))
+                  (let* ((streamed (apply #'concat (nreverse acc)))
+                         (final (plist-get (cdr payload) :text))
+                         (answer (cmacs-ai-proofread--strip-wrapping
+                                  (if (string-empty-p streamed)
+                                      (or final "")
+                                    streamed)
+                                  text))
+                         ;; Half a correction is not one: whoever asked is
+                         ;; about to put it where TEXT was.
+                         (why (cmacs-ai-unusable-answer
+                               answer (plist-get (cdr payload) :stop))))
+                    (finish (and (not why) answer) why)))
                  (:error
                   (finish nil (or (cadr payload) "stream error")))))))
         (error (finish nil (error-message-string err)))))

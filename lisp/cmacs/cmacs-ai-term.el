@@ -196,7 +196,12 @@ prompts are told to put the command there and nothing else."
   (interactive)
   (let* ((origin cmacs-ai-term--origin)
          (command (cmacs-ai-term--first-line
-                   (buffer-substring-no-properties (point-min) (point-max)))))
+                   (buffer-substring-no-properties
+                    ;; Past the window's own header.
+                    (or (and (bound-and-true-p cmacs-ai-output--body-start)
+                             (marker-position cmacs-ai-output--body-start))
+                        (point-min))
+                    (point-max)))))
     (unless (buffer-live-p origin)
       (user-error "cmacs-ai: that terminal is gone"))
     (unless command

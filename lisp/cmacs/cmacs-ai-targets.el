@@ -358,15 +358,58 @@ HTML payload is not."
   :group 'cmacs-ai-target
   :safe #'integerp)
 
-(defun cmacs-ai-targets--mail-decode-region (beg end encoding)
-  "Decode region BEG..END according to ENCODING, a Content-Transfer-Encoding."
-  (ignore-errors
-    (cond
-     ((and encoding (string-match-p "quoted-printable" encoding))
-      (require 'qp)
-      (quoted-printable-decode-region beg end))
-     ((and encoding (string-match-p "base64" encoding))
-      (base64-decode-region beg end)))))
+(declare-function quoted-printable-decode-string "qp"
+                  (string &optional coding-system))
+(declare-function rfc2047-decode-string "rfc2047" (string &optional address-mime))
+
+(defun cmacs-ai-targets--mail-text (bytes &optional charset)
+  "BYTES as text in CHARSET, a MIME name, or else UTF-8 if they are that.
+A byte that is no character in it becomes the replacement character: a
+model is sent UTF-8 or nothing."
+  (let ((coding (and charset
+                     ;; Said of mail that has more in it often enough.
+                     (not (string-equal-ignore-case charset "us-ascii"))
+                     (intern-soft (downcase charset)))))
+    (replace-regexp-in-string
+     "[\x3fff80-\x3fffff]+" "\uFFFD"
+     (string-replace
+      "\r" ""
+      (decode-coding-string bytes (if (coding-system-p coding) coding 'utf-8))))))
+
+(defun cmacs-ai-targets--mail-header (name)
+  "The header NAME of the message in this buffer, as text; \"\" for none."
+  (let ((value (mail-fetch-field name)))
+    (if (null value)
+        ""
+      (setq value (cmacs-ai-targets--mail-text value))
+      (or (ignore-errors
+            (require 'rfc2047)
+            (rfc2047-decode-string value))
+          value))))
+
+(defun cmacs-ai-targets--mail-decode (bytes encoding type)
+  "The text of the message part BYTES.
+ENCODING is its Content-Transfer-Encoding and TYPE its Content-Type,
+either of them nil when the part does not say."
+  (cmacs-ai-targets--mail-text
+   (or (ignore-errors
+         (cond
+          ((and encoding (string-match-p "quoted-printable" encoding))
+           (require 'qp)
+           (quoted-printable-decode-string bytes))
+          ((and encoding (string-match-p "base64" encoding))
+           ;; The read is bounded, so the end can be missing: up to there
+           ;; it is whole groups of four.
+           (let ((code (replace-regexp-in-string "[^A-Za-z0-9+/]" "" bytes)))
+             (when (= 1 (mod (length code) 4))
+               (setq code (substring code 0 -1)))
+             ;; The padding went with everything else.
+             (base64-decode-string
+              (concat code (make-string (mod (- (length code)) 4) ?=)))))))
+       bytes)
+   (and type
+        (string-match "charset=\"?\\([^\"; \t\r\n]+\\)" type)
+        (match-string 1 type))))
 
 (defun cmacs-ai-targets--mail-file-text (path)
   "Readable text of the RFC822 message file at PATH.
@@ -377,16 +420,20 @@ back to whatever follows the header block.  This is not a MIME parser
 and does not try to be -- it is enough for a model to tell a bill from a
 newsletter, which is what a folder summary needs."
   (with-temp-buffer
+    ;; Bytes: which characters they are is for the part's own headers to
+    ;; say.
+    (set-buffer-multibyte nil)
     ;; Bounded read: a message with a 20MB attachment must not be pulled
     ;; into memory to extract two paragraphs of text.
-    (insert-file-contents path nil 0 (* 8 cmacs-ai-target-mail-body-chars))
+    (insert-file-contents-literally path nil 0
+                                    (* 8 cmacs-ai-target-mail-body-chars))
     (goto-char (point-min))
     (let* ((hdr-end (save-excursion
                       (if (re-search-forward "^\r?$" nil t)
                           (point) (point-max))))
-           (from (or (mail-fetch-field "from") ""))
-           (subject (or (mail-fetch-field "subject") ""))
-           (date (or (mail-fetch-field "date") ""))
+           (from (cmacs-ai-targets--mail-header "from"))
+           (subject (cmacs-ai-targets--mail-header "subject"))
+           (date (cmacs-ai-targets--mail-header "date"))
            (list-unsub (mail-fetch-field "list-unsubscribe"))
            ;; The MIME boundary, so a text/plain part stops where it ends
            ;; rather than running on into the text/html alternative -- which
@@ -399,7 +446,8 @@ newsletter, which is what a folder summary needs."
                                         "boundary=\"?\\([^\";\n]+\\)\"?" ct))
                            (match-string 1 ct)))))
            (body-beg hdr-end)
-           (encoding nil))
+           (encoding nil)
+           (type nil))
       ;; Prefer a text/plain part when this is multipart.
       (goto-char hdr-end)
       (when (re-search-forward "^Content-Type:[ \t]*text/plain" nil t)
@@ -407,13 +455,23 @@ newsletter, which is what a folder summary needs."
                               (if (re-search-forward "^\r?$" nil t)
                                   (point) (point-max)))))
           (save-restriction
-            (narrow-to-region (line-beginning-position) part-hdr-end)
-            (setq encoding (mail-fetch-field "content-transfer-encoding")))
+            ;; The part's whole header: the encoding can come first.
+            (narrow-to-region (save-excursion
+                                (if (and (> (match-beginning 0) hdr-end)
+                                         (re-search-backward "^--.*\n"
+                                                             hdr-end t))
+                                    (match-end 0)
+                                  (line-beginning-position)))
+                              part-hdr-end)
+            (setq encoding (mail-fetch-field "content-transfer-encoding")
+                  type (mail-fetch-field "content-type")))
           (setq body-beg part-hdr-end)))
-      (unless encoding
-        (save-restriction
-          (narrow-to-region (point-min) hdr-end)
-          (setq encoding (mail-fetch-field "content-transfer-encoding"))))
+      (save-restriction
+        (narrow-to-region (point-min) hdr-end)
+        (unless encoding
+          (setq encoding (mail-fetch-field "content-transfer-encoding")))
+        (unless type
+          (setq type (mail-fetch-field "content-type"))))
       (let* ((part-end
               (or (and boundary
                        (save-excursion
@@ -422,13 +480,13 @@ newsletter, which is what a folder summary needs."
                                 (concat "^--" (regexp-quote boundary)) nil t)
                            (line-beginning-position))))
                   (point-max)))
-             (body-end (min part-end
-                            (+ body-beg cmacs-ai-target-mail-body-chars)))
-             (body (buffer-substring-no-properties body-beg body-end)))
-        (with-temp-buffer
-          (insert body)
-          (cmacs-ai-targets--mail-decode-region (point-min) (point-max) encoding)
-          (setq body (buffer-string)))
+             ;; Decoded, then clipped: half of an encoded text is not
+             ;; half of the text.
+             (body (cmacs-ai-targets--mail-decode
+                    (buffer-substring-no-properties body-beg part-end)
+                    encoding type)))
+        (when (> (length body) cmacs-ai-target-mail-body-chars)
+          (setq body (substring body 0 cmacs-ai-target-mail-body-chars)))
         (concat "From: " from "\n"
                 "Date: " date "\n"
                 "Subject: " subject "\n"

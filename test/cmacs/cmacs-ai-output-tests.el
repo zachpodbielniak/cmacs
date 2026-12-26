@@ -452,6 +452,24 @@ are; the live handle costs nothing and loses nothing."
         (ignore-errors (funcall (symbol-function 'cmacs-ai-free-session)
                                 pair))))))
 
+(ert-deftest cmacs-ai-output-promote-wires-the-tools-again ()
+  "A CLI's tools go to the client the chat ends up with.
+The chat's own, which got them on open, is freed."
+  (skip-unless (and (fboundp 'cmacs-ai-chat-open)
+                    (fboundp 'cmacs-ai-supported-p)
+                    (cmacs-ai-supported-p)))
+  (cmacs-ai-output-tests--with-real-sessions
+    (let* ((pair (cmacs-ai-make-session 'claude nil))
+           (buf (cmacs-ai-output-tests--answered "promote-tools" pair))
+           (wired nil) chat)
+      (cl-letf (((symbol-function 'cmacs-ai-chat--wire-cli-tools)
+                 (lambda () (push (car cmacs-ai-chat-session-pair) wired))))
+        (with-current-buffer buf
+          (setq chat (cmacs-ai-output-promote-to-chat))))
+      (should (= 2 (length wired)))
+      (should (equal (car pair) (car wired)))
+      (kill-buffer chat))))
+
 (ert-deftest cmacs-ai-output-promote-carries-the-follow-ups-too ()
   (skip-unless (and (fboundp 'cmacs-ai-chat-open)
                     (fboundp 'cmacs-ai-supported-p)

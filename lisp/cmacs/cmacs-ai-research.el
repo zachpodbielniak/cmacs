@@ -115,7 +115,7 @@ Lisp thread -- (:ok :kind K :text TEXT :json JSON), (:error MSG) or
 \(:cancelled) -- or is nil, in which case collect it with
 `cmacs-ai-research-wait'.  OPTIONS is the plist the primitive takes
 \(:deep, :pages, :explain, :archive, :max-chars, :category, :count,
-:site, :max-rows, :timeout); the server URL and token are added from
+:page, :site, :max-rows, :timeout); the server URL and token are added from
 `cmacs-ai-libresearch-endpoint' and `cmacs-ai-libresearch-token'."
   (cmacs-ai-research--ensure)
   (let* ((timeout (cmacs-ai-research--timeout kind))
@@ -401,6 +401,9 @@ signal, which is what a tool result wants."
 (defvar-local cmacs-ai-research--request nil
   "Id of the request this buffer is waiting on, or nil.")
 
+(defvar-local cmacs-ai-research--token nil
+  "What stands for the question this buffer shows, compared with `eq'.")
+
 (defvar cmacs-ai-research-result-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-k") #'cmacs-ai-research-cancel)
@@ -451,9 +454,14 @@ Returns the buffer."
     (pop-to-buffer buf)
     buf))
 
-(defun cmacs-ai-research--fill (buf payload)
-  "Replace BUF's waiting line with the rendering of PAYLOAD."
-  (when (buffer-live-p buf)
+(defun cmacs-ai-research--fill (buf token payload)
+  "Replace BUF's waiting line with the rendering of PAYLOAD.
+TOKEN is the one of the question PAYLOAD answers; nothing happens when
+BUF has been given another since."
+  ;; A buffer is used again by the next question, and an answer to the
+  ;; last one can still be on its way.
+  (when (and (buffer-live-p buf)
+             (eq token (buffer-local-value 'cmacs-ai-research--token buf)))
     (with-current-buffer buf
       (setq cmacs-ai-research--request nil)
       (let ((inhibit-read-only t))
@@ -471,10 +479,16 @@ Returns the buffer."
 (defun cmacs-ai-research--run-into (buf kind arg options)
   "Start a KIND request for ARG with OPTIONS whose result fills BUF."
   (with-current-buffer buf
-    (setq cmacs-ai-research--request
-          (apply #'cmacs-ai-research-request kind arg
-                 (lambda (payload) (cmacs-ai-research--fill buf payload))
-                 options))))
+    ;; What the last question is still waiting for has nowhere to go.
+    (when cmacs-ai-research--request
+      (cmacs-ai--libresearch-cancel cmacs-ai-research--request)
+      (setq cmacs-ai-research--request nil))
+    (let* ((token (setq cmacs-ai-research--token (list arg)))
+           (id (apply #'cmacs-ai-research-request kind arg
+                      (lambda (payload)
+                        (cmacs-ai-research--fill buf token payload))
+                      options)))
+      (setq cmacs-ai-research--request id))))
 
 (defun cmacs-ai-research--show (name title header kind arg options)
   "Open result buffer NAME and fill it from a KIND request for ARG.

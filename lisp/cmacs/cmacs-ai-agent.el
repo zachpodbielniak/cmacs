@@ -73,9 +73,14 @@ new ones.  Cite file paths with file:line notation."
     (if (buffer-live-p buf)
         (switch-to-buffer buf)
       (let ((cmacs-ai-system-prompt
-              (cmacs-ai-agent--system-prompt root)))
-        (setq buf (cmacs-ai-chat-open cmacs-ai-default-provider))
+             (cmacs-ai-agent--system-prompt root)))
+        (setq buf (cmacs-ai-chat-open cmacs-ai-default-provider nil root))
         (with-current-buffer buf
+          ;; The chat puts its prompt together again at the first send.
+          (setq-local cmacs-ai-system-prompt cmacs-ai-system-prompt)
+          ;; That has the project's document in it already.
+          (when (cmacs-ai-agent--read-project-doc root)
+            (setq cmacs-ai-chat--bootstrap-file nil))
           (rename-buffer name 'unique))
         (switch-to-buffer buf)))))
 
