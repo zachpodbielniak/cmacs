@@ -146,6 +146,9 @@ write_root (JsonNode *root)
   g_object_unref (gen);
 }
 
+/* Send RESULT, which this takes over, as the response to ID; NULL sends
+   a null result.  */
+
 void
 cmacs_lsp_send_response (gint64 id, JsonNode *result)
 {
@@ -181,7 +184,6 @@ cmacs_lsp_send_response_builder (gint64 id, JsonBuilder *builder)
 
   result = json_builder_get_root (builder);
   cmacs_lsp_send_response (id, result);
-  json_node_unref (result);
 }
 
 void
@@ -213,6 +215,8 @@ cmacs_lsp_send_error (gint64 id, gint code, const gchar *message)
   json_node_unref (root);
   g_object_unref (builder);
 }
+
+/* Send METHOD with PARAMS, which this takes over.  */
 
 void
 cmacs_lsp_send_notification (const gchar *method, JsonNode *params)

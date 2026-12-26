@@ -1461,11 +1461,13 @@ dbx_on_apply_statement (GObject *source, GAsyncResult *result,
           return;
 
         case DBX_APPLY_CLOSE:
-          /* The commit itself failed, which the database has already
-             undone; there is nothing left to roll back. */
-          job->failure = message;
-          job->failed_index = -1;
-          dbx_apply_report (job);
+          /* A failed COMMIT does not end the transaction everywhere:
+             SQLite keeps it open after a deferred foreign key violation
+             or SQLITE_BUSY, and everything written afterwards would then
+             sit in it unnoticed until the connection closed and threw it
+             away.  Where the database did undo it already, the extra
+             ROLLBACK is a warning or an ignored error. */
+          dbx_apply_fail (job, -1, message);
           return;
 
         case DBX_APPLY_UNDO:

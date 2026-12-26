@@ -194,7 +194,7 @@ the file already cached rather than display a guess."
                     (entry (assoc fn cmacs-office-formula-functions)))
                (if (null entry)
                    (progn (setq unsupported fn) nil)
-                 (cmacs-office-formula--fmt
+                 (cmacs-office-formula--operand
                   (funcall (cdr entry)
                            (cmacs-office-formula--range
                             cells sheet (nth 1 groups) (nth 2 groups)))))))))
@@ -213,7 +213,7 @@ the file already cached rather than display a guess."
                       (text (and rc (cmacs-office-formula--lookup
                                      cells sheet (car rc) (cdr rc))))
                       (n (car (cmacs-office-formula--numbers (list text)))))
-                 (if n (cmacs-office-formula--fmt n) "0")))))
+                 (if n (cmacs-office-formula--operand n) "0")))))
       ;; Any function call left over is one we do not implement.
       (if (string-match-p "[A-Za-z]\\{2,\\}\\s-*(" expr)
           nil
@@ -228,6 +228,8 @@ that are wrong for this purpose -- notably that stock Calc reads
 so formulas still evaluate in a build without the calculator subsystem
 \(with that division caveat)."
   (setq expr (string-trim expr))
+  (when (string-match "\\`(\\(-[0-9.e+-]+\\))\\'" expr)
+    (setq expr (match-string 1 expr)))
   (cond
    ((string-empty-p expr) nil)
    ;; A range function that already collapsed to a literal needs no
@@ -249,6 +251,13 @@ so formulas still evaluate in a build without the calculator subsystem
           (and (stringp v) v))
       (error nil)))
    (t nil)))
+
+(defun cmacs-office-formula--operand (n)
+  "Render N as it stands in an expression for a cell or a sum.
+A negative one is a value and not a sign in front of one: without the
+parentheses the square of -3 reads as -(3^2)."
+  (let ((text (cmacs-office-formula--fmt n)))
+    (if (string-prefix-p "-" text) (concat "(" text ")") text)))
 
 (defun cmacs-office-formula--fmt (n)
   "Render N the way a spreadsheet would.

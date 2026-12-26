@@ -34,6 +34,46 @@
 
 ;;; Document creation tests
 
+;; ---- ink storage ----
+
+(defvar cmacs-ink-region--annotations)
+(declare-function cmacs-ink-storage--save-inline "cmacs-ink-storage")
+(declare-function cmacs-ink--collect-for-save "cmacs-ink-storage")
+(declare-function cmacs-ink--apply-loaded "cmacs-ink-storage")
+
+(ert-deftest cmacs-org-ex-test-ink-saves-outside-a-narrowing ()
+  "Ink saved from a narrowed buffer goes to the end of the file.
+Written at the end of the narrowing it split an entry in two, and the
+next save took the second half for part of the section and deleted it."
+  (skip-unless (require 'cmacs-ink-storage nil t))
+  (let ((text "* A\npara one\npara two line 1\npara two line 2\nmore text\n* B\nend\n")
+        (anchor '(:id "r1" :start-line 3 :start-col 0 :end-line 3 :end-col 4
+                  :width 10 :height 10 :strokes nil)))
+    (with-temp-buffer
+      (insert text)
+      (delay-mode-hooks (org-mode))
+      (goto-char (point-min))
+      (search-forward "para two line 1\n")
+      (let ((from (line-beginning-position 0)) (to (point)))
+        (narrow-to-region from to)
+        (dotimes (_ 2)
+          (cmacs-ink-storage--save-inline nil (list anchor))
+          (should (buffer-narrowed-p))
+          (should (equal (buffer-string) "para two line 1\n"))
+          (save-restriction
+            (widen)
+            (should (string-prefix-p (concat text "\n* cmacs-ink")
+                                     (buffer-string)))
+            (should (= 1 (how-many "^\\* cmacs-ink" (point-min) (point-max))))))
+        ;; The lines it is anchored to are the file's, both ways.
+        (cmacs-ink--apply-loaded nil (list anchor))
+        (should (equal 3 (plist-get (cadr (cmacs-ink--collect-for-save))
+                                    :start-line)))
+        (widen)
+        (should (= from (marker-position
+                         (plist-get (car cmacs-ink-region--annotations)
+                                    :start-marker))))))))
+
 (ert-deftest cmacs-org-ex-test-document-create-nil ()
   "Test that `org-ex-document-create' with nil returns a GObject."
   (skip-unless (cmacs-feature-p 'org-ex))

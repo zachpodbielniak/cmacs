@@ -190,6 +190,28 @@ result annotations produce nothing."
                                                  (alist-get 'range unclosed)))
                      4))))))
 
+(ert-deftest cmacs-lsp-tests-replies-are-freed-once ()
+  "Sending a reply or a notification leaves the server's memory alone.
+Each result was freed by the builder that took it and again by its
+sender, which GLib's checks notice once freed memory is overwritten."
+  (skip-unless (cmacs-lsp-tests--available-p))
+  (let ((process-environment
+         (append '("G_DEBUG=fatal-criticals" "MALLOC_PERTURB_=165")
+                 process-environment)))
+    (cmacs-lsp-tests--with-server proc
+      (cmacs-lsp-tests--open proc cmacs-lsp-tests--sheet)
+      (dotimes (i 3)
+        (cmacs-lsp-tests--send
+         proc `(:jsonrpc "2.0" :id ,(+ 10 i) :method "textDocument/completion"
+                :params (:textDocument (:uri "file:///t.calc")
+                         :position (:line 2 :character 2))))
+        (should (alist-get 'result (cmacs-lsp-tests--response proc (+ 10 i)))))
+      (cmacs-lsp-tests--send
+       proc '(:jsonrpc "2.0" :method "textDocument/didClose"
+              :params (:textDocument (:uri "file:///t.calc"))))
+      (cmacs-lsp-tests--notification proc "textDocument/publishDiagnostics")
+      (should (process-live-p proc)))))
+
 (ert-deftest cmacs-lsp-tests-completion ()
   "Completion serves built-ins, defcalcs, units and sheet variables."
   (skip-unless (cmacs-lsp-tests--available-p))

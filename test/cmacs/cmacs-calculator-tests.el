@@ -606,6 +606,29 @@ applying a rate outside its band."
       (should (stringp out))
       (should (string-match-p "s" out)))))
 
+(ert-deftest cmacs-calculator-tests-chart-integer-data ()
+  "Whole numbers draw the chart the same values draw as floats."
+  (skip-unless (featurep 'cmacs-calculator-chart))
+  (let ((cmacs-calculator-chart-backend 'unicode))
+    (should (equal (cmacs-calculator-chart
+                    'line '((:points ((1 . 1) (2 . 2) (3 . 3) (4 . 4)))))
+                   (cmacs-calculator-chart
+                    'line '((:points ((1 . 1.0) (2 . 2.0) (3 . 3.0) (4 . 4.0))))))))
+  (should (equal (cmacs-calculator-chart--nice-ticks 0 3 5)
+                 '(0.0 0.5 1.0 1.5 2.0 2.5 3.0)))
+  (should (equal (cmacs-calculator-chart--nice-ticks 7 20 5)
+                 (cmacs-calculator-chart--nice-ticks 7.0 20.0 5)))
+  (when (require 'svg nil t)
+    (dolist (type '(line area scatter bar))
+      (let ((draw (lambda (points)
+                    (let ((svg (svg-create 420 260)))
+                      (cmacs-calculator-chart--svg-xy
+                       svg type (list (list :points points))
+                       48 16 356 210 "black" "#888")
+                      (with-temp-buffer (svg-print svg) (buffer-string))))))
+        (should (equal (funcall draw '((0 . 1) (1 . 3) (2 . 2)))
+                       (funcall draw '((0.0 . 1.0) (1.0 . 3.0) (2.0 . 2.0)))))))))
+
 (ert-deftest cmacs-calculator-tests-chart-rejects-empty ()
   "Empty and unplottable input is reported."
   (skip-unless (featurep 'cmacs-calculator-chart))

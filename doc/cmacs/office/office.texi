@@ -222,9 +222,22 @@ ever putting the rest of the document at risk.
 
 @file{doc_org/cmacs/office/fidelity.org} is the honest account of what
 round-trips and what does not, including the limits: rewriting a part is
-unvalidated, relationships and content types are not maintained for you,
-and spreadsheet sheet parts will be regenerated rather than surgically
-edited when Phase 3 lands.
+unvalidated, and relationships and content types are not maintained for
+you.
+
+Within the part you edit, only what you changed changes.  Setting a
+paragraph rewrites the words that differ; the other words keep their
+formatting, and pictures, footnotes, comments, bookmarks and fields stay
+where they were.  A slide shape is reworded as a whole and takes the
+formatting of its first run.  Setting a cell of an @file{.ods} sheet
+keeps the comment or picture pinned to it.  An edited @file{.xlsx} that
+has formulas is marked to be recalculated when a spreadsheet program next
+opens it; until then the cells that depend on the edited one show their
+old values.
+
+Saving from the projection buffer asks first when the file changed on
+disk since it was read, and a document reached through a symbolic link is
+saved to the file the link names.
 
 @node Office Refusals
 @section What is deliberately refused

@@ -71,8 +71,8 @@ cmacs_office_rel_free (CmacsOfficeRel *rel)
 /* The _rels part that declares SOURCE's relationships.  The package
    root ("" or NULL) keeps its relationships in _rels/.rels; every
    other part P in directory D keeps them in D/_rels/<basename>.rels. */
-static gchar *
-rels_part_for (const gchar *source)
+gchar *
+cmacs_office_package_rels_part (const gchar *source)
 {
   const gchar *slash;
 
@@ -279,7 +279,7 @@ cmacs_office_package_rels (CmacsOfficePackage *pkg, const gchar *part,
   g_return_val_if_fail (pkg != NULL, NULL);
 
   out = g_ptr_array_new_with_free_func ((GDestroyNotify) cmacs_office_rel_free);
-  rels_part = rels_part_for (part);
+  rels_part = cmacs_office_package_rels_part (part);
 
   /* No _rels part is normal, not an error: most parts declare none. */
   if (!cmacs_office_zip_has_part (pkg->zip, rels_part))

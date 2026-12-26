@@ -279,7 +279,6 @@ handle_did_close (CmacsLspServer *server, JsonObject *params)
 
   pnode = json_builder_get_root (b);
   cmacs_lsp_send_notification ("textDocument/publishDiagnostics", pnode);
-  json_node_unref (pnode);
   g_object_unref (b);
 
   cmacs_lsp_document_store_close (server->documents, uri);

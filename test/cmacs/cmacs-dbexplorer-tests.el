@@ -396,6 +396,73 @@ committed to the first table."
         (should (equal '("people" "orders")
                        (mapcar #'cmacs-dbexplorer-edit-table pending)))))))
 
+(ert-deftest cmacs-dbexplorer-staged-inserts-are-per-table ()
+  "A row staged for one table is not drawn in another table's grid.
+
+The grid buffer is per-connection.  Drawn under the second table, the
+row was filled in as if it belonged there and then committed to the
+first."
+  (skip-unless (cmacs-dbexplorer-tests--ui-p))
+  (let ((people (cmacs-dbexplorer-tests--typed-result
+                 '("id" "name") '("id") '(("1" "alpha"))))
+        (orders (cmacs-dbexplorer-tests--typed-result
+                 '("id" "name") '("id") '(("1" "widget"))))
+        (drawn (lambda ()
+                 (goto-char (point-min))
+                 (text-property-not-all (point-min) (point-max)
+                                        'cmacs-dbexplorer-edit nil))))
+    (setf (cmacs-dbexplorer-result-table orders) "orders")
+    (cmacs-dbexplorer-tests--with-grid people
+      (cmacs-dbexplorer-edit-insert-row)
+      (should (funcall drawn))
+      (setq cmacs-dbexplorer-grid--result orders)
+      (cmacs-dbexplorer-grid--render)
+      (should-not (funcall drawn))
+      ;; It is still pending, and back when its table is.
+      (should (= 1 (length (cmacs-dbexplorer-edit-pending-inserts))))
+      (setq cmacs-dbexplorer-grid--result people)
+      (cmacs-dbexplorer-grid--render)
+      (should (funcall drawn)))))
+
+(ert-deftest cmacs-dbexplorer-edit-cell-keeps-blob-and-null ()
+  "Editing never stages a placeholder: not a BLOB's size, not a NULL's \"\"."
+  (skip-unless (cmacs-dbexplorer-tests--ui-p))
+  (cmacs-dbexplorer-tests--with-grid
+      (cmacs-dbexplorer-tests--typed-result
+       '("id" "name" "pic") '("id") '(("1" "ann" (:blob . 4)) ("2" :null "x")))
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (_prompt initial &rest _) initial))
+              ((symbol-function 'y-or-n-p) #'ignore))
+      (cmacs-dbexplorer-tests--goto-row 0)
+      (cmacs-dbexplorer-grid-goto-column 2)
+      (should-error (cmacs-dbexplorer-edit-cell) :type 'user-error)
+      (should-not (cmacs-dbexplorer-edit-pending))
+      ;; RET on an untouched value stages nothing, NULL included.
+      (cmacs-dbexplorer-grid-goto-column 1)
+      (cmacs-dbexplorer-edit-cell)
+      (cmacs-dbexplorer-tests--goto-row 1)
+      (cmacs-dbexplorer-grid-goto-column 1)
+      (cmacs-dbexplorer-edit-cell)
+      (should-not (cmacs-dbexplorer-edit-pending))
+      ;; An empty string can still be stored, by saying so.
+      (cl-letf (((symbol-function 'y-or-n-p) #'always))
+        (cmacs-dbexplorer-edit-cell))
+      (should (equal '(("name" . ""))
+                     (cmacs-dbexplorer-edit-values
+                      (car (cmacs-dbexplorer-edit-pending)))))
+      ;; Setting a BLOB to NULL is deliberate and stays possible.
+      (cmacs-dbexplorer-tests--goto-row 0)
+      (cmacs-dbexplorer-grid-goto-column 2)
+      (cmacs-dbexplorer-edit-cell t)
+      (should (equal '(("pic" . :null))
+                     (cmacs-dbexplorer-edit-values
+                      (cadr (cmacs-dbexplorer-edit-pending))))))))
+
+(ert-deftest cmacs-dbexplorer-edit-cell-of-a-new-row-is-empty ()
+  "The prompt for a cell of a new row does not offer the word nil."
+  (skip-unless (cmacs-dbexplorer-tests--ui-p))
+  (should (equal "" (cmacs-dbexplorer-edit--display-value nil))))
+
 (ert-deftest cmacs-dbexplorer-unstage-on-a-keyless-row-spares-inserts ()
   "`u' on a row that names nothing must not throw staged inserts away.
 
@@ -1142,6 +1209,41 @@ Each entry is (DIALECT SQL READ-P)."
       (should (string-match-p "WHERE" (or (alist-get :error reply) ""))))
     (should (equal "ONE" (cmacs-dbexplorer-tests--scalar
                           handle "SELECT n FROM t WHERE id = 1")))))
+
+(ert-deftest cmacs-dbexplorer-c-apply-edits-rolls-back-a-failed-commit ()
+  "A batch whose COMMIT fails is undone, and leaves no transaction open.
+
+SQLite does not end the transaction when COMMIT fails.  Left open, it
+swallowed every later write: each one reported success, and all of them
+were gone when the connection closed."
+  (skip-unless (cmacs-dbexplorer-tests--c-p))
+  (cmacs-dbexplorer-tests--with-db handle
+    (dolist (sql '("CREATE TABLE par (id INTEGER PRIMARY KEY)"
+                   "CREATE TABLE ch (id INTEGER PRIMARY KEY, p INTEGER
+                      REFERENCES par (id) DEFERRABLE INITIALLY DEFERRED)"
+                   "PRAGMA foreign_keys = ON"))
+      (cmacs-dbexplorer-tests--exec handle sql))
+    (let ((reply (cmacs-dbexplorer-tests--call
+                  #'cmacs-dbexplorer--apply-edits-async handle
+                  (list (list :op 'insert :table "ch"
+                              :values '(("id" . 1) ("p" . 99)))))))
+      (should (alist-get :error reply)))
+    (should (equal "0" (cmacs-dbexplorer-tests--scalar
+                        handle "SELECT count(*) FROM ch")))
+    ;; The next batch can open its own transaction, and commit it.
+    (let ((reply (cmacs-dbexplorer-tests--call
+                  #'cmacs-dbexplorer--apply-edits-async handle
+                  (list (list :op 'insert :table "par"
+                              :values '(("id" . 7)))))))
+      (should-not (alist-get :error reply)))
+    ;; Nothing is open: a BEGIN of the user's own is accepted.
+    (should-not (alist-get :error (cmacs-dbexplorer-tests--call
+                                   #'cmacs-dbexplorer--begin-async handle)))
+    (should-not (alist-get :error (cmacs-dbexplorer-tests--call
+                                   #'cmacs-dbexplorer--rollback-async
+                                   handle nil)))
+    (should (equal "1" (cmacs-dbexplorer-tests--scalar
+                        handle "SELECT count(*) FROM par")))))
 
 (ert-deftest cmacs-dbexplorer-c-apply-edits-nests-in-a-transaction ()
   "A failed batch inside an open transaction undoes itself and no more.

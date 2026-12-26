@@ -362,7 +362,18 @@ Returns nil if no section is present.  Both lists may be empty."
   "Write LINE-PLISTS and REGION-PLISTS into the inline section.
 Replaces any existing section.  No-op when both lists are empty
 *and* no section already exists.  When both lists are empty *and*
-a section exists, the section is deleted."
+a section exists, the section is deleted.
+
+The section belongs to the file, not to what is shown of it: written
+inside a narrowing it would land in the middle of an entry, and take the
+rest of that entry along when it is next replaced."
+  (save-restriction
+    (widen)
+    (cmacs-ink-storage--write-section line-plists region-plists)))
+
+(defun cmacs-ink-storage--write-section (line-plists region-plists)
+  "Do the work of `cmacs-ink-storage--save-inline' in a widened buffer.
+LINE-PLISTS and REGION-PLISTS are as there."
   (let ((existing (cmacs-ink-storage--section-bounds))
         (body
          (concat
@@ -519,7 +530,9 @@ having to toggle anything."
   (setq cmacs-ink-marginalia--anchors nil)
   (dolist (p line-plists)
     (let ((a (cmacs-ink-marginalia--anchor-from-plist p)))
-      (cmacs-ink-marginalia--bind-anchor a)
+      (save-restriction
+        (widen)
+        (cmacs-ink-marginalia--bind-anchor a))
       (cmacs-ink-marginalia--make-overlay a)
       (push a cmacs-ink-marginalia--anchors)))
   ;; `dolist + push' reverses order; flip back so the on-disk order
@@ -537,7 +550,9 @@ having to toggle anything."
         cmacs-ink-region--annotations)
   (setq cmacs-ink-region--annotations nil)
   (dolist (p region-plists)
-    (push (cmacs-ink-region--anchor-from-plist p)
+    (push (save-restriction
+            (widen)
+            (cmacs-ink-region--anchor-from-plist p))
           cmacs-ink-region--annotations))
   (setq cmacs-ink-region--annotations
         (nreverse cmacs-ink-region--annotations))
@@ -553,13 +568,16 @@ having to toggle anything."
 
 (defun cmacs-ink--collect-for-save ()
   "Return (LINE-PLISTS . REGION-PLISTS) ready to hand to a writer."
-  (let ((line-plists
-         (mapcar #'cmacs-ink-marginalia--anchor-to-plist
-                 cmacs-ink-marginalia--anchors))
-        (region-plists
-         (mapcar #'cmacs-ink-region--anchor-to-plist
-                 cmacs-ink-region--annotations)))
-    (cons line-plists region-plists)))
+  ;; Lines are counted from the start of the file, not of a narrowing.
+  (save-restriction
+    (widen)
+    (let ((line-plists
+           (mapcar #'cmacs-ink-marginalia--anchor-to-plist
+                   cmacs-ink-marginalia--anchors))
+          (region-plists
+           (mapcar #'cmacs-ink-region--anchor-to-plist
+                   cmacs-ink-region--annotations)))
+      (cons line-plists region-plists))))
 
 (defun cmacs-ink--load ()
   "Load annotations from inline section or sidecar.

@@ -823,6 +823,19 @@ That is the difference between a cell that sums and one that does not."
     (should (equal "1" (cmacs-office-formula-eval "=MIN(A1:A3)" cells "s")))
     (should (equal "5" (cmacs-office-formula-eval "=A2+A3" cells "s")))))
 
+(ert-deftest cmacs-office-formula-negative-cells-are-values ()
+  "The square of a cell holding -3 is 9, not -(3^2)."
+  (skip-unless (cmacs-office-tests--available-p))
+  (skip-unless (require 'cmacs-office-formula nil t))
+  (let ((cells '((:sheet "S" :row 1 :col 3 :text "-3")
+                 (:sheet "S" :row 2 :col 3 :text "-1")
+                 (:sheet "S" :row 3 :col 3 :text "2"))))
+    (pcase-dolist (`(,formula . ,want)
+                   '(("C1^2" . "9") ("SUM(C1:C2)^2" . "16") ("C3^C2" . "0.5")
+                     ("C1" . "-3") ("SUM(C1:C2)" . "-4") ("5-C1" . "8")
+                     ("C1*C2" . "3")))
+      (should (equal want (cmacs-office-formula-eval formula cells "S"))))))
+
 (ert-deftest cmacs-office-formula-reports-unsupported-rather-than-guessing ()
   "A formula we cannot evaluate returns nil, so the cached value stands.
 
@@ -1135,6 +1148,363 @@ left once it was gone."
     (should (string-match-p "r=\"C2\"[^>]*><f t=\"shared\" si=\"1\"/>"
                             (cmacs-office-part-bytes
                              h "xl/worksheets/sheet1.xml")))))
+
+(ert-deftest cmacs-office-ods-cell-keeps-its-comment-and-picture ()
+  "A cell is what it says plus what is pinned to it; setting it changes
+the first alone, and reading it shows the first alone."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-part
+      h "ods" "content.xml"
+      (cmacs-office-tests--ods
+       (concat
+        "<table:table-row><table:table-cell office:value-type=\"string\">"
+        "<office:annotation><text:p>Bob</text:p><text:p>NOTE</text:p>"
+        "</office:annotation>"
+        "<text:p>Total<text:s text:c=\"2\"/>due</text:p><text:p>now</text:p>"
+        "<draw:frame xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\">"
+        "<draw:image/></draw:frame>"
+        "</table:table-cell></table:table-row>"))
+    (should (equal (cmacs-office-tests--sheet h :text)
+                   '(("A1" . "Total  due\nnow"))))
+    (dolist (value '("one\ntwo\nthree" "  spaced  out " "7" ""))
+      (cmacs-office-set-cell h nil 1 1 value)
+      (let ((xml (cmacs-office-part-bytes h "content.xml")))
+        (should (string-search "<text:p>NOTE</text:p></office:annotation>" xml))
+        (should (string-search "<draw:image/></draw:frame>" xml)))
+      (unless (equal value "")
+        (should (equal (cmacs-office-tests--sheet h :text)
+                       `(("A1" . ,(string-trim-right value)))))))
+    ;; A formula in its place leaves them too.
+    (cmacs-office-set-cell h nil 1 1 nil "SUM([.B1:.B2])")
+    (should (string-search "NOTE</text:p></office:annotation>"
+                           (cmacs-office-part-bytes h "content.xml")))))
+
+(ert-deftest cmacs-office-xlsx-leaves-out-furigana ()
+  "The reading printed over a word is not part of the cell's value."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-part
+      h "xlsx" "xl/worksheets/sheet1.xml"
+      (cmacs-office-tests--xlsx
+       (concat "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is>"
+               "<r><t>東京</t></r><r><t xml:space=\"preserve\"> x</t></r>"
+               "<rPh sb=\"0\" eb=\"2\"><t>トウキョウ</t></rPh><phoneticPr fontId=\"1\"/>"
+               "</is></c></row>"))
+    (should (equal (cmacs-office-tests--sheet h :text)
+                   '(("A1" . "東京 x"))))))
+
+(ert-deftest cmacs-office-xlsx-edit-has-formulas-worked-out-again ()
+  "After an edit no stored result is trusted, and no list names a formula
+that is gone: Excel calls such a file damaged."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-part
+      h "xlsx" "xl/worksheets/sheet1.xml"
+      (cmacs-office-tests--xlsx
+       "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f>A1*2</f><v>2</v></c><c r=\"C1\"><f>B1*2</f><v>4</v></c></row>")
+    ;; Such as Excel writes: the list, a relationship to it, its type.
+    (cmacs-office-set-part-bytes h "xl/calcChain.xml" "<calcChain/>")
+    (dolist (edit '(("xl/_rels/workbook.xml.rels" "</Relationships>"
+                     "<Relationship Id=\"rIdC\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain\" Target=\"calcChain.xml\"/>")
+                    ("[Content_Types].xml" "</Types>"
+                     "<Override PartName=\"/xl/calcChain.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml\"/>")))
+      (cmacs-office-set-part-bytes
+       h (car edit)
+       (string-replace (nth 1 edit) (concat (nth 2 edit) (nth 1 edit))
+                       (cmacs-office-part-bytes h (car edit)))))
+    ;; An input: the results are stale, the list still holds.
+    (cmacs-office-set-cell h nil 1 1 "5")
+    (should (string-match-p "<calcPr[^>]*fullCalcOnLoad=\"1\""
+                            (cmacs-office-part-bytes h "xl/workbook.xml")))
+    (should (cmacs-office-part-p h "xl/calcChain.xml"))
+    ;; A formula: the list goes, and every mention of it.
+    (cmacs-office-set-cell h nil 1 2 "7")
+    (should-not (cmacs-office-part-p h "xl/calcChain.xml"))
+    (dolist (part '("xl/_rels/workbook.xml.rels" "[Content_Types].xml"))
+      (let ((xml (cmacs-office-part-bytes h part)))
+        (should-not (string-search "calcChain" xml))
+        (should (string-search "styles" xml))))))
+
+(defun cmacs-office-tests--docx (body)
+  "The word/document.xml of a .docx with BODY, a string of XML."
+  (concat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+          "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+          "<w:body>" body "</w:body></w:document>"))
+
+(defun cmacs-office-tests--odt (body)
+  "The content.xml of an .odt with BODY, a string of XML."
+  (concat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+          "<office:document-content"
+          " xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\""
+          " xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\""
+          " xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\""
+          " xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\""
+          " xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\""
+          " xmlns:xlink=\"http://www.w3.org/1999/xlink\""
+          " office:version=\"1.3\"><office:body><office:text>"
+          body "</office:text></office:body></office:document-content>"))
+
+(defun cmacs-office-tests--texts (h)
+  "The text of each block of H."
+  (mapcar (lambda (b) (plist-get b :text)) (cmacs-office-blocks h)))
+
+(defun cmacs-office-tests--body (h part from)
+  "The XML of PART of H after the element FROM opens."
+  (let ((xml (cmacs-office-part-bytes h part)))
+    (substring xml (+ (string-search from xml) (length from)))))
+
+(ert-deftest cmacs-office-docx-extracts-what-is-shown ()
+  "A tab stop is not a tab, a text box says its own text once, and a
+reading aid is not part of the word."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-part
+      h "docx" "word/document.xml"
+      (cmacs-office-tests--docx
+       (concat
+        "<w:p><w:pPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/>"
+        "<w:tab w:val=\"left\" w:pos=\"1440\"/></w:tabs></w:pPr>"
+        "<w:r><w:t>a</w:t><w:tab/><w:t>b</w:t><w:br/><w:t>c</w:t><w:br w:type=\"page\"/></w:r></w:p>"
+        "<w:p><w:r><w:t>with</w:t></w:r><w:r><alt><Choice><w:txbxContent>"
+        "<w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent></Choice>"
+        "<Fallback><w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p>"
+        "</w:txbxContent></Fallback></alt></w:r></w:p>"
+        "<w:p><w:r><w:t>last</w:t></w:r></w:p>"))
+    (should (equal (cmacs-office-tests--texts h)
+                   '("a\tb\nc" "with" "boxed" "last")))
+    ;; What the reader numbers, the editor finds.
+    (cmacs-office-set-block h nil 2 "BOXED")
+    (cmacs-office-set-block h nil 3 "LAST")
+    (should (equal (cmacs-office-tests--texts h)
+                   '("a\tb\nc" "with" "BOXED" "LAST")))))
+
+(ert-deftest cmacs-office-odt-extracts-what-is-shown ()
+  "Repeated heading rows are rows, alt text is not text, runs of spaces
+count, and a text box is read wherever it is anchored."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-part
+      h "odt" "content.xml"
+      (cmacs-office-tests--odt
+       (concat
+        "<table:table><table:table-header-rows><table:table-row>"
+        "<table:table-cell><text:p>Head</text:p></table:table-cell>"
+        "</table:table-row></table:table-header-rows>"
+        "<table:table-row><table:table-cell><text:p>Row</text:p>"
+        "</table:table-cell></table:table-row></table:table>"
+        "<text:p>a<text:s text:c=\"3\"/>b<text:span><draw:frame><draw:text-box>"
+        "<text:p>caption</text:p></draw:text-box><svg:desc>alt</svg:desc>"
+        "</draw:frame></text:span><text:note><text:note-citation>1</text:note-citation>"
+        "<text:note-body><text:p>foot</text:p></text:note-body></text:note></text:p>"))
+    (should (equal (cmacs-office-tests--texts h)
+                   '("Head" "Row" "a   b" "caption")))))
+
+(ert-deftest cmacs-office-docx-set-block-keeps-what-text-cannot-say ()
+  "New text takes the place of the old, and of nothing else.
+Pictures, notes, the ends of a comment, bookmarks and fields used to go
+with it."
+  (skip-unless (cmacs-office-tests--available-p))
+  (let ((body
+         (concat
+          "<w:p><w:pPr><w:pStyle w:val=\"Q\"/></w:pPr>"
+          "<w:commentRangeStart w:id=\"0\"/><w:bookmarkStart w:id=\"1\" w:name=\"m\"/>"
+          "<w:r><w:rPr><w:i/></w:rPr><w:t>Hello </w:t></w:r>"
+          "<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>"
+          "<w:r><w:drawing><pic/></w:drawing></w:r>"
+          "<w:r><w:t xml:space=\"preserve\"> world, page </w:t></w:r>"
+          "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>"
+          "<w:r><w:instrText>PAGEREF m</w:instrText></w:r>"
+          "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>"
+          "<w:r><w:t>5</w:t></w:r>"
+          "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+          "<w:bookmarkEnd w:id=\"1\"/><w:commentRangeEnd w:id=\"0\"/>"
+          "<w:r><w:commentReference w:id=\"0\"/></w:r>"
+          "<w:r><w:footnoteReference w:id=\"2\"/></w:r></w:p>"))
+        (keep '("<w:pStyle w:val=\"Q\"/>" "<w:commentRangeStart" "<w:bookmarkStart"
+                "<w:drawing><pic/></w:drawing>" "\"begin\"" "PAGEREF m"
+                "\"separate\"" "\"end\"" "<w:bookmarkEnd" "<w:commentRangeEnd"
+                "<w:commentReference" "<w:footnoteReference")))
+    (dolist (text '("Hello bold world, page 5!" "Hello brave world, page 5"
+                    "Something else entirely" "日本語 と\ttab\nbreak" ""
+                    "Hello bold world, page 6" "XHello bold world, page 5"))
+      (cmacs-office-tests--with-part h "docx" "word/document.xml"
+          (cmacs-office-tests--docx body)
+        (should (equal (cmacs-office-tests--texts h)
+                       '("Hello bold world, page 5")))
+        (cmacs-office-set-block h nil 0 text)
+        (should (equal (cmacs-office-tests--texts h) (list text)))
+        (let ((xml (cmacs-office-part-bytes h "word/document.xml"))
+              (at 0))
+          ;; All of it is there, and in the order it was in.
+          (dolist (piece keep)
+            (let ((found (string-search piece xml at)))
+              (should found)
+              (setq at found))))))
+    (cmacs-office-tests--with-part h "docx" "word/document.xml"
+        (cmacs-office-tests--docx body)
+      ;; The words that stay keep their formatting.
+      (cmacs-office-set-block h nil 0 "Hello bold moon, page 5!")
+      (let ((xml (cmacs-office-part-bytes h "word/document.xml")))
+        (should (string-search "<w:b/></w:rPr><w:t>bold</w:t>" xml))
+        ;; Text after a field is not in it, where the next update of the
+        ;; field would replace it.
+        (should (string-match-p "\"end\"/></w:r><w:r>\\(?:<w:rPr/>\\)?<w:t[^>]*>!</w:t>"
+                                xml))))))
+
+(ert-deftest cmacs-office-docx-set-block-and-links ()
+  "A link is kept while any of its text is, and does not grow."
+  (skip-unless (cmacs-office-tests--available-p))
+  (let ((body (concat "<w:p><w:r><w:t xml:space=\"preserve\">see </w:t></w:r>"
+                      "<w:hyperlink w:anchor=\"x\"><w:r><w:t>there</w:t></w:r></w:hyperlink></w:p>")))
+    (pcase-dolist (`(,text . ,want)
+                   '(("see there now" . "</w:hyperlink><w:r><w:t[^>]*> now</w:t>")
+                     ("see here" . "<w:hyperlink [^>]*><w:r><w:t[^>]*>here</w:t>")
+                     ("gone" . "<w:body><w:p><w:r><w:t[^>]*>gone</w:t></w:r></w:p>")))
+      (cmacs-office-tests--with-part h "docx" "word/document.xml"
+          (cmacs-office-tests--docx body)
+        (cmacs-office-set-block h nil 0 text)
+        (should (equal (cmacs-office-tests--texts h) (list text)))
+        (should (string-match-p
+                 want (cmacs-office-part-bytes h "word/document.xml")))))))
+
+(ert-deftest cmacs-office-odt-set-block-keeps-what-text-cannot-say ()
+  "As for .docx: pictures, notes, comments and fields stay in place."
+  (skip-unless (cmacs-office-tests--available-p))
+  (let ((body (concat
+               "<text:p text:style-name=\"P1\">Hello <text:span text:style-name=\"B\">bold</text:span>"
+               "<draw:frame><draw:image xlink:href=\"Pictures/1.png\"/></draw:frame>"
+               " world<office:annotation><text:p>remark</text:p></office:annotation>"
+               "<text:bookmark text:name=\"m\"/> page <text:page-number>5</text:page-number>"
+               "<text:note><text:note-citation>1</text:note-citation><text:note-body>"
+               "<text:p>foot</text:p></text:note-body></text:note></text:p>"))
+        (keep '("text:style-name=\"P1\"" "<draw:frame><draw:image" "<text:p>remark</text:p>"
+                "<text:bookmark" "<text:page-number" "<text:p>foot</text:p>")))
+    (dolist (text '("Hello bold world page 5!" "Hello bold  world page 5"
+                    "Other" " a  b\tc\nd " "" "Hello bald world page 5"))
+      (cmacs-office-tests--with-part h "odt" "content.xml"
+          (cmacs-office-tests--odt body)
+        (should (equal (cmacs-office-tests--texts h)
+                       '("Hello bold world page 5")))
+        (cmacs-office-set-block h nil 0 text)
+        (should (equal (cmacs-office-tests--texts h) (list text)))
+        (let ((xml (cmacs-office-part-bytes h "content.xml")) (at 0))
+          (dolist (piece keep)
+            (let ((found (string-search piece xml at)))
+              (should found)
+              (setq at found)))
+          ;; Two spaces in a row are one to anything that reads ODF.
+          (should-not (string-search "  " (substring xml (string-search "<office:text>" xml)))))))))
+
+(ert-deftest cmacs-office-set-block-between-breaks-and-spaces ()
+  "New text goes where it stands, also where there is no text beside it."
+  (skip-unless (cmacs-office-tests--available-p))
+  (pcase-dolist
+      (`(,ext ,part ,xml ,old ,new)
+       `(("docx" "word/document.xml"
+          ,(cmacs-office-tests--docx "<w:p><w:r><w:t/><w:br/><w:br/></w:r></w:p>")
+          "\n\n" "one\ntwo\n")
+         ("odt" "content.xml"
+          ,(cmacs-office-tests--odt "<text:p>a<text:s text:c=\"4\"/>b</text:p>")
+          "a    b" "a  c  b")
+         ("odt" "content.xml"
+          ,(cmacs-office-tests--odt "<text:p>a <text:span>x</text:span> b</text:p>")
+          "a x b" "a  b")))
+    (cmacs-office-tests--with-part h ext part xml
+      (should (equal (cmacs-office-tests--texts h) (list old)))
+      (cmacs-office-set-block h nil 0 new)
+      (should (equal (cmacs-office-tests--texts h) (list new)))
+      (should-not (string-search "  " (cmacs-office-part-bytes h part))))))
+
+(ert-deftest cmacs-office-set-block-unchanged-queues-nothing ()
+  "Writing what a block already says leaves the document as it was."
+  (skip-unless (cmacs-office-tests--available-p))
+  (dolist (ext '("docx" "odt"))
+    (cmacs-office-tests--with-copy tmp ext
+      (let ((h (cmacs-office-open tmp)))
+        (unwind-protect
+            (progn
+              (dolist (b (cmacs-office-blocks h))
+                (cmacs-office-set-block h (plist-get b :id) (plist-get b :index)
+                                        (plist-get b :text)))
+              (should-not (cmacs-office-dirty-p h)))
+          (cmacs-office-close h))))))
+
+(ert-deftest cmacs-office-saves-through-a-symlink ()
+  "A document reached through a link is written, and the link stays one."
+  (skip-unless (cmacs-office-tests--available-p))
+  (cmacs-office-tests--with-copy tmp "xlsx"
+    (let ((link (concat tmp ".link.xlsx"))
+          (dest (concat tmp ".dest.xlsx"))
+          (dest-link (concat tmp ".dest-link.xlsx")))
+      (unwind-protect
+          (progn
+            (make-symbolic-link tmp link)
+            (copy-file tmp dest)
+            (make-symbolic-link dest dest-link)
+            (let ((h (cmacs-office-open link)))
+              (unwind-protect
+                  (progn
+                    (cmacs-office-set-cell h nil 9 1 "exported")
+                    (cmacs-office-save-as h dest-link)
+                    (cmacs-office-set-cell h nil 9 1 "linked")
+                    (cmacs-office-save h))
+                (cmacs-office-close h)))
+            (should (file-symlink-p link))
+            (should (file-symlink-p dest-link))
+            (dolist (f `((,tmp . "linked") (,dest . "exported")))
+              (let ((h (cmacs-office-open (car f))))
+                (unwind-protect
+                    (should (equal (cdr f)
+                                   (cdr (assoc "A9" (cmacs-office-tests--sheet
+                                                     h :text)))))
+                  (cmacs-office-close h)))))
+        (dolist (f (list link dest dest-link))
+          (when (or (file-symlink-p f) (file-exists-p f)) (delete-file f)))))))
+
+(defvar cmacs-office--source)
+(declare-function cmacs-office-save-document "cmacs-office" (&optional checked))
+(declare-function cmacs-office-refresh "cmacs-office" ())
+
+(ert-deftest cmacs-office-save-asks-about-a-file-that-changed ()
+  "Another program's changes are not written over without a question."
+  (skip-unless (cmacs-office-tests--available-p))
+  (skip-unless (require 'cmacs-office nil t))
+  (cmacs-office-tests--with-copy tmp "xlsx"
+    (let ((buffer (find-file-noselect tmp))
+          (elsewhere
+           (lambda (value)
+             (let ((h (cmacs-office-open tmp)))
+               (unwind-protect
+                   (progn (cmacs-office-set-cell h nil 8 1 value)
+                          (cmacs-office-save h))
+                 (cmacs-office-close h)))
+             (set-file-times tmp (time-add nil (random 1000)))))
+          (asked 0) (answer nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (&rest _) (setq asked (1+ asked)) answer)))
+            (with-current-buffer buffer
+              (cmacs-office-set-cell cmacs-office--handle nil 9 1 "mine")
+              (funcall elsewhere "theirs")
+              (should-error (cmacs-office-save-document) :type 'user-error)
+              (should (= asked 1))
+              (should (cmacs-office-dirty-p cmacs-office--handle))
+              ;; Read again, there is nothing to ask about -- nor after a
+              ;; save of our own.
+              (cmacs-office-refresh)
+              (dotimes (i 2)
+                (cmacs-office-set-cell cmacs-office--handle nil (+ 9 i) 1 "mine")
+                (cmacs-office-save-document))
+              (should (= asked 1))
+              (should (equal "theirs"
+                             (cdr (assoc "A8" (cmacs-office-tests--sheet
+                                               cmacs-office--handle :text)))))
+              ;; `save-buffer' asks the same question, once.
+              (setq answer t)
+              (cmacs-office-set-cell cmacs-office--handle nil 12 1 "mine")
+              (set-buffer-modified-p t)
+              (funcall elsewhere "theirs 2")
+              (save-buffer)
+              (should (= asked 2))
+              (should-not (cmacs-office-dirty-p cmacs-office--handle))))
+        (with-current-buffer buffer (set-buffer-modified-p nil))
+        (kill-buffer buffer)))))
 
 (ert-deftest cmacs-office-pptx-edits-the-shape-it-listed ()
   "A shape's number means the same shape to the editor as to the reader.

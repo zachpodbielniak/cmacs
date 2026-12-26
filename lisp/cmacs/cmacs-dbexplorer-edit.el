@@ -87,10 +87,21 @@ Turning this on makes each commit ask for confirmation, every time."
   "Return this buffer's staged edits."
   cmacs-dbexplorer-edit--edits)
 
-(defun cmacs-dbexplorer-edit-pending-inserts ()
-  "Return this buffer's staged insertions."
-  (seq-filter (lambda (edit) (eq (cmacs-dbexplorer-edit-op edit) 'insert))
-              cmacs-dbexplorer-edit--edits))
+(defun cmacs-dbexplorer-edit-pending-inserts (&optional result)
+  "Return this buffer's staged insertions.
+With RESULT, only those staged for the table RESULT shows.  The grid
+buffer is per-connection, so a row staged for one table is still pending
+while another is on screen, and drawn there it would be filled in as if
+it belonged to that one."
+  (seq-filter
+   (lambda (edit)
+     (and (eq (cmacs-dbexplorer-edit-op edit) 'insert)
+          (or (null result)
+              (and (equal (cmacs-dbexplorer-edit-table edit)
+                          (cmacs-dbexplorer-result-table result))
+                   (equal (cmacs-dbexplorer-edit-schema edit)
+                          (cmacs-dbexplorer-result-schema result))))))
+   cmacs-dbexplorer-edit--edits))
 
 (defun cmacs-dbexplorer-edit-indicator ()
   "Return the header-line segment naming the active editing mode.
@@ -245,8 +256,9 @@ commit before you commit it."
           (cons (cmacs-dbexplorer-glyph 'staged) nil)))))))
 
 (defun cmacs-dbexplorer-edit--display-value (value)
-  "Return VALUE as text for a prompt or a review line."
-  (if (eq value :null) "" (cmacs-dbexplorer-cell-display value)))
+  "Return VALUE as text for a prompt or a review line.
+Nil is a cell of a staged row nothing has been typed into yet."
+  (if (memq value '(nil :null)) "" (cmacs-dbexplorer-cell-display value)))
 
 
 ;;;; Editing one cell ---------------------------------------------------
@@ -297,7 +309,10 @@ target row first and hands it here."
 A short single-line value is read in the minibuffer.  Anything longer, or
 anything with a newline in it, opens a buffer instead: a JSON document or
 a paragraph of prose is not editable in a one-line prompt, and quietly
-truncating it would be worse than refusing."
+truncating it would be worse than refusing.
+
+A value left as it was stages nothing.  A BLOB is refused: only its size
+is ever sent here, so the text there is to edit is not its contents."
   (interactive "P")
   (cmacs-dbexplorer-edit--check-writable)
   (let* ((result (cmacs-dbexplorer-grid-result))
@@ -310,15 +325,27 @@ truncating it would be worse than refusing."
         (cmacs-dbexplorer-edit--set result row column :null)
       (let* ((current (cmacs-dbexplorer-edit--current-value result row column))
              (text (cmacs-dbexplorer-edit--display-value current)))
+        (when (eq (car-safe current) :blob)
+          (user-error "cmacs-dbexplorer: a BLOB cannot be edited as text; \
+a prefix argument sets it to NULL"))
         (if (or (string-match-p "\n" text)
                 (> (length text) cmacs-dbexplorer-edit-long-value))
             (cmacs-dbexplorer-edit--open-cell-buffer result row column text)
-          (cmacs-dbexplorer-edit--set
-           result row column
-           (read-string (format "%s: "
-                                (nth column (cmacs-dbexplorer-result-column-names
-                                             result)))
-                        text)))))))
+          (let ((new (read-string
+                      (format "%s: "
+                              (nth column (cmacs-dbexplorer-result-column-names
+                                           result)))
+                      text)))
+            ;; NULL reads as "", and so does a cell nothing was typed
+            ;; into, so an empty answer there says nothing about which of
+            ;; the two is meant.
+            (if (and (equal new text)
+                     (or (stringp current)
+                         (not (string-empty-p text))
+                         (not (y-or-n-p
+                               "Store an empty string instead of NULL? "))))
+                (message "cmacs-dbexplorer: unchanged")
+              (cmacs-dbexplorer-edit--set result row column new))))))))
 
 (defun cmacs-dbexplorer-edit--current-value (result row column)
   "Return the value COLUMN of ROW currently shows, staged or stored."
@@ -402,6 +429,7 @@ truncating it would be worse than refusing."
       (cmacs-dbexplorer-cell-edit-mode)
       (erase-buffer)
       (insert text)
+      (set-buffer-modified-p nil)
       (goto-char (point-min))
       (setq cmacs-dbexplorer-cell-edit--grid grid)
       (setq cmacs-dbexplorer-cell-edit--key key)
@@ -421,6 +449,7 @@ and a value written against a remembered position would land on whatever
 row sits there today."
   (interactive)
   (let ((text (buffer-substring-no-properties (point-min) (point-max)))
+        (unchanged (not (buffer-modified-p)))
         (grid cmacs-dbexplorer-cell-edit--grid)
         (key cmacs-dbexplorer-cell-edit--key)
         (name cmacs-dbexplorer-cell-edit--column-name)
@@ -429,12 +458,14 @@ row sits there today."
     (unless (buffer-live-p grid)
       (user-error "cmacs-dbexplorer: the grid this value came from is gone"))
     (with-current-buffer grid
-      (if insert-edit
-          (progn
-            (unless (memq insert-edit cmacs-dbexplorer-edit--edits)
-              (user-error
-               "cmacs-dbexplorer: the staged row this value was for is gone"))
-            (cmacs-dbexplorer-edit--set-insert insert-edit name text))
+      (cond
+       (unchanged (message "cmacs-dbexplorer: unchanged"))
+       (insert-edit
+        (unless (memq insert-edit cmacs-dbexplorer-edit--edits)
+          (user-error
+           "cmacs-dbexplorer: the staged row this value was for is gone"))
+        (cmacs-dbexplorer-edit--set-insert insert-edit name text))
+       (t
         (let* ((result (cmacs-dbexplorer-grid-result))
                (column (cmacs-dbexplorer-result-column-index result name))
                (row (cmacs-dbexplorer-edit--row-for-key result key)))
@@ -445,7 +476,7 @@ row sits there today."
             (user-error
              "cmacs-dbexplorer: the row this value came from is no longer \
 in the grid"))
-          (cmacs-dbexplorer-edit--set-cell result row column text))))
+          (cmacs-dbexplorer-edit--set-cell result row column text)))))
     (kill-buffer buffer)
     (pop-to-buffer grid)))
 

@@ -211,7 +211,9 @@ Set one spreadsheet cell. ROW and COL are 1-based; SHEET is a name from
 clears the cell. FORMULA is the source formula *without* its leading ~=~.
 
 Text that parses as a number is stored as a number, so it sums; anything else is
-stored as text. The cell's style index survives.
+stored as text. The cell's style index survives, and so does a comment or a
+picture in an =.ods= cell. An =.xlsx= that has formulas is also marked to be
+recalculated when it is next opened. See [[file:fidelity.org][fidelity.org]].
 
 In an OpenDocument sheet a cell covered by a merge is refused: set the cell the
 merge starts at. Overwriting the first cell of a shared =.xlsx= formula gives the
@@ -223,8 +225,9 @@ Replace one paragraph in a word processing document. ID and INDEX come from
 =cmacs-office-blocks= — pass both, and =nil= for ID when the block has none. The
 block is found by ID, falling back to INDEX.
 
-The paragraph keeps its style and its first run's character formatting;
-formatting that varied *inside* it is flattened. See [[file:fidelity.org][fidelity.org]].
+Only the words that differ are changed. The rest of the paragraph keeps its
+formatting, and pictures, notes, comments and fields in it stay in place. See
+[[file:fidelity.org][fidelity.org]].
 
 ** =(cmacs-office-set-slide-text HANDLE SLIDE INDEX TEXT)=
 
@@ -442,7 +445,7 @@ Discards every queued edit. The file is not touched.
 ** =(cmacs-office-save HANDLE)= → nil
 
 Writes queued edits back to the file the handle was opened from, then clears the
-queue.
+queue. A symbolic link is followed, not replaced.
 
 With nothing queued this does *nothing at all* — a guarantee, not an
 optimisation. With edits, untouched parts are copied through with their

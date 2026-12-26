@@ -54,7 +54,7 @@
 (declare-function cmacs-dbexplorer-edit-row-decoration "cmacs-dbexplorer-edit"
                   (result row))
 (declare-function cmacs-dbexplorer-edit-pending-inserts "cmacs-dbexplorer-edit"
-                  ())
+                  (&optional result))
 (declare-function cmacs-dbexplorer-export-menu "cmacs-dbexplorer-export" ())
 (declare-function cmacs-dbexplorer-sql "cmacs-dbexplorer-sql"
                   (&optional connection))
@@ -326,7 +326,7 @@ disagree the anchor absorbs the difference."
 (defun cmacs-dbexplorer-grid--insert-inserts (result widths right)
   "Insert the rows staged for insertion into RESULT."
   (when (fboundp 'cmacs-dbexplorer-edit-pending-inserts)
-    (dolist (edit (cmacs-dbexplorer-edit-pending-inserts))
+    (dolist (edit (cmacs-dbexplorer-edit-pending-inserts result))
       (let* ((columns (cmacs-dbexplorer-result-column-names result))
              (values (cmacs-dbexplorer-edit-values edit))
              (cells (mapcar (lambda (name)

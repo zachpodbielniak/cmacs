@@ -51,6 +51,32 @@
   (should (equal (cmacs-lql--json-value '(:a 1) 'record) '((a . 1))))
   (should (numberp (cmacs-lql--json-value (current-time) 'timestamp))))
 
+(ert-deftest cmacs-lql-json-value-raw-bytes ()
+  "A byte that is no character does not refuse the row it is in."
+  (skip-unless (fboundp 'cmacs-lql--json-value))
+  (dolist (case `(("bin\200\377x" . "bin\uFFFD\uFFFDx")
+                  (,(string-to-multibyte "a\351b") . "a\uFFFDb")
+                  (,(encode-coding-string "é" 'utf-8) . "é")
+                  (,(string #xd800 ?y #x110000) . "\uFFFDy\uFFFD")
+                  ("日本 é" . "日本 é")))
+    (should (equal (cmacs-lql--json-value (car case) 'string) (cdr case)))
+    (should (json-serialize (vector (cmacs-lql--json-value (car case) 'string)))))
+  ;; Wherever it is: in a list, in a record, in the name of a buffer.
+  (should (json-serialize (cmacs-lql--json-value '("\377") 'array)))
+  (should (json-serialize (cmacs-lql--json-value '(:a "\377") 'record)))
+  (let ((buffer (generate-new-buffer " *r\351n\377*")))
+    (unwind-protect
+        (should (json-serialize (vector (cmacs-lql--json-value buffer 'string))))
+      (kill-buffer buffer))))
+
+(ert-deftest cmacs-lql-run-over-raw-bytes ()
+  "One such value leaves the rest of its source queryable."
+  (skip-unless (cmacs-lql-available-p))
+  (let ((kill-ring (list "bin\200\377x" "plain")))
+    (let ((table (cmacs-lql-payload-table
+                  (cmacs-lql-run-sync "fetch kill_ring | summarize n = count()"))))
+      (should (equal (plist-get table :rows) '([2]))))))
+
 (ert-deftest cmacs-lql-row-object-plist-and-alist ()
   "A row may be a plist or an alist; both serialise the same."
   (skip-unless (fboundp 'cmacs-lql--row-object))

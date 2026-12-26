@@ -19,14 +19,16 @@
  *          three -- two before, the edited one, the rest after.  Get
  *          this wrong and every column to the right shifts.
  *
- * Only the sheet's own part is touched; the rest of the package is
- * never even read. */
+ * Only the sheet's own part is touched -- except that an .xlsx with
+ * formulas is also marked to be recalculated, see
+ * xlsx_recalculate_on_load. */
 
 #include <config.h>
 
 #ifdef HAVE_CMACS_OFFICE
 
 #include "cmacs-office-sheet.h"
+#include "cmacs-office-extract.h"
 #include "cmacs-office-xml.h"
 
 #include <libxml/parser.h>
@@ -519,14 +521,195 @@ xlsx_under_merge (xmlNode *root, gint row, gint col)
   return under;
 }
 
+/* Remove from PART every child of the root whose ATTR ends in SUFFIX.  The
+   part is queued only when there was one. */
+static gboolean
+drop_entries (CmacsOfficePackage *pkg, const gchar *part, const gchar *attr,
+              const gchar *suffix, GError **error)
+{
+  xmlDoc *doc = load_part (pkg, part, error);
+  xmlNode *n, *next;
+  gboolean found = FALSE, ok = TRUE;
+
+  if (doc == NULL)
+    return FALSE;
+  for (n = cmacs_office_xml_first (cmacs_office_xml_root (doc), NULL, NULL);
+       n != NULL; n = next)
+    {
+      gchar *v = cmacs_office_xml_attr (n, attr);
+
+      next = cmacs_office_xml_next (n, NULL, NULL);
+      if (v != NULL && g_str_has_suffix (v, suffix))
+        {
+          xmlUnlinkNode (n);
+          xmlFreeNode (n);
+          found = TRUE;
+        }
+      g_free (v);
+    }
+  if (found)
+    ok = queue_doc (pkg, part, doc, error);
+  xmlFreeDoc (doc);
+  return ok;
+}
+
+/* The part that lists the workbook's formula cells, or NULL. */
+static gchar *
+xlsx_calc_chain (CmacsOfficePackage *pkg)
+{
+  GPtrArray *rels =
+    cmacs_office_package_rels (pkg, cmacs_office_package_main_part (pkg),
+                               NULL);
+  gchar *part = NULL;
+  guint i;
+
+  for (i = 0; rels != NULL && i < rels->len && part == NULL; i++)
+    {
+      CmacsOfficeRel *r = g_ptr_array_index (rels, i);
+
+      if (!r->external && r->type != NULL
+          && g_str_has_suffix (r->type, "/calcChain"))
+        part = g_strdup (r->target);
+    }
+  if (rels != NULL)
+    g_ptr_array_unref (rels);
+  return part;
+}
+
+/* Take calcChain.xml out of the package.  Excel calls a file damaged when
+   the chain names a cell that has no formula, and writes a new one when
+   there is none. */
+static gboolean
+xlsx_drop_calc_chain (CmacsOfficePackage *pkg, const gchar *chain,
+                      GError **error)
+{
+  gchar *rels =
+    cmacs_office_package_rels_part (cmacs_office_package_main_part (pkg));
+  gchar *name = g_strconcat ("/", chain, NULL);
+  gboolean ok = drop_entries (pkg, rels, "Type", "/calcChain", error)
+    && drop_entries (pkg, "[Content_Types].xml", "PartName", name, error);
+
+  if (ok && cmacs_office_zip_has_part (cmacs_office_package_zip (pkg), chain))
+    ok = cmacs_office_zip_delete_part (cmacs_office_package_zip (pkg), chain,
+                                       error);
+  g_free (name);
+  g_free (rels);
+  return ok;
+}
+
+/* Whether the XML in TEXT has an <f> element, under any prefix. */
+static gboolean
+xml_has_formula (const gchar *text)
+{
+  const gchar *p = text;
+
+  while ((p = strchr (p, '<')) != NULL)
+    {
+      const gchar *q = ++p;
+
+      while (g_ascii_isalnum (*q) || *q == '_' || *q == '-' || *q == '.')
+        q++;
+      if (*q == ':')
+        p = q + 1;
+      if (*p == 'f' && (p[1] == '>' || p[1] == '/' || g_ascii_isspace (p[1])))
+        return TRUE;
+    }
+  return FALSE;
+}
+
+/* Whether any sheet but EXCEPT has a formula.  A sheet that cannot be read
+   might: a recalculation that was not needed costs nothing. */
+static gboolean
+xlsx_other_formulas (CmacsOfficePackage *pkg, const gchar *except)
+{
+  CmacsOfficeZip *zip = cmacs_office_package_zip (pkg);
+  GPtrArray *rels =
+    cmacs_office_package_rels (pkg, cmacs_office_package_main_part (pkg),
+                               NULL);
+  gboolean found = FALSE;
+  guint i;
+
+  for (i = 0; rels != NULL && i < rels->len && !found; i++)
+    {
+      CmacsOfficeRel *r = g_ptr_array_index (rels, i);
+      guint64 size = 0;
+      guint8 *bytes;
+
+      if (r->external || r->type == NULL
+          || !g_str_has_suffix (r->type, "/worksheet")
+          || g_strcmp0 (r->target, except) == 0)
+        continue;
+      if (cmacs_office_zip_part_size (zip, r->target, &size, NULL)
+          && size > CMACS_OFFICE_SHEET_MAX_DOM)
+        {
+          found = TRUE;
+          break;
+        }
+      bytes = cmacs_office_zip_read_part (zip, r->target, NULL, NULL);
+      found = bytes == NULL || xml_has_formula ((const gchar *) bytes);
+      g_free (bytes);
+    }
+  if (rels != NULL)
+    g_ptr_array_unref (rels);
+  return found;
+}
+
+/* Have the workbook worked out afresh when it is next opened, if it has
+   formulas.  What the file stores as their results was right before this
+   edit, and a program that trusts it shows sums of what is not there. */
+static gboolean
+xlsx_recalculate_on_load (CmacsOfficePackage *pkg, const gchar *sheet,
+                          gboolean has_formula, GError **error)
+{
+  const gchar *before[] = { "definedNames", "externalReferences",
+                            "functionGroups", "sheets", NULL };
+  const gchar *part = cmacs_office_package_main_part (pkg);
+  xmlDoc *doc = load_part (pkg, part, error);
+  xmlNode *root, *calc;
+  gchar *v;
+  gboolean set, ok = TRUE;
+  guint i;
+
+  if (doc == NULL)
+    return FALSE;
+  root = cmacs_office_xml_root (doc);
+  calc = cmacs_office_xml_child (root, "calcPr", NS_S);
+  v = cmacs_office_xml_attr (calc, "fullCalcOnLoad");
+  set = g_strcmp0 (v, "1") == 0 || g_strcmp0 (v, "true") == 0;
+  g_free (v);
+
+  if (!set && (has_formula || xlsx_other_formulas (pkg, sheet)))
+    {
+      if (calc == NULL)
+        {
+          xmlNode *at = NULL;
+
+          /* The order of a workbook's children is fixed. */
+          for (i = 0; before[i] != NULL && at == NULL; i++)
+            at = cmacs_office_xml_child (root, before[i], NS_S);
+          calc = xmlNewDocNode (doc, root->ns, (const xmlChar *) "calcPr",
+                                NULL);
+          if (at != NULL)
+            xmlAddNextSibling (at, calc);
+          else
+            xmlAddChild (root, calc);
+        }
+      xmlSetProp (calc, (const xmlChar *) "fullCalcOnLoad",
+                  (const xmlChar *) "1");
+      ok = queue_doc (pkg, part, doc, error);
+    }
+  xmlFreeDoc (doc);
+  return ok;
+}
+
 static gboolean
 xlsx_set (CmacsOfficePackage *pkg, const gchar *part, gint row, gint col,
           const gchar *text, const gchar *formula, GError **error)
 {
   xmlDoc *doc;
   xmlNode *root, *data, *r, *c;
-  gchar *ref;
-  gboolean ok;
+  gchar *ref, *chain;
+  gboolean ok, chained;
 
   doc = load_part (pkg, part, error);
   if (doc == NULL)
@@ -554,6 +737,8 @@ xlsx_set (CmacsOfficePackage *pkg, const gchar *part, gint row, gint col,
 
   /* Attributes other than the value -- notably `s', the style index --
      survive, because only the value children are replaced. */
+  chained = cmacs_office_xml_child (c, "f", NS_S) != NULL
+    || (formula != NULL && *formula != '\0');
   xlsx_unshare_formula (data, c, row, col);
   xlsx_clear_value (c);
 
@@ -581,7 +766,16 @@ xlsx_set (CmacsOfficePackage *pkg, const gchar *part, gint row, gint col,
         }
     }
 
-  ok = queue_doc (pkg, part, doc, error);
+  /* These before the sheet: on their own they change no value, so if the
+     last of the three fails there is nothing to take back. */
+  chain = xlsx_calc_chain (pkg);
+  ok = xlsx_recalculate_on_load (pkg, part,
+                                 chain != NULL
+                                 || cmacs_office_xml_find (data, "f", NS_S),
+                                 error)
+    && (chain == NULL || !chained || xlsx_drop_calc_chain (pkg, chain, error))
+    && queue_doc (pkg, part, doc, error);
+  g_free (chain);
   xmlFreeDoc (doc);
   return ok;
 }
@@ -745,13 +939,48 @@ find_ns (xmlNode *node, const gchar *href, const gchar *prefix)
   return ns;
 }
 
+/* Make TEXT, a paragraph to a line, what CELL says.  The paragraphs that
+   are there are reworded rather than replaced, and what else is in the
+   cell -- a comment, a chart, a picture -- is left alone. */
+static void
+ods_set_text (xmlNode *cell, const gchar *text, xmlNs *text_ns)
+{
+  gchar **lines = g_strsplit (text != NULL ? text : "", "\n", -1);
+  xmlNode *p = cmacs_office_xml_first (cell, "p", NS_ODF_TEXT), *last = NULL;
+  guint i = 0;
+
+  while (p != NULL)
+    {
+      xmlNode *next = cmacs_office_xml_next (p, "p", NS_ODF_TEXT);
+
+      cmacs_office_extract_odf_set_paragraph (p, lines[i] ? lines[i] : "");
+      if (lines[i] == NULL && p->children == NULL)
+        {
+          xmlUnlinkNode (p);
+          xmlFreeNode (p);
+        }
+      else
+        last = p;
+      if (lines[i] != NULL)
+        i++;
+      p = next;
+    }
+  for (; lines[i] != NULL; i++)
+    {
+      p = xmlNewDocNode (cell->doc, text_ns, (const xmlChar *) "p", NULL);
+      last = last ? xmlAddNextSibling (last, p) : xmlAddChild (cell, p);
+      cmacs_office_extract_odf_set_paragraph (last, lines[i]);
+    }
+  g_strfreev (lines);
+}
+
 static gboolean
 ods_set (CmacsOfficePackage *pkg, const gchar *part, const gchar *sheet,
          gint row, gint col, const gchar *text, const gchar *formula,
          GError **error)
 {
   xmlDoc *doc;
-  xmlNode *root, *body, *sp, *table = NULL, *r, *c, *kid;
+  xmlNode *root, *body, *sp, *table = NULL, *r, *c;
   xmlNs *table_ns, *office_ns, *text_ns;
   gboolean ok;
 
@@ -801,16 +1030,8 @@ ods_set (CmacsOfficePackage *pkg, const gchar *part, const gchar *sheet,
       return FALSE;
     }
 
-  /* Drop the old content and value typing, keeping style attributes. */
-  kid = c->children;
-  while (kid != NULL)
-    {
-      xmlNode *next = kid->next;
-
-      xmlUnlinkNode (kid);
-      xmlFreeNode (kid);
-      kid = next;
-    }
+  /* Replace the text and the value typing, keeping style attributes. */
+  ods_set_text (c, text, text_ns);
   xmlUnsetNsProp (c, office_ns, (const xmlChar *) "value-type");
   xmlUnsetNsProp (c, office_ns, (const xmlChar *) "value");
   xmlUnsetNsProp (c, office_ns, (const xmlChar *) "string-value");
@@ -837,9 +1058,6 @@ ods_set (CmacsOfficePackage *pkg, const gchar *part, const gchar *sheet,
       else
         xmlSetNsProp (c, office_ns, (const xmlChar *) "value-type",
                       (const xmlChar *) "string");
-
-      xmlNewTextChild (c, text_ns, (const xmlChar *) "p",
-                       (const xmlChar *) text);
     }
 
   ok = queue_doc (pkg, part, doc, error);

@@ -301,6 +301,7 @@ searching, for yanking, and for handing to an agent."
   (let ((new (cmacs-office-open cmacs-office--source)))
     (cmacs-office-close cmacs-office--handle)
     (setq cmacs-office--handle new)
+    (when buffer-file-name (set-visited-file-modtime))
     (cmacs-office--render cmacs-office--handle))
   (message "Reverted %s" (file-name-nondirectory cmacs-office--source)))
 
@@ -416,8 +417,10 @@ reaches the file.  A VALUE beginning with `=' is stored as a formula."
                (substitute-command-keys
                 "\\[cmacs-office-save-document] to write it back")))))
 
-(defun cmacs-office-save-document ()
+(defun cmacs-office-save-document (&optional checked)
   "Write queued edits back to the document this buffer projects.
+Ask first when the file changed on disk since it was read, unless
+CHECKED says that has been asked.
 
 Named apart from the `cmacs-office-save' primitive on purpose: an Elisp
 function sharing a DEFUN's name would silently replace it."
@@ -426,7 +429,18 @@ function sharing a DEFUN's name would silently replace it."
     (user-error "Not an Office projection buffer"))
   (if (not (cmacs-office-dirty-p cmacs-office--handle))
       (message "No unsaved changes")
+    ;; A save writes whole parts, as they were read plus the edits, so
+    ;; what another program wrote to the same part since would be undone.
+    (unless (or checked
+                (null buffer-file-name)
+                (verify-visited-file-modtime (current-buffer))
+                (yes-or-no-p
+                 (format "%s has changed on disk since it was read.  Save \
+over those changes? "
+                         (file-name-nondirectory cmacs-office--source))))
+      (user-error "Not saved; `revert-buffer' reads the document again"))
     (cmacs-office-save cmacs-office--handle)
+    (when buffer-file-name (set-visited-file-modtime))
     (cmacs-office--render cmacs-office--handle)
     (message "Wrote %s" (file-name-nondirectory cmacs-office--source))))
 
@@ -547,7 +561,8 @@ write the buffer text out.  Without it, saving a buffer still visiting
 report.docx would put org text into report.docx.  Returns non-nil to
 say the save is handled, and signals when there is no document behind
 the buffer to save."
-  (cmacs-office-save-document)
+  ;; `save-buffer' asks about a file that changed before it gets here.
+  (cmacs-office-save-document t)
   t)
 
 (defun cmacs-office--revert (&rest _)

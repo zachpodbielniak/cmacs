@@ -11,6 +11,7 @@
 #ifdef HAVE_CMACS_OFFICE
 
 #include "cmacs-office-sheet.h"
+#include "cmacs-office-extract.h"
 #include "cmacs-office-xml.h"
 
 #include <stdlib.h>
@@ -20,6 +21,7 @@
   "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 #define NS_ODF_OFFICE "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
 #define NS_ODF_TABLE  "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+#define NS_ODF_TEXT   "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 
 #define REL_WORKSHEET_SUFFIX     "/worksheet"
 #define REL_SHARED_STRINGS_SUFFIX "/sharedStrings"
@@ -252,6 +254,29 @@ xlsx_sheets (CmacsOfficePackage *pkg, GPtrArray **parts_out, GError **error)
   return names;
 }
 
+/* The text of NODE, a shared string or an inline one: its own, or that
+   of its runs.  Everything else in it is about the text -- the reading
+   (rPh) printed over Japanese, which is not part of the value. */
+static gchar *
+xlsx_string (xmlNode *node)
+{
+  GString *out = g_string_new (NULL);
+  xmlNode *n;
+
+  for (n = cmacs_office_xml_first (node, NULL, NS_S); n != NULL;
+       n = cmacs_office_xml_next (n, NULL, NS_S))
+    {
+      xmlNode *t = cmacs_office_xml_is (n, "r", NS_S)
+        ? cmacs_office_xml_child (n, "t", NS_S)
+        : cmacs_office_xml_is (n, "t", NS_S) ? n : NULL;
+      gchar *text = cmacs_office_xml_text (t);
+
+      g_string_append (out, text);
+      g_free (text);
+    }
+  return g_string_free (out, FALSE);
+}
+
 /* The string pool.  Indices in cells refer into this by position. */
 static GPtrArray *
 xlsx_shared_strings (CmacsOfficePackage *pkg)
@@ -292,7 +317,7 @@ xlsx_shared_strings (CmacsOfficePackage *pkg)
   for (n = cmacs_office_xml_first (cmacs_office_xml_root (doc), "si", NS_S);
        n != NULL;
        n = cmacs_office_xml_next (n, "si", NS_S))
-    g_ptr_array_add (out, cmacs_office_xml_text (n));
+    g_ptr_array_add (out, xlsx_string (n));
 
   xmlFreeDoc (doc);
   return out;
@@ -360,7 +385,7 @@ xlsx_cells (CmacsOfficePackage *pkg, const gchar *sheet, const gchar *part,
             {
               xmlNode *is = cmacs_office_xml_child (c, "is", NS_S);
 
-              text = cmacs_office_xml_text (is);
+              text = xlsx_string (is);
             }
           else if (v != NULL)
             text = cmacs_office_xml_text (v);
@@ -457,6 +482,29 @@ cmacs_office_ods_repeat (xmlNode *node, const gchar *attr)
   return (gint) CLAMP (n, 1, CMACS_OFFICE_ODS_MAX_INDEX);
 }
 
+/* What CELL says: its paragraphs, one to a line.  A comment, a chart or a
+   picture in the cell has text of its own, which is not the cell's. */
+static gchar *
+ods_text (xmlNode *cell)
+{
+  GString *out = g_string_new (NULL);
+  gboolean first = TRUE;
+  xmlNode *p;
+
+  for (p = cmacs_office_xml_first (cell, "p", NS_ODF_TEXT); p != NULL;
+       p = cmacs_office_xml_next (p, "p", NS_ODF_TEXT))
+    {
+      gchar *text = cmacs_office_extract_odf_paragraph (p);
+
+      if (!first)
+        g_string_append_c (out, '\n');
+      first = FALSE;
+      g_string_append (out, text);
+      g_free (text);
+    }
+  return g_string_free (out, FALSE);
+}
+
 static void
 ods_table (xmlNode *table, GPtrArray *out)
 {
@@ -499,7 +547,7 @@ ods_table (xmlNode *table, GPtrArray *out)
                   continue;
                 }
 
-              text = cmacs_office_xml_text (cell);
+              text = ods_text (cell);
               formula = cmacs_office_xml_attr (cell, "formula");
               g_strchomp (text);
 

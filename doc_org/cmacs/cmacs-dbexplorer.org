@@ -220,7 +220,7 @@ all of it lands or none of it does.
 
 | Key       | Effect                                       |
 |-----------+----------------------------------------------|
-| =e=       | Edit the cell at point (=C-u e= stages NULL) |
+| =e=       | Edit the cell at point (=C-u e= stages NULL); an unchanged value stages nothing, a BLOB is refused |
 | =i=       | Insert a row                                 |
 | =D=       | Stage a delete of the row at point           |
 | =u= / =U= | Unstage the change at point / all of them    |

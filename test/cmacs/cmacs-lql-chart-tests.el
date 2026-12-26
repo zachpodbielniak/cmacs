@@ -175,6 +175,21 @@ every one of them before anything can stop it."
     (let ((d (cmacs-lql-chart-with (cmacs-lql-chart-with c '(:by "host")) '(:by nil))))
       (should-not (plist-get (cmacs-lql-chart-describe d) :by)))))
 
+(ert-deftest cmacs-lql-chart-test-log-axis-of-stacked-bars ()
+  "A log axis over stacked bytes is drawn at once, and has bars on it.
+The top of the axis was the sum and not its logarithm: a tick for every
+byte, in C on the editor's own thread."
+  (skip-unless (fboundp 'cmacs-lql--chart-draw))
+  (let* ((c (cmacs-lql-chart-from-rows
+             '(("d" . "String") ("m" . "String") ("bytes" . "Double"))
+             ;; Small enough that the old code finishes, and fails here.
+             (list (vector "a" "x" 1e5) (vector "a" "y" 5e4) (vector "b" "x" 1e5))
+             '(:kind "stacked_bar" :x "d" :y "bytes" :by "m" :log-y t)))
+         (text (cmacs-lql-chart-text c 60 10 t)))
+    (should (string-search "█" text))
+    (should (string-search "1M" text))
+    (should (< (length (car (cmacs-lql-chart-svg c 400 200 "nord"))) 20000))))
+
 (ert-deftest cmacs-lql-chart-test-text-roles ()
   (skip-unless (fboundp 'cmacs-lql--chart-draw))
   (let* ((c (cmacs-lql-chart-from-rows cmacs-lql-chart-tests--columns

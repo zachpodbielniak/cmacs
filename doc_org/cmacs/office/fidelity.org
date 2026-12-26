@@ -37,19 +37,25 @@ read, so none of them are rewritten.
 
 * What is NOT guaranteed
 
-** Editing flattens formatting that varied inside a block
+** What an edited paragraph keeps
 
-Replacing a paragraph or a slide shape keeps its own style and the character
-properties of its *first run*. Formatting that varied *within* the block does
-not survive: a sentence with one bold word comes back in the first run's style
-throughout.
+=cmacs-office-set-block= compares the new text with the old and changes only the words that differ. A new word takes the formatting of the words it replaces, or of the ones it follows; every word that stays keeps its own, the bold one included.
 
-This is a real loss and worth knowing before you edit prose that carries inline
-emphasis. It is bounded, though — everything outside the edited block, and every
-other part of the package, is untouched.
+What plain text cannot say is not part of the comparison and stays where it was: pictures, text boxes, footnote references, the ends and the marker of a comment, bookmarks, page breaks, tracked deletions, and the code of a field (a page number, a cross-reference). When you rewrite the words a field shows, you edit its result, and the program that next updates the field puts its own back. A link stays as long as any of its text does.
 
-Editing a cell has no equivalent problem: a cell's value and its formatting are
-separate attributes, so the style index survives untouched.
+Setting a paragraph to the text it already has queues nothing.
+
+A slide shape is different: all its paragraphs become one, in the character formatting of its *first run*, and formatting that varied inside it is lost.
+
+Editing a cell changes the value and not the style, which are separate attributes. In =.ods=, a comment, chart or picture pinned to the cell stays; the lines of a value become the paragraphs of the cell.
+
+** An edited =.xlsx= with formulas is recalculated when opened
+
+The results a workbook stores for its formulas were right before the edit. This build does not work them out again, so it sets =fullCalcOnLoad= in =xl/workbook.xml=, and a spreadsheet program does it on opening the file; until then the cells that depend on the edited one show their old values, here as well. When a formula is replaced, =xl/calcChain.xml= goes too, with its relationship and content type: it lists the formula cells, Excel reports a file as damaged when it names one that is not there, and writes a new one when there is none. A workbook with no formulas has only its one sheet part rewritten.
+
+** Saving over someone else's changes
+
+A save writes whole parts, so it would undo what another program changed in the same part since the document was opened. The projection buffer asks first, and =revert-buffer= reads the document again. The primitives (=cmacs-office-save=) do not ask. A document reached through a symbolic link is saved to the file the link names, and the link stays.
 
 ** Everything is capped at 64 MB per part
 
@@ -98,7 +104,11 @@ as the text the XML contains. Deliberately excluded:
   of tracked changes — and including them would produce a projection that
   silently disagrees with Word and LibreOffice.
 - **Comment and footnote bodies.** They are separate parts or separate
-  subtrees, not body text.
+  subtrees, not body text. The comment on an =.ods= cell is not part of its value.
+- **Reading aids.** Furigana printed over a word (=.xlsx=, =.docx=, OpenDocument) is not part of the word.
+- **Alt text and duplicates.** A picture's description, and the copy of a text box kept for older versions of Word.
+
+A text box is listed as blocks of its own, after the paragraph it is anchored in.
 
 Also not modelled yet: tables come back as their constituent paragraphs rather
 than as table structure, and inline formatting (bold, links, footnote markers)

@@ -113,6 +113,9 @@ GPtrArray *cmacs_office_package_rels (CmacsOfficePackage *pkg,
                                       const gchar *part,
                                       GError **error);
 
+/* The name of the part those are declared in.  Transfer full. */
+gchar *cmacs_office_package_rels_part (const gchar *source);
+
 /* Document properties, normalised across both families onto shared
    keys: title, subject, description, creator, last-modified-by,
    keywords, created, modified, generator.  Absent properties are

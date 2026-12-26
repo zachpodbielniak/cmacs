@@ -1147,7 +1147,6 @@ gnucalc_diagnose (CmacsLspServer *server, CmacsLspDocument *doc)
 
   params = json_builder_get_root (b);
   cmacs_lsp_send_notification ("textDocument/publishDiagnostics", params);
-  json_node_unref (params);
   g_object_unref (b);
   g_array_unref (vars);
 }

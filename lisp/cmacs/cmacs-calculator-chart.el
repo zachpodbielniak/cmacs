@@ -132,9 +132,13 @@ buffer rather than returning an insertable string."
 ;;; Series helpers
 
 (defun cmacs-calculator-chart--series-points (series)
-  "Return the numeric (X . Y) points of SERIES, dropping non-numeric ones."
-  (seq-filter (lambda (p) (and (numberp (car-safe p)) (numberp (cdr-safe p))))
-              (plist-get series :points)))
+  "Return the numeric (X . Y) points of SERIES, dropping non-numeric ones.
+They come back as floats: every scale is a division, and between integers
+that one truncates."
+  (let (out)
+    (dolist (p (plist-get series :points) (nreverse out))
+      (when (and (numberp (car-safe p)) (numberp (cdr-safe p)))
+        (push (cons (float (car p)) (float (cdr p))) out)))))
 
 (defun cmacs-calculator-chart--color (series index)
   "Return the colour for SERIES, falling back to palette entry INDEX."
@@ -163,7 +167,9 @@ line rather than collapsing to a division by zero."
   "Return about COUNT round tick values spanning LO to HI.
 Picks a 1/2/5 x 10^n step so labels read as round numbers instead of
 whatever the data bounds happen to be."
-  (let* ((span (- hi lo))
+  (let* ((lo (float lo))
+         (hi (float hi))
+         (span (- hi lo))
          (raw (/ span (max 1 count)))
          (mag (expt 10 (floor (log raw 10))))
          (norm (/ raw mag))

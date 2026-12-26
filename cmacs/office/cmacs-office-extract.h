@@ -84,12 +84,14 @@ GPtrArray *cmacs_office_extract (CmacsOfficePackage *pkg, GError **error);
  * document with the SAME traversal that produced them -- if the two
  * ever disagreed, an edit would land on the wrong paragraph.
  *
- * Fidelity.  The paragraph keeps its own properties (its style, its
- * outline level) and the character properties of its first run, but
- * formatting that VARIED within the paragraph is flattened: a sentence
- * with one bold word comes back with the replacement text in the first
- * run's style throughout.  Everything outside the paragraph, and every
- * other part of the package, is untouched.
+ * Fidelity.  Only the words that differ from what is there are changed,
+ * and they take the formatting of the text they replace, or of the text
+ * they follow.  The rest of the paragraph keeps its own, and whatever
+ * plain text cannot say -- pictures, notes, comments, fields, bookmarks --
+ * stays where it was.  A link goes only when all of its text does.
+ * Everything outside the paragraph, and every other part of the package,
+ * is untouched; when TEXT is what the block already says, nothing is
+ * queued at all.
  *
  * Editing needs the part as a tree, so it is subject to the same size
  * ceiling as the spreadsheet editor. */
@@ -98,6 +100,15 @@ gboolean cmacs_office_extract_set_block (CmacsOfficePackage *pkg,
                                          gint index,
                                          const gchar *text,
                                          GError **error);
+
+/* The text of P, an ODF paragraph, as a block would give it (transfer
+   full), and making it TEXT the way cmacs_office_extract_set_block does.
+   A spreadsheet's cells are made of these.  (An xmlNode by its struct
+   name, so that this needs no libxml2.) */
+struct _xmlNode;
+gchar *cmacs_office_extract_odf_paragraph (struct _xmlNode *p);
+void   cmacs_office_extract_odf_set_paragraph (struct _xmlNode *p,
+                                               const gchar *text);
 
 /* Replace the text of one slide shape, queueing the modified part.
  *

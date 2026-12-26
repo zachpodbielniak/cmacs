@@ -266,7 +266,7 @@ file alongside the source on save."
   (interactive)
   (unless (buffer-file-name)
     (user-error "Buffer is not visiting a file"))
-  (let* ((line (line-number-at-pos))
+  (let* ((line (line-number-at-pos nil t))
          (hash (cmacs-ink-marginalia--hash-line line))
          (capture
           (org-ex-ink-capture
@@ -288,7 +288,9 @@ file alongside the source on save."
                       :height    cmacs-ink-marginalia-default-height
                       :created   (time-convert (current-time) 'integer)
                       :strokes-string text)))
-        (cmacs-ink-marginalia--bind-anchor anchor)
+        (save-restriction
+          (widen)
+          (cmacs-ink-marginalia--bind-anchor anchor))
         (cmacs-ink-marginalia--make-overlay anchor)
         (push anchor cmacs-ink-marginalia--anchors)
         (setq cmacs-ink-marginalia--dirty t) (cmacs-ink--save)

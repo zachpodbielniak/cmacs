@@ -104,7 +104,12 @@ gint cmacs_office_ods_repeat (struct _xmlNode *node, const gchar *attr);
  * is rewritten in place, and the part is re-serialised.  Everything
  * else in that part -- styles, column widths, merges, conditional
  * formatting, anything this build does not model -- is carried through
- * untouched, and every OTHER part of the package is never even read.
+ * untouched, and every OTHER part of the package stays as it is -- but
+ * for one thing.  In an .xlsx with formulas the results stored in the
+ * file, and calcChain.xml, which lists the cells to work out, no longer
+ * hold; the workbook is marked to be recalculated when it is next opened,
+ * and the list, which programs make anew, is dropped with the formula it
+ * named.
  *
  * Because it needs a tree, editing keeps the CMACS_OFFICE_SHEET_MAX_DOM
  * ceiling that streaming reads do not.  That is a deliberate trade:

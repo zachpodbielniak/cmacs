@@ -488,10 +488,11 @@ and pass nil for ID when the block has none.
 Applies to word processing documents.  Presentations and spreadsheets
 have their own shapes; use `cmacs-office-set-cell' for the latter.
 
-The paragraph keeps its own style and the character formatting of its
-first run, but formatting that VARIED inside the paragraph is
-flattened: a sentence with one bold word comes back in the first run's
-style throughout.  Everything outside the paragraph, and every other
+Only the words that differ are changed; they take the formatting of the
+text they replace or follow.  The rest of the
+paragraph keeps its own formatting, and pictures, notes, comments,
+fields and bookmarks in it stay where they were.  A link goes when all
+of its text does.  Everything outside the paragraph, and every other
 part of the package, is untouched.
 
 The edit is queued; `cmacs-office-save' is what reaches the file.
@@ -574,7 +575,9 @@ cell the merge starts at.
 The edit is queued like every other, so nothing reaches the file until
 `cmacs-office-save'.  Only the one sheet part is rewritten, and within
 it only the one cell element -- styles, column widths, merges and
-everything else this build does not model are carried through.
+everything else this build does not model are carried through, a comment
+or a picture in the cell itself included.  An .xlsx with formulas is also
+marked to be recalculated when a spreadsheet program next opens it.
 
 \(fn HANDLE SHEET ROW COL &optional TEXT FORMULA)  */)
   (Lisp_Object handle, Lisp_Object sheet, Lisp_Object row, Lisp_Object col,

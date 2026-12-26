@@ -188,14 +188,15 @@ planning and the match syntax instead of reimplementing a parser."
 (defun cmacs-edit-tools--org-goto-heading (heading where do-create)
   "Move point to where text goes under HEADING; return the heading's level.
 
-HEADING is an exact title or a slash-separated outline path.  WHERE is
+HEADING is an exact title or a slash-separated outline path; a title that
+has a slash in it is found before HEADING is read as a path.  WHERE is
 \"top\", \"subtree-end\" or anything else for the end of the entry's own
 body, before its child headings.  With DO-CREATE, missing path
 components are created, bottom-up from the deepest one that exists."
   (let* ((comps (split-string heading "/" t))
-         (m (or (and (= (length comps) 1)
-                     (org-find-exact-headline-in-buffer
-                      (car comps) (current-buffer)))
+         (m (or (org-find-exact-headline-in-buffer
+                 (if (cdr comps) heading (or (car comps) heading))
+                 (current-buffer))
                 (ignore-errors
                   (org-find-olp comps (current-buffer))))))
     (when (and (not m) (not do-create))

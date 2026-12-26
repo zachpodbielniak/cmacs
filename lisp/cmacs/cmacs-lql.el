@@ -215,6 +215,16 @@ always talks to the server it was built with."
       (error "cmacs-lql: unknown column type %S (one of %s)" type
              (mapconcat (lambda (c) (symbol-name (car c))) cmacs-lql--types " "))))
 
+(defun cmacs-lql--json-string (string)
+  "STRING as `json-serialize' takes it: without properties, and valid UTF-8.
+A kill or a file name may hold bytes that are no character at all, and
+one of them would refuse the whole source; each is shown as U+FFFD."
+  (let ((string (substring-no-properties string)))
+    (unless (multibyte-string-p string)
+      (setq string (decode-coding-string string 'utf-8)))
+    (replace-regexp-in-string (rx (not (any (0 . #xd7ff) (#xe000 . #x10ffff))))
+                              "\uFFFD" string t t)))
+
 (defun cmacs-lql--json-value (value type)
   "VALUE as something `json-serialize' takes, for a column of TYPE."
   (cond
@@ -224,10 +234,10 @@ always talks to the server it was built with."
    ;; chart of the rows shown) says false and null as the parser did.
    ((memq value '(:false :null)) value)
    ((null value) :null)
-   ((stringp value) (substring-no-properties value))
+   ((stringp value) (cmacs-lql--json-string value))
    ((numberp value) value)
-   ((symbolp value) (symbol-name value))
-   ((bufferp value) (buffer-name value))
+   ((symbolp value) (cmacs-lql--json-string (symbol-name value)))
+   ((bufferp value) (cmacs-lql--json-string (or (buffer-name value) "")))
    ((markerp value) (or (marker-position value) :null))
    ((and (consp value) (eq type 'timestamp)) (float-time value))
    ((and (consp value) (keywordp (car value)))   ; a plist: a record
@@ -236,7 +246,7 @@ always talks to the server it was built with."
                                    value)))
    ((vectorp value) (vconcat (mapcar (lambda (v) (cmacs-lql--json-value v 'any))
                                      value)))
-   (t (format "%S" value))))
+   (t (cmacs-lql--json-string (format "%S" value)))))
 
 (defun cmacs-lql--plist-object (plist)
   "PLIST (keyword keys) as an alist object for `json-serialize'."

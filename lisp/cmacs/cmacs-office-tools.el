@@ -194,8 +194,9 @@ then the formula in brackets."
     "Set one spreadsheet cell and save the file.
 
 REF is like \"Sheet1!B7\", or just \"B7\" for the first sheet.  A VALUE
-beginning with `=' is stored as a formula.  Everything else in the
-document is preserved byte-for-byte."
+beginning with `=' is stored as a formula.  Every other cell, and a
+comment or picture in this one, is preserved; an .xlsx with formulas is
+also marked to be recalculated when it is next opened."
     ((path string "Absolute path to the spreadsheet")
      (ref string "Cell reference, e.g. Sheet1!B7")
      (value string "New value; a leading = makes it a formula"))
@@ -217,8 +218,10 @@ document is preserved byte-for-byte."
 INDEX comes from office_outline.  For a presentation, pass the slide
 number as SLIDE too and INDEX is the shape's position on that slide.
 
-The block keeps its style; formatting that varied inside it is
-flattened.  Nothing else in the document changes."
+Only the words that differ are changed.  The rest of the block keeps its
+formatting, and pictures, notes, comments and fields in it stay in place.
+On a slide the shape is reworded as a whole and formatting that varied
+inside it is flattened.  Nothing else in the document changes."
     ((path string "Absolute path to the document")
      (index integer "Block index from office_outline")
      (text string "Replacement text")

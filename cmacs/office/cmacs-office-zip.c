@@ -15,6 +15,7 @@
 
 #include <gio/gio.h>            /* g_file_copy, for the save-as path */
 #include <glib/gstdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <zip.h>
 
@@ -721,10 +722,24 @@ reopen (CmacsOfficeZip *zip, GError **error)
   return TRUE;
 }
 
+/* PATH with symbolic links followed.  Saving renames a new file over the
+   old, and over a link that would put a file where the link was and leave
+   the document it named as it had been.  Transfer full. */
+static gchar *
+real_path (const gchar *path)
+{
+  char *real = realpath (path, NULL);
+  gchar *out = g_strdup (real != NULL ? real : path);
+
+  free (real);
+  return out;
+}
+
 gboolean
 cmacs_office_zip_save (CmacsOfficeZip *zip, GError **error)
 {
   gboolean ok;
+  gchar *path;
 
   g_return_val_if_fail (zip != NULL, FALSE);
 
@@ -740,7 +755,9 @@ cmacs_office_zip_save (CmacsOfficeZip *zip, GError **error)
   zip_discard (zip->za);
   zip->za = NULL;
 
-  ok = apply_pending (zip, zip->path, error);
+  path = real_path (zip->path);
+  ok = apply_pending (zip, path, error);
+  g_free (path);
 
   if (!reopen (zip, ok ? error : NULL))
     return FALSE;
@@ -758,19 +775,28 @@ cmacs_office_zip_save_as (CmacsOfficeZip *zip, const gchar *dest,
   GFile *src_f, *dst_f;
   gboolean copied;
   GError *local = NULL;
+  gchar *from, *to;
+  gboolean same, ok;
 
   g_return_val_if_fail (zip != NULL, FALSE);
   g_return_val_if_fail (dest != NULL, FALSE);
 
-  if (g_strcmp0 (dest, zip->path) == 0)
-    return cmacs_office_zip_save (zip, error);
+  from = real_path (zip->path);
+  to = real_path (dest);
+  same = g_strcmp0 (from, to) == 0;
+  g_free (from);
+  if (same)
+    {
+      g_free (to);
+      return cmacs_office_zip_save (zip, error);
+    }
 
   /* Copy first, then edit the copy: the original is never at risk, so
      a failed export leaves the source document exactly as it was.
      With nothing queued this is the whole operation, which makes
      save-as of an untouched package a byte-exact file copy. */
   src_f = g_file_new_for_path (zip->path);
-  dst_f = g_file_new_for_path (dest);
+  dst_f = g_file_new_for_path (to);
   copied = g_file_copy (src_f, dst_f, G_FILE_COPY_OVERWRITE,
                         NULL, NULL, NULL, &local);
   g_object_unref (src_f);
@@ -782,16 +808,16 @@ cmacs_office_zip_save_as (CmacsOfficeZip *zip, const gchar *dest,
                    "cannot copy package to %s: %s", dest,
                    local ? local->message : "unknown error");
       g_clear_error (&local);
+      g_free (to);
       return FALSE;
     }
-
-  if (!cmacs_office_zip_dirty (zip))
-    return TRUE;
 
   /* Deliberately does NOT clear the pending set or retarget `path'.
      save-as is an export here: the in-memory document still carries
      its edits relative to the file it was opened from. */
-  return apply_pending (zip, dest, error);
+  ok = !cmacs_office_zip_dirty (zip) || apply_pending (zip, to, error);
+  g_free (to);
+  return ok;
 }
 
 #endif /* HAVE_CMACS_OFFICE */
