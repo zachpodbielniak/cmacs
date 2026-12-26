@@ -14,6 +14,7 @@
 #ifdef HAVE_CMACS_CPATCH
 
 #include "lisp.h"
+#include "comp.h"
 #include "cmacs-cpatch.h"
 #include "cmacs-cintrospect-defun.h"
 #include "cmacs-cintrospect.h"
@@ -63,6 +64,38 @@ entry_name (CmacsCpatchEntry *e)
   return e->target_name ? build_string (e->target_name) : Qnil;
 }
 
+/* Make every caller of the DEFUN SUBR that ran OLD run NEW.
+
+   The interpreter and the byte code VM read the Lisp_Subr.  Native code
+   does not: it calls through a table of addresses, filled when Emacs
+   started and shared by every .eln.  Swapping the Lisp_Subr alone left
+   all of the bundled Lisp calling the old code.  */
+static void
+swap_defun (Lisp_Object subr, void *old, void *new)
+{
+  cmacs_cintrospect_defun_swap_fn (subr, new);
+#ifdef HAVE_NATIVE_COMP
+  cmacs_comp_swap_primitive (subr, old, new);
+#endif
+}
+
+/* Why a detour of a function of SIZE bytes would be unsafe, written to
+   BUF, or NULL when it is not.  */
+static const char *
+detour_refusal (size_t size, char *buf, size_t buflen)
+{
+  size_t need = cmacs_cpatch_detour_size ();
+
+  if (need == 0 || size >= need)
+    return NULL;
+  if (size == 0)
+    snprintf (buf, buflen, "size unknown; a detour needs %zu bytes", need);
+  else
+    snprintf (buf, buflen, "only %zu bytes long; a detour needs %zu and"
+              " would overwrite the next function", size, need);
+  return buf;
+}
+
 /* Put the original code of *LINK back and drop the entry.  When that
    fails (a detour whose page cannot be made writable) the patch is still
    live: the entry stays, errno says why, and the answer is false. */
@@ -74,7 +107,7 @@ entry_restore (CmacsCpatchEntry **link)
   switch (e->kind)
     {
     case CPATCH_KIND_DEFUN_SWAP:
-      cmacs_cintrospect_defun_swap_fn (e->subr, e->original_fn);
+      swap_defun (e->subr, e->patched_fn, e->original_fn);
       break;
     case CPATCH_KIND_DETOUR:
       if (!cmacs_cpatch_detour_uninstall (&e->detour))
@@ -132,8 +165,14 @@ NEW-FN-ADDR is an integer (typically obtained from a
 `cmacs-c-compile' handle's :fn-addr).  Records the original pointer
 so `cmacs-c-unpatch-defun' can restore.
 
-The pointer write is a single aligned store; safe because Emacs Lisp
-eval is single-threaded.  Returns t on success.
+Interpreted, byte-compiled and native-compiled callers all run the new
+code.  C code that calls the C function itself does not: detour that with
+`cmacs-c-patch-function'.  Nor does compiled Lisp for the primitives it
+never calls because they have a bytecode of their own, such as `point',
+`car' and `aref'.
+
+Each write is a single aligned store; safe because Emacs Lisp eval is
+single-threaded.  Returns t on success.
 
 Runs `cmacs-cintrospect-patch-applied-hook' with a plist describing
 the patch.  */)
@@ -151,7 +190,8 @@ the patch.  */)
   if (new_fn == NULL)
     xsignal1 (Qerror, build_string ("cmacs-c-patch-defun: NULL fn-addr"));
 
-  void *old = cmacs_cintrospect_defun_swap_fn (d.subr, new_fn);
+  void *old = d.fn_ptr;
+  swap_defun (d.subr, old, new_fn);
 
   CmacsCpatchEntry *e = xmalloc (sizeof *e);
   e->kind = CPATCH_KIND_DEFUN_SWAP;
@@ -273,6 +313,9 @@ target's prologue using mprotect to temporarily make the page
 writable.  Saves the original bytes for `cmacs-c-unpatch-function'
 to restore.
 
+It is an error if the function is shorter than the trampoline, or its
+size is not known: the jump would overwrite the function after it.
+
 Caveats: the target must not currently be executing.  In
 single-threaded Lisp eval (the typical M-x case) this is trivially
 true.  Wrong arity/type signatures will SIGSEGV the next caller.  */)
@@ -281,7 +324,8 @@ true.  Wrong arity/type signatures will SIGSEGV the next caller.  */)
   CHECK_STRING (name);
   CHECK_INTEGER (new_fn_addr);
 
-  void *target = cmacs_cintrospect_function_address (SSDATA (name));
+  size_t size;
+  void *target = cmacs_cintrospect_function_address (SSDATA (name), &size);
   if (target == NULL)
     xsignal2 (Qerror,
               build_string ("cmacs-c-patch-function: target function not found"),
@@ -300,6 +344,13 @@ true.  Wrong arity/type signatures will SIGSEGV the next caller.  */)
       xsignal2 (Qerror,
                 build_string ("cmacs-c-patch-function: already patched"),
                 name);
+
+  char why[128];
+  if (detour_refusal (size, why, sizeof why) != NULL)
+    xsignal3 (Qerror,
+              build_string ("cmacs-c-patch-function: function cannot hold"
+                            " a detour"),
+              name, build_string (why));
 
   CmacsCpatchEntry *e = xmalloc (sizeof *e);
   memset (e, 0, sizeof *e);
@@ -408,30 +459,36 @@ Returns a multi-line string suitable for display.  */)
     }
 
   CHECK_STRING (target);
-  void *target_addr = cmacs_cintrospect_function_address (SSDATA (target));
+  size_t size;
+  void *target_addr = cmacs_cintrospect_function_address (SSDATA (target),
+                                                          &size);
   if (target_addr == NULL)
     return build_string ("(target function not found in DWARF)");
 
-  /* Read the existing 12 bytes (architecture-native trampoline size). */
+  /* The bytes a detour would replace. */
   uint8_t saved[CMACS_CPATCH_DETOUR_MAX_SIZE] = { 0 };
-  size_t n = 12;
+  size_t n = cmacs_cpatch_detour_size ();
   memcpy (saved, target_addr, n);
 
   char *current_hex = cmacs_cpatch_detour_format_bytes (saved, n);
   char *new_hex = cmacs_cpatch_detour_format_trampoline (target_addr, replacement);
 
+  char why[128];
+  const char *refusal = detour_refusal (size, why, sizeof why);
   char *out = NULL;
   int unused = asprintf (&out,
     "Trampoline detour preview:\n"
     "  target:      %s @ 0x%lx\n"
     "  replacement: 0x%lx\n"
     "  current bytes: %s\n"
-    "  new bytes:     %s\n",
+    "  new bytes:     %s\n%s%s%s",
     SSDATA (target),
     (unsigned long) (uintptr_t) target_addr,
     (unsigned long) (uintptr_t) replacement,
     current_hex ? current_hex : "?",
-    new_hex ? new_hex : "?");
+    new_hex ? new_hex : "?",
+    refusal ? "  REFUSED:       " : "", refusal ? refusal : "",
+    refusal ? "\n" : "");
   (void) unused;
   Lisp_Object r = build_string (out ? out : "(format failed)");
   free (out);

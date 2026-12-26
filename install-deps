@@ -12,9 +12,10 @@
 #   FreeBSD (pkg)
 #
 # Usage:
-#   ./install-deps              # install everything (system + from-source)
-#   ./install-deps --system     # system packages only
-#   ./install-deps --from-source # build crispy, bacon, gowl from deps/
+#   ./install-deps              # install the system packages
+#   ./install-deps --system     # the same
+#   ./install-deps --from-source # also install mcp-glib, crispy, bacon,
+#                                 # gowl, ... from deps/ into PREFIX
 #   ./install-deps --ldconfig   # configure /usr/local/lib64 (Linux only)
 #
 # On Fedora Silverblue / immutable systems:
@@ -208,10 +209,8 @@ set_packages_fedora () {
 	PKGS_TS=(libtree-sitter-devel)
 	# Cintrospect (runtime C self-introspection): libdw + libelf
 	# parse /proc/self/exe DWARF; libdebuginfod fetches split-debug
-	# DIEs from the distro debuginfo server; binutils-devel
-	# (libopcodes) is used by cpatch for prologue probe.
-	PKGS_INTROSPECT=(elfutils-devel elfutils-debuginfod-client-devel
-	                 binutils-devel)
+	# DIEs from the distro debuginfo server.
+	PKGS_INTROSPECT=(elfutils-devel elfutils-debuginfod-client-devel)
 	# readline-devel: crispy + bacon REPLs.  libgudev-devel: podomation's
 	# gudev-1.0 (device module).  girepository-2.0.pc ships inside
 	# glib2-devel on Fedora, so it needs no separate package here.
@@ -415,8 +414,7 @@ set_packages_debian () {
 	PKGS_TEXT=(libotf-dev libm17n-dev)
 	PKGS_JSON=(libjansson-dev)
 	PKGS_TS=(libtree-sitter-dev)
-	PKGS_INTROSPECT=(libdw-dev libelf-dev libdebuginfod-dev
-	                 binutils-dev)
+	PKGS_INTROSPECT=(libdw-dev libelf-dev libdebuginfod-dev)
 	# libgirepository-2.0-dev: GLib's integrated GIRepository 2.0
 	# (girepository-2.0.pc, <girepository/girepository.h>), used by the
 	# bacon gobject_inspector module and libregnum's GI scripting backend.
@@ -441,11 +439,14 @@ set_packages_debian () {
 	# Ubuntu 24.04's libwlroots-dev is 0.17: it installs cleanly and then
 	# fails deep in the gowl build, which reads as a cmacs bug rather
 	# than a too-old distro.
+	# On stderr: `--packages' prints a command for a shell on stdout.
 	if [[ "${wlroots_pkg}" == "libwlroots-dev" ]]; then
-		echo "NOTE: no libwlroots-0.19/0.20-dev on this release."
-		echo "      If libwlroots-dev is older than 0.19, gowl will not build:"
-		echo "      build wlroots from source, or configure --without-cmacs-gowl."
-		echo "      See doc_org/cmacs/build.org, \"Building on Ubuntu 24.04\"."
+		{
+			echo "NOTE: no libwlroots-0.19/0.20-dev on this release."
+			echo "      If libwlroots-dev is older than 0.19, gowl will not build:"
+			echo "      build wlroots from source, or configure --without-cmacs-gowl."
+			echo "      See doc_org/cmacs/build.org, \"Building on Ubuntu 24.04\"."
+		} >&2
 	fi
 	# libwayland-bin carries wayland-scanner, which gowl runs to generate
 	# its protocol sources (libwayland-dev usually pulls it in; name it so
@@ -834,7 +835,9 @@ CHECK_REQUIRED=(
 	gobject-introspection-1.0
 	json-glib-1.0 yaml-0.1 readline libsoup-3.0 libdex-1 libcmark
 	sqlite3 libetpan libpq libssh2 libxml-2.0 libpng libzip gudev-1.0
-	libzstd liblzma bzip2
+	libzstd liblzma
+	nettle hogweed libdw libelf
+	gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-audio-1.0
 	gnutls harfbuzz freetype2 fontconfig tree-sitter
 	gtk+-3.0 webkit2gtk-4.1 javascriptcoregtk-4.1
 	wayland-server wayland-client wayland-protocols xkbcommon libinput
@@ -849,10 +852,17 @@ CHECK_REQUIRED=(
 # (configure.ac probes them in a loop); elisp scripting needs none of them.
 CHECK_OPTIONAL=(
 	xcb xcb-icccm girepository-2.0
-	libdecor-0 libeis-1.0 libvirt libdw libelf libdebuginfod
-	gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0
+	libdecor-0 libeis-1.0 libvirt libdebuginfod
 	libpipewire-0.3 libpulse eigen3 luajit python3-embed gjs-1.0
 )
+
+# compiles_with <linker flag> <<< PROGRAM
+#
+# True when gcc builds the C program on stdin with the given library.
+# For what ships no .pc file, asked the way configure asks.
+compiles_with () {
+	gcc -x c -o /dev/null - "${1}" >/dev/null 2>&1
+}
 
 check_build_deps () {
 	local m missing_req=() missing_opt=() missing_bin=() b
@@ -873,6 +883,19 @@ check_build_deps () {
 	for m in "${CHECK_REQUIRED[@]}"; do
 		pkg-config --exists "${m}" 2>/dev/null || missing_req+=("${m}")
 	done
+
+	# Debian ships bzip2 without a .pc file, and configure takes the
+	# header; no distro ships a .pc file for libgccjit.
+	if ! pkg-config --exists bzip2 2>/dev/null \
+	   && ! compiles_with -lbz2 <<< '#include <stdio.h>
+#include <bzlib.h>
+int main (void) { return BZ2_bzlibVersion () == 0; }'; then
+		missing_req+=("bzip2 (<bzlib.h>)")
+	fi
+	if ! compiles_with -lgccjit <<< '#include <libgccjit.h>
+int main (void) { return gcc_jit_context_acquire () == 0; }'; then
+		missing_req+=("libgccjit (<libgccjit.h>, of this gcc's version)")
+	fi
 
 	# gowl accepts either wlroots ABI, so neither alone is required.
 	if ! pkg-config --exists wlroots-0.20 2>/dev/null && \
@@ -914,14 +937,27 @@ check_build_deps () {
 	return ${rc}
 }
 
+# In the order that works: ai-glib before what is built on it.
+FROM_SOURCE_DEPS=(mcp-glib crispy bacon gowl ai-glib podomation
+                  clawtilla/deps/libreclaw)
+
 # ── From-source CMacs dependencies ──────────────────────────────────
 # Built from deps/ and installed to PREFIX so their .so, headers,
 # pkg-config files, and GI typelibs are discoverable at runtime.
 # pkg-config names: mcp-glib-1.0, crispy, bacon-1.0, gowl,
 #                   podomation-1.0, libreclaw
+#
+# cmacs itself needs none of this: `make' builds them from deps/ and links
+# them statically.  It is for using them outside cmacs.
+#
+# Built as the Containerfile builds them.  Each dep looks for the crispy,
+# yaml-glib, ... it vendors, and admin/cmacs-submodules.sh leaves those
+# nested checkouts empty: there is one copy of each here, named below.
 
 build_from_source () {
 	local platform
+	local dep dep_dir
+	local -a canon=()
 	platform="$(detect_platform)"
 	local make_cmd="make"
 
@@ -931,12 +967,30 @@ build_from_source () {
 
 	echo "==> Building from-source dependencies (PREFIX=${PREFIX})..."
 
-	for dep in mcp-glib crispy bacon gowl podomation libreclaw; do
-		dep_dir="${SCRIPT_DIR}/deps/${dep}"
-		if [[ ! -d "${dep_dir}" ]]; then
-			echo "    SKIP ${dep} (${dep_dir} not found)"
-			continue
+	canon=(
+		"CRISPY_DIR=${SCRIPT_DIR}/deps/crispy"
+		"YAMLGLIB_DIR=${SCRIPT_DIR}/deps/yaml-glib"
+		"YAML_GLIB_DIR=${SCRIPT_DIR}/deps/yaml-glib"
+		"MCP_GLIB_DIR=${SCRIPT_DIR}/deps/mcp-glib"
+		"BACON_DIR=${SCRIPT_DIR}/deps/bacon"
+		"AI_GLIB_DIR=${SCRIPT_DIR}/deps/ai-glib"
+		"PODOMATION_DIR=${SCRIPT_DIR}/deps/podomation"
+	)
+
+	# A fresh clone has the directories, with nothing in them.
+	for dep in yaml-glib "${FROM_SOURCE_DEPS[@]}"; do
+		if [[ ! -f "${SCRIPT_DIR}/deps/${dep}/Makefile" ]]; then
+			echo "ERROR: deps/${dep} is not checked out; run" \
+			     "admin/cmacs-submodules.sh first." >&2
+			return 1
 		fi
+	done
+
+	${make_cmd} -C "${SCRIPT_DIR}/deps/yaml-glib" lib DEBUG=0 \
+		PREFIX="${PREFIX}" "${canon[@]}"
+
+	for dep in "${FROM_SOURCE_DEPS[@]}"; do
+		dep_dir="${SCRIPT_DIR}/deps/${dep}"
 		if [[ "${dep}" == "gowl" && "${platform}" == "macos" ]]; then
 			echo "    SKIP gowl (Wayland not available on macOS)"
 			continue
@@ -946,8 +1000,9 @@ build_from_source () {
 			continue
 		fi
 		echo "    Building ${dep}..."
-		${make_cmd} -C "${dep_dir}" clean all PREFIX="${PREFIX}"
-		${SUDO} ${make_cmd} -C "${dep_dir}" install PREFIX="${PREFIX}"
+		${make_cmd} -C "${dep_dir}" all PREFIX="${PREFIX}" "${canon[@]}"
+		${SUDO} ${make_cmd} -C "${dep_dir}" install PREFIX="${PREFIX}" \
+			"${canon[@]}"
 	done
 
 	# whisper.cpp: NOT built here.  The cmacs top-level
@@ -1058,10 +1113,12 @@ configure_ldconfig () {
 usage () {
 	echo "Usage: $0 [--system|--from-source|--ldconfig|--list|--packages] [PLATFORM]"
 	echo ""
-	echo "  (no args)      Install everything (system + from-source)"
-	echo "  --system       System packages only"
-	echo "  --from-source  Build mcp-glib, crispy, bacon, gowl,"
-	echo "                 podomation, libreclaw from deps/"
+	echo "  (no args)      Install the system packages; all cmacs needs"
+	echo "  --system       The same"
+	echo "  --from-source  Install mcp-glib, crispy, bacon, gowl, ai-glib,"
+	echo "                 podomation and libreclaw from deps/ into PREFIX"
+	echo "                 (/usr/local), and piper-tts for your user.  Not"
+	echo "                 needed: cmacs builds its own copies of the libraries"
 	echo "  --ldconfig     Configure library path (Linux/FreeBSD)"
 	echo "  --list         Print the grouped package list (dry run)"
 	echo "  --packages     Print one paste-ready install command"
@@ -1129,7 +1186,7 @@ list_packages () {
 	echo "SpaceMouse:      ${PKGS_SPACEMOUSE[*]:-N/A}"
 	echo "Camera/hands:    ${PKGS_CAMERA[*]:-N/A}"
 	echo ""
-	echo "From source (deps/): mcp-glib, crispy, bacon, gowl, podomation, libreclaw"
+	echo "From source (deps/): ${FROM_SOURCE_DEPS[*]}"
 }
 
 # Print the package list as one command you can paste.
@@ -1159,17 +1216,13 @@ list_packages_flat () {
 	local pkgs
 	pkgs="$(all_packages)"
 
-	# The install command with sudo spelled out, because the reader is
-	# going to paste it -- not the ${SUDO} this script resolved for
-	# itself, which is empty when we happen to be root.
-	local cmd="${PKG_CMD}"
-	if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-		case "${platform}" in
-			fedora)  cmd="sudo dnf install -y" ;;
-			debian)  cmd="sudo apt-get install -y" ;;
-			arch)    cmd="sudo pacman -S --needed --noconfirm" ;;
-			freebsd) cmd="sudo pkg install -y" ;;
-		esac
+	# The command install_packages runs -- apt's --no-remove included --
+	# with sudo spelled out, because the reader is going to paste it:
+	# ${SUDO} is empty when we happen to be root or have none.
+	local cmd="${PKG_CMD# }"
+	if [[ "${EUID:-$(id -u)}" -ne 0 && "${platform}" != "macos" \
+	      && "${cmd}" != "sudo "* ]]; then
+		cmd="sudo ${cmd}"
 	fi
 
 	echo "# cmacs build dependencies for ${platform}" >&2
@@ -1187,7 +1240,7 @@ list_packages_flat () {
 }
 
 main () {
-	local mode="${1:-all}"
+	local mode="${1:---system}"
 
 	case "${mode}" in
 		--system)
@@ -1212,10 +1265,6 @@ main () {
 			;;
 		--help|-h)
 			usage
-			;;
-		all)
-			install_system_deps
-			build_from_source
 			;;
 		*)
 			echo "Unknown option: ${mode}" >&2

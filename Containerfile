@@ -193,7 +193,7 @@ RUN set -eux; \
             cmark-devel \
             opencascade-devel \
             libssh2-devel libvirt-devel pam-devel \
-            elfutils-devel elfutils-debuginfod-client-devel binutils-devel \
+            elfutils-devel elfutils-debuginfod-client-devel \
             gstreamer1-devel gstreamer1-plugins-base-devel \
             gstreamer1-plugins-good gstreamer1-plugins-bad-free-devel \
             gstreamer1-plugins-bad-free-extras gstreamer1-plugins-ugly-free \
@@ -251,7 +251,7 @@ RUN set -eux; \
             libocct-modeling-algorithms-dev libocct-data-exchange-dev \
             libeigen3-dev \
             libssh2-1-dev libvirt-dev libpam0g-dev nettle-dev \
-            libdw-dev libelf-dev libdebuginfod-dev binutils-dev \
+            libdw-dev libelf-dev libdebuginfod-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-ugly gstreamer1.0-libav \
@@ -370,9 +370,6 @@ RUN set -eux; \
 # mesh-only (Manifold CSG, no B-rep) and a stale host .pc leaking -lTKernel
 # breaks the libregnum link.
 # elfutils-devel + libdebuginfod: cintrospect's libdw DWARF reader.
-# binutils-devel: provides dis-asm.h / libopcodes for cpatch's
-# (currently optional) prologue probe.  cmacs builds without it via
-# a built-in fallback.
 # ffmpeg: the ffmpeg/ffprobe binaries the vidstudio Reel video
 # source/exporter shell out to (video clips + mp4/gif export); Fedora's
 # free build decodes/encodes the open codecs, swap in RPM Fusion ffmpeg

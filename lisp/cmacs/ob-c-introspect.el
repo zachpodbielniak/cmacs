@@ -172,8 +172,9 @@ Recognised :params (one of):
   "Execute a c-eval BODY block: compile + call via cintrospect JIT.
 Optional :sig PARAMS specifies the expected signature; default is
 \"Lisp_Object(void)\"."
-  (unless (cmacs-c-jit-available-p)
-    (error "cintrospect JIT (Phase 2) not available"))
+  (let ((problem (cmacs-c--jit-problem)))
+    (when problem
+      (error "C cannot be compiled here: %s" problem)))
   (let ((sig (or (cdr (assq :sig params)) "Lisp_Object(void)")))
     (format "%S" (cmacs-c-eval body sig))))
 

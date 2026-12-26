@@ -119,7 +119,7 @@ cmacs_cintrospect_function_source (const char *name,
                                    char **file_out, int *line_out)
 {
   CmacsCintroSym s;
-  if (!cmacs_cintrospect_sym_lookup (name, &s))
+  if (!cmacs_cintrospect_sym_lookup (name, NULL, &s))
     return false;
   bool ok = cmacs_cintrospect_addr_lookup (s.runtime_addr,
                                            file_out, line_out, NULL);
@@ -128,11 +128,15 @@ cmacs_cintrospect_function_source (const char *name,
 }
 
 void *
-cmacs_cintrospect_function_address (const char *name)
+cmacs_cintrospect_function_address (const char *name, size_t *size_out)
 {
   CmacsCintroSym s;
-  if (!cmacs_cintrospect_sym_lookup (name, &s))
+  if (size_out != NULL)
+    *size_out = 0;
+  if (!cmacs_cintrospect_sym_lookup (name, NULL, &s))
     return NULL;
+  if (size_out != NULL)
+    *size_out = s.size;
   void *r = (s.kind == CMACS_CINTRO_SYM_FUNCTION) ? s.runtime_addr : NULL;
   cmacs_cintrospect_sym_free (&s);
   return r;
@@ -161,6 +165,19 @@ collect_sym_cb (const CmacsCintroSym *s, void *ud)
   list_acc_push (&c->acc, sym_to_plist (s));
   c->count++;
   return c->limit <= 0 || c->count < c->limit;
+}
+
+/* The optional ADDR argument of the symbol DEFUNs: which of several
+   symbols of one name is meant.  NULL, any, when it is nil.  */
+static void *
+symbol_addr_arg (Lisp_Object addr)
+{
+  if (NILP (addr))
+    return NULL;
+  CHECK_INTEGER (addr);
+  return (void *) (uintptr_t) (FIXNUMP (addr)
+                               ? (uintmax_t) XFIXNUM (addr)
+                               : bignum_to_uintmax (addr));
 }
 
 /* ── DEFUNs ───────────────────────────────────────────────────────── */
@@ -210,15 +227,19 @@ for the per-kind plist shape.  */)
 }
 
 DEFUN ("cmacs-c-symbol-info", Fcmacs_c_symbol_info,
-       Scmacs_c_symbol_info, 1, 1, 0,
+       Scmacs_c_symbol_info, 1, 2, 0,
        doc: /* Return a plist describing the C symbol named NAME.
 Plist keys: :symbol-name :kind :addr :size :object :file :line.
-Returns nil if the symbol is not found.  */)
-  (Lisp_Object name)
+Returns nil if the symbol is not found.
+
+Files can each have a static symbol of one name.  Optional ADDR, an :addr
+from `cmacs-c-list', says which is meant; without it the first is.  */)
+  (Lisp_Object name, Lisp_Object addr)
 {
   CHECK_STRING (name);
   CmacsCintroSym s;
-  if (!cmacs_cintrospect_sym_lookup (SSDATA (name), &s))
+  if (!cmacs_cintrospect_sym_lookup (SSDATA (name), symbol_addr_arg (addr),
+                                     &s))
     return Qnil;
   Lisp_Object plist = sym_to_plist (&s);
 
@@ -412,8 +433,11 @@ print_lisp_object_safely (Lisp_Object obj)
 }
 
 DEFUN ("cmacs-c-symbol-value", Fcmacs_c_symbol_value,
-       Scmacs_c_symbol_value, 1, 2, 0,
+       Scmacs_c_symbol_value, 1, 3, 0,
        doc: /* Read the value stored at the C symbol named NAME.
+
+Optional ADDR picks one of several symbols of that name, as in
+`cmacs-c-symbol-info'.
 
 Optional FORMAT controls interpretation:
   auto (default) -- Lisp_Object for V- or Q-prefixed names of size 8,
@@ -426,14 +450,15 @@ Optional FORMAT controls interpretation:
 Returns nil if the symbol is not found or has zero size.  Never
 crashes on garbage --- malformed Lisp_Object reads are caught by
 safe_calln.  */)
-  (Lisp_Object name, Lisp_Object format)
+  (Lisp_Object name, Lisp_Object format, Lisp_Object addr)
 {
   CHECK_STRING (name);
   if (NILP (format))
     format = intern ("auto");
 
   CmacsCintroSym s;
-  if (!cmacs_cintrospect_sym_lookup (SSDATA (name), &s))
+  if (!cmacs_cintrospect_sym_lookup (SSDATA (name), symbol_addr_arg (addr),
+                                     &s))
     return Qnil;
   if (s.runtime_addr == NULL || s.size == 0)
     {
@@ -546,8 +571,11 @@ safe_calln.  */)
 }
 
 DEFUN ("cmacs-c-symbol-set-value", Fcmacs_c_symbol_set_value,
-       Scmacs_c_symbol_set_value, 2, 3, 0,
+       Scmacs_c_symbol_set_value, 2, 4, 0,
        doc: /* Write NEW-VALUE into the C symbol named NAME.
+
+Optional ADDR picks one of several symbols of that name, as in
+`cmacs-c-symbol-info'; it is an error when none of them is there.
 
 Optional FORMAT controls interpretation of NEW-VALUE:
   auto (default) -- choose based on NEW-VALUE type and symbol size.
@@ -567,14 +595,16 @@ reorder/cache it.  No mprotect dance --- writes to .data and .bss
 (where most C globals live) are always permitted.  If the symbol is
 in .rodata the write SIGSEGVs; this is intentional --- don't write
 to read-only data.  */)
-  (Lisp_Object name, Lisp_Object new_value, Lisp_Object format)
+  (Lisp_Object name, Lisp_Object new_value, Lisp_Object format,
+   Lisp_Object addr)
 {
   CHECK_STRING (name);
   if (NILP (format))
     format = intern ("auto");
 
   CmacsCintroSym s;
-  if (!cmacs_cintrospect_sym_lookup (SSDATA (name), &s))
+  if (!cmacs_cintrospect_sym_lookup (SSDATA (name), symbol_addr_arg (addr),
+                                     &s))
     xsignal2 (Qerror,
               build_string ("cmacs-c-symbol-set-value: symbol not found"),
               name);

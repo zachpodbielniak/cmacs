@@ -86,6 +86,12 @@ extern void eln_load_path_final_clean_up (void);
 
 extern void fixup_eln_load_path (Lisp_Object directory);
 
+#ifdef HAVE_CMACS_CPATCH
+/* CMACS: see comp.c.  */
+extern bool cmacs_comp_swap_primitive (Lisp_Object subr, void *old,
+				       void *new);
+#endif
+
 #else /* #ifdef HAVE_NATIVE_COMP */
 
 static inline void

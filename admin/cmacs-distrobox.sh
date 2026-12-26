@@ -917,6 +917,9 @@ stage_install () {
 
 	log "install: staging"
 	make -j"${jobs}" install DESTDIR="${stage}"
+	# The Info directory is the box's own: install_stage adds the manuals
+	# to it, where a copy of this one would replace it.
+	rm -f -- "${stage:?}/usr/share/info/dir"
 	make -C tools/cmacs-mcp all PREFIX=/usr
 	make -C tools/cmacs-mcp install PREFIX=/usr DESTDIR="${stage}"
 
@@ -963,6 +966,30 @@ stage_install () {
 		echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 		echo "version=$(sed -n 's/^AC_INIT(\[GNU Emacs\], *\[\([^]]*\)\].*/\1/p' configure.ac | head -1)"
 	} > "${stage}/usr/share/cmacs/distrobox-release"
+}
+
+# owned_by_package <path>
+#
+# True when a package of the box's distro owns PATH: not ours to prune,
+# even if an earlier install wrote it.  Never for an .eln, which only
+# cmacs has, and which every update renames by the thousand.
+owned_by_package () {
+	local path="${1}"
+
+	[[ "${path}" != *.eln ]] || return 1
+	if command -v dpkg-query >/dev/null 2>&1
+	then
+		dpkg-query -S -- "${path}" >/dev/null 2>&1 \
+			|| dpkg-query -S -- "${path#/usr}" >/dev/null 2>&1
+	elif command -v pacman >/dev/null 2>&1
+	then
+		pacman -Qo -- "${path}" >/dev/null 2>&1
+	elif command -v rpm >/dev/null 2>&1
+	then
+		rpm -qf -- "${path}" >/dev/null 2>&1
+	else
+		return 1
+	fi
 }
 
 # install_stage <stage> <state-dir>
@@ -1013,12 +1040,25 @@ install_stage () {
 				then
 					continue
 				fi
+				if [[ "${path}" == /usr/share/info/dir ]] \
+					|| owned_by_package "${path}"
+				then
+					continue
+				fi
 				if [[ "${path}" == /* && ( -f "${path}" || -L "${path}" ) ]]
 				then
 					echo "    pruning ${path}"
 					sudo rm -f -- "${path}"
 				fi
 			done
+	fi
+	if command -v install-info >/dev/null 2>&1
+	then
+		for path in "${stage}"/usr/share/info/*.info*
+		do
+			sudo install-info "/usr/share/info/${path##*/}" \
+				/usr/share/info/dir >/dev/null 2>&1 || true
+		done
 	fi
 	sudo install -D -m 0644 "${new_manifest}" "${manifest}"
 	sudo ldconfig

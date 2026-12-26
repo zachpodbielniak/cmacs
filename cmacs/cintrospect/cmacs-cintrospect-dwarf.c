@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <libgen.h>
 #include <errno.h>
+#include <link.h>
 
 /* ── Static state ─────────────────────────────────────────────────── */
 
@@ -37,10 +38,69 @@ static Dwfl *cintrospect_dwfl;
 static pthread_mutex_t cintrospect_dwfl_mtx = PTHREAD_MUTEX_INITIALIZER;
 static char *debuginfo_path_buf;
 
+/* Find MOD's separate debug file on this machine, never on the network.
+
+   dwfl_standard_find_debuginfo ends by asking the debuginfod servers of
+   $DEBUGINFOD_URLS, which Fedora sets for everybody.  A lookup that has
+   to go through every module -- any name that is not in Emacs itself --
+   then made one request per stripped library, on the main thread, and
+   under --gowl the desktop stood still for minutes.
+
+   dwfl_build_id_find_debuginfo only looks for the build ID under the
+   debug directories, which is where every distribution's debuginfo
+   packages put it.  The standard search also follows .gnu_debuglink
+   names; it is used only when there is no server it could ask.  */
+static int
+find_local_debuginfo (Dwfl_Module *mod, void **userdata,
+                      const char *modname, Dwarf_Addr base,
+                      const char *file_name, const char *debuglink_file,
+                      GElf_Word debuglink_crc, char **debuginfo_file_name)
+{
+  const char *urls = getenv ("DEBUGINFOD_URLS");
+
+  if (urls == NULL || urls[0] == '\0')
+    return dwfl_standard_find_debuginfo (mod, userdata, modname, base,
+                                         file_name, debuglink_file,
+                                         debuglink_crc, debuginfo_file_name);
+  return dwfl_build_id_find_debuginfo (mod, userdata, modname, base,
+                                       file_name, debuglink_file,
+                                       debuglink_crc, debuginfo_file_name);
+}
+
+/* Open MOD's file, and give its descriptor back.
+
+   libdwfl keeps the descriptor of every file it has read open for as
+   long as the module lives.  There is one module per loaded library and
+   per .eln file, and Emacs may have FD_SETSIZE descriptors in all: a
+   single lookup in a long session would use them up.  The file is
+   mapped, so nothing needs the descriptor afterwards.  */
+static int
+find_mapped_elf (Dwfl_Module *mod, void **userdata, const char *modname,
+                 Dwarf_Addr base, char **file_name, Elf **elfp)
+{
+  int fd = dwfl_linux_proc_find_elf (mod, userdata, modname, base,
+                                     file_name, elfp);
+  if (fd < 0 || *elfp != NULL)
+    return fd;
+
+  elf_version (EV_CURRENT);
+  Elf *elf = elf_begin (fd, ELF_C_READ_MMAP_PRIVATE, NULL);
+  if (elf == NULL)
+    return fd;
+  if (elf_kind (elf) != ELF_K_ELF || elf_cntl (elf, ELF_C_FDREAD) != 0)
+    {
+      elf_end (elf);
+      return fd;
+    }
+  close (fd);
+  *elfp = elf;
+  return -1;
+}
+
 static const Dwfl_Callbacks proc_callbacks =
 {
-  .find_elf       = dwfl_linux_proc_find_elf,
-  .find_debuginfo = dwfl_standard_find_debuginfo,
+  .find_elf       = find_mapped_elf,
+  .find_debuginfo = find_local_debuginfo,
   .debuginfo_path = &debuginfo_path_buf,
 };
 
@@ -54,6 +114,57 @@ static inline void
 cintrospect_unlock (void)
 {
   pthread_mutex_unlock (&cintrospect_dwfl_mtx);
+}
+
+/* How often the dynamic linker had loaded and unloaded objects when the
+   modules were last reported.  */
+static unsigned long long reported_adds, reported_subs;
+
+static int
+dl_counts_cb (struct dl_phdr_info *info, size_t size, void *arg)
+{
+  unsigned long long *counts = arg;
+
+  if (size >= (offsetof (struct dl_phdr_info, dlpi_subs)
+               + sizeof info->dlpi_subs))
+    {
+      counts[0] = info->dlpi_adds;
+      counts[1] = info->dlpi_subs;
+    }
+  return 1;
+}
+
+/* Report the objects mapped into this process now.  A module that is
+   still there keeps what was already read of it, one that was unloaded
+   goes.  Called with the lock held.  */
+static bool
+report_modules (void)
+{
+  unsigned long long counts[2] = { 0, 0 };
+
+  dl_iterate_phdr (dl_counts_cb, counts);
+  dwfl_report_begin (cintrospect_dwfl);
+  int reported = dwfl_linux_proc_report (cintrospect_dwfl, getpid ());
+  if (dwfl_report_end (cintrospect_dwfl, NULL, NULL) != 0 || reported != 0)
+    return false;
+  reported_adds = counts[0];
+  reported_subs = counts[1];
+  return true;
+}
+
+/* Take the lock for a lookup, and catch up with the objects loaded or
+   unloaded since the last one: `cmacs-c-compile' output, .eln files,
+   dynamic modules.  Reported once at startup, none of them could be
+   looked up, and an unloaded one's addresses still could.  */
+static void
+cintrospect_lock_current (void)
+{
+  unsigned long long counts[2] = { 0, 0 };
+
+  cintrospect_lock ();
+  dl_iterate_phdr (dl_counts_cb, counts);
+  if (counts[0] != reported_adds || counts[1] != reported_subs)
+    report_modules ();
 }
 
 /* ── Init / shutdown ──────────────────────────────────────────────── */
@@ -78,8 +189,7 @@ cmacs_cintrospect_dwarf_init (void)
   /* Report all currently-loaded modules in our own process.  This
    * walks /proc/self/maps and is cheap; it does NOT load DWARF DIEs
    * eagerly --- those come on-demand. */
-  if (dwfl_linux_proc_report (cintrospect_dwfl, getpid ()) != 0
-      || dwfl_report_end (cintrospect_dwfl, NULL, NULL) != 0)
+  if (!report_modules ())
     {
       dwfl_end (cintrospect_dwfl);
       cintrospect_dwfl = NULL;
@@ -160,6 +270,7 @@ cmacs_cintrospect_sym_free (CmacsCintroSym *s)
 struct sym_lookup_ctx
 {
   const char *target;
+  void *addr;                   /* only the symbol at this address, or NULL */
   CmacsCintroSym *out;
   bool found;
 };
@@ -188,6 +299,11 @@ sym_lookup_module_cb (Dwfl_Module *mod,
         continue;
       if (strcmp (sname, ctx->target) != 0)
         continue;
+      /* An import, not a definition: the object that has it follows.  */
+      if (sym.st_shndx == SHN_UNDEF)
+        continue;
+      if (ctx->addr != NULL && ctx->addr != (void *) (uintptr_t) addr)
+        continue;
 
       ctx->out->name = xstrdup_or_null (sname);
       const char *modname = dwfl_module_info (mod, NULL, NULL, NULL,
@@ -207,14 +323,16 @@ sym_lookup_module_cb (Dwfl_Module *mod,
 }
 
 bool
-cmacs_cintrospect_sym_lookup (const char *name, CmacsCintroSym *out)
+cmacs_cintrospect_sym_lookup (const char *name, void *addr,
+                              CmacsCintroSym *out)
 {
   if (cintrospect_dwfl == NULL || name == NULL || out == NULL)
     return false;
   memset (out, 0, sizeof *out);
 
-  struct sym_lookup_ctx ctx = { .target = name, .out = out, .found = false };
-  cintrospect_lock ();
+  struct sym_lookup_ctx ctx =
+    { .target = name, .addr = addr, .out = out, .found = false };
+  cintrospect_lock_current ();
   dwfl_getmodules (cintrospect_dwfl, sym_lookup_module_cb, &ctx, 0);
   cintrospect_unlock ();
   return ctx.found;
@@ -267,6 +385,8 @@ sym_walk_module_cb (Dwfl_Module *mod,
       int b = GELF_ST_BIND (sym.st_info);
       if (t != STT_FUNC && t != STT_OBJECT)
         continue;
+      if (sym.st_shndx == SHN_UNDEF)
+        continue;
       bool is_global = (b == STB_GLOBAL || b == STB_WEAK);
       if (ctx->current_pass_globals != is_global)
         continue;
@@ -297,7 +417,7 @@ cmacs_cintrospect_sym_walk (const char *glob,
 {
   if (cintrospect_dwfl == NULL || fn == NULL)
     return;
-  cintrospect_lock ();
+  cintrospect_lock_current ();
   /* Pass 1: globals across all modules (the user-relevant set). */
   struct sym_walk_ctx ctx =
     { glob, fn, user_data, false, /* current_pass_globals */ true };
@@ -323,7 +443,7 @@ cmacs_cintrospect_addr_lookup (void *addr,
     return false;
 
   bool ok = false;
-  cintrospect_lock ();
+  cintrospect_lock_current ();
   Dwarf_Addr a = (Dwarf_Addr) (uintptr_t) addr;
   Dwfl_Module *mod = dwfl_addrmodule (cintrospect_dwfl, a);
   if (mod != NULL)
@@ -408,7 +528,7 @@ cmacs_cintrospect_source_to_addr (const char *file, int line)
   if (cintrospect_dwfl == NULL || file == NULL || line <= 0)
     return NULL;
   struct src2addr_ctx ctx = { file, line, NULL };
-  cintrospect_lock ();
+  cintrospect_lock_current ();
   dwfl_getmodules (cintrospect_dwfl, src2addr_cu_cb, &ctx, 0);
   cintrospect_unlock ();
   return ctx.result;
@@ -593,6 +713,7 @@ struct type_lookup_ctx
   const char *target;
   CmacsCintroType *out;
   bool found;
+  CmacsCintroTypeKind declared; /* kind of a declaration without a body */
 };
 
 static int
@@ -626,6 +747,20 @@ type_lookup_module_cb (Dwfl_Module *mod, void **userdata,
           const char *dname = dwarf_diename (&child);
           if (dname == NULL || strcmp (dname, ctx->target) != 0)
             continue;
+
+          /* `struct foo;' says nothing but the name.  Remember it, for
+             when no unit defines the type, and look on.  */
+          Dwarf_Attribute decl_mem;
+          bool decl_only = false;
+          Dwarf_Attribute *decl = dwarf_attr_integrate (&child,
+                                    DW_AT_declaration, &decl_mem);
+          if (decl != NULL && dwarf_formflag (decl, &decl_only) == 0
+              && decl_only)
+            {
+              if (ctx->declared == CMACS_CINTRO_TYPE_UNKNOWN)
+                ctx->declared = k;
+              continue;
+            }
 
           CmacsCintroType *t = ctx->out;
           memset (t, 0, sizeof *t);
@@ -675,10 +810,17 @@ cmacs_cintrospect_type_lookup (const char *name, CmacsCintroType *out)
   if (cintrospect_dwfl == NULL || name == NULL || out == NULL)
     return false;
   memset (out, 0, sizeof *out);
-  struct type_lookup_ctx ctx = { name, out, false };
-  cintrospect_lock ();
+  struct type_lookup_ctx ctx =
+    { name, out, false, CMACS_CINTRO_TYPE_UNKNOWN };
+  cintrospect_lock_current ();
   dwfl_getmodules (cintrospect_dwfl, type_lookup_module_cb, &ctx, 0);
   cintrospect_unlock ();
+  if (!ctx.found && ctx.declared != CMACS_CINTRO_TYPE_UNKNOWN)
+    {
+      out->name = xstrdup_or_null (name);
+      out->kind = ctx.declared;
+      return true;
+    }
   return ctx.found;
 }
 
@@ -739,7 +881,7 @@ cmacs_cintrospect_object_walk (CmacsCintroObjIterFn fn, void *user_data)
   if (cintrospect_dwfl == NULL || fn == NULL)
     return;
   struct obj_walk_ctx ctx = { fn, user_data, false };
-  cintrospect_lock ();
+  cintrospect_lock_current ();
   dwfl_getmodules (cintrospect_dwfl, obj_walk_cb, &ctx, 0);
   cintrospect_unlock ();
 }

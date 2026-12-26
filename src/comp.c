@@ -4512,6 +4512,33 @@ DEFUN ("comp--install-trampoline", Fcomp__install_trampoline,
     return Qnil;
 }
 
+#ifdef HAVE_CMACS_CPATCH
+/* CMACS: native code calls the primitive SUBR through its slot of the
+   function link table, not through the Lisp_Subr, so runtime C patching
+   (cmacs/cpatch) has to change both.  Put NEW there if OLD is what it
+   holds; a slot with a trampoline (an advised primitive) is left alone,
+   as that ends up in the Lisp_Subr anyway.  True if it was changed.  */
+bool
+cmacs_comp_swap_primitive (Lisp_Object subr, void *old, void *new)
+{
+  Lisp_Object tail = Vcomp_subr_list;
+  ptrdiff_t i = countof (helper_link_table);
+
+  FOR_EACH_TAIL (tail)
+    {
+      if (EQ (XCAR (tail), subr))
+	{
+	  if (freloc.link_table[i] != old)
+	    return false;
+	  freloc.link_table[i] = new;
+	  return true;
+	}
+      i++;
+    }
+  return false;
+}
+#endif
+
 DEFUN ("comp--init-ctxt", Fcomp__init_ctxt, Scomp__init_ctxt,
        0, 0, 0,
        doc: /* Initialize the native compiler context.

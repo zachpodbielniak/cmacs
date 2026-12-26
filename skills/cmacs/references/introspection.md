@@ -11,13 +11,15 @@ How to inspect and patch cmacs's own C layer, embed widgets and ink in Org, prin
 | DEFUN (read, Tier 0) | Returns |
 |---|---|
 | `cmacs-c-list KIND &optional GLOB LIMIT` | KIND ∈ `symbol`/`defun`/`object` |
-| `cmacs-c-symbol-info NAME`, `cmacs-c-type-info NAME` | plist (`:fields` for types) |
+| `cmacs-c-symbol-info NAME &optional ADDR`, `cmacs-c-type-info NAME` | plist (`:fields` for types). `ADDR` (an `:addr` of `cmacs-c-list`) picks one of several statics of one name; `cmacs-c-symbol-value NAME &optional FORMAT ADDR` too |
 | `cmacs-c-function-source NAME` | `(file . line)` |
 | `cmacs-c-addr-to-source ADDR`, `cmacs-c-source-to-addr FILE LINE` | location ↔ address |
 | `cmacs-c-defun-info SYM` | plist incl. `:fn-addr` |
 | `cmacs-c-list-defuns`, `cmacs-c-list-objects`, `cmacs-c-stack-trace &optional DEPTH` | lists of plists |
 | `cmacs-c-compile SOURCE FUNC-NAME`, `cmacs-c-call HANDLE &rest ARGS`, `cmacs-c-handle-info`, `cmacs-c-handle-dispose` | JIT handles |
 
+- Debuginfo comes from `/usr/lib/debug` only; `DEBUGINFOD_URLS` is ignored, so a lookup never waits for the network.
+- `cmacs-c-compile` needs the source tree Emacs was built from. In an installed Emacs or image it signals `cmacs-cintrospect-unavailable`.
 - Browsers: `cmacs-c-list-symbols`, `cmacs-c-list-defuns-buffer`, `cmacs-c-list-objects-buffer`, `cmacs-c-show-symbol`, `cmacs-c-show-type`, `cmacs-c-show-defun`, `cmacs-c-show-stack`.
 - JIT REPL: `M-x cmacs-c-jit-repl`.
 - JIT files go to a private `mkdtemp` directory (`cmacs-jit-XXXXXX`, mode 0700) under `$XDG_RUNTIME_DIR`. `cmacs-c-handle-dispose` removes them; it is an error while a patch uses the handle.
@@ -36,8 +38,8 @@ Prefer these static reads over `eval` when answering "where is X defined" or "wh
 
 ## cpatch: runtime C hot-patching (`--enable-cmacs-cpatch`, **off by default**)
 
-- Phase 1 swaps `Lisp_Subr.function` pointers atomically: `cmacs-c-patch-defun SYM NEW-FN-ADDR`, `cmacs-c-unpatch-defun SYM`, `cmacs-c-patch-list`, `cmacs-c-unpatch-all` (panic button; returns the count restored).
-- `cmacs-c-patch-function NAME ADDR` / `cmacs-c-unpatch-function NAME` install and remove a trampoline detour on any C function; `cmacs-c-patch-diff` previews it. An unpatch that fails is an error and the patch stays in `cmacs-c-patch-list` (`cmacs-c-unpatch-all` reports and skips it).
+- Phase 1 swaps `Lisp_Subr.function` pointers atomically: `cmacs-c-patch-defun SYM NEW-FN-ADDR`, `cmacs-c-unpatch-defun SYM`, `cmacs-c-patch-list`, `cmacs-c-unpatch-all` (panic button; returns the count restored). Native-compiled Lisp callers get the new code too; C callers, and primitives with a bytecode of their own (`point`, `car`, `aref`), do not.
+- `cmacs-c-patch-function NAME ADDR` / `cmacs-c-unpatch-function NAME` install and remove a trampoline detour on a C function; one shorter than the jump (12 bytes on x86_64, 16 on aarch64) or of unknown size is refused. `cmacs-c-patch-diff` previews it. An unpatch that fails is an error and the patch stays in `cmacs-c-patch-list` (`cmacs-c-unpatch-all` reports and skips it).
 - `M-x cmacs-c-list-patches-buffer` → `*cmacs-c-patches*`: `u` unpatches one row, `U` unpatches all.
 - MCP `cmacs.c.patch_defun` (`symbol`, `addr`), `cmacs.c.unpatch_defun`, `cmacs.c.patch_log` and `cmacs.c.unpatch_all` are BLOCKED until the user sets `cmacs-mcp-cintrospect-enable-patching` to t.
   - They are in the brigade **privileged** set (`cmacs/ai-brigade/cmacs-brigade-allowlist.c`), along with `compile_snippet` and `call_handle`.

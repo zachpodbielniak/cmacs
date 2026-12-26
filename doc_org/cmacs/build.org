@@ -48,7 +48,7 @@ nothing else on stdout:
 #+begin_example
 ./install-deps --packages          # this machine's distro
 ./install-deps --packages arch     # sudo pacman -S --needed --noconfirm ...
-./install-deps --packages debian   # sudo apt-get install -y ...
+./install-deps --packages debian   # sudo apt-get install -y --no-remove ...
 ./install-deps --packages fedora   # sudo dnf install -y ...
 ./install-deps --packages macos    # brew install ...
 ./install-deps --packages freebsd  # sudo pkg install -y ...
@@ -999,7 +999,11 @@ Or through =just=: =just install-from-container=, =just container-check=.
 
 The target is detected from =/etc/os-release= with the same =ID= then
 =ID_LIKE= fall-through =install-deps= uses, so derivatives resolve to
-their base.
+their base.  Mint, Zorin and elementary number their own releases; they
+get the image of the Ubuntu they are built on, from =UBUNTU_CODENAME=.
+
+Installing to =/= asks for root before anything is downloaded.
+=--check=, =--dry-run= and =--prefix DIR= need none.
 
 *** Updating is the same command
 
@@ -1016,6 +1020,15 @@ line.  Without it a renamed library or a dropped module lingers
 forever, and =ld.so= happily keeps loading it, which is a good deal
 worse than a missing file: everything appears to work until it
 doesn't.  =--no-prune= opts out.
+
+A file that a package of the system owns is kept whatever the manifest
+says (=rpm=, =dpkg= or =pacman= is asked).  An image can carry a file the
+distro packages later --- the 24.04 image has its own =libwayland-*= ---
+and once the image drops it, it is the package's.
+
+=/usr/share/info/dir= is the system's too.  cmacs's manuals are entered
+in it with =install-info=, and taken out when an image drops them; the
+image's own copy, which lists nothing else, is not installed.
 
 The order matters and is deliberate: *copy first, prune second*.  A
 crash between the two leaves a machine with both versions' files, which
@@ -1278,7 +1291,7 @@ Never from names when an exact list exists:
 
 | Kind      | Source of truth                                     | Classes                                     |
 |-----------+-----------------------------------------------------+---------------------------------------------|
-| =makedb=  | the make database (=make -p=) of the Makefile that builds it, which already includes the compiler's =-MMD= =.d= files; pattern rules are instantiated the way make does | =src-link=, =api-so=, =bacon-modules=, =gsurf-modules=, =org-ex=, =gowl-*=, =dep-*= |
+| =makedb=  | the make database (=make -p=) of the Makefile that builds it, which already includes the compiler's =-MMD= =.d= files; pattern rules are instantiated the way make does | =src-link=, =api-so=, =bacon-modules=, =gsurf-modules=, =org-ex=, =gowl-*=, =dep-*=, =bacon-dep-modules=, =gsurf-stock-modules=, =screensaver-modules= |
 | =cmake=   | the compiler's =.o.d= files, and each =lib<T>.a= against the objects of its own =CMakeFiles/<T>.dir= | =dep-whisper= |
 | =pattern= | the pattern rule's shape (=%.elc: %.el=, plus =src/emacs= for tests) | =lisp-elc=, =test-elc= |
 
@@ -1321,7 +1334,10 @@ make that impossible:
   =$(MAKE)= lines under =-n=, so the recorder sees the real argv, shell
   conditionals taken and =$$(pkg-config ...)= expanded).  Nothing is
   copied into the script to drift.  A dep directory cmacs's build never
-  enters is skipped.
+  enters is skipped.  (The modules bacon, gsurf and screensavers build
+  beside their libraries are one level further down, where the recorder
+  does not reach: those three classes name the output directory and
+  headers their dep hands to each module.)
 - *Every make the guard starts runs in a bubblewrap sandbox*: the whole
   filesystem read-only, the tree as an overlay whose writes land in a
   throwaway tmpfs (a =$(file > ...)= succeeds and changes nothing), and

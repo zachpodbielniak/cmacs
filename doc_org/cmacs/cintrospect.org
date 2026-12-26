@@ -175,7 +175,9 @@ way through the link:
 ** Read-only DEFUNs (Tier 0, always available)
 
 | =cmacs-c-list KIND &optional GLOB LIMIT= | KIND ∈ ='symbol|defun|object= |
-| =cmacs-c-symbol-info NAME= | plist or nil |
+| =cmacs-c-symbol-info NAME &optional ADDR= | plist or nil |
+| =cmacs-c-symbol-value NAME &optional FORMAT ADDR= | the value, or nil |
+| =cmacs-c-symbol-set-value NAME VALUE &optional FORMAT ADDR= | t |
 | =cmacs-c-type-info NAME= | plist with :fields |
 | =cmacs-c-function-source NAME= | =(file . line)= |
 | =cmacs-c-addr-to-source ADDR= | =(file line function)= |
@@ -185,7 +187,24 @@ way through the link:
 | =cmacs-c-defun-info SYM= | plist or nil |
 | =cmacs-c-stack-trace &optional DEPTH= | list of frame plists |
 
+Several files can have a static symbol of one name: every GObject source
+has a =signals=.  =cmacs-c-list= returns them all, and =ADDR=, one of its
+=:addr= values, says which is meant; without it the first is.  The
+symbol browser passes it.
+
+An object loaded after startup (an =.eln=, a module, the output of
+=cmacs-c-compile=) is found by the next lookup.  Separate debug files are
+taken from =/usr/lib/debug= only.  Nothing is ever fetched from a
+debuginfod server, whatever =DEBUGINFOD_URLS= says: one lookup would ask
+once per loaded library, on the main thread.  Install the debuginfo
+package of a library to see its types and lines.
+
 ** JIT DEFUNs (Tier 1, Phase 2)
+
+=cmacs-c-compile= compiles against the headers of the tree Emacs was
+built from.  An installed Emacs or a container image does not have them:
+it signals =cmacs-cintrospect-unavailable= with the missing directory,
+and the dashboard shows that reason.
 
 | =cmacs-c-compile SOURCE FUNC-NAME &optional EXPECTED-SIG= | handle |
 | =cmacs-c-call HANDLE &rest ARGS= | result |

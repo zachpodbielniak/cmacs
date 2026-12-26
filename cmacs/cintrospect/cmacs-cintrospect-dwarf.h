@@ -44,9 +44,10 @@ typedef struct
 extern void cmacs_cintrospect_sym_free (CmacsCintroSym *s);
 
 /* Look up a symbol by exact name.  Walks all loaded modules; returns
- * the first match.  *OUT receives a populated struct on success
- * (caller frees with cmacs_cintrospect_sym_free). */
-extern bool cmacs_cintrospect_sym_lookup (const char *name,
+ * the first definition, or with a non-NULL ADDR the one at that address
+ * (many files have a static `signals').  *OUT receives a populated
+ * struct on success (caller frees with cmacs_cintrospect_sym_free). */
+extern bool cmacs_cintrospect_sym_lookup (const char *name, void *addr,
                                           CmacsCintroSym *out);
 
 /* Walk every Lisp-relevant symbol matching the optional GLOB pattern.

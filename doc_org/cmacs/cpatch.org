@@ -26,7 +26,9 @@ build it when you've read this whole document.
 Every Emacs primitive (DEFUN) exists at runtime as a =Lisp_Subr=
 struct (=src/lisp.h:2175-2208=) whose =function= union member is the
 C function pointer the Lisp evaluator dispatches to.  Writing a new
-pointer into that field swaps the implementation atomically:
+pointer into that field swaps the implementation atomically.
+Native-compiled Lisp does not read it: every =.eln= calls primitives
+through one shared table of addresses, so that entry is changed as well.
 
 #+begin_example
 (cmacs-c-patch-defun 'current-time-string NEW-FN-ADDR)
@@ -44,6 +46,14 @@ Why this is safe in cmacs:
 This covers ~90% of practical use cases (every Lisp-callable C
 primitive, of which there are ~2,400 in cmacs).
 
+Two kinds of caller keep the old code:
+
+- C code that calls the C function itself (=Fcurrent_time_string=).
+  Detour the C function to catch those.
+- Compiled Lisp using a primitive that has a bytecode of its own, such
+  as =point=, =car= or =aref=.  Those are done in place; the DEFUN is
+  never called.
+
 ** Trampoline detour
 
 For arbitrary C functions that are *not* DEFUNs (so there's no
@@ -55,6 +65,10 @@ the original bytes.  This involves:
 - =__builtin___clear_cache()= to invalidate the ICache
 
 The target must not be executing when it is patched; from =M-x= it is not.
+
+A function shorter than the jump is refused, and so is one whose size the
+symbol table does not give: the rest of the jump would land in the
+function after it.  =cmacs-c-patch-diff= says so in its preview.
 
 * DEFUN-swap walkthrough
 
@@ -154,8 +168,9 @@ unpatch first.
 - *Pdumper invalidates:* never expect patches to survive a session
   restart.  The patch registry is intentionally not staticpro'd.
 - *Native-comp interaction:* a DEFUN called from .eln-compiled Lisp
-  goes through a normal indirect call, so the swap is observed.
-  Native-compiled-Lisp callers don't bypass the registry.
+  goes through the native link table, which is patched together with the
+  =Lisp_Subr=.  An advised primitive's entry points at its trampoline
+  and is left alone; the trampoline ends up in the =Lisp_Subr=.
 
 * Architecture pointers
 

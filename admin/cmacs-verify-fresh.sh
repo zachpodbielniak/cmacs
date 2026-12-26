@@ -264,6 +264,8 @@ vf_register_classes () {
 	local gowl_fix
 	local gowl_mods_fix
 	local -a gowl_args
+	local mods
+	local -a mod_args
 
 	# Build type of the bundled deps, as configure chose it.
 	dep_type="$(vf_makefile_var "${r}/src/Makefile" CMACS_DEP_BUILDTYPE)"
@@ -318,7 +320,7 @@ vf_register_classes () {
 	# one, `make -C deps/gowl test' and `just gowl' use release.
 	for gowl_type in debug release
 	do
-		# debug is what cmacs links and runs (libgowl, gowl-lock);
+		# debug is what cmacs links and runs (libgowl, gowl-lock, ...);
 		# release is what gowl's own `make test' builds and runs.
 		# The type cmacs does not use is left out of --gate (the ERT
 		# run never loads it); `just test-gowl' names it with --only.
@@ -328,11 +330,11 @@ vf_register_classes () {
 			gowl_gate="vf:gate=yes"
 		fi
 		gowl_flag=""
-		gowl_what='gowl|gowlbar|gowl-lock|gowl-msg|gowl-mcp|xdg-desktop-portal-gowl'
+		gowl_what='gowl|gowlbar|gowl-lock|gowl-hop|gowl-msg|gowl-mcp|xdg-desktop-portal-gowl'
 		if [[ ${gowl_type} == debug ]]
 		then
 			gowl_flag="DEBUG=1"
-			gowl_what='gowl-lock'
+			gowl_what='gowl-lock|gowl-hop'
 		fi
 		# The type cmacs builds is rebuilt through cmacs's build (its
 		# flags, its archive), probed with the arguments it passes; the
@@ -381,6 +383,53 @@ vf_register_classes () {
 			"vf:requires=deps/${dep}/build/${dep_type}" \
 			vf:submake "vf:find=build/${dep_type}"
 	done
+
+	# The modules those deps build beside their libraries: loaded with
+	# dlopen, made by one small Makefile per module that the dep's own
+	# only loops over, so no rule of the classes above names them.
+	# Each is probed with the variables its dep hands it.
+	mods="deps/bacon/build/${dep_type}/modules"
+	vf_class bacon-dep-modules makedb 'deps/bacon/modules/*' \
+		"^${mods}/[^/]+\\.so\$" \
+		'make -j"$(nproc)"' \
+		"bacon's own modules (${dep_type})" \
+		"vf:requires=${mods}" \
+		"OUTDIR=${r}/${mods}"
+
+	mods="deps/gsurf/build/${dep_type}/modules"
+	mod_args=("OUTDIR=${r}/${mods}" GTK_BACKEND=gtk3)
+	if [[ -d ${r}/deps/gsurf/src ]]
+	then
+		mod_args+=("GSURF_HDRS=$(find "${r}/deps/gsurf/src" \
+			"${r}/deps/gsurf/modules/include" -name '*.h' 2>/dev/null \
+			| tr '\n' ' ')")
+	fi
+	vf_class gsurf-stock-modules makedb 'deps/gsurf/modules/*' \
+		"^${mods}/(.*/)?[^/]+\\.so\$" \
+		'make -j"$(nproc)"' \
+		"gsurf's stock modules, and their web-process halves (${dep_type})" \
+		"vf:requires=${mods}" \
+		"${mod_args[@]}"
+
+	mods="deps/screensavers/build/${dep_type}"
+	mod_args=()
+	if [[ -d ${r}/${mods}/obj ]]
+	then
+		# Dependency files outside the directory probed.
+		while IFS= read -r -d '' dep
+		do
+			mod_args+=(-o "${dep}")
+		done < <(find "${r}/${mods}/obj" -name '*.d' -print0)
+	fi
+	vf_class screensaver-modules makedb 'deps/screensavers/src/*' \
+		"^${mods}/[^/]+\\.so\$" \
+		'make -j"$(nproc)"' \
+		"screensaver modules (${dep_type})" \
+		"vf:requires=${mods}" \
+		"OUTDIR=${r}/${mods}" "OBJDIR=${r}/${mods}/obj" \
+		"COMMON_LIB=${r}/${mods}/obj/libscrcommon.a" \
+		"EMBED_SHADER=${r}/deps/screensavers/build-aux/embed-shader.sh" \
+		"${mod_args[@]}"
 
 	# cmake: whisper.cpp and its ggml shared libraries, including the
 	# per-CPU libggml-cpu-<level>.so backends (build/bin).  The

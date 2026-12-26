@@ -4,7 +4,7 @@
 #
 # Runs INSIDE the Containerfile.android image.  Bind mounts expected:
 #
-#   /work/cmacs           ← $PWD on the host (RW)
+#   /work/cmacs           ← $PWD on the host (RW, for build/android-tree)
 #   /work/doom-core       ← $HOME/.config/emacs on the host (RO)
 #   /work/doom-private    ← $HOME/.config/doom  on the host (RO)
 #   /work/out             ← $PWD/build/android-out on the host (RW)
@@ -15,11 +15,16 @@
 #   ANDROID_BUILD_TOOLS_VERSION, JAVA_HOME, PATH already extended.
 #
 # Output: build/android-out/emacs-<version>-<api>-<abi>.apk
+#
+# Builds in build/android-tree, a copy of the tracked sources, and never
+# in the checkout: the build is in-tree, so configuring for Android there
+# replaced the desktop build's Makefiles, config.h and objects.
 
 set -euo pipefail
 
 # ---------------------------------------------------------------- paths
-SRC=/work/cmacs
+CHECKOUT=/work/cmacs
+SRC="$CHECKOUT/build/android-tree"
 DOOM_CORE_SRC=/work/doom-core
 DOOM_PRIVATE_SRC=/work/doom-private
 OUT=/work/out
@@ -49,9 +54,30 @@ echo "==> preflight"
 test -f "$ANDROID_JAR"   || { echo "missing $ANDROID_JAR" >&2; exit 2; }
 test -x "$ANDROID_CC"    || { echo "missing or not executable: $ANDROID_CC" >&2; exit 2; }
 test -d "$SDK_BUILD_TOOLS" || { echo "missing $SDK_BUILD_TOOLS" >&2; exit 2; }
-test -d "$SRC/.git" -o -f "$SRC/configure.ac" || {
-  echo "source tree not found at $SRC (forgot the bind-mount?)" >&2; exit 2; }
+test -f "$CHECKOUT/configure.ac" || {
+  echo "source tree not found at $CHECKOUT (forgot the bind-mount?)" >&2; exit 2; }
 
+# ------------------------------------------------------------- sources
+#
+# Tracked files, and new ones not committed yet.  deps/ stays out: no
+# cmacs subsystem is built for Android.  Compared by content and without
+# copying modification times, so a file that changed is newer than what
+# was built from it and a rerun rebuilds only that.
+sync_sources () {
+  mkdir -p "$SRC"
+  git -c safe.directory='*' -C "$CHECKOUT" \
+      ls-files -z --cached --others --exclude-standard \
+    | while IFS= read -r -d '' f; do
+        case "$f" in deps/*) continue ;; esac
+        if [ -f "$CHECKOUT/$f" ] || [ -L "$CHECKOUT/$f" ]; then
+          printf '%s\0' "$f"
+        fi
+      done \
+    | rsync -rlpD --checksum --from0 --files-from=- "$CHECKOUT/" "$SRC/"
+}
+
+echo "==> syncing sources into ${SRC#"$CHECKOUT"/}"
+sync_sources
 cd "$SRC"
 
 # ------------------------------------------------------------- doom bundle
@@ -106,10 +132,10 @@ fi
 
 # ----------------------------------------------------------- autogen
 #
-# Skip autogen.sh when configure already exists — saves a few seconds
+# Skip autogen.sh when configure is current — saves a few seconds
 # on incremental builds and keeps the container reusable across
 # successive code changes without re-running autoconf.
-if [ ! -f "$SRC/configure" ]; then
+if [ ! -f "$SRC/configure" ] || [ "$SRC/configure.ac" -nt "$SRC/configure" ]; then
   echo "==> autogen"
   ./autogen.sh
 fi

@@ -42,8 +42,10 @@ extern bool cmacs_cintrospect_function_source (const char *name,
                                                int *line_out);
 
 /* Look up the runtime address of the C function NAME.  Returns NULL
- * if the symbol is not found, was inlined away, or is data not text. */
-extern void *cmacs_cintrospect_function_address (const char *name);
+ * if the symbol is not found, was inlined away, or is data not text.
+ * *SIZE_OUT, unless NULL, gets its size in bytes; 0 when unknown. */
+extern void *cmacs_cintrospect_function_address (const char *name,
+                                                 size_t *size_out);
 
 /* Resolve a runtime address into (file, line, function-name).
  * Caller must free *FILE_OUT and *FN_OUT (xfree).  Returns true on

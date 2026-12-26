@@ -2388,9 +2388,9 @@ fi
 
 # CMACS Cpatch: runtime C hot-patching.  OFF BY DEFAULT --- this is
 # kernel-grade machinery, a wrong patch silently corrupts in-process
-# state.  Requires --with-cmacs-cintrospect.  Probes for libopcodes
-# only when explicitly enabled; falls back to a hand-rolled prologue
-# probe if absent.
+# state.  Requires --with-cmacs-cintrospect, and needs no library: a
+# detour is refused by the function's size in the symbol table, not by
+# decoding its instructions.
 AC_ARG_ENABLE([cmacs-cpatch],
   [AS_HELP_STRING([--enable-cmacs-cpatch],
      [enable runtime C hot-patching (DEFUN pointer swap + detours) --- DANGEROUS, off by default])],
@@ -2402,8 +2402,6 @@ if test "$enable_cmacs_cpatch" = "yes"; then
   fi
   HAVE_CMACS_CPATCH=yes
   AC_DEFINE([HAVE_CMACS_CPATCH], 1, [CMacs runtime C hot-patching])
-  # libopcodes is probed in "Deferred CMACS compile probes": a compile probe here
-  # runs before AC_PROG_CC (see the --with-cmacs-lql block).
   CMACS_CPATCH_OBJ="cmacs-cpatch.o cmacs-cpatch-defun.o cmacs-cpatch-detour.o"
 fi
 
@@ -4371,16 +4369,6 @@ fi
 if test "$cmacs_screensaver_probe_memfd" = "yes"; then
   AC_CHECK_FUNCS([memfd_create], [],
     [AC_MSG_ERROR([--with-cmacs-screensaver (with gowl) needs memfd_create (Linux >= 3.17)])])
-fi
-if test "$HAVE_CMACS_CPATCH" = "yes"; then
-  # libopcodes (binutils) gives us a battle-tested prologue-length
-  # probe; when absent we use a small built-in for x86_64/AArch64.
-  AC_CHECK_HEADER([dis-asm.h],
-    [AC_CHECK_LIB([opcodes], [init_disassemble_info],
-      [AC_DEFINE([HAVE_LIBOPCODES], 1, [libopcodes for prologue probe])
-       CMACS_CPATCH_LIBS="-lopcodes -lbfd"],
-      [AC_MSG_NOTICE([libopcodes absent --- using built-in prologue probe])])],
-    [AC_MSG_NOTICE([dis-asm.h absent --- using built-in prologue probe])])
 fi
 
 dnl checks for header files

@@ -18,6 +18,7 @@ Idempotent; re-running on a built tree is cheap. The package step is the only su
 | `./install-deps --packages fedora` | One paste-ready install command on stdout (commentary on stderr). Needs no configured tree. PLATFORM: fedora, debian, arch, macos, freebsd. |
 | `just deps-list [PLATFORM]` | Wrapper for the above. |
 | `./install-deps --list` | Grouped package list (dry run). |
+| `./install-deps` (= `--system`) | Install the system packages; all the build needs. `--from-source` additionally installs crispy, bacon, gowl, ... into `/usr/local`; cmacs does not use them. |
 
 On an immutable host (Immutablue/Silverblue) do NOT `dnf install`: take the `--packages fedora` list and layer it into the image build.
 
@@ -78,7 +79,7 @@ rm -f ~/.config/emacs/.local/cache/eln/*/FOO-*.eln ~/.config/emacs/eln-cache/*/F
 
 ## Before trusting a build or test: `just verify-fresh`
 
-`admin/cmacs-verify-fresh.sh` compares every artifact (test and lisp `.elc`, `libcmacs-api.so`, bacon/gsurf/gowl modules, gowl portal, dep archives, `src/emacs` link) against its real dependency list and prints a rebuild command per stale one. Read-only by default (sandboxed via bwrap).
+`admin/cmacs-verify-fresh.sh` compares every artifact (test and lisp `.elc`, `libcmacs-api.so`, bacon/gsurf/gowl/screensaver modules, gowl's tools and portal, dep archives, `src/emacs` link) against its real dependency list and prints a rebuild command per stale one. Read-only by default (sandboxed via bwrap).
 
 ```bash
 just verify-fresh                 # report
@@ -128,7 +129,7 @@ Gotchas: mtime ordering (step 3+5), absolute paths in Makefiles (step 4), and ab
 | Command | Purpose |
 |---------|---------|
 | `./build-container [TARGET]` / `just container TARGET` | Build a `FROM scratch` image holding `/usr` + `/etc`. TARGET: `44` (Fedora, default), `24.04`, `26.04`, `arch`, `freebsd-15.1`. `--push`, `--only-push`, `--jobs N`, `-- BUILDAH ARGS`. |
-| `sudo ./install-from-container [TARGET]` | Install AND update (same command). Prunes files the previous image had via `/usr/share/cmacs/container-manifest`. `--check`, `--dry-run`, `--local`, `--prefix DIR`, `--no-prune`, `--force`, `--tag`. Refuses distro/arch mismatch read from the machine. Files are unlinked and rewritten, so it is safe under a running session. An edited `/etc` file is kept, the new one goes beside it as `NAME.cmacs-new`. |
+| `sudo ./install-from-container [TARGET]` | Install AND update (same command). Prunes files the previous image had via `/usr/share/cmacs/container-manifest`. `--check`, `--dry-run`, `--local`, `--prefix DIR`, `--no-prune`, `--force`, `--tag`. Refuses distro/arch mismatch read from the machine. Files are unlinked and rewritten, so it is safe under a running session. An edited `/etc` file is kept, the new one goes beside it as `NAME.cmacs-new`. A file a system package owns is never pruned, and the manuals go into the system's Info directory with `install-info`. |
 | `just distrobox TARGET` (`dbox`) | Build + install into a long-lived `cmacs-<distro>-<ver>` box from a sources-only copy under `build/distrobox/<box>/`; exports binaries to `~/bin/export`. |
 
 `/usr/share/cmacs/container-release` records distro/release/libdir/arch/version. Use podman + `Containerfile`, never docker.

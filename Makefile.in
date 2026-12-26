@@ -665,9 +665,12 @@ endif
 	rm -rf ${ns_appresdir}/share
 endif
 ifeq (${ns_self_contained},no)
-	umask 022; ${MKDIR_P} "$(DESTDIR)${cmacsapidir}"
-	${INSTALL_PROGRAM} $(srcdir)/cmacs/api/libcmacs-api.so "$(DESTDIR)${cmacsapidir}/libcmacs-api.so"
-	${INSTALL_DATA} $(srcdir)/cmacs/api/cmacs-api.h "$(DESTDIR)${cmacsapidir}/cmacs-api.h"
+	## Built for crispy scripts and bacon only (src/Makefile.in).
+	if test -n "@CMACS_CRISPY_OBJ@@CMACS_BACON_OBJ@"; then \
+	  umask 022; ${MKDIR_P} "$(DESTDIR)${cmacsapidir}" && \
+	  ${INSTALL_PROGRAM} $(srcdir)/cmacs/api/libcmacs-api.so "$(DESTDIR)${cmacsapidir}/libcmacs-api.so" && \
+	  ${INSTALL_DATA} $(srcdir)/cmacs/api/cmacs-api.h "$(DESTDIR)${cmacsapidir}/cmacs-api.h"; \
+	fi
 	## Every step below runs under `set -e'.  They are single shell
 	## commands made of `if' and `for', whose status is that of the last
 	## thing they ran: without it one module that failed to install was
@@ -749,6 +752,25 @@ ifeq (${ns_self_contained},no)
 			"$(DESTDIR)${archlibdir}/gowl-hop"; \
 		echo "Installed gowl-hop in ${archlibdir}"; \
 	fi
+	## gowl-sticker likewise: the import and export of sticker packs
+	## (cmacs-stickers.el), found through exec-path.  Not gowl's build
+	## of it, which needs a libgowl.so that is not installed.
+	@set -e; if test -n "@CMACS_GOWL_OBJ@" \
+	    && test -f lib-src/gowl-sticker${EXEEXT}; then \
+		umask 022; ${MKDIR_P} "$(DESTDIR)${archlibdir}"; \
+		${INSTALL_PROGRAM} lib-src/gowl-sticker${EXEEXT} \
+			"$(DESTDIR)${archlibdir}/gowl-sticker"; \
+		echo "Installed gowl-sticker in ${archlibdir}"; \
+	fi
+	## gowl's launcher menu (Super+space).  Where gowl looks for it, and
+	## the same file a standalone gowl installs, as with the portal
+	## above: without one the menu opens empty.
+	@set -e; if test -n "@CMACS_GOWL_OBJ@" \
+	    && test -f $(srcdir)/deps/gowl/data/menu.yaml; then \
+		umask 022; ${MKDIR_P} "$(DESTDIR)${datadir}/gowl"; \
+		${INSTALL_DATA} $(srcdir)/deps/gowl/data/menu.yaml \
+			"$(DESTDIR)${datadir}/gowl/menu.yaml"; \
+	fi
 	@set -e; if test -d $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/modules; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)${archlibdir}/gowl-modules"; \
 		for f in $(srcdir)/deps/gowl/build/$(CMACS_DEP_BUILDTYPE)/modules/*.so; do \
@@ -818,6 +840,27 @@ ifeq (${ns_self_contained},no)
 					"$(DESTDIR)$$baconmoddir/$$(basename $$f)"; \
 			fi; \
 		done; \
+	fi
+	## gsurf's stock modules and cmacs's own, in the directory configure
+	## compiled in as GSURF_MODULEDIR.  A module finds its web-process
+	## extension relative to itself, in <name>-webext/.
+	@set -e; gsurfmoddir="$(DESTDIR)${libdir}/cmacs/gsurf/modules"; \
+	gsurfbuild=$(srcdir)/deps/gsurf/build/$(CMACS_DEP_BUILDTYPE)/modules; \
+	if test -n "@CMACS_GSURF_OBJ@"; then \
+		umask 022; ${MKDIR_P} "$$gsurfmoddir"; \
+		for f in "$$gsurfbuild"/*.so $(srcdir)/cmacs/gsurf/modules/*.so; do \
+			if test -f "$$f"; then \
+				${INSTALL_PROGRAM} "$$f" "$$gsurfmoddir/$$(basename "$$f")"; \
+			fi; \
+		done; \
+		for f in "$$gsurfbuild"/*-webext/*.so; do \
+			if test -f "$$f"; then \
+				d=$$(basename "$$(dirname "$$f")"); \
+				${MKDIR_P} "$$gsurfmoddir/$$d"; \
+				${INSTALL_PROGRAM} "$$f" "$$gsurfmoddir/$$d/$$(basename "$$f")"; \
+			fi; \
+		done; \
+		echo "Installed gsurf modules in ${libdir}/cmacs/gsurf/modules"; \
 	fi
 	## LQL (--with-cmacs-lql): the `lql' program and its language server,
 	## which cmacs-lql.el runs for eglot, plus the upstream lql-mode and
@@ -1847,8 +1890,8 @@ check-cmacs-printer:
 	  p=`command -v $$t || echo MISSING`; \
 	  printf "  %-15s %s\n" "$$t" "$$p"; \
 	done
-	@echo "==> D-Bus service org.cmacs.Editor1:"
-	@gdbus introspect --session --dest=org.cmacs.Editor1 \
+	@echo "==> D-Bus service org.cmacs.Editor:"
+	@gdbus introspect --session --dest=org.cmacs.Editor \
 	  --object-path=/org/cmacs/Editor 2>&1 | head -3 || \
 	  echo "  (cmacs not running)"
 

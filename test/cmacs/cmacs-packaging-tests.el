@@ -254,6 +254,136 @@ It was just installed there; the old manifest merely spells it otherwise."
     (should (equal (cmacs-packaging-tests--text (in "usr/bin/x")) "1"))
     (should-not (file-exists-p (in "etc")))))
 
+(defun cmacs-packaging-tests--functions (file &rest names)
+  "The shell functions NAMES of the script FILE, as text."
+  (with-temp-buffer
+    (insert (cmacs-packaging-tests--text file))
+    (mapconcat (lambda (name)
+                 (goto-char (point-min))
+                 (re-search-forward (format "^%s () {\n" name))
+                 (buffer-substring (match-beginning 0)
+                                   (progn (re-search-forward "^}\n")
+                                          (point))))
+               names "")))
+
+(defun cmacs-packaging-tests--shell (env script &rest args)
+  "Run SCRIPT with bash, ENV and ARGS; return (STATUS . OUTPUT)."
+  (apply #'cmacs-packaging-tests--run env "bash" "-c"
+         (concat "set -euo pipefail\n" script) "bash" args))
+
+(ert-deftest cmacs-packaging-install-leaves-the-info-directory ()
+  "The system's Info directory gains the manuals and loses nothing."
+  (cmacs-packaging-tests--with-installer
+    (cmacs-packaging-tests--write
+     (in "usr/share/info/dir")
+     "This is the file .../info/dir\n\n\037\nFile: dir\tNode: Top\n\n* Menu:\n\nTheirs\n* Sed: (sed).  Theirs.\n")
+    (let ((manual (lambda (name)
+                    (format "INFO-DIR-SECTION Emacs\nSTART-INFO-DIR-ENTRY\n* %s: (%s).  Ours.\nEND-INFO-DIR-ENTRY\n\n\037\nFile: %s.info, Node: Top\n\n%s\n"
+                            name name name name)))
+          (dir (lambda () (cmacs-packaging-tests--text
+                           (in "usr/share/info/dir")))))
+      (install "one" `(("usr/share/info/dir" . "the image's own")
+                       ("usr/share/info/cmacs.info" . ,(funcall manual "Cmacs"))
+                       ("usr/share/info/gone.info" . ,(funcall manual "Gone"))))
+      (should (string-match-p "\\* Sed: (sed)" (funcall dir)))
+      (when (executable-find "install-info")
+        (should (string-match-p "\\* Cmacs: (Cmacs)" (funcall dir)))
+        (should (string-match-p "\\* Gone: (Gone)" (funcall dir))))
+      ;; A manifest of an older installer lists it, and it is still not ours.
+      (let ((manifest (in "usr/share/cmacs/container-manifest")))
+        (should-not (string-match-p "info/dir$"
+                                    (cmacs-packaging-tests--text manifest)))
+        (cmacs-packaging-tests--write
+         manifest (concat (cmacs-packaging-tests--text manifest)
+                          "usr/share/info/dir\n")))
+      (install "two" `(("usr/share/info/cmacs.info"
+                        . ,(funcall manual "Cmacs"))))
+      (should (string-match-p "\\* Sed: (sed)" (funcall dir)))
+      (should-not (file-exists-p (in "usr/share/info/gone.info")))
+      (should-not (string-match-p "\\* Gone: (Gone)" (funcall dir))))))
+
+(ert-deftest cmacs-packaging-install-asks-for-root-first ()
+  "Without root, installing to / stops before podman is touched.
+Inside `podman unshare' everybody is root, so asking there said yes."
+  (skip-unless (/= 0 (user-uid)))
+  (cmacs-packaging-tests--with-dir scratch
+    (let ((bin (expand-file-name "bin" scratch)))
+      (cmacs-packaging-tests--write (expand-file-name "podman" bin)
+                                    "#!/bin/sh\necho PODMAN \"$@\"\nexit 9\n"
+                                    #o755)
+      (let ((r (cmacs-packaging-tests--run
+                (list (concat "PATH=" bin path-separator (getenv "PATH")))
+                (cmacs-packaging-tests--file "install-from-container")
+                "--local" "44")))
+        (should (equal (car r) 1))
+        (should (string-match-p "needs root" (cdr r)))
+        (should-not (string-match-p "PODMAN" (cdr r)))))))
+
+(ert-deftest cmacs-packaging-install-knows-ubuntu-derivatives ()
+  "Mint, Zorin and elementary take the image of the Ubuntu under them."
+  (cmacs-packaging-tests--with-dir scratch
+    (let ((os (expand-file-name "os-release" scratch))
+          (script (concat (cmacs-packaging-tests--functions
+                           "install-from-container"
+                           "ubuntu_release" "detect_target" "host_release")
+                          "OS_RELEASE=\"$1\"\ndetect_target; host_release\n")))
+      (pcase-dolist
+          (`(,text . ,wanted)
+           '(("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22.1\"\nUBUNTU_CODENAME=noble\n" . "24.04\n24.04\n")
+             ("ID=zorin\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"17\"\nUBUNTU_CODENAME=jammy\n" . "22.04\n22.04\n")
+             ("ID=elementary\nID_LIKE=ubuntu\nVERSION_ID=\"8\"\nUBUNTU_CODENAME=noble\n" . "24.04\n24.04\n")
+             ("ID=other\nID_LIKE=ubuntu\nVERSION_ID=\"3\"\nUBUNTU_CODENAME=noble\n" . "24.04\n24.04\n")
+             ("ID=ubuntu\nVERSION_ID=\"26.04\"\nUBUNTU_CODENAME=resolute\n" . "26.04\n26.04\n")
+             ("ID=immutablue\nID_LIKE=fedora\nVERSION_ID=44\n" . "44\n44\n")
+             ("ID=omarchy\nID_LIKE=arch\n" . "arch\n\n")))
+        (cmacs-packaging-tests--write os text)
+        (should (equal (cmacs-packaging-tests--shell nil script os)
+                       (cons 0 wanted))))
+      ;; A release nobody has heard of is an error, not a made-up tag.
+      (cmacs-packaging-tests--write
+       os "ID=linuxmint\nVERSION_ID=\"99\"\nUBUNTU_CODENAME=zz_unknown\n")
+      (should-not (equal 0 (car (cmacs-packaging-tests--shell
+                                 nil script os)))))))
+
+(ert-deftest cmacs-packaging-prune-asks-the-package-manager ()
+  "A stale path that a package owns now is not deleted, on any distro."
+  (cmacs-packaging-tests--with-dir scratch
+    (let ((stale (expand-file-name "stale" scratch))
+          (script (concat "DEST=\n"
+                          (cmacs-packaging-tests--functions
+                           "install-from-container"
+                           "resolve_dirs" "owned_by_packages")
+                          "owned_by_packages \"$1\"\n")))
+      (cmacs-packaging-tests--write
+       stale "usr/lib/zq/libwayland.so.0\nusr/lib/zq/ours.so\nusr/share/zq/a b\n")
+      (pcase-dolist
+          (`(,name . ,text)
+           ;; dpkg knows the file without its usr/.
+           '(("dpkg-query" . "for f; do case $f in
+/lib/zq/libwayland.so.0|/usr/share/zq/a\\ b) echo \"pkg:amd64: $f\" ;;
+*) echo \"no path found matching pattern $f\" >&2 ;; esac; done; exit 1\n")
+             ("pacman" . "shift; for f; do case $f in
+*libwayland*|*a\\ b) echo \"$f is owned by pkg 1.0-1\" ;;
+*) echo \"error: No package owns $f\" >&2 ;; esac; done; exit 1\n")
+             ("rpm" . "echo /usr/lib/zq/libwayland.so.0; echo /usr/bin/zq
+echo '/usr/share/zq/a b'; echo 'file /usr/lib/zq/ours.so is not owned by any package'; exit 1\n")))
+        (let ((bin (expand-file-name (concat "bin-" name) scratch)))
+          (dolist (other '("dpkg-query" "pacman" "rpm"))
+            (cmacs-packaging-tests--write
+             (expand-file-name other bin)
+             (concat "#!/bin/sh\n" (if (equal other name) text "exit 1\n"))
+             #o755))
+          (ert-info ((format "with %s" name))
+            (should (equal (cmacs-packaging-tests--shell
+                            (list (concat "PATH=" bin path-separator
+                                          (getenv "PATH")))
+                            script stale)
+                           '(0 . "usr/lib/zq/libwayland.so.0\nusr/share/zq/a b\n")))))))
+    ;; And the prune uses it.
+    (should (string-match-p
+             "owned_by_packages \"\\${STALE_LIST}\" >"
+             (cmacs-packaging-tests--text "install-from-container")))))
+
 ;;; The PAM profile
 
 (defun cmacs-packaging-tests--pam (pamdir dest &optional os-release)
@@ -584,6 +714,272 @@ that of the last thing it ran, so each needs `set -e'."
         (when (string-match "PODOMATION_MODULEDIR=[\\\\\"]*\\([^\\\\\" ]+\\)" text)
           (should (string-prefix-p "/" (match-string 1 text)))
           (should-not (string-match-p "\\$" (match-string 1 text))))))))
+
+(ert-deftest cmacs-packaging-temacs-names-no-archive-nothing-uses ()
+  "With a feature off, temacs does not wait for the archive it used.
+Some archive variables are assigned for every configuration and the rules
+that build the files are not: a fresh tree then had no rule to make them."
+  (skip-unless (executable-find "make"))
+  (let ((mk (cmacs-packaging-tests--text "src/Makefile.in"))
+        (depth 0) (always nil) (objects nil) prerequisites)
+    (dolist (line (split-string mk "\n"))
+      (cond ((string-match-p "\\`ifn?\\(eq\\|def\\)\\_>" line) (cl-incf depth))
+            ((string-prefix-p "endif" line) (cl-decf depth))
+            ((and (= depth 0)
+                  (string-match "\\`\\(CMACS_[A-Z_]*_STATIC_LIB\\) *=" line))
+             (push (match-string 1 line) always))))
+    (should (member "CMACS_LIBREGNUM_STATIC_LIB" always))
+    (should (string-match "^temacs\\$(EXEEXT): \\(\\(?:.*\\\\\n\\)+.*\\)\n" mk))
+    (setq prerequisites (match-string 1 mk))
+    (let ((start 0))
+      (while (string-match "\\$(\\(CMACS_[A-Z_]*_OBJ\\))" prerequisites start)
+        (push (match-string 1 prerequisites) objects)
+        (setq start (match-end 0))))
+    (cmacs-packaging-tests--with-dir scratch
+      (cl-flet ((archives (on)
+                  (let ((file (expand-file-name "t.mk" scratch)))
+                    (cmacs-packaging-tests--write
+                     file
+                     (concat (mapconcat (lambda (v) (format "%s = %s.a\n" v v))
+                                        always "")
+                             (mapconcat (lambda (o) (format "%s = o.o\n" o))
+                                        on "")
+                             "P = " prerequisites "\n$(info [$(filter %.a,$(P))])\n"
+                             "all: ;\n"))
+                    (cdr (cmacs-packaging-tests--run
+                          nil "make" "-s" "-f" file)))))
+        (should (string-prefix-p "[]" (archives nil)))
+        (let ((all (archives objects)))
+          (dolist (v always)
+            ;; Only those temacs links; the rest have other users.
+            (when (string-search (format "$(%s)" v) prerequisites)
+              (should (string-search (concat v ".a") all)))))))))
+
+(ert-deftest cmacs-packaging-archive-variables-precede-their-use ()
+  "A prerequisite is expanded where it is read, so its name comes first.
+podomation's edge to ai-glib was empty, and both could build it at once."
+  (let ((assigned nil) (early nil))
+    (dolist (line (split-string (cmacs-packaging-tests--text "src/Makefile.in")
+                                "\n"))
+      (cond ((string-match "\\`\\(CMACS_[A-Z_]*_STATIC_LIB\\) *:?=" line)
+             (push (match-string 1 line) assigned))
+            ;; A rule, not a recipe, a comment or an assignment.
+            ((string-match-p "\\`[^#\t=]*:\\([^=]\\|\\'\\)" line)
+             (let ((start 0))
+               (while (string-match "\\$(\\(CMACS_[A-Z_]*_STATIC_LIB\\))"
+                                    line start)
+                 (setq start (match-end 0))
+                 (unless (member (match-string 1 line) assigned)
+                   (push line early)))))))
+    (should (member "CMACS_AI_GLIB_STATIC_LIB" assigned))
+    (should-not early)))
+
+(defun cmacs-packaging-tests--install-step (comment vars &optional dir)
+  "Run the step of Makefile.in's install that follows COMMENT, a regexp.
+In DIR, the build tree, or the current directory.
+VARS is text of make variables; @NAME@ becomes \"yes\" everywhere."
+  (cmacs-packaging-tests--with-dir scratch
+    (let ((file (expand-file-name "t.mk" scratch)))
+      (with-temp-buffer
+        (insert (cmacs-packaging-tests--text "Makefile.in"))
+        (goto-char (point-min))
+        (re-search-forward (concat "^\t## " comment))
+        (re-search-forward "^\t[^#]")
+        (let* ((beg (match-beginning 0))
+               (end (progn (while (progn (end-of-line)
+                                         (eq (char-before) ?\\))
+                             (forward-line 1))
+                           (point)))
+               (step (replace-regexp-in-string
+                      "@[A-Z_]+@" "yes" (buffer-substring beg end))))
+          (cmacs-packaging-tests--write
+           file (concat vars "MKDIR_P = mkdir -p\nINSTALL_PROGRAM = install -c\n"
+                        "INSTALL_DATA = install -c -m 644\nall:\n" step "\n"))))
+      (let* ((default-directory (or dir default-directory))
+             (r (cmacs-packaging-tests--run nil "make" "-s" "-f" file)))
+        (unless (equal 0 (car r)) (ert-fail r))
+        (cdr r)))))
+
+(ert-deftest cmacs-packaging-installs-gsurf-modules-menu-and-sticker ()
+  "What a cmacs-only machine needs of gsurf and gowl is installed.
+Neither was, and an installed Emacs had no browser module, an empty
+Super+space menu and no sticker import."
+  (skip-unless (and (executable-find "make") (executable-find "install")))
+  (cmacs-packaging-tests--with-dir top
+    (let* ((src (expand-file-name "src" top))
+           (dest (expand-file-name "dest" top))
+           (vars (format "srcdir = %s\nDESTDIR = %s\nCMACS_DEP_BUILDTYPE = debug
+libdir = /usr/lib64\ndatadir = /usr/share\narchlibdir = /usr/libexec/emacs/1/x\n"
+                         src dest)))
+      (dolist (f '("deps/gsurf/build/debug/modules/adblock.so"
+                   "deps/gsurf/build/debug/modules/adblock-webext/w.so"
+                   "deps/gsurf/build/debug/modules/adblock-gen/x.h"
+                   "cmacs/gsurf/modules/gsurf-elisp-module.so"
+                   "cmacs/gsurf/modules/gsurf-elisp-module.c"
+                   "deps/gowl/data/menu.yaml"
+                   "lib-src/gowl-sticker"))
+        (cmacs-packaging-tests--write (expand-file-name f src) f))
+      (dolist (step '("gsurf's stock modules" "gowl's launcher menu"
+                      "gowl-sticker likewise"))
+        (cmacs-packaging-tests--install-step step vars src))
+      (should
+       (equal (sort (mapcar (lambda (f) (file-relative-name f dest))
+                            (directory-files-recursively dest "")))
+              '("usr/lib64/cmacs/gsurf/modules/adblock-webext/w.so"
+                "usr/lib64/cmacs/gsurf/modules/adblock.so"
+                "usr/lib64/cmacs/gsurf/modules/gsurf-elisp-module.so"
+                "usr/libexec/emacs/1/x/gowl-sticker"
+                "usr/share/gowl/menu.yaml"))))
+    ;; Where the program looks.
+    (should (string-match-p "GSURF_MODULEDIR=.*\\$libdir/cmacs/gsurf/modules"
+                            (cmacs-packaging-tests--text "configure.ac")))
+    (should (string-match-p "(executable-find \"gowl-sticker\")"
+                            (cmacs-packaging-tests--text
+                             "lisp/cmacs/cmacs-stickers.el")))
+    (should (member (directory-file-name exec-directory)
+                    (mapcar #'directory-file-name (remq nil exec-path))))
+    ;; And it is built, needing no libgowl.so: that is not installed.
+    (should (string-match-p "^all: \\$(libsrc)/gowl-sticker"
+                            (cmacs-packaging-tests--text "src/Makefile.in")))
+    (let ((built (cmacs-packaging-tests--file "lib-src/gowl-sticker")))
+      (when (and (file-exists-p built) (executable-find "readelf"))
+        (should-not (string-match-p
+                     "libgowl"
+                     (cdr (cmacs-packaging-tests--run
+                           nil "readelf" "-d" built))))))))
+
+(ert-deftest cmacs-packaging-api-library-only-when-built ()
+  "libcmacs-api.so is installed by the builds that make it, and only those."
+  (let ((mk (cmacs-packaging-tests--text "Makefile.in")))
+    (should (string-match
+             "^\tif test -n \"@CMACS_CRISPY_OBJ@@CMACS_BACON_OBJ@\"; then"
+             mk))
+    (should (< (match-beginning 0)
+               (string-match "cmacs/api/libcmacs-api\\.so" mk)))))
+
+;;; Installing the build dependencies
+
+(ert-deftest cmacs-packaging-deps-prints-one-safe-command ()
+  "`install-deps --packages' prints the command it runs, alone on stdout.
+For apt that includes --no-remove: a conflict must stop the install and
+not uninstall what the machine has."
+  (cmacs-packaging-tests--with-dir scratch
+    ;; An apt that knows no package, as on 24.04 where wlroots is too old.
+    (cmacs-packaging-tests--write (expand-file-name "apt-cache" scratch)
+                                  "#!/bin/sh\nexit 1\n" #o755)
+    (let ((r (cmacs-packaging-tests--run
+              (list (concat "PATH=" scratch path-separator (getenv "PATH")))
+              "sh" "-c" "\"$0\" --packages debian 2>/dev/null"
+              (cmacs-packaging-tests--file "install-deps"))))
+      (should (equal (car r) 0))
+      (should (string-match-p
+               "\\`\\(sudo \\)?apt-get install -y --no-remove [^\n]*\n\\'"
+               (cdr r))))))
+
+(ert-deftest cmacs-packaging-deps-check-asks-what-configure-asks ()
+  "`install-deps --check' misses nothing required and invents nothing."
+  (skip-unless (and (executable-find "gcc")
+                    (file-exists-p "/usr/include/bzlib.h")))
+  (cmacs-packaging-tests--with-dir scratch
+    (cl-flet ((check (absent)
+                (cmacs-packaging-tests--write
+                 (expand-file-name "pkg-config" scratch)
+                 (format "#!/bin/sh\ncase \"$2\" in %s) exit 1 ;; esac\nexit 0\n"
+                         absent)
+                 #o755)
+                (cdr (cmacs-packaging-tests--run
+                      (list (concat "PATH=" scratch path-separator
+                                    (getenv "PATH")))
+                      (cmacs-packaging-tests--file "install-deps")
+                      "--check"))))
+      ;; Debian has the header and no bzip2.pc.
+      (should-not (string-match-p "bzip2" (check "bzip2")))
+      ;; configure stops without these in the default flag set.
+      (dolist (m '("nettle" "hogweed" "libdw" "gstreamer-1.0"
+                   "gstreamer-audio-1.0"))
+        (should (string-match-p
+                 (format "MISSING required dependencies (1):\n +%s\n"
+                         (regexp-quote m))
+                 (check m)))))
+    (should (string-match-p "libgccjit" (cmacs-packaging-tests--functions
+                                         "install-deps" "check_build_deps")))))
+
+(ert-deftest cmacs-packaging-deps-from-source-uses-the-one-copy ()
+  "Building the deps names the canonical crispy and yaml-glib.
+Their nested checkouts are empty, and gowl stops without the names."
+  (cmacs-packaging-tests--with-dir top
+    (let ((script (concat
+                   "detect_platform () { echo fedora; }\n"
+                   "configure_ldconfig () { :; }\npiper () { :; }\n"
+                   "make () { echo \"make $*\"; }\nSUDO=\nPREFIX=/p\n"
+                   "SCRIPT_DIR=\"$1\"\n"
+                   (with-temp-buffer
+                     (insert (cmacs-packaging-tests--text "install-deps"))
+                     (goto-char (point-min))
+                     (re-search-forward "^FROM_SOURCE_DEPS=([^)]*)\n")
+                     (match-string 0))
+                   (cmacs-packaging-tests--functions "install-deps"
+                                                     "build_from_source")
+                   "build_from_source\n")))
+      ;; Nothing checked out: said so, nothing built.
+      (let ((r (cmacs-packaging-tests--shell nil script top)))
+        (should (equal (car r) 1))
+        (should (string-match-p "cmacs-submodules\\.sh" (cdr r)))
+        (should-not (string-match-p "^make " (cdr r))))
+      (dolist (d '("yaml-glib" "mcp-glib" "crispy" "bacon" "gowl" "ai-glib"
+                   "podomation" "clawtilla/deps/libreclaw"))
+        (cmacs-packaging-tests--write
+         (expand-file-name (format "deps/%s/Makefile" d) top) ""))
+      (let ((r (cmacs-packaging-tests--shell nil script top)))
+        (should (equal (car r) 0))
+        (dolist (line (split-string (cdr r) "\n" t))
+          (when (string-prefix-p "make " line)
+            (should (string-search (format "CRISPY_DIR=%s/deps/crispy" top)
+                                   line))
+            (should (string-search (format "YAMLGLIB_DIR=%s/deps/yaml-glib" top)
+                                   line))
+            (should-not (string-search " clean" line))))
+        (should (string-match-p "deps/gowl all " (cdr r))))))
+  ;; With no arguments it installs packages, as every manual says.
+  (should (string-match-p "local mode=\"\\${1:---system}\""
+                          (cmacs-packaging-tests--text "install-deps"))))
+
+;;; Building for Android
+
+(ert-deftest cmacs-packaging-android-builds-in-a-copy ()
+  "The Android build configures a copy; the checkout only gives sources."
+  (skip-unless (and (executable-find "git") (executable-find "rsync")))
+  (let ((text (cmacs-packaging-tests--text "build-aux/android-build.sh")))
+    (should (string-match "^SRC=\"\\$CHECKOUT/build/android-tree\"$" text))
+    (should (string-match "^\\./configure " text))
+    ;; Nothing goes back to the checkout in between.
+    (should-not (string-match-p "cd \"?\\$CHECKOUT" text))
+    (cmacs-packaging-tests--with-dir top
+      (cl-flet ((in (f) (expand-file-name f top)))
+        (dolist (f '("configure.ac" "src/a.c" "src/a.o" "deps/x/x.c"))
+          (cmacs-packaging-tests--write (in f) f))
+        (cmacs-packaging-tests--write (in ".gitignore") "*.o\n/build/\n")
+        (let* ((env '("GIT_CONFIG_GLOBAL=/dev/null" "GIT_CONFIG_SYSTEM=/dev/null"))
+               (_ (should (equal 0 (car (cmacs-packaging-tests--run
+                                         env "git" "init" "-q" top)))))
+               (script (concat
+                        "CHECKOUT=\"$1\"; SRC=\"$1/build/android-tree\"\n"
+                        (with-temp-buffer
+                          (insert text)
+                          (goto-char (point-min))
+                          (re-search-forward "^sync_sources () {\n")
+                          (buffer-substring
+                           (match-beginning 0)
+                           (progn (re-search-forward "^}\n") (point))))
+                        "sync_sources\n"))
+               (r (cmacs-packaging-tests--shell env script top)))
+          (unless (equal (car r) 0) (ert-fail r))
+          (should (equal (cmacs-packaging-tests--text
+                          (in "build/android-tree/src/a.c"))
+                         "src/a.c"))
+          ;; No artifact of the desktop build, and nothing of deps/.
+          (should-not (file-exists-p (in "build/android-tree/src/a.o")))
+          (should-not (file-exists-p (in "build/android-tree/deps"))))))))
 
 ;;; The documentation
 

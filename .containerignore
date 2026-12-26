@@ -43,6 +43,8 @@ deps/whisper.cpp/build
 # and its build/ also holds the staged third-party tarballs and an
 # install/ prefix with host paths in sherpa-onnx.pc.
 deps/sherpa-onnx/build
+# A whole source tree of its own (`just android-build').
+build/android-tree
 # tallow's too: `make install' installs tallow whenever its binary
 # exists, so a leaked host build/<type>/tallow made the image try to
 # install (and rebuild) a toolchain configure had switched off.

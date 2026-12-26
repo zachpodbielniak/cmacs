@@ -20,7 +20,11 @@
 # had but this one does not.  Without that step a renamed library or a
 # dropped module lingers forever, and ld.so happily keeps loading it --
 # which is worse than a missing file, because everything appears to
-# work until it doesn't.  --no-prune opts out.
+# work until it doesn't.  --no-prune opts out.  A file that a package of
+# this system owns is never deleted, whoever wrote it first.
+#
+# /usr/share/info/dir belongs to the system: the manuals are added to it
+# with install-info, and the image's own copy is not used.
 #
 # It is safe to run from inside the session it updates.  Every file is
 # unlinked and written again, never written in place, so a running
@@ -59,6 +63,9 @@ PREFIX=""
 MANIFEST_REL="usr/share/cmacs/container-manifest"
 RELEASE_REL="usr/share/cmacs/container-release"
 ETC_SUMS_REL="usr/share/cmacs/container-etc-sums"
+INFO_DIR_REL="usr/share/info/dir"
+
+OS_RELEASE="/etc/os-release"
 
 # Checksums of /etc files that images shipped before container-etc-sums
 # existed: a file that matches one was never edited.
@@ -102,6 +109,48 @@ Override the registry with REGISTRY= (default quay.io/zachpodbielniak/cmacs).
 EOF
 }
 
+# ubuntu_release
+#
+# The Ubuntu release this machine is built on, as 24.04.  Mint, Zorin
+# and elementary number their own releases in VERSION_ID and name
+# Ubuntu's in UBUNTU_CODENAME; images are tagged with Ubuntu's.  The
+# codename itself when neither this script nor distro-info-data, where
+# installed, knows it: that matches no image.
+ubuntu_release () {
+	local codename=""
+	local csv="/usr/share/distro-info/ubuntu.csv"
+
+	if [[ -r "${OS_RELEASE}" ]]
+	then
+		# shellcheck disable=SC1090
+		. "${OS_RELEASE}"
+	fi
+	if [[ "${ID:-}" == "ubuntu" || -z "${UBUNTU_CODENAME:-}" ]]
+	then
+		echo "${VERSION_ID:-}"
+		return 0
+	fi
+
+	codename="${UBUNTU_CODENAME}"
+	case "${codename}" in
+		jammy)    echo "22.04" ;;
+		noble)    echo "24.04" ;;
+		plucky)   echo "25.04" ;;
+		questing) echo "25.10" ;;
+		resolute) echo "26.04" ;;
+		*)
+			if [[ -r "${csv}" ]]
+			then
+				awk -F, -v c="${codename}" \
+					'$3 == c { sub(/ .*/, "", $1); print $1; found = 1; exit }
+					END { if (!found) print c }' "${csv}"
+			else
+				echo "${codename}"
+			fi
+			;;
+	esac
+}
+
 # detect_target
 #
 # Reads /etc/os-release and echoes the image tag this machine wants.
@@ -112,28 +161,35 @@ detect_target () {
 	local id=""
 	local id_like=""
 	local version_id=""
+	local ubuntu=""
 
-	if [[ -r /etc/os-release ]]
+	if [[ -r "${OS_RELEASE}" ]]
 	then
-		# shellcheck disable=SC1091
-		. /etc/os-release
+		# shellcheck disable=SC1090
+		. "${OS_RELEASE}"
 		id="${ID:-}"
 		id_like="${ID_LIKE:-}"
 		version_id="${VERSION_ID:-}"
+	fi
+	ubuntu="$(ubuntu_release)"
+	if [[ -n "${UBUNTU_CODENAME:-}" && "${ubuntu}" == "${UBUNTU_CODENAME}" ]]
+	then
+		echo "Unknown Ubuntu release \`${UBUNTU_CODENAME}'; pass a target." >&2
+		return 1
 	fi
 
 	case "${id}" in
 		arch|archarm|endeavouros|cachyos|manjaro|omarchy|garuda)
 			echo "arch"; return 0 ;;
 		ubuntu|pop|linuxmint|elementary|zorin)
-			echo "${version_id}"; return 0 ;;
+			echo "${ubuntu}"; return 0 ;;
 		fedora|silverblue|immutablue|nobara|bazzite)
 			echo "${version_id}"; return 0 ;;
 	esac
 
 	case " ${id_like} " in
 		*" arch "*)    echo "arch";          return 0 ;;
-		*" ubuntu "*)  echo "${version_id}"; return 0 ;;
+		*" ubuntu "*)  echo "${ubuntu}"; return 0 ;;
 		*" debian "*)  echo "${version_id}"; return 0 ;;
 		*" fedora "*)  echo "${version_id}"; return 0 ;;
 	esac
@@ -155,10 +211,10 @@ host_family () {
 	local id=""
 	local id_like=""
 
-	if [[ -r /etc/os-release ]]
+	if [[ -r "${OS_RELEASE}" ]]
 	then
-		# shellcheck disable=SC1091
-		. /etc/os-release
+		# shellcheck disable=SC1090
+		. "${OS_RELEASE}"
 		id="${ID:-}"
 		id_like="${ID_LIKE:-}"
 	fi
@@ -184,15 +240,11 @@ host_family () {
 
 # host_release
 #
-# VERSION_ID from /etc/os-release, or the empty string on a rolling
-# release that does not carry one.
+# The release an image has to be for: VERSION_ID, or on an Ubuntu
+# derivative the Ubuntu release under it.  Empty on a rolling release
+# that does not carry one.
 host_release () {
-	if [[ -r /etc/os-release ]]
-	then
-		# shellcheck disable=SC1091
-		. /etc/os-release
-		echo "${VERSION_ID:-}"
-	fi
+	ubuntu_release
 }
 
 # release_field <file> <key>
@@ -237,6 +289,30 @@ etc_is_ours () {
 	printf '%s\n' "${KNOWN_STOCK_ETC[@]}" | grep -qxF -- "${sum}  ${rel}"
 }
 
+# update_info_dir <--delete|--add> <rel>
+#
+# Take the manual DEST/<rel> out of, or put it into, the system's Info
+# directory.  Anything that is not a manual is ignored; so is a manual
+# without a directory entry (the parts of a split one).
+update_info_dir () {
+	local action="${1}"
+	local rel="${2}"
+
+	case "${rel}" in
+		usr/share/info/*.info|usr/share/info/*.info.*) ;;
+		*) return 0 ;;
+	esac
+	command -v install-info >/dev/null 2>&1 || return 0
+	if [[ "${action}" == "--delete" ]]
+	then
+		install-info --delete "${DEST}/${rel}" \
+			"${DEST}/${INFO_DIR_REL}" >/dev/null 2>&1 || true
+	else
+		install-info "${DEST}/${rel}" \
+			"${DEST}/${INFO_DIR_REL}" >/dev/null 2>&1 || true
+	fi
+}
+
 # resolve_dirs <list>
 #
 # Print each path of LIST (relative to DEST) with the symlinks in its
@@ -259,6 +335,58 @@ resolve_dirs () {
 		fi
 		printf '%s/%s\n' "${seen[${dir}]}" "${rel##*/}"
 	done < "${list}"
+}
+
+# owned_by_packages <list>
+#
+# Print each path of LIST (relative to /) that a package of this system
+# owns, spelled as in LIST.  An image may have carried a file its distro
+# packages later (the wayland libraries for Ubuntu 24.04): once dropped
+# from the image it is the package's, and deleting it breaks the system.
+#
+# The whole list goes to the package manager at once -- an update renames
+# every .eln, so asking per file would be thousands of queries -- in both
+# spellings, as given and with symlinked directories resolved.  dpkg
+# knows a file only by the name it was packaged under, which on a
+# merged-/usr system may lack the usr/.
+owned_by_packages () {
+	local list="${1}"
+	local asked
+	local owned
+
+	asked="$(paste -d '\t' <(sed 's|^|/|' "${list}") <(resolve_dirs "${list}"))"
+	owned="$(
+		tr '\t' '\n' <<< "${asked}" | LC_ALL=C sort -u \
+			| {
+				paths="$(cat)"
+				if command -v dpkg-query >/dev/null 2>&1
+				then
+					{
+						echo "${paths}"
+						sed -n 's,^/usr/\(lib\|bin/\|sbin/\),/\1,p' <<< "${paths}"
+					} | tr '\n' '\0' \
+						| LC_ALL=C xargs -0 -r dpkg-query -S 2>/dev/null \
+						| sed -n 's|^[^/]*: /|/|p' \
+						| sed 's,^/\(lib\|bin/\|sbin/\),/usr/\1,'
+				fi
+				if command -v pacman >/dev/null 2>&1
+				then
+					tr '\n' '\0' <<< "${paths}" \
+						| LC_ALL=C xargs -0 -r pacman -Qo 2>/dev/null \
+						| sed -n 's/ is owned by .*//p'
+				fi
+				if command -v rpm >/dev/null 2>&1
+				then
+					tr '\n' '\0' <<< "${paths}" \
+						| LC_ALL=C xargs -0 -r \
+							rpm -qf --qf '[%{FILENAMES}\n]' 2>/dev/null
+				fi
+				true
+			}
+	)" || true
+	awk -F '\t' 'NR == FNR { owned[$0] = 1; next }
+		($1 in owned) || ($2 in owned) { print substr($1, 2) }' \
+		<(printf '%s\n' "${owned}") <(printf '%s\n' "${asked}")
 }
 
 while [[ $# -gt 0 ]]
@@ -294,6 +422,16 @@ DEST="${DEST%/}"
 if ! command -v podman >/dev/null 2>&1
 then
 	echo "podman is required." >&2
+	exit 1
+fi
+
+# Asked here and not where the writing starts: by then a rootless run is
+# inside \`podman unshare', where everybody is root.
+if [[ -z "${DEST}" && "${EUID:-$(id -u)}" -ne 0 \
+      && "${DRY_RUN}" -eq 0 && "${CHECK_ONLY}" -eq 0 ]]
+then
+	echo "Installing to / needs root.  Re-run with sudo," \
+	     "or use --prefix DIR." >&2
 	exit 1
 fi
 
@@ -450,6 +588,7 @@ then
 	IMAGE_DIRS+=(etc)
 fi
 ( cd "${MNT}" && find "${IMAGE_DIRS[@]}" \( -type f -o -type l \) -print ) \
+	| { grep -vxF "${INFO_DIR_REL}" || true; } \
 	| LC_ALL=C sort > "${NEW_LIST}"
 
 new_count="$(wc -l < "${NEW_LIST}")"
@@ -491,7 +630,8 @@ fi
 if [[ -r "${INSTALLED_MANIFEST}" && "${NO_PRUNE}" -eq 0 ]]
 then
 	LC_ALL=C sort "${INSTALLED_MANIFEST}" \
-		| LC_ALL=C comm -23 - "${NEW_LIST}" > "${STALE_LIST}"
+		| LC_ALL=C comm -23 - "${NEW_LIST}" \
+		| { grep -vxF "${INFO_DIR_REL}" || true; } > "${STALE_LIST}"
 fi
 
 # Not stale: a path that names, through a symlinked directory, a file
@@ -520,6 +660,20 @@ then
 		done > "${WORK}/stale-kept"
 	mv "${WORK}/stale-kept" "${STALE_LIST}"
 fi
+
+# Nor what a package owns.  Under --prefix there is no package manager
+# to ask.
+if [[ -s "${STALE_LIST}" && -z "${DEST}" ]]
+then
+	owned_by_packages "${STALE_LIST}" > "${WORK}/owned"
+	if [[ -s "${WORK}/owned" ]]
+	then
+		echo "==> Keeping $(wc -l < "${WORK}/owned") file(s) this image no longer has, because" \
+		     "your system's packages own them"
+		LC_ALL=C comm -23 "${STALE_LIST}" "${WORK}/owned" > "${WORK}/stale-ours"
+		mv "${WORK}/stale-ours" "${STALE_LIST}"
+	fi
+fi
 stale_count="$(wc -l < "${STALE_LIST}")"
 
 if [[ "${stale_count}" -gt 0 ]]
@@ -539,13 +693,6 @@ then
 	exit 0
 fi
 
-if [[ "${DEST}" == "" && "${EUID:-$(id -u)}" -ne 0 ]]
-then
-	echo "Installing to / needs root.  Re-run with sudo," \
-	     "or use --prefix DIR." >&2
-	exit 1
-fi
-
 # tar rather than cp -a, twice over.  cp writes INTO an existing file:
 # a running emacs answers "Text file busy" half-way through the tree, and
 # a library somebody has mapped changes under them.  tar unlinks first,
@@ -556,7 +703,7 @@ fi
 umask 022
 echo "==> Installing"
 mkdir -p "${DEST}/usr"
-tar -C "${MNT}" -cf - usr \
+tar -C "${MNT}" --exclude="${INFO_DIR_REL}" -cf - usr \
 	| tar -C "${DEST:-/}" -xpf - --keep-directory-symlink
 if [[ -s "${ETC_LIST}" ]]
 then
@@ -583,9 +730,21 @@ then
 		[[ -n "${rel}" ]] || continue
 		if [[ -f "${DEST}/${rel}" || -L "${DEST}/${rel}" ]]
 		then
+			update_info_dir --delete "${rel}"
 			rm -f "${DEST}/${rel}"
 		fi
 	done < "${STALE_LIST}"
+fi
+
+# The manuals, in the Info directory the system already has.
+while IFS= read -r rel
+do
+	update_info_dir --add "${rel}"
+done < "${NEW_LIST}"
+if [[ -f "${MNT}/${INFO_DIR_REL}" && ! -e "${DEST}/${INFO_DIR_REL}" ]]
+then
+	# No install-info, and no directory to spoil either.
+	cp -- "${MNT}/${INFO_DIR_REL}" "${DEST}/${INFO_DIR_REL}"
 fi
 
 # The manifest is what makes the NEXT update able to prune.  Written

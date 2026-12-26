@@ -1152,7 +1152,37 @@ cmacs-gowl-dep-tools: $(CMACS_GOWL_STATIC_LIB)
 ## --gowl must have its required module even when building just src/emacs.
 emacs$(EXEEXT) temacs$(EXEEXT): | cmacs-gowl-dep-modules cmacs-gowl-dep-tools
 
+## gowl-sticker: imports and exports sticker packs for cmacs-stickers.el.
+## Linked here, against libgowl.a: the one gowl builds needs libgowl.so,
+## which nothing puts on a machine that has only cmacs.  In lib-src,
+## where an uninstalled Emacs looks for its helpers.  Skipped without
+## libarchive, as gowl does.
+CMACS_STICKER_SRC = $(srcdir)/../deps/gowl/tools/gowl-sticker/gowl-sticker.c \
+  $(srcdir)/../deps/gowl/tools/gowl-sticker/sticker-archive.c
+CMACS_STICKER_PC = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 json-glib-1.0 \
+  yaml-0.1 gdk-pixbuf-2.0 libarchive
+$(libsrc)/gowl-sticker$(EXEEXT): $(CMACS_STICKER_SRC) $(CMACS_GOWL_STATIC_LIB) \
+  $(wildcard $(srcdir)/../deps/gowl/tools/gowl-sticker/*.h)
+	@if pkg-config --exists libarchive; then \
+	  echo "  CCLD     gowl-sticker"; \
+	  $(CC) -std=gnu89 -O2 -g -Wall \
+	    -DGOWL_VERSION="\"$$(sed -n 's/^VERSION_M[A-Z]* := //p' \
+	      $(srcdir)/../deps/gowl/config.mk | paste -sd.)\"" \
+	    -I$(srcdir)/../deps/gowl/src -I$(CMACS_CANON_YAML_GLIB)/src \
+	    $$(pkg-config --cflags $(CMACS_STICKER_PC)) -o $@ \
+	    $(CMACS_STICKER_SRC) $(CMACS_GOWL_STATIC_LIB) \
+	    $$(pkg-config --libs $(CMACS_STICKER_PC)) -lm; \
+	else \
+	  echo "skipping gowl-sticker: libarchive-devel is not installed"; \
+	fi
+all: $(libsrc)/gowl-sticker$(EXEEXT)
+
 endif
+
+## Named here because a prerequisite list is expanded where it is read:
+## with the assignment beside the rule, further down, podomation's edge
+## to it was empty, and the two could build ai-glib at once.
+CMACS_AI_GLIB_STATIC_LIB = $(srcdir)/../deps/ai-glib/build/$(CMACS_DEP_BUILDTYPE)/libai-glib-1.0.a
 
 ifeq ($(CMACS_PODOMATION_BUNDLED),yes)
 CMACS_PODOMATION_STATIC_LIB = $(srcdir)/../deps/podomation/build/$(CMACS_DEP_BUILDTYPE)/libpodomation-1.0.a
@@ -1346,7 +1376,7 @@ endif
 ## FORCE so edits under deps/ai-glib/src are picked up: the sub-make
 ## decides incrementality and only touches the archive when objects
 ## actually changed (same pattern as the org-ex hook below).
-CMACS_AI_GLIB_STATIC_LIB = $(srcdir)/../deps/ai-glib/build/$(CMACS_DEP_BUILDTYPE)/libai-glib-1.0.a
+## CMACS_AI_GLIB_STATIC_LIB is assigned above podomation, its first user.
 ifneq ($(CMACS_AI_OBJ)$(CMACS_LIBRECLAW_OBJ),)
 ## MCP_GLIB_DIR since ai-glib 278cfa4, which vendors mcp-glib for its
 ## MCP control servers: every library object now depends on
@@ -1451,6 +1481,11 @@ endif
 ##    BUILD_GIR=0 to the default `all' target skips just the gir
 ##    sub-target while keeping the full check-deps -> platform-check
 ##    -> deps -> generate -> _lib pipeline.
+## Assigned before cad, whose objects wait for the archive too.
+CMACS_LIBREGNUM_BUILDTYPE = @CMACS_LIBREGNUM_BUILDTYPE@
+CMACS_LIBREGNUM_MAKEFLAGS = @CMACS_LIBREGNUM_MAKEFLAGS@
+CMACS_LIBREGNUM_STATIC_LIB = $(srcdir)/../deps/libregnum/build/$(CMACS_LIBREGNUM_BUILDTYPE)/lib/liblibregnum.a
+
 ## cad-glib: the canonical CAD kernel build (Manifold/OCCT/slvs +
 ## frontends).  FORCE so source edits under deps/cad-glib are picked
 ## up; the sub-make decides incrementality (ai-glib pattern).  The
@@ -1466,9 +1501,6 @@ $(CMACS_CAD_GLIB_STATIC_LIB): FORCE
 $(CMACS_CAD_OBJ): $(CMACS_CAD_GLIB_STATIC_LIB) $(CMACS_LIBREGNUM_STATIC_LIB)
 endif
 
-CMACS_LIBREGNUM_BUILDTYPE = @CMACS_LIBREGNUM_BUILDTYPE@
-CMACS_LIBREGNUM_MAKEFLAGS = @CMACS_LIBREGNUM_MAKEFLAGS@
-CMACS_LIBREGNUM_STATIC_LIB = $(srcdir)/../deps/libregnum/build/$(CMACS_LIBREGNUM_BUILDTYPE)/lib/liblibregnum.a
 ifneq ($(CMACS_LIBREGNUM_OBJ),)
 ##  - Scripting backends: Lua (luajit) and Python (python3-embed) auto-enable
 ##    from libregnum's own pkg-config probes when their -devel packages are
@@ -1623,8 +1655,9 @@ endif
 ## calculator: cmacs-calculator-chart.c consumes <libregnum.h> + the LrgChart
 ## types in the canonical liblibregnum.a, so build that archive first.  Only
 ## the chart TU needs it -- the rest of the calculator is libregnum-free, and
-## a --without-cmacs-libregnum build has no chart object at all.
-ifneq ($(CMACS_CALCULATOR_OBJ),)
+## a --without-cmacs-libregnum build has no chart object at all, and no
+## rule for the archive either.
+ifneq ($(and $(CMACS_CALCULATOR_OBJ),$(CMACS_LIBREGNUM_OBJ)),)
 $(CMACS_CALCULATOR_OBJ): $(CMACS_LIBREGNUM_STATIC_LIB)
 endif
 
@@ -2011,17 +2044,22 @@ endif
 ## existence when setting Vinstallation_directory (FIXME?).
 ## This goes on to affect various things, and the emacs binary fails
 ## to start if Vinstallation_directory has the wrong value.
+##
+## CMACS: a dep's archive is named only when something in this build uses
+## it.  The variables are always set, the rules that build the files are
+## not, so an unconditional name stopped every build without the feature
+## in a fresh tree -- and only there: a tree built before had the file.
 temacs$(EXEEXT): $(LIBXMENU) $(ALLOBJS) $(LIBEGNU_ARCHIVE) $(EMACSRES) \
   $(charsets) $(charscript) ${emoji-zwj} $(MAKE_PDUMPER_FINGERPRINT) \
   $(CMACS_BACON_STATIC_LIB) $(CMACS_CRISPY_STATIC_LIB) $(CMACS_GOWL_STATIC_LIB) \
   $(CMACS_PODOMATION_STATIC_LIB) $(CMACS_LIBRECLAW_STATIC_LIB) \
-  $(CMACS_AI_GLIB_STATIC_LIB) \
+  $(if $(CMACS_AI_OBJ)$(CMACS_LIBRECLAW_OBJ),$(CMACS_AI_GLIB_STATIC_LIB)) \
   $(if $(CMACS_CAD_OBJ),$(CMACS_CAD_GLIB_STATIC_LIB)) \
   $(if $(CMACS_DBEXPLORER_OBJ),$(CMACS_ORM_GLIB_STATIC_LIB)) \
   $(if $(CMACS_LQL_OBJ),$(CMACS_LQL_STATIC_LIB)) \
   $(if $(CMACS_CLAWTILLA_OBJ),$(CMACS_CLAWTILLA_STATIC_LIB)) \
-  $(CMACS_LIBREGNUM_STATIC_LIB) \
-  $(CMACS_GSURF_STATIC_LIB) \
+  $(if $(CMACS_LIBREGNUM_OBJ),$(CMACS_LIBREGNUM_STATIC_LIB)) \
+  $(if $(CMACS_GSURF_OBJ),$(CMACS_GSURF_STATIC_LIB)) \
   $(CMACS_BACON_DEDUP_LIB) $(CMACS_GOWL_DEDUP_LIB) \
   $(CMACS_LIBREGNUM_DEDUP_LIB) $(CMACS_GSURF_DEDUP_LIB)
 ifeq ($(HAVE_BE_APP),yes)
@@ -2128,6 +2166,7 @@ clean: mostlyclean versionclean
 	rm -f $(DEPDIR)/*
 	rm -f emacsctl$(EXEEXT) cmacsctl$(EXEEXT)
 	rm -f cmacs-screensaver-render$(EXEEXT)
+	rm -f $(libsrc)/gowl-sticker$(EXEEXT)
 	-$(MAKE) -C $(srcdir)/../cmacs/screensaver/render clean OUTDIR=$(abspath .) 2>/dev/null
 
 ## bootstrap-clean is used to clean up just before a bootstrap.

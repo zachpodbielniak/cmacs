@@ -13,6 +13,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 
 (defun cmacs-cpatch-test--available-p ()
   "Return non-nil when cpatch + JIT are both functional."
@@ -84,7 +85,74 @@
     (should (= (cmacs-c-unpatch-all) 2))
     (should (null (cmacs-c-patch-list)))))
 
+(ert-deftest cpatch-defun-swap-reaches-native-code ()
+  "Native-compiled callers run the patched code too, and then the old.
+They call a primitive through a table of their own: with only the
+`Lisp_Subr' changed, all of the bundled Lisp kept the original."
+  (skip-unless (and (cmacs-cpatch-test--available-p)
+                    (fboundp 'native-comp-available-p)
+                    (native-comp-available-p)))
+  (let* ((lexical-binding t)
+         (native (native-compile '(lambda () (user-uid))))
+         (h (cmacs-c-compile
+             "Lisp_Object my_uid(void) { return make_fixnum(4242); }"
+             "my_uid" "Lisp_Object(void)"))
+         (h2 (cmacs-c-compile
+              "Lisp_Object my_uid2(void) { return make_fixnum(4343); }"
+              "my_uid2" "Lisp_Object(void)"))
+         (uid (user-uid)))
+    (should (native-comp-function-p native))
+    (unwind-protect
+        (progn
+          (cmacs-c-patch-defun 'user-uid
+                               (plist-get (cmacs-c-handle-info h) :fn-addr))
+          (should (= 4242 (funcall 'user-uid)))
+          (should (= 4242 (funcall native)))
+          ;; One on top of the other, taken off one at a time.
+          (cmacs-c-patch-defun 'user-uid
+                               (plist-get (cmacs-c-handle-info h2) :fn-addr))
+          (should (= 4343 (funcall native)))
+          (cmacs-c-unpatch-defun 'user-uid)
+          (should (= 4242 (funcall native)))
+          (cmacs-c-unpatch-all)
+          (should (= uid (funcall native)))
+          (should (= uid (funcall 'user-uid))))
+      (cmacs-c-unpatch-all)
+      (cmacs-c-handle-dispose h)
+      (cmacs-c-handle-dispose h2))))
+
 ;;; ─── Trampoline detour (Phase 3) ───────────────────────────────
+
+(ert-deftest cpatch-detour-refuses-what-cannot-hold-it ()
+  "A function shorter than the jump, or of unknown size, is not patched.
+The rest of the jump used to land in the function after it."
+  (skip-unless (fboundp 'cmacs-c-patch-function))
+  (let* ((functions (cl-remove-if-not
+                     (lambda (r) (and (eq (plist-get r :kind) 'function)
+                                      ;; Not an alias, or a namesake.
+                                      (eql (plist-get r :addr)
+                                           (plist-get (cmacs-c-symbol-info
+                                                       (plist-get r :symbol-name))
+                                                      :addr))))
+                     (append (cmacs-c-list 'symbol "mcp_resource_*_init")
+                             (cmacs-c-list 'symbol "_init")
+                             (cmacs-c-list 'symbol "*_get_type" 200)
+                             (cmacs-c-list 'symbol "cmacs_*" 400))))
+         (short (cl-remove-if-not
+                 (lambda (r) (< (plist-get r :size) 12)) functions))
+         (somewhere (plist-get (cmacs-c-symbol-info "Fbuffer_name") :addr)))
+    (skip-unless short)
+    (dolist (r (take 5 short))
+      (let* ((name (plist-get r :symbol-name))
+             (before (cmacs-c-patch-diff name somewhere)))
+        (should (string-match-p "REFUSED" before))
+        (should (string-match-p
+                 "a detour needs"
+                 (format "%S" (should-error
+                               (cmacs-c-patch-function name somewhere)))))
+        (should (equal before (cmacs-c-patch-diff name somewhere)))))
+    (should-not (cmacs-c-patch-list))))
+
 
 (ert-deftest cpatch-detour-install-uninstall-roundtrip ()
   "Install + uninstall a trampoline detour without crashing."

@@ -13,6 +13,7 @@
 
 (require 'ert)
 (require 'cmacs)
+(require 'cmacs-cintrospect)
 
 (declare-function cmacs-feature-p "cmacs-glib-tests")
 
@@ -220,15 +221,192 @@ which made it a test of the build state rather than of the code."
          (h (cmacs-c-compile src unique-name "Lisp_Object(void)")))
     (unwind-protect
         (progn
-          ;; libdw rescans modules on next lookup --- the JIT'd .so
-          ;; was dlopen'd, so dl_iterate_phdr will see it.  However,
-          ;; libdwfl_linux_proc_report was called once at init so
-          ;; it may not auto-pick-up new modules.  We just verify
-          ;; the function is callable; full self-introspection of
-          ;; .so loaded after init is a known limitation documented
-          ;; in cintrospect.org.
-          (should (eq (cmacs-c-call h) t)))
-      (cmacs-c-handle-dispose h))))
+          (should (eq (cmacs-c-call h) t))
+          (let ((info (cmacs-c-symbol-info unique-name))
+                (addr (plist-get (cmacs-c-handle-info h) :fn-addr)))
+            (should (eql (plist-get info :addr) addr))
+            (should (string-match-p "/cmacs-jit-.*\\.c\\'"
+                                    (plist-get info :file)))
+            (should (equal (nth 2 (cmacs-c-addr-to-source addr))
+                           unique-name))))
+      (cmacs-c-handle-dispose h))
+    ;; Unloaded, it is not there any more either.
+    (should-not (cmacs-c-symbol-info unique-name))))
+
+;;; ─── Which symbol, which type ──────────────────────────────────
+
+(ert-deftest cintro-symbol-info-skips-imports ()
+  "A library function resolves to its definition, not to Emacs's import.
+The import has no address, and patching it said \"not found\"."
+  (skip-unless (cmacs-cintrospect-test--available-p))
+  (dolist (name '("g_strdup" "malloc"))
+    (let ((info (cmacs-c-symbol-info name)))
+      (skip-unless info)
+      (should (eq (plist-get info :kind) 'function))
+      (should (> (plist-get info :addr) 0)))))
+
+(defun cmacs-cintrospect-test--namesakes ()
+  "Two data symbols of one name at two addresses, as plists; or nil."
+  (let ((rows (cl-remove-if-not
+               (lambda (r) (and (eq (plist-get r :kind) 'data)
+                                (memq (plist-get r :size) '(1 2 4 8))))
+               (cmacs-c-list 'symbol "signals"))))
+    (and (cdr rows)
+         (/= (plist-get (car rows) :addr)
+             (plist-get (car (last rows)) :addr))
+         (list (car rows) (car (last rows))))))
+
+(ert-deftest cintro-namesakes-are-told-apart-by-address ()
+  "Every GObject file has a static `signals'; each row means its own."
+  (skip-unless (cmacs-cintrospect-test--available-p))
+  (let ((rows (cmacs-cintrospect-test--namesakes)))
+    (skip-unless rows)
+    (dolist (r rows)
+      (let ((addr (plist-get r :addr)))
+        (should (eql addr (plist-get (cmacs-c-symbol-info "signals" addr)
+                                     :addr)))
+        (should (stringp (cmacs-c-symbol-value "signals" 'hex addr)))))
+    ;; An address that is no `signals' is nobody's.
+    (should-not (cmacs-c-symbol-info "signals" 1))
+    (should-not (cmacs-c-symbol-value "signals" nil 1))
+    (should-error (cmacs-c-symbol-set-value "signals" 0 'int 1))))
+
+(ert-deftest cintro-symbol-browser-keeps-the-address ()
+  "The browser reads and edits the symbol of the row it is on."
+  (skip-unless (cmacs-cintrospect-test--available-p))
+  (let ((rows '((:symbol-name "signals" :kind data :size 4 :addr 16)
+                (:symbol-name "signals" :kind data :size 4 :addr 32)))
+        (cmacs-c-symbols-show-values t)
+        written)
+    (cl-letf (((symbol-function 'cmacs-c-list) (lambda (&rest _) rows))
+              ((symbol-function 'cmacs-c-symbol-value)
+               (lambda (_name &optional _format addr) addr))
+              ((symbol-function 'cmacs-c-symbol-set-value)
+               (lambda (&rest args) (setq written args)))
+              ((symbol-function 'read-string) (lambda (&rest _) "7")))
+      (with-temp-buffer
+        (cmacs-c-symbols-mode)
+        (cmacs-c--symbols-refresh)
+        (tabulated-list-print)
+        (goto-char (point-min))
+        (forward-line 1)
+        (should (equal (aref (tabulated-list-get-entry) 5) "32"))
+        (cmacs-c--symbols-edit-at-point)
+        (should (equal written '("signals" 7 int 32)))))))
+
+(ert-deftest cintro-type-info-prefers-the-definition ()
+  "A type is described by its definition, not by a `struct foo;'."
+  (skip-unless (and (cmacs-cintrospect-test--available-p)
+                    (cmacs-feature-p 'gowl)))
+  (let ((info (cmacs-c-type-info "_GowlCompositor")))
+    (skip-unless info)
+    (should (eq (plist-get info :kind) 'struct))
+    (should (> (plist-get info :size) 100))
+    (should (> (length (plist-get info :fields)) 5))))
+
+(ert-deftest cintro-lookups-never-use-the-network ()
+  "A name that is nowhere does not make libdw ask a debuginfod server.
+Fedora sets DEBUGINFOD_URLS for everybody, and the search goes through
+every library: one download attempt each, on the main thread."
+  (skip-unless (cmacs-cintrospect-test--available-p))
+  (let* ((asked 0)
+         (home (make-temp-file "cmacs-debuginfod-" t))
+         (server (make-network-process
+                  :name "fake-debuginfod" :server t :family 'ipv4
+                  :host "127.0.0.1" :service t :noquery t
+                  :filter (lambda (proc _s)
+                            (cl-incf asked)
+                            (process-send-string
+                             proc "HTTP/1.1 404 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            (delete-process proc)))))
+    (unwind-protect
+        (let* ((process-environment
+                (append (list (format "DEBUGINFOD_URLS=http://127.0.0.1:%d/"
+                                      (process-contact server :service))
+                              (concat "DEBUGINFOD_CACHE_PATH=" home)
+                              "DEBUGINFOD_TIMEOUT=5")
+                        process-environment))
+               (output "")
+               (child (make-process
+                       :name "cintro-child" :connection-type 'pipe :noquery t
+                       :filter (lambda (_p s) (setq output (concat output s)))
+                       :sentinel #'ignore
+                       :command
+                       (list (expand-file-name invocation-name
+                                               invocation-directory)
+                             "--batch" "-Q" "--eval"
+                             (prin1-to-string
+                              '(princ (format "@%S@"
+                                              (list (cmacs-c-symbol-info "no_such_symbol_zq")
+                                                    (cmacs-c-type-info "no_such_type_zq")
+                                                    (length (cmacs-c-list-objects))))))))))
+          (with-timeout (120 (delete-process child)
+                             (ert-fail "the lookups did not finish"))
+            (while (process-live-p child)
+              (accept-process-output nil 0.1)))
+          (accept-process-output child 0.1)
+          (should (string-match "@(nil nil \\([0-9]+\\))@" output))
+          (should (= asked 0)))
+      (delete-process server)
+      (delete-directory home t))))
+
+(ert-deftest cintro-lookups-keep-no-descriptors ()
+  "Going through every loaded object leaves none of their files open.
+There are hundreds of .eln files, and Emacs may have 1024 descriptors."
+  (skip-unless (and (cmacs-cintrospect-test--available-p)
+                    (file-directory-p "/proc/self/fd")))
+  (let ((objects (length (cmacs-c-list-objects))))
+    (should-not (cmacs-c-symbol-info "no_such_symbol_zq"))
+    (should (> objects 50))
+    (should (< (length (directory-files "/proc/self/fd")) 50))))
+
+;;; ─── Where C cannot be compiled ────────────────────────────────
+
+(ert-deftest cintro-dashboard-says-why-the-jit-is-off ()
+  "The dashboard shows the reason, not \"not yet implemented\"."
+  (skip-unless (cmacs-cintrospect-test--available-p))
+  (cl-letf (((symbol-function 'cmacs-c-compile)
+             (lambda (&rest _)
+               (signal 'cmacs-cintrospect-unavailable
+                       '("needs the source tree" "/gone/src"))))
+            ((symbol-function 'pop-to-buffer) #'ignore))
+    (should-not (cmacs-c-jit-available-p))
+    (unwind-protect
+        (progn
+          (cmacs-c-introspect)
+          (with-current-buffer "*cmacs-c-introspect*"
+            (should (string-match-p "JIT=OFF" (buffer-string)))
+            (should (string-match-p "Not available: .*/gone/src"
+                                    (buffer-string)))))
+      (kill-buffer "*cmacs-c-introspect*"))))
+
+(ert-deftest cintro-compile-without-the-source-tree-says-so ()
+  "An installed Emacs has no headers to compile against, and says that.
+In a sandbox where src/ holds the executable and nothing else."
+  (skip-unless (and (cmacs-cintrospect-test--available-p)
+                    (executable-find "bwrap")))
+  (let* ((src (directory-file-name (file-truename invocation-directory)))
+         (emacs (file-truename (expand-file-name invocation-name
+                                                 invocation-directory)))
+         (pdmp (file-truename (expand-file-name "emacs.pdmp" src))))
+    (skip-unless (and (file-exists-p (expand-file-name "config.h" src))
+                      (file-exists-p pdmp)))
+    (with-temp-buffer
+      (skip-unless (eq 0 (call-process "bwrap" nil nil nil
+                                       "--dev-bind" "/" "/" "true")))
+      (call-process
+       "bwrap" nil t nil "--dev-bind" "/" "/"
+       "--tmpfs" src
+       "--ro-bind" emacs (expand-file-name "emacs" src)
+       "--ro-bind" pdmp (expand-file-name "emacs.pdmp" src)
+       (expand-file-name "emacs" src) "--batch" "-Q" "--eval"
+       (prin1-to-string
+        '(condition-case err
+             (cmacs-c-compile "Lisp_Object t_(void) { return Qt; }" "t_")
+           (error (princ (format "@%S@" err))))))
+      (should (string-match-p
+               "@(cmacs-cintrospect-unavailable \".*source tree.*@"
+               (buffer-string))))))
 
 ;;; ─── Where the JIT keeps its files ─────────────────────────────
 ;;

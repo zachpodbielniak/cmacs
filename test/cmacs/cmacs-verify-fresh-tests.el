@@ -103,6 +103,8 @@ $(OUT):
 \tcc -shared -o $@ $<
 build/release/xdg-desktop-portal-gowl: tools/portal/main.c
 \tcc -o $@ $<
+build/release/gowl-hop: tools/hop/main.c
+\tcc -o $@ $<
 ")
     ("deps/gowl/src/core.c" 300 "")
     ("deps/gowl/tools/portal/main.c" 300 "")
@@ -127,6 +129,39 @@ build/release/obj/%.o: src/%.c
     ("deps/bacon/build/release/obj/.cflags" 300 "cmacs")
     ("deps/bacon/build/release/obj/cmacs.o" 150 "")
     ("deps/bacon/build/release/libbacon.a" 100 "")
+    ;; The modules two deps build beside their libraries, and a tool.
+    ("deps/gowl/build/release/gowl-hop" 100 "")
+    ("deps/gowl/tools/hop/main.c" 300 "")
+    ("deps/bacon/modules/bookmarks/Makefile" 300
+     "$(OUTDIR)/bookmarks.so: bookmarks.c\n\tcc -shared -o $@ $<\n")
+    ("deps/bacon/modules/bookmarks/bookmarks.c" 300 "")
+    ("deps/bacon/build/release/modules/bookmarks.so" 100 "")
+    ("deps/gsurf/src/gsurf.h" 300 "")
+    ("deps/gsurf/modules/adblock/Makefile" 300
+     "all: $(OUTDIR)/adblock.so $(OUTDIR)/adblock-webext/w.so
+$(OUTDIR)/adblock.so: adblock.c $(GSURF_HDRS)
+\tcc -shared -o $@ $<
+$(OUTDIR)/adblock-webext/w.so: w.c
+\tcc -shared -o $@ $<
+")
+    ("deps/gsurf/modules/adblock/adblock.c" 300 "")
+    ("deps/gsurf/modules/adblock/w.c" 300 "")
+    ("deps/gsurf/build/release/modules/adblock.so" 100 "")
+    ("deps/gsurf/build/release/modules/adblock-webext/w.so" 100 "")
+    ("deps/screensavers/src/aurora/Makefile" 300
+     "$(OUTDIR)/aurora.so: $(OBJDIR)/aurora/mod/aurora.o $(COMMON_LIB)
+\tcc -shared -o $@ $^
+$(OBJDIR)/aurora/mod/%.o: %.c
+\tcc -MMD -c -o $@ $<
+-include $(OBJDIR)/aurora/mod/aurora.d
+")
+    ("deps/screensavers/src/aurora/aurora.c" 300 "")
+    ("deps/screensavers/src/aurora/aurora.h" 300 "")
+    ("deps/screensavers/build/release/obj/aurora/mod/aurora.d" 300
+     "@ROOT@/deps/screensavers/build/release/obj/aurora/mod/aurora.o: aurora.c aurora.h\n")
+    ("deps/screensavers/build/release/obj/aurora/mod/aurora.o" 150 "")
+    ("deps/screensavers/build/release/obj/libscrcommon.a" 300 "")
+    ("deps/screensavers/build/release/aurora.so" 100 "")
     ;; cmake: a shared library (whisper.cpp builds them into build/bin,
     ;; away from its CMakeFiles/<T>.dir), its object and .o.d.
     ("deps/whisper.cpp/build/CMakeCache.txt" 300 "")
@@ -220,6 +255,8 @@ younger than everything it is built from, so the tree is fresh.")
       (should (string-match-p "fresh (" (cdr res)))
       (dolist (class '("src-link" "api-so" "bacon-modules" "gowl-release"
                        "gowl-modules-release" "dep-bacon" "dep-whisper" "dep-sherpa"
+                       "bacon-dep-modules" "gsurf-stock-modules"
+                       "screensaver-modules"
                        "lisp-elc" "test-elc"))
         (should (string-match-p
                  (format "^fresh %s: [1-9]" (regexp-quote class))
@@ -247,6 +284,22 @@ younger than everything it is built from, so the tree is fresh.")
 (cmacs-verify-fresh-tests--deftouch gowl-portal "gowl-release"
                                     "deps/gowl/tools/portal/main.c"
                                     "deps/gowl/build/release/xdg-desktop-portal-gowl")
+(cmacs-verify-fresh-tests--deftouch gowl-hop "gowl-release"
+                                    "deps/gowl/tools/hop/main.c"
+                                    "deps/gowl/build/release/gowl-hop")
+;; What the deps build beside their libraries, one Makefile per module.
+(cmacs-verify-fresh-tests--deftouch bacon-dep-module "bacon-dep-modules"
+                                    "deps/bacon/modules/bookmarks/bookmarks.c"
+                                    "deps/bacon/build/release/modules/bookmarks.so")
+(cmacs-verify-fresh-tests--deftouch gsurf-stock-module "gsurf-stock-modules"
+                                    "deps/gsurf/src/gsurf.h"
+                                    "deps/gsurf/build/release/modules/adblock.so")
+(cmacs-verify-fresh-tests--deftouch gsurf-webext "gsurf-stock-modules"
+                                    "deps/gsurf/modules/adblock/w.c"
+                                    "deps/gsurf/build/release/modules/adblock-webext/w.so")
+(cmacs-verify-fresh-tests--deftouch screensaver-module "screensaver-modules"
+                                    "deps/screensavers/src/aurora/aurora.h"
+                                    "deps/screensavers/build/release/aurora.so")
 ;; Pattern-rule object with no .d: src/x.c -> obj/x.o -> libbacon.a.
 (cmacs-verify-fresh-tests--deftouch dep-pattern "dep-bacon" "deps/bacon/src/cmacs.c"
                                     "deps/bacon/build/release/libbacon.a")

@@ -451,6 +451,10 @@ object's path.  Cmacs internals
 (make_string, Fcons, build_string, ...) resolve at dlopen time
 because cmacs is linked with `-Wl,--export-dynamic'.
 
+The source is compiled against the headers of the tree this Emacs was
+built from, which an installed Emacs or a container image usually does
+not have; `cmacs-cintrospect-unavailable' is signaled then.
+
 Returns the integer handle ID.  On compile failure, raises
 `cmacs-cintrospect-compile-error' with the gcc diagnostics text.
 
@@ -467,6 +471,13 @@ Default EXPECTED-SIG is "Lisp_Object(void)".  */)
     xsignal2 (Qerror,
               build_string ("cmacs-c-compile: unsupported signature"),
               build_string (sig_str));
+
+  /* gcc's own message is about a header it was never told to need.  */
+  if (access (CMACS_SRCDIR "/config.h", R_OK) != 0)
+    xsignal2 (Qcintrospect_unavailable,
+              build_string ("cmacs-c-compile needs the source tree this"
+                            " Emacs was built from"),
+              build_string (CMACS_SRCDIR));
 
   /* The two paths, in this process's private directory.  Nothing
      below signals while the lock is held.  */

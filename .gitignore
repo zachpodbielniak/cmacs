@@ -78,6 +78,7 @@ java/org/gnu/emacs/*.class
 # downloaded Po Lu APK that `android-repack` injects into.
 /build/android-out/
 /build/upstream-apk-cache/
+/build/android-tree/
 # `just distrobox`: per-box sources-only build trees + their locks.
 /build/distrobox/
 # `just perf-*`: cmacs-perf benchmark sessions (admin/cmacs-perf.sh).
@@ -281,6 +282,7 @@ src/emacs-[0-9]*
 src/emacsctl
 src/cmacsctl
 src/cmacs-screensaver-render
+lib-src/gowl-sticker
 src/cmacs-typelibs/
 cmacs/emacsctl/emacsctl
 cmacs/emacsctl/cmacsctl

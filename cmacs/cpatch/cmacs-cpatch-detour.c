@@ -123,6 +123,12 @@ encode_aarch64 (uint8_t *out, void *target_addr)
 
 /* ── Public API ──────────────────────────────────────────────────── */
 
+size_t
+cmacs_cpatch_detour_size (void)
+{
+  return CMACS_CPATCH_NATIVE_TRAMPOLINE_SIZE;
+}
+
 bool
 cmacs_cpatch_detour_install (void *target, void *replacement,
                              CmacsCpatchDetour *out)

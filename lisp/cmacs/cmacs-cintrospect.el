@@ -52,16 +52,20 @@ plus every loaded shared object."
   "Return non-nil if the cintrospect C subsystem is loaded."
   (fboundp 'cmacs-c-list-objects))
 
-(defun cmacs-c-jit-available-p ()
-  "Return non-nil if the JIT (Phase 2) DEFUNs are functional, not stubs."
-  (when (fboundp 'cmacs-c-compile)
-    (condition-case _
+(defun cmacs-c--jit-problem ()
+  "Return why `cmacs-c-compile' does not work here, or nil when it does."
+  (if (not (fboundp 'cmacs-c-compile))
+      "this Emacs was built without cintrospect"
+    (condition-case err
         (let ((h (cmacs-c-compile "Lisp_Object t_(void) { return Qt; }"
                                   "t_" "Lisp_Object(void)")))
           (cmacs-c-handle-dispose h)
-          t)
-      (cmacs-cintrospect-not-implemented nil)
-      (error nil))))
+          nil)
+      (error (error-message-string err)))))
+
+(defun cmacs-c-jit-available-p ()
+  "Return non-nil if C can be compiled and run in this Emacs."
+  (null (cmacs-c--jit-problem)))
 
 ;;;###autoload
 (defun cmacs-c-eval (source &optional sig)
@@ -102,15 +106,16 @@ Example interactive: M-x cmacs-c-eval RET
   (interactive)
   (unless (cmacs-c-available-p)
     (user-error "cintrospect not available --- rebuild with --with-cmacs-cintrospect"))
-  (let ((buf (get-buffer-create "*cmacs-c-introspect*")))
+  (let ((buf (get-buffer-create "*cmacs-c-introspect*"))
+        ;; Asked once: the answer is a run of gcc.
+        (jit-problem (cmacs-c--jit-problem)))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert "* CMacs Runtime C Introspection\n\n")
         (insert (format "Status: cintrospect=%s  JIT=%s  cpatch=%s\n\n"
                         (if (cmacs-c-available-p)       "ON"  "OFF")
-                        (if (cmacs-c-jit-available-p)   "Phase-2 (live)"
-                          "Phase-1 stub")
+                        (if jit-problem "OFF" "ON")
                         (if (cmacs-c-cpatch-available-p) "ON"  "OFF")))
         (let* ((objs (cmacs-c-list-objects))
                (with-dwarf (cl-count-if (lambda (o) (plist-get o :has-dwarf)) objs))
@@ -130,10 +135,13 @@ Example interactive: M-x cmacs-c-eval RET
           (insert "[[elisp:(call-interactively (function cmacs-c-unpatch-all))][Unpatch all (panic)]]\n\n"))
         (unless (cmacs-c-cpatch-available-p)
           (insert "** Hot patches\n\n  cpatch is OFF — rebuild with `--enable-cmacs-cpatch`.\n\n"))
-        (when (cmacs-c-jit-available-p)
-          (insert "** JIT REPL\n\n  [[elisp:(cmacs-c-jit-repl)][cmacs-c-jit-repl]]\n\n"))
-        (unless (cmacs-c-jit-available-p)
-          (insert "** JIT REPL\n\n  Phase 2 — not yet implemented in this build.\n\n"))
+        (insert "** JIT REPL\n\n  ")
+        (if (null jit-problem)
+            (insert "[[elisp:(cmacs-c-jit-repl)][cmacs-c-jit-repl]]\n\n")
+          ;; Indented, so that no line of gcc's is a heading.
+          (insert "Not available: "
+                  (string-replace "\n" "\n  " (string-trim jit-problem))
+                  "\n\n"))
         (insert "Press `g' to refresh, `q' to bury.\n")
         (org-mode)
         ;; Trust elisp: links inside this dashboard --- they're our
@@ -192,7 +200,9 @@ result of `cmacs-c-symbol-value' truncated to
    ((eq (plist-get sym-info :kind) 'function) "")
    (t
     (condition-case _
-        (let* ((v (cmacs-c-symbol-value (plist-get sym-info :symbol-name)))
+        ;; By address too: hundreds of files have a static `signals'.
+        (let* ((v (cmacs-c-symbol-value (plist-get sym-info :symbol-name) nil
+                                        (plist-get sym-info :addr)))
                (s (cond
                    ((null v) "")
                    ((stringp v) v)
@@ -205,6 +215,7 @@ result of `cmacs-c-symbol-value' truncated to
       (error "(error)")))))
 
 (defun cmacs-c--symbols-refresh ()
+  "Fill `tabulated-list-entries'; the id of a row is (NAME . ADDR)."
   (let* ((rows (cmacs-c-list 'symbol cmacs-c-symbols-glob
                              cmacs-c-list-limit))
          (entries
@@ -216,7 +227,7 @@ result of `cmacs-c-symbol-value' truncated to
                           (or (plist-get s :object) "")
                           (format "%d" (or (plist-get s :size) 0))
                           (format "0x%x" (or (plist-get s :addr) 0)))))
-               (list (plist-get s :symbol-name)
+               (list (cons (plist-get s :symbol-name) (plist-get s :addr))
                      (if cmacs-c-symbols-show-values
                          (vconcat base
                                   (vector (cmacs-c--read-value-safely s)))
@@ -235,13 +246,15 @@ Format inferred from the current value's type when possible:
 - otherwise prompts for explicit format."
   (interactive)
   (let* ((id (tabulated-list-get-id))
+         (name (car id))
+         (addr (cdr id))
          (cols (and id (tabulated-list-get-entry)))
          (kind (and cols (intern (aref cols 1)))))
     (unless id
       (user-error "no symbol on this row"))
     (when (eq kind 'function)
       (user-error "cannot edit a function symbol's value"))
-    (let* ((current (cmacs-c-symbol-value id))
+    (let* ((current (cmacs-c-symbol-value name nil addr))
            (fmt (cond
                  ((stringp current)
                   (if (string-match-p "\\` *[0-9a-fA-F]\\{2\\}\\([ ][0-9a-fA-F]\\{2\\}\\)*\\($\\| \\.\\.\\.\\)"
@@ -265,12 +278,12 @@ Format inferred from the current value's type when possible:
                        (t input))))
       (condition-case err
           (progn
-            (cmacs-c-symbol-set-value id new-value fmt)
+            (cmacs-c-symbol-set-value name new-value fmt addr)
             ;; Refresh just this row's value.
             (let ((inhibit-read-only t))
               (cmacs-c--symbols-refresh)
               (tabulated-list-print 'remember))
-            (message "Set %s = %s (format: %s)" id input fmt))
+            (message "Set %s = %s (format: %s)" name input fmt))
         (error (user-error "cmacs-c-symbol-set-value failed: %S" err))))))
 
 ;;;###autoload
@@ -289,11 +302,13 @@ Format inferred from the current value's type when possible:
       (tabulated-list-print)
       (local-set-key (kbd "RET")
                      (lambda () (interactive)
-                       (cmacs-c-show-symbol (tabulated-list-get-id))))
+                       (let ((id (tabulated-list-get-id)))
+                         (cmacs-c-show-symbol (car id) (cdr id)))))
       (local-set-key (kbd "t")
                      (lambda () (interactive)
                        (cmacs-c-show-type
-                        (read-string "Type name: " (tabulated-list-get-id)))))
+                        (read-string "Type name: "
+                                     (car (tabulated-list-get-id))))))
       ;; Edit-at-point: pick bindings that don't collide with Evil
       ;; motion (`e' = evil-forward-word-end, `g e' =
       ;; evil-backward-end-of-word).  `C-c C-e' is the Emacs-standard
@@ -394,10 +409,11 @@ Format inferred from the current value's type when possible:
 ;; ─── Symbol detail (help-window pattern from cmacs-gi.el:127) ──────
 
 ;;;###autoload
-(defun cmacs-c-show-symbol (name)
-  "Show details for the C symbol NAME."
+(defun cmacs-c-show-symbol (name &optional addr)
+  "Show details for the C symbol NAME.
+ADDR says which, when several files have one of that name."
   (interactive "sSymbol: ")
-  (let ((info (cmacs-c-symbol-info name)))
+  (let ((info (cmacs-c-symbol-info name addr)))
     (with-help-window (format "*cmacs-c-symbol: %s*" name)
       (princ (format "C symbol %s\n" name))
       (princ (make-string (+ 9 (length name)) ?─))

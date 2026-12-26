@@ -1064,7 +1064,7 @@ android-shell:
 # Clean Android build artifacts (APKs, staged Doom bundle, java/ + cross/ state).
 [group('android')]
 android-clean:
-    -rm -rf "{{ android_out_dir }}"
+    -rm -rf "{{ android_out_dir }}" build/android-tree
     -rm -rf build-aux/android-doom-bundle
     -rm -rf java/install_temp java/classes
     -find java -maxdepth 1 -name 'emacs-*.apk' -delete

@@ -15,9 +15,10 @@
  * AArch64: 16-byte `ldr x16, +8; br x16; <8 bytes target>' (Phase 3.5).
  *
  * Safety rules:
- *   1. The target function must have at least 12 bytes of patchable
- *      prologue (true for every reasonable C function compiled with
- *      a frame-pointer prologue + body).
+ *   1. The target function must be at least as long as the trampoline
+ *      (cmacs_cpatch_detour_size).  Hundreds are not, and the rest of
+ *      the jump lands in the function after it: the caller refuses
+ *      those, and any whose size it does not know.
  *   2. The target must not be currently executing on any thread.
  *      Cmacs's single-threaded Lisp eval makes this trivially true
  *      for any function patched while the user is at the top level.
@@ -49,6 +50,9 @@ typedef struct
   uint8_t saved[CMACS_CPATCH_DETOUR_MAX_SIZE];
   size_t saved_size;        /* actual bytes overwritten (12 on x86_64) */
 } CmacsCpatchDetour;
+
+/* Bytes a detour overwrites here; 0 when this architecture has none. */
+extern size_t cmacs_cpatch_detour_size (void);
 
 /* Install the trampoline.  Fills *OUT with the data needed for
  * uninstall.  Returns true on success, false on failure (with errno
