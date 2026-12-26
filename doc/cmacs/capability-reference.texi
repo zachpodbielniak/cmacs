@@ -308,7 +308,7 @@ Read a web page's text through libresearch (the server applies its own SSRF guar
 @end multitable
 
 @item generate_image
-Generate an image from a text prompt and insert it into a cmacs buffer. In an Org buffer the image is attached to the current node and previewed inline; elsewhere it is saved under cmacs-ai-image-dir. Optional 'references' is a comma-separated list of input images to condition on, each PATH or PATH::ROLE (e.g. "logo.png::style,cat.jpg::subject") -- roles tell the model what each reference is for. Optional 'provider' (gemini / openai / grok), 'model', 'aspect' (e.g. 16:9), 'size' (e.g. 1024x1024) and 'quality'. Optional 'buffer' names the target buffer; the current one is used otherwise. Generation takes tens of seconds.
+Generate an image from a text prompt and insert it into a cmacs buffer. In an Org buffer the image is attached to the current node and previewed inline; elsewhere it is saved under cmacs-ai-image-dir. Optional 'references' is a comma-separated list of input images to condition on, each PATH or PATH::ROLE (e.g. "logo.png::style,cat.jpg::subject") -- roles tell the model what each reference is for; the files are read as project_read_file reads them. Optional 'provider' (gemini / openai / grok), 'model', 'aspect' (e.g. 16:9), 'size' (e.g. 1024x1024) and 'quality'. Optional 'buffer' names the target buffer; the current one is used otherwise. Generation takes tens of seconds.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool ai generate-image}
@@ -650,6 +650,7 @@ Assembly NAME's bill of materials (part, quantity, volume, mass).
 @item CLI: @command{emacsctl tool cad assembly-bom}
 @item Surfaces: mcp, dbus, cli, menu, agents
 @item Returns: string
+@item Flags: async (timeout 180s)
 @item Example: @code{emacsctl tool cad assembly-bom --path ~/cad/arm.cad --name arm}
 @end itemize
 
@@ -666,6 +667,7 @@ Assembly NAME's solved state, DOF, and per-instance transforms.
 @item CLI: @command{emacsctl tool cad assembly-info}
 @item Surfaces: mcp, dbus, cli, menu, agents
 @item Returns: string
+@item Flags: async (timeout 180s)
 @item Example: @code{emacsctl tool cad assembly-info --path ~/cad/arm.cad --name arm}
 @end itemize
 
@@ -682,6 +684,7 @@ Interferences (overlapping instance pairs + volume) in assembly NAME.
 @item CLI: @command{emacsctl tool cad assembly-interference}
 @item Surfaces: mcp, dbus, cli, menu, agents
 @item Returns: string
+@item Flags: async (timeout 180s)
 @item Example: @code{emacsctl tool cad assembly-interference --path ~/cad/arm.cad --name arm}
 @end itemize
 
@@ -698,7 +701,7 @@ Drive JOINT (id) of assembly NAME to VALUE and re-solve (no source re-eval); rep
 @item CLI: @command{emacsctl tool cad assembly-set-joint}
 @item Surfaces: mcp, menu, agents
 @item Returns: string
-@item Flags: destructive
+@item Flags: destructive, async (timeout 180s)
 @item Example: @code{emacsctl tool cad assembly-set-joint --path ~/cad/arm.cad --name arm --joint 0 --value 45}
 @end itemize
 
@@ -717,6 +720,7 @@ Re-evaluate a part; report ok+parts/error.
 @item CLI: @command{emacsctl tool cad eval}
 @item Surfaces: mcp, dbus, cli, menu, agents
 @item Returns: string
+@item Flags: async (timeout 180s)
 @item Example: @code{emacsctl tool cad eval --path ~/cad/bracket.cad}
 @end itemize
 
@@ -824,7 +828,7 @@ Replace the single occurrence of OLD with NEW in a part, then re-evaluate. Token
 @item CLI: @command{emacsctl tool cad patch-source}
 @item Surfaces: mcp, menu, agents
 @item Returns: string
-@item Flags: destructive, confirm=ask
+@item Flags: destructive, confirm=ask, async (timeout 180s)
 @end itemize
 
 @multitable @columnfractions .2 .12 .1 .58
@@ -913,7 +917,7 @@ Replace a part's whole SOURCE, write it, re-evaluate, and report ok+parts or the
 @item CLI: @command{emacsctl tool cad set-source}
 @item Surfaces: mcp, menu, agents
 @item Returns: string
-@item Flags: destructive, confirm=ask
+@item Flags: destructive, confirm=ask, async (timeout 180s)
 @end itemize
 
 @multitable @columnfractions .2 .12 .1 .58
@@ -1066,7 +1070,7 @@ List the user's named contexts (saved arrangements of files, pages and applicati
 Takes no arguments.
 
 @item context_switch
-Switch the user's desktop to the named context: opens its files and pages, starts the applications it holds that are not running, moves the running ones to their tags and rebuilds the editor's windows. Nothing is closed. The user is asked before this runs. Returns as soon as the switch has been started.
+Ask the user to switch their desktop to the named context: that opens its files and pages, starts the applications it holds that are not running, moves the running ones to their tags and rebuilds the editor's windows. Nothing is closed. The user is shown what it would do and it happens only if they agree. Returns at once, before they have answered; context_current says where they are.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool context switch}
@@ -3392,7 +3396,7 @@ Undo the last edit on the document.
 
 @table @code
 @item lrgeditor_action
-Run an lrgeditor action by id (e.g. file.save, edit.undo, play.start, view.top) in the embedded shell. lrgeditor_actions lists them.
+Run an lrgeditor action by id (e.g. file.save, edit.undo, tool.move, view.top) in the embedded shell. lrgeditor_actions lists them.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool lrgeditor action}
@@ -4045,7 +4049,7 @@ Search the user's notes and other indexed corpora for material relevant to a que
 @multitable @columnfractions .2 .12 .1 .58
 @headitem Argument @tab Type @tab Required @tab Description
 @item @code{query} @tab string @tab yes @tab What to look for, phrased as a question or topic
-@item @code{k} @tab integer @tab no @tab How many results to return Default: 8.
+@item @code{k} @tab integer @tab no @tab How many results to return, 50 at most Default: 8.
 @end multitable
 
 @item memory_stats
@@ -4122,7 +4126,7 @@ Read the text of a Word document, spreadsheet or presentation -- .docx, .xlsx, .
 @end multitable
 
 @item office_set_cell
-Set one spreadsheet cell and save the file. REF is like "Sheet1!B7", or just "B7" for the first sheet. A VALUE beginning with `=' is stored as a formula. Everything else in the document is preserved byte-for-byte.
+Set one spreadsheet cell and save the file. REF is like "Sheet1!B7", or just "B7" for the first sheet. A VALUE beginning with `=' is stored as a formula. Every other cell, and a comment or picture in this one, is preserved; an .xlsx with formulas is also marked to be recalculated when it is next opened.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool office set-cell}
@@ -4139,7 +4143,7 @@ Set one spreadsheet cell and save the file. REF is like "Sheet1!B7", or just "B7
 @end multitable
 
 @item office_set_text
-Replace the text of one block in a document, and save. INDEX comes from office_outline. For a presentation, pass the slide number as SLIDE too and INDEX is the shape's position on that slide. The block keeps its style; formatting that varied inside it is flattened. Nothing else in the document changes.
+Replace the text of one block in a document, and save. INDEX comes from office_outline. For a presentation, pass the slide number as SLIDE too and INDEX is the shape's position on that slide. Only the words that differ are changed. The rest of the block keeps its formatting, and pictures, notes, comments and fields in it stay in place. On a slide the shape is reworded as a whole and formatting that varied inside it is flattened. Nothing else in the document changes.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool office set-text}

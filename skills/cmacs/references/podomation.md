@@ -16,7 +16,7 @@ Running the podomation event-automation engine embedded in cmacs: starting it, l
 |----------|---------|---------|
 | `cmacs-podomation-auto-start` | `nil` | start during init |
 | `cmacs-podomation-pod-files` | `nil` | `.pod` files loaded on start |
-| `cmacs-podomation-module-dirs` | `nil` | extra module `.so` directories |
+| `cmacs-podomation-module-dirs` | `nil` | extra module `.so` directories, read at start |
 
 ```elisp
 ;;; -*- lexical-binding: t; -*-
@@ -51,11 +51,11 @@ Errors signal `cmacs-podomation-error`. Elisp layer (`lisp/cmacs/cmacs-podomatio
 
 ## Hook bridge (Emacs hooks -> events)
 
-Installed by `cmacs-podomation-start-with-config`: `after-save-hook` -> `on_buffer_save` (`buffer_name`, `file_name`, `major_mode`), `kill-buffer-hook` -> `on_buffer_kill`, `after-init-hook` -> `on_after_init`, `post-command-hook` -> `on_post_command`. Any other hook: `(cmacs-podomation-hook "compilation-finish-functions")` emits `on_hook` with `hook_name`; `cmacs-podomation-unhook` undoes it.
+Installed by `cmacs-podomation-start`, whoever calls it: `after-save-hook` -> `on_buffer_save` (`buffer_name`, `file_name`, `major_mode`), `kill-buffer-hook` -> `on_buffer_kill`, `after-init-hook` -> `on_after_init`, `after-load-functions` -> `on_after_load`, `pre-command-hook` -> `on_command`, `post-command-hook` -> `on_post_command`, `compilation-finish-functions` -> `on_compile_finish` (`exit_code`). `on_idle` comes after `cmacs-podomation-idle-delay` (30) seconds without input. Any other hook: `(cmacs-podomation-hook "compilation-finish-functions")` emits `on_hook` with `hook_name`; `cmacs-podomation-unhook` undoes it.
 
 ## The `cmacs` module
 
-Source events: `on_buffer_save`, `on_buffer_kill`, `on_idle`, `on_command`, `on_after_init`, `on_after_load`, `on_post_command`, `on_process_exit`, `on_buffer_create`, `on_window_focus`, `on_region_change`, `on_compile_finish`, `on_hook`. All data are string-valued `a{sv}`.
+Source events: `on_buffer_save`, `on_buffer_kill`, `on_idle`, `on_command`, `on_after_init`, `on_after_load`, `on_post_command`, `on_buffer_create`, `on_window_focus`, `on_region_change`, `on_compile_finish`, `on_hook`. All data are string-valued `a{sv}`.
 
 Handlers include Lisp eval (`eval`, `eval_async`), buffer actions/queries (`buffer_name`, `save_all`, `find_file`, ...), `compile`, `shell_command`, `append_file`, clipboard, pure-C file ops, and `notify`. Handlers that use Lisp run on the main thread. `cmacs->new("org.cmacs.Editor.PidN")` targets another editor by D-Bus name.
 

@@ -83,6 +83,8 @@ emacsctl logs -f                              # follow *Messages*
 emacsctl tool list                            # every registry capability on the cli surface
 emacsctl --host user@laptop get buffers       # remote over ssh
 emacsctl config init && emacsctl config use-context laptop
+# A bad value or a word too many exits 2 and sends nothing: quote values with spaces.
+# A verb that could not do it prints false and exits 1; `buffer exists` just answers.
 ```
 
 A verb aliased to a registry tool falls back to the old D-Bus method only when the tool provably never started (`NoSuchTool`, `NotOnSurface`, `BadArguments`, unknown interface).

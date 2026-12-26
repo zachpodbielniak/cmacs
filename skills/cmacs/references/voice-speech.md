@@ -115,7 +115,7 @@ PCM = unibyte S16LE mono, 16 kHz unless `:rate`. Convert with `cmacs-speech-read
 |---|---|
 | `d` | `cmacs-whisper-dictate` (toggle dictation at point; streams with `cmacs-whisper-dictate-streaming`) |
 | `s` / `S` | `cmacs-piper-speak-region` / `cmacs-piper-stop` |
-| `r` `R` `p` `x` | `cmacs-audio-record-to-file` / `-finish-recording` / `-play-file` / `-stop-all` |
+| `r` `R` `p` `x` | `cmacs-audio-record-to-file` / `-finish-recording` / `-play-file` / `-stop-all` (also ends dictation and turns the voice loop off) |
 | `l` / `j` | `cmacs-voice-loop-mode` / `cmacs-voice-loop-listen-now` |
 | `v` / `?` | `cmacs-voice-command` (PTT command) / `cmacs-voice-commands-help` |
 | `,` | `cmacs-speech` settings |

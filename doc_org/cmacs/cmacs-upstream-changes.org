@@ -44,6 +44,10 @@ Several small hunks, all in =main()= / its init path:
   embedded shell via =cmacs_bacon_main= before any Emacs init; never
   returns.  =cmacs_bacon_main= itself also handles the batch forms
   =--bacon -c CMD= and =--bacon SCRIPT= (no extra emacs.c hunk).
+- *=--gowl= entry*: besides starting the compositor it calls
+  =cmacs_gowl_record_c_config= (what a compiled =config.c= added, so that
+  a reload keeps it) and =cmacs_gowl_early_start_lock= (the lock program
+  and its fallback module, as =gowl-start= does for its own compositor).
 - *=--crispy= entry* (=HAVE_CMACS_CRISPY=): identical shape to the
   =--bacon= scan, directly below it.  Calls =cmacs_crispy_main= to run
   a crispy script / inline code / stdin / terminal REPL without any
@@ -119,6 +123,10 @@ Every subr goes in this table, and cmacs defines roughly a thousand DEFUNs of it
 Worth knowing because the failure is easy to misread. Overflowing it is fatal, and it fires while native-compiling /any/ unit --- including the trampolines Emacs generates when a primitive is advised or rebound --- so it surfaces as some unrelated file failing to compile, or as a scatter of test failures across subsystems that have nothing in common. A stale =.eln= hides it until something forces a rebuild, at which point a previously green tree stops building.
 
 The table is a static array of pointers, so the headroom costs 64 KB of BSS. Re-apply on merge by keeping the constant at 8192 or higher; if upstream raises it past that, take upstream's value.
+
+*** Change a primitive in the function link table (=HAVE_CMACS_CPATCH=)
+
+=cmacs_comp_swap_primitive= (also declared in =src/comp.h=) puts another function pointer in a primitive's slot of the static =freloc.link_table=. Native code calls a primitive through that slot and not through its =Lisp_Subr=, so without it a runtime C patch reached interpreted callers only. A slot that holds a trampoline is left alone. Re-apply on merge directly after =comp--install-trampoline=, which walks the same table.
 
 *** Publish a compilation unit only after validating it
 
@@ -237,6 +245,9 @@ embeds Wayland clients as a kind of xwidget:
   client; and the focus/event-forwarding helpers
   (=gowl_focused_view= / =gowl_hovered_view=, =xwidget_gowl_forward_event=)
   route GTK key/pointer events to the focused gowl view's Wayland client.
+- =xwidget.c=, =delete-xwidget-view=: disconnects the focus-in and
+  key-press handlers =xwidget_init_view= connected on a gtk-embed widget.
+  The widget outlives the view, and the handlers carry its frame.
 
 ** src/lisp.h --- init/syms externs
 

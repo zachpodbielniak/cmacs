@@ -356,7 +356,7 @@ does not break anything.
 - Print from any application — pick =cmacs= as the printer.
 - Or programmatically: =M-x cmacs-print-import-pdf=.
 - Or from the shell:
-  =gdbus call --session --dest=org.cmacs.Editor1
+  =gdbus call --session --dest=org.cmacs.Editor
   --object-path=/org/cmacs/Editor
   --method=org.cmacs.Editor1.Eval
   '(cmacs-print-import-pdf "/tmp/foo.pdf")'=
@@ -659,7 +659,7 @@ prints one ready-to-run install command and nothing else on stdout:
 #+begin_src bash
 just deps-list                    # this machine's distro
 just deps-list arch               # sudo pacman -S --needed --noconfirm ...
-just deps-list debian             # sudo apt-get install -y ...
+just deps-list debian             # sudo apt-get install -y --no-remove ...
 just deps-list fedora             # sudo dnf install -y ...
 ./install-deps --packages arch    # same thing, without just
 #+end_src
@@ -674,7 +674,7 @@ needs the list is the one that cannot build yet.
 #+begin_src bash
 git clone --recursive git@git-ssh.podbielniak.com:zachpodbielniak/cmacs.git
 cd cmacs
-./install-deps           # installs system packages + builds crispy/bacon/gowl
+./install-deps           # installs the system packages
 ./autogen.sh
 ./configure \
   --with-pgtk \
@@ -779,13 +779,12 @@ The =install-deps= script auto-detects your platform and handles
 everything:
 
 #+begin_src bash
-# Install all dependencies (system packages + build deps from source)
+# Install the system packages: all the build needs (--system is the same)
 ./install-deps
 
-# System packages only
-./install-deps --system
-
-# Build crispy/bacon/gowl from deps/ only
+# Not needed for cmacs, which builds and links its own copies: install
+# mcp-glib, crispy, bacon, gowl, ai-glib, podomation and libreclaw from
+# deps/ into PREFIX (/usr/local), and piper-tts for your user
 ./install-deps --from-source
 
 # List what would be installed (dry run)

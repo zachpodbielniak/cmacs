@@ -5,6 +5,7 @@ How to edit images and video headlessly, run batch ffmpeg and speech-to-text que
 ## Rules
 
 - **imgedit and vidstudio are headless.** A document is an integer *handle*, and every MCP tool takes one. You need no display, so prefer these tools to driving the mode by keys.
+- **Bad input is an error.** `cmacs-vidstudio-error` for a file without a video or a frame over 2^27 pixels, `cmacs-imgedit-error` for a canvas over 2^28. File names are expanded against `default-directory`; saves and exports replace a file only when they are complete.
 - **Free what you create.** `cmacs-imgedit-free` and `cmacs-vidstudio-free` release a handle. MCP-created handles live until Emacs exits.
 - **Export and render write files.** Write to a path the user named, or to the scratch area. Never overwrite the user's source media.
 - **Transcode and transcribe start processes**, and transcode may start podman containers. Queue only the files the user asked for. Leave parallelism at the defaults unless asked, because under `--gowl` the machine is also the desktop.
@@ -93,9 +94,9 @@ Model DEFUNs:
 | Project | `cmacs-vidstudio-new W H FPS`, `-free`, `-add-track` |
 | Clips | `-add-solid-clip H TRACK DUR R G B A`, `-add-image-clip`, `-add-video-clip H TRACK PATH DUR &optional IN-SEC OUT-SEC`, `-add-text-clip` |
 | Transitions and effects | `-set-transition H CLIP TYPE OVERLAP EASING`, `-add-effect H CLIP TYPE` |
-| Editing | `-split-clip` |
+| Editing | `-split-clip` (the tail is a clip of its own; keyframes are divided) |
 | Audio | `-add-audio-file` |
-| Output | `-export-still H FRAME PATH`, `-export-video H PATH &optional CODEC` (0 h264, 1 vp9, 2 h265, 3 prores, 4 av1; returns the encoder that ran, signals when ffmpeg has none for CODEC), `-set-export-threads H N` / `-export-threads H` (vp9 only; 0 = CPU count), `-export-gif` |
+| Output | `-export-still H FRAME PATH`, `-set-export-quality H CRF KBPS` / `-export-quality H` → `(CRF . KBPS)`, `-export-video H PATH &optional CODEC` (0 h264, 1 vp9, 2 h265, 3 prores, 4 av1; returns the encoder that ran, signals when ffmpeg has none for CODEC), `-set-export-threads H N` / `-export-threads H` (vp9 only; 0 = CPU count), `-export-gif` |
 | Skeleton2D (0.14) | `-add-skeleton2d-clip H TRACK PATH &optional ANIM DUR` (`.rskel2d` rig), `-set-skeleton2d-placement H CLIP X Y &optional SCALE FLIP-X`, `-set-skeleton2d-playback H CLIP &optional ANIM SPEED LOOP`, `-skeleton2d-blink H CLIP SLOT &optional MIN MAX DURATION SEED`, `-skeleton2d-breathe H CLIP SLOT &optional PERIOD AMOUNT`, `-skeleton2d-lip-sync H CLIP SLOT &optional AUDIO-ID PHONEME-FILE START THRESHOLD CROSSFADE` (returns the viseme key count; neither source switches it off), `-add-skeleton2d-shape-key H CLIP SLOT SHAPE TIME WEIGHT`, `-clear-skeleton2d-shape-keys H CLIP`, `-skeleton2d-info H CLIP`, `-skeleton2d-file-info PATH`. Commands `cmacs-vidstudio-add-skeleton2d`, `-skeleton2d-place`, `-skeleton2d-playback`, `-skeleton2d-set-blink`, `-skeleton2d-set-breathe`, `-skeleton2d-lip-sync-cmd`, `-skeleton2d-key-shape`, `-set-export-threads-cmd` |
 | Talking head | `M-x cmacs-vidstudio-talking-head`: TTS (`cmacs-piper-synthesize-to-file`) → audio lane → character lip-synced by loudness + blinking. Options `cmacs-vidstudio-skeleton2d-mouth-slot` (`"mouth"`), `-skeleton2d-eye-slot` (`"eyes"`), `-lip-sync-threshold` (0.03), `-talking-head-voice`, `-talking-head-directory`. For full visemes pass a forced aligner's `start,end,phoneme` CSV (or YAML) as PHONEME-FILE |
 | Decode state | `-clip-ready-p`: video decodes in the background |

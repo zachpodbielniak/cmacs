@@ -113,6 +113,9 @@ default is 1 job × 4 threads.
 | =q=       | =quit-window=                         | Quit the queue buffer                        |
 | =?=       | =cmacs-transcribe-help=               | Echo the key hints                           |
 
+A transcript that cannot be written (a read-only media directory) fails its
+job, stays in a buffer called =*transcript: NAME*=, and the queue goes on.
+
 Each session holds a job list plus an options plist *seeded from the
 =defcustom= values* (see [[file:reference.org][reference]]) when the session is created; the
 single-key commands override those per session without mutating the customs.

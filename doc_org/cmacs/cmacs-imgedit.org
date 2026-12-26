@@ -110,9 +110,11 @@ flips apply to the whole document.
   buffer (no engine round-trip).
 - *Transform* (whole document): Flip horizontal / vertical, Rotate CW / CCW,
   Resize, Crop, and a Gradient fill (linear or radial, active layer).  Model
-  DEFUNs ~cmacs-imgedit-flip/rotate/resize/crop/gradient~ delegate the
-  dimension-changing ops to new libregnum ~lrg_image_document_resize/crop/
-  rotate~ helpers (all layers + canvas).
+  DEFUNs: ~cmacs-imgedit-flip/rotate/resize/crop/gradient~.  A layer smaller
+  than the canvas (a pasted picture) keeps its place and its size relative
+  to the canvas; one that filled the canvas still fills it.  A canvas may
+  have at most 16384 x 16384 pixels in all; a larger one, here or for a new
+  image, is a =cmacs-imgedit-error=.
 - *Vector* (right-click → Draw): Bézier curve
   (~cmacs-imgedit-draw-bezier-cmd~ / model ~cmacs-imgedit-bezier~, control
   points as ~(X . Y)~ conses) and SVG import (~cmacs-imgedit-import-svg-file~ /
@@ -129,7 +131,10 @@ flips apply to the whole document.
   (~cmacs-imgedit-slice-grid~ turns a sprite sheet into COLSxROWS frame
   layers, rebuilt in place), *Toggle onion-skin* (~cmacs-imgedit-onion-skin~:
   active frame solid, neighbours ghosted; it follows the active layer, and
-  every layer gets its own visibility and opacity back), *Palette…* (~cmacs-imgedit-palette~
+  every layer gets its own visibility and opacity back.  It is a way of
+  looking: saved and exported files, copies and the palette do not have the
+  ghosts, and =cmacs-imgedit-export-png-bytes= only with its second argument
+  non-nil), *Palette…* (~cmacs-imgedit-palette~
   median-cut swatches; click to pick), *Export GIF (frames)…*, and *Export
   indexed PNG…* (~cmacs-imgedit-export-indexed-png~: Floyd–Steinberg-dithered
   colour reduction).

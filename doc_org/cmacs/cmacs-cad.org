@@ -65,8 +65,11 @@ archive linked once into temacs (the static-lib dedup rule); C++
 exceptions never cross out of cad-glib's OpenCASCADE wrapper; the s7
 evaluator behind =.cad= is compiled with nothing in it that opens, reads
 or runs a file, and a hook in every block of its code enforces the step
-and wall-clock budgets even in a pure loop, because part source is
-AI-edited and auto-evaluated.  =(import "...")= still reads mesh files by
+and wall-clock budgets even in a pure loop, and stops a function that
+never stops calling itself while there is stack left ("recursion too
+deep"), because part source is AI-edited and auto-evaluated.  For the same
+reason forms nest at most 1000 deep and features build on one another at
+most 5000 deep.  =(import "...")= still reads mesh files by
 path.  =.ccad= has no sandbox: it runs only when you agree (see
 [[*The part workbench][The part workbench]]).
 
@@ -447,7 +450,8 @@ Slicing is async (a =*cmacs-cad slice*= job buffer shows the command and
 output); time + filament estimates are parsed from the produced G-code
 footer.  Staging lives under =cmacs-cad-slicer-staging-dir= (default
 =~/.cache/cmacs/cad/slice/=) — it must be under =$HOME= for the flatpak
-backend, which the slicer enforces.  New backends register via
+backend, which the slicer enforces.  An STL from outside the home
+directory is copied there for a flatpak.  New backends register via
 =cmacs-cad-slicer-register= (a name, a resolver, and a common-param→ini
 map).
 

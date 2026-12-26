@@ -247,7 +247,7 @@ Speech is cut into ~cmacs-whisper-dictate-window-seconds~ (3 s) windows; each is
 
 *Insert as you talk.*  Every ~cmacs-whisper-dictate-partial-interval~ (1 s; nil to turn off) the window in progress is re-transcribed and shown, dimmed, at the insertion point as an overlay ~after-string~ — nothing reaches the buffer or its undo list until the window is final, when the real text replaces it.
 
-*One microphone.*  Dictation is an exclusive client of the shared voice engine ([[file:cmacs-voice.org][cmacs-voice.org]]): the always-on loop pauses while you dictate, and a push-to-talk command elsewhere (VR, the brigade, ~C-c v v~) ends the dictation instead of opening the device a second time.  There is one dictation at a time; toggling in another buffer moves it there.  Stopping still transcribes what is left of the last window.
+*One microphone.*  Dictation is an exclusive client of the shared voice engine ([[file:cmacs-voice.org][cmacs-voice.org]]): the always-on loop pauses while you dictate, and a push-to-talk command elsewhere (VR, the brigade, ~C-c v v~) ends the dictation instead of opening the device a second time.  There is one dictation at a time; toggling in another buffer moves it there.  Stopping still transcribes what is left of the last window.  Text and spoken commands always go to the buffer they were spoken for, also when you have moved on by the time they are recognized; killing that buffer ends the dictation.
 
 ** Mode-line indicator
 

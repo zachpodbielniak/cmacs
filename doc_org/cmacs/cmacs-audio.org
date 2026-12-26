@@ -184,6 +184,8 @@ conditionally based on which subsystems are built:
 | ~C-c v l~ | ~cmacs-voice-loop-mode~ | cmacs-whisper (always-on voice loop) |
 | ~C-c v j~ | ~cmacs-voice-loop-listen-now~ | cmacs-whisper |
 
+~C-c v x~ ends everything that plays or records, and says so to whoever used the microphone: dictation stops and the always-on voice loop is turned off (~C-c v l~ starts it again).  ~C-c v r~ without a prefix records until ~C-c v R~; there is one such recording at a time.
+
 * Composition
 
 ** With cmacs-whisper

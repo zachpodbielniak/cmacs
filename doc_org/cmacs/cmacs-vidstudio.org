@@ -93,7 +93,12 @@ maps — use ~p~ for play/pause there.)
   composites a dark placeholder for that clip; the editor polls
   ~cmacs-vidstudio-clip-ready-p~ (~0.25s) and re-renders + messages
   "clip #N decoded" when real frames arrive.  Export always waits for real
-  frames (never placeholders).
+  frames (never placeholders), those of loop and freeze clips included.  A
+  still of a frame whose video is not decoded yet is an error, because it
+  is made on the editor's own thread.
+- *A file without a picture is an error.*  ffprobe is asked before a file
+  is handed to libregnum, so a sound file, a text file or a missing one
+  says "no video in ..." or "no such file: ...".
 - *Playback never freezes Emacs.*  ~cmacs-vidstudio-play~ advances the
   playhead from the wall clock — slow frames are skipped, not stretched —
   and no frame is rendered while user input is pending, so the editor
@@ -305,7 +310,15 @@ Shape, caption, gradient, rich-text, loop and freeze clips save as kinds
 
 - Key ~C-x C-s~ = ~cmacs-vidstudio-save~ (Save / Save as… / Open… are in the
   right-click *Project* submenu).  ~.vstudio~ files auto-open in the editor
-  (=auto-mode-alist=); a named project is autosaved to ~FILE~~ on buffer kill.
+  (=auto-mode-alist=).  A named project that has changed is autosaved to
+  ~FILE~~ after =cmacs-vidstudio-autosave-interval= seconds of idle (60; nil
+  turns autosaving off) and when its buffer is killed.
+- A clip or sound whose file is gone is left out on opening, and named in the
+  echo area.  Saving over the file it came from then asks first, because
+  that drops it for good.
+- Files are written whole or not at all: the project, stills and exports go
+  to a =.cmacs-save-*= file beside the target, which is moved into place
+  when it is complete.
 - Serialize -> load -> serialize is bit-identical (covered by ERT).
 - Serialized: clips + transitions + opacity/blend + per-clip transform +
   effect chains (type + numeric params, introspected via GObject) + keyframes
@@ -354,7 +367,12 @@ A flat *audio lane* mixes into the video export and can be exported on its own
 
 ** Editing
 - ~(cmacs-vidstudio-set-clip-duration HANDLE CLIP-ID FRAMES)~.
-- ~(cmacs-vidstudio-split-clip HANDLE CLIP-ID AT-FRAME)~ → new tail id.
+- ~(cmacs-vidstudio-split-clip HANDLE CLIP-ID AT-FRAME)~ → new tail id.  The
+  tail is a clip of its own: opacity, effects, keyframes and a rig's layers
+  can be changed on one side only.  Keyframes are divided at the cut; each
+  side also keeps the next key across it (at a negative frame in the tail),
+  so an eased move looks as it did.  A video or rig still plays from its own
+  start in the tail.
 - ~(cmacs-vidstudio-move-clip HANDLE CLIP-ID NEW-TRACK NEW-INDEX)~.
 - ~(cmacs-vidstudio-remove-clip HANDLE CLIP-ID &optional RIPPLE)~.  Without
   RIPPLE the clip becomes a transparent gap of the same length, and saves as
@@ -366,7 +384,10 @@ A flat *audio lane* mixes into the video export and can be exported on its own
 ** Preview / export
 - ~(cmacs-vidstudio-export-still HANDLE FRAME PATH)~ writes one frame to a PNG/
   JPG; ~(cmacs-vidstudio-set-export-quality HANDLE CRF BITRATE-KBPS)~ tunes the
-  next video export (lower CRF = better quality).  Right-click → *Export* has
+  next video export (lower CRF = better quality), and
+  ~(cmacs-vidstudio-export-quality HANDLE)~ answers =(CRF . BITRATE-KBPS)=, nil
+  for a default.  They are settings of the open project, not of its file, and
+  the background export is given them.  Right-click → *Export* has
   Still frame + Quality entries.
 - ~(cmacs-vidstudio-render-png HANDLE FRAME)~ → unibyte PNG string.
 - ~(cmacs-vidstudio-render-ppm HANDLE FRAME &optional MAX-WIDTH)~ → unibyte
@@ -510,8 +531,8 @@ A skeleton2d clip saves as kind 4 with the file as its asset plus
 =(lipsync AUDIO-INDEX FILE SLOT START THRESHOLD CROSSFADE)= and
 =(shape-keys (SLOT SHAPE TIME WEIGHT) ...)=.  AUDIO-INDEX is the audio
 clip's position in the saved lane (ids are reassigned on load), so the
-loader restores lip syncs after the audio lane.  A split's tail shares
-the original's rig state (it shares the clip).
+loader restores lip syncs after the audio lane.  A split's tail gets a
+copy of the original's rig state, timed by where the tail lies.
 
 ** Example
 #+begin_src elisp

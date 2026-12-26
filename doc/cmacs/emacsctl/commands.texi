@@ -48,6 +48,19 @@ spelling.  A bare group prints its subcommand listing and exits 2;
 an unknown flag exits 2 with a @option{--help} hint; a typo'd verb
 gets a did-you-mean suggestion.
 
+An argument has to be what the usage line says it is.  A number that is
+not one and a word that is one too many exit 2, and nothing is sent; a
+boolean is @code{true}/@code{false}, @code{t}/@code{nil},
+@code{yes}/@code{no}, @code{on}/@code{off} or @code{1}/@code{0}.  A value
+with spaces in it is quoted: @code{emacsctl message 'hello world'}.  Only
+verbs whose usage ends in an ellipsis (@code{eval EXPR@dots{}}) take
+several words.
+
+A verb that does something and could not (@code{buffer kill} of a buffer
+that is not there) prints @code{false} and exits 1.  For one that asks
+(@code{buffer exists}, @code{buffer modified}), @code{false} is an answer
+and exits 0.
+
 @subsection Verbs that are aliases of tools
 
 @cindex emacsctl, verb aliases

@@ -21,7 +21,8 @@ Argspec tokens: @code{s} string, @code{o} object path,
 @code{d} double, @code{b} bool, @code{?} marks optional,
 @code{D:name} consumes trailing @code{KEY=VALUE} pairs as
 @code{a@{ss@}}.  Reply kinds: @code{STRING}, @code{JSON},
-@code{BOOL}, @code{INT}, @code{STRLIST}, @code{EXIT_OUTPUT},
+@code{BOOL} (an answer), @code{DONE} (a boolean that says whether it
+worked: false exits 1), @code{INT}, @code{STRLIST}, @code{EXIT_OUTPUT},
 @code{NONE}.  Usage text, @code{help} listing, all four output
 formats and group completion derive automatically.
 

@@ -38,6 +38,10 @@ Environment override: =CMACS_TRANSCODE_CONTAINER_RUNTIME= (e.g. =podman= /
 Two inputs never share an output: a second =a.*= becomes =a.mov.mkv=, then
 =a.mov-2.mkv=.  An output is never a queued input.  Starting interactively
 asks before replacing files not made in this session; from Lisp it only logs.
+A file gets the output's name when it is finished: until then ffmpeg writes a
+=.cmacs-transcode-*= file beside it, so a job that fails or is killed leaves
+neither half a file nor a spoiled old one.  Starting again while jobs run only
+fills the pool up to the number of jobs that may run at once.
 
 * Video options
 

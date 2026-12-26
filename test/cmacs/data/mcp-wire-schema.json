@@ -4137,7 +4137,7 @@
       "source": "cmacs-mcp-tools-libregnum.c",
       "order": 21,
       "ifdef": ["HAVE_CMACS_LIBREGNUM"],
-      "description": "Run an lrgeditor action by id (e.g. file.save, edit.undo, play.start, view.top) in the embedded shell. lrgeditor_actions lists them.",
+      "description": "Run an lrgeditor action by id (e.g. file.save, edit.undo, tool.move, view.top) in the embedded shell. lrgeditor_actions lists them.",
       "inputSchema": {
         "type": "object",
         "properties": {

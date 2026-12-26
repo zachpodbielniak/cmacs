@@ -270,7 +270,7 @@ Read a web page's text through libresearch (the server applies its own SSRF guar
 
 ** generate_image
 
-Generate an image from a text prompt and insert it into a cmacs buffer. In an Org buffer the image is attached to the current node and previewed inline; elsewhere it is saved under cmacs-ai-image-dir. Optional 'references' is a comma-separated list of input images to condition on, each PATH or PATH::ROLE (e.g. "logo.png::style,cat.jpg::subject") -- roles tell the model what each reference is for. Optional 'provider' (gemini / openai / grok), 'model', 'aspect' (e.g. 16:9), 'size' (e.g. 1024x1024) and 'quality'. Optional 'buffer' names the target buffer; the current one is used otherwise. Generation takes tens of seconds.
+Generate an image from a text prompt and insert it into a cmacs buffer. In an Org buffer the image is attached to the current node and previewed inline; elsewhere it is saved under cmacs-ai-image-dir. Optional 'references' is a comma-separated list of input images to condition on, each PATH or PATH::ROLE (e.g. "logo.png::style,cat.jpg::subject") -- roles tell the model what each reference is for; the files are read as project_read_file reads them. Optional 'provider' (gemini / openai / grok), 'model', 'aspect' (e.g. 16:9), 'size' (e.g. 1024x1024) and 'quality'. Optional 'buffer' names the target buffer; the current one is used otherwise. Generation takes tens of seconds.
 
 - CLI :: =emacsctl tool ai generate-image=
 - Surfaces :: mcp, dbus, cli, menu, agents
@@ -566,6 +566,7 @@ Assembly NAME's bill of materials (part, quantity, volume, mass).
 - CLI :: =emacsctl tool cad assembly-bom=
 - Surfaces :: mcp, dbus, cli, menu, agents
 - Returns :: string
+- Flags :: async (timeout 180s)
 - Example :: =emacsctl tool cad assembly-bom --path ~/cad/arm.cad --name arm=
 
 | Argument | Type | Required | Description |
@@ -580,6 +581,7 @@ Assembly NAME's solved state, DOF, and per-instance transforms.
 - CLI :: =emacsctl tool cad assembly-info=
 - Surfaces :: mcp, dbus, cli, menu, agents
 - Returns :: string
+- Flags :: async (timeout 180s)
 - Example :: =emacsctl tool cad assembly-info --path ~/cad/arm.cad --name arm=
 
 | Argument | Type | Required | Description |
@@ -594,6 +596,7 @@ Interferences (overlapping instance pairs + volume) in assembly NAME.
 - CLI :: =emacsctl tool cad assembly-interference=
 - Surfaces :: mcp, dbus, cli, menu, agents
 - Returns :: string
+- Flags :: async (timeout 180s)
 - Example :: =emacsctl tool cad assembly-interference --path ~/cad/arm.cad --name arm=
 
 | Argument | Type | Required | Description |
@@ -608,7 +611,7 @@ Drive JOINT (id) of assembly NAME to VALUE and re-solve (no source re-eval); rep
 - CLI :: =emacsctl tool cad assembly-set-joint=
 - Surfaces :: mcp, menu, agents
 - Returns :: string
-- Flags :: destructive
+- Flags :: destructive, async (timeout 180s)
 - Example :: =emacsctl tool cad assembly-set-joint --path ~/cad/arm.cad --name arm --joint 0 --value 45=
 
 | Argument | Type | Required | Description |
@@ -625,6 +628,7 @@ Re-evaluate a part; report ok+parts/error.
 - CLI :: =emacsctl tool cad eval=
 - Surfaces :: mcp, dbus, cli, menu, agents
 - Returns :: string
+- Flags :: async (timeout 180s)
 - Example :: =emacsctl tool cad eval --path ~/cad/bracket.cad=
 
 | Argument | Type | Required | Description |
@@ -718,7 +722,7 @@ Replace the single occurrence of OLD with NEW in a part, then re-evaluate. Token
 - CLI :: =emacsctl tool cad patch-source=
 - Surfaces :: mcp, menu, agents
 - Returns :: string
-- Flags :: destructive, confirm=ask
+- Flags :: destructive, confirm=ask, async (timeout 180s)
 
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
@@ -798,7 +802,7 @@ Replace a part's whole SOURCE, write it, re-evaluate, and report ok+parts or the
 - CLI :: =emacsctl tool cad set-source=
 - Surfaces :: mcp, menu, agents
 - Returns :: string
-- Flags :: destructive, confirm=ask
+- Flags :: destructive, confirm=ask, async (timeout 180s)
 
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
@@ -926,7 +930,7 @@ Takes no arguments.
 
 ** context_switch
 
-Switch the user's desktop to the named context: opens its files and pages, starts the applications it holds that are not running, moves the running ones to their tags and rebuilds the editor's windows. Nothing is closed. The user is asked before this runs. Returns as soon as the switch has been started.
+Ask the user to switch their desktop to the named context: that opens its files and pages, starts the applications it holds that are not running, moves the running ones to their tags and rebuilds the editor's windows. Nothing is closed. The user is shown what it would do and it happens only if they agree. Returns at once, before they have answered; context_current says where they are.
 
 - CLI :: =emacsctl tool context switch=
 - Surfaces :: mcp, menu, agents
@@ -2958,7 +2962,7 @@ Undo the last edit on the document.
 
 ** lrgeditor_action
 
-Run an lrgeditor action by id (e.g. file.save, edit.undo, play.start, view.top) in the embedded shell. lrgeditor_actions lists them.
+Run an lrgeditor action by id (e.g. file.save, edit.undo, tool.move, view.top) in the embedded shell. lrgeditor_actions lists them.
 
 - CLI :: =emacsctl tool lrgeditor action=
 - Surfaces :: mcp, dbus, cli, menu, agents
@@ -3527,7 +3531,7 @@ Search the user's notes and other indexed corpora for material relevant to a que
 | Argument | Type | Required | Description |
 |----------+------+----------+-------------|
 | =query= | string | yes | What to look for, phrased as a question or topic |
-| =k= | integer | no | How many results to return Default: 8. |
+| =k= | integer | no | How many results to return, 50 at most Default: 8. |
 
 ** memory_stats
 
@@ -3592,7 +3596,7 @@ Read the text of a Word document, spreadsheet or presentation -- .docx, .xlsx, .
 
 ** office_set_cell
 
-Set one spreadsheet cell and save the file. REF is like "Sheet1!B7", or just "B7" for the first sheet. A VALUE beginning with `=' is stored as a formula. Everything else in the document is preserved byte-for-byte.
+Set one spreadsheet cell and save the file. REF is like "Sheet1!B7", or just "B7" for the first sheet. A VALUE beginning with `=' is stored as a formula. Every other cell, and a comment or picture in this one, is preserved; an .xlsx with formulas is also marked to be recalculated when it is next opened.
 
 - CLI :: =emacsctl tool office set-cell=
 - Surfaces :: mcp, menu, agents
@@ -3607,7 +3611,7 @@ Set one spreadsheet cell and save the file. REF is like "Sheet1!B7", or just "B7
 
 ** office_set_text
 
-Replace the text of one block in a document, and save. INDEX comes from office_outline. For a presentation, pass the slide number as SLIDE too and INDEX is the shape's position on that slide. The block keeps its style; formatting that varied inside it is flattened. Nothing else in the document changes.
+Replace the text of one block in a document, and save. INDEX comes from office_outline. For a presentation, pass the slide number as SLIDE too and INDEX is the shape's position on that slide. Only the words that differ are changed. The rest of the block keeps its formatting, and pictures, notes, comments and fields in it stay in place. On a slide the shape is reworded as a whole and formatting that varied inside it is flattened. Nothing else in the document changes.
 
 - CLI :: =emacsctl tool office set-text=
 - Surfaces :: mcp, menu, agents

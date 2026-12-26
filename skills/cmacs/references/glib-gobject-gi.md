@@ -50,10 +50,10 @@ Callbacks are rooted per source (staticpro'd cell), so a bare `lambda` is safe u
 
 | DEFUN | Use |
 |-------|-----|
-| `(gobject-new TYPE &rest PROPS)` | instantiate a registered GType by name with property name/value pairs; if unregistered, looks up the `_get_type()` via loaded GI namespaces |
+| `(gobject-new TYPE &rest PROPS)` | instantiate a registered GType by name with property name/value pairs (construct-only ones included); if unregistered, looks up the `_get_type()` via loaded GI namespaces |
 | `(gobject-p OBJ)` / `(gobject-type-name OBJ)` | predicate / GType name |
 | `(gobject-get OBJ PROP)` / `(gobject-set OBJ PROP VALUE)` | property access |
-| `(gobject-connect OBJ SIGNAL FN)` -> id | connect a Lisp function (wrapped in a GClosure, GC-rooted) |
+| `(gobject-connect OBJ SIGNAL FN)` -> id | connect a Lisp function (wrapped in a GClosure, GC-rooted); signals when there is no such signal |
 | `(gobject-disconnect OBJ ID)` | disconnect; releases the Lisp ref |
 | `(gobject-list-properties OBJ)` / `(gobject-property-info OBJ NAME)` | introspect properties (info is a plist) |
 | `(gobject-list-signals OBJ)` | signal names |
@@ -87,6 +87,7 @@ Marshalling: boolean <-> `t`/`nil`; int/long/int64/char and unsigned <-> integer
 | `(gi-enum NS ENUM MEMBER)` | enum member -> integer |
 | `(gi-list-functions NS)` | function names |
 | `(gi-function-info NS FUNCTION)` | signature info |
+| `(gi-loaded-namespaces)` / `(gi-describe NS SYMBOL)` | loaded namespaces / alist about a type or function (`kind`, `members`, `methods`, `properties`, `signals`, ...), nil when unknown |
 
 Values: objects/interfaces are wrapped GObjects; registered boxed structs (`GDateTime`, `GBytes`, `GMainContext`, ...) are wrapped boxed values usable as method instances or struct params; a plain C struct with no GType comes back `nil`. Enum arguments are integers or names (`'sha256`), flags also lists of names; both come back as integers. Arrays are lists/vectors (bytes: strings), their lengths are neither passed nor returned. Out arguments are returned: `(VALUE OUT...)`, or the out argument alone when there is no value and only one. Callbacks, hash tables, struct arrays and in-out structs are refused by name with `gi-error`. `GType` is a type-name string, `gunichar` a character. Ownership follows annotations (`transfer full` returns are released once wrapped; `transfer full` arguments are copied or referenced). 64-bit integers may be bignums. An integer outside its type's range, 8 to 64 bits wide, signals `args-out-of-range` (-1 for a `guint` is an error); flags alone also accept a negative 32-bit mask.
 
@@ -109,7 +110,7 @@ Values: objects/interfaces are wrapped GObjects; registered boxed structs (`GDat
 
 ## Remote access to GI
 
-- MCP: `gi_list_namespaces`, `gi_list_functions`, `gi_describe`, `gi_call` (`{"namespace":"GLib","function":"get_host_name","args":[]}`; args are strings; load the namespace first, e.g. via `eval`).
+- MCP: `gi_list_namespaces` (loaded ones), `gi_list_functions`, `gi_describe` (type or function: members, methods, properties, signals), `gi_call` (`{"namespace":"GLib","function":"get_host_name","args":[]}`; args are strings; load the namespace first, e.g. via `eval`).
 - D-Bus `org.cmacs.Editor1`: `GiRequire(s ns, s version)`, `GiCall(s ns, s function, as args)`, `GiListFunctions(s ns)`.
 - C / crispy: the `CmacsApiDirectDispatch` table exposes `gi_require`, `gi_call`, `gi_list_functions`.
 
