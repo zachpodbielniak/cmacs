@@ -223,6 +223,18 @@ place_link (CmacsLibregnumRenderCtx *r, SceneState *st, CmacsGraph *g,
 
 /* ── Build ────────────────────────────────────────────────────────── */
 
+/* How much light a note has inside, by its links: a hub is a lamp, and
+   what is well linked glimmers on the way there. */
+static float
+node_light (const CmacsGraphNode *nd)
+{
+  float t;
+
+  if (nd->edge_count >= ROAM_HUB_DEGREE) return 1.0f;
+  t = (float) nd->edge_count / (float) ROAM_HUB_DEGREE;
+  return 0.75f * t * t;
+}
+
 static void
 fill_minus_one (GArray *a, guint n)
 {
@@ -315,8 +327,9 @@ cmacs_roamgraph_scene_build (CmacsLibregnumRenderCtx *r, CmacsGraph *g,
           lrg_shape_set_color (LRG_SHAPE (s), col);
           cmacs_libregnum_render_ctx_add_drawable (r, s);
         }
-      else if (hub)
-        cmacs_libregnum_render_ctx_set_orb_material (r, orb, 0.0f, 1.0f);
+      else
+        cmacs_libregnum_render_ctx_set_orb_material (r, orb, 0.0f,
+                                                     node_light (nd));
       g_array_index (st->node_orb, gint32, i) = orb;
       if (hub)
         g_array_index (st->node_glow, gint32, i) =
@@ -449,8 +462,7 @@ cmacs_roamgraph_scene_apply_flags (CmacsLibregnumRenderCtx *r,
         (r, orb, ((guint32) cr << 24) | ((guint32) cg << 16)
                  | ((guint32) cb << 8) | ca);
       cmacs_libregnum_render_ctx_set_orb_material
-        (r, orb, shine,
-         (nd->edge_count >= ROAM_HUB_DEGREE && !dim) ? 1.0f : 0.0f);
+        (r, orb, shine, dim ? 0.0f : node_light (nd));
       cmacs_libregnum_render_ctx_set_billboard_color
         (r, glow, ((guint32) cr << 24) | ((guint32) cg << 16)
                   | ((guint32) cb << 8) | (dim ? 0u : id == sel ? 110u : 52u));

@@ -404,6 +404,13 @@ extern void  cmacs_libregnum_render_ctx_set_starfield
 extern guint cmacs_libregnum_render_ctx_starfield_count
                               (CmacsLibregnumRenderCtx *r);
 
+/* How far what is brighter than white spills over, 0 (none) to 2.  The
+ * getter answers 0 where there is no floating-point target to do it in. */
+extern void  cmacs_libregnum_render_ctx_set_bloom
+                              (CmacsLibregnumRenderCtx *r, float amount);
+extern float cmacs_libregnum_render_ctx_bloom
+                              (CmacsLibregnumRenderCtx *r);
+
 extern void  cmacs_libregnum_render_ctx_set_glow_breath
                               (CmacsLibregnumRenderCtx *r, float amount);
 extern float cmacs_libregnum_render_ctx_glow_breath

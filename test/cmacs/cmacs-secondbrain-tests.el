@@ -1292,6 +1292,7 @@ grepping."
                    cmacs-secondbrain-dressing
                    cmacs-secondbrain-starfield
                    cmacs-secondbrain-starfield-radius
+                   cmacs-secondbrain-bloom
                    cmacs-secondbrain-glow-breath
                    cmacs-secondbrain-intro
                    cmacs-secondbrain-intro-seconds
@@ -2795,6 +2796,33 @@ and a snapshot test could never assert anything about it."
       (should (equal a (cmacs-secondbrain-tests--frame-bytes buf)))
       (cmacs-libregnum-set-starfield buf 1200 300.0 12)
       (should-not (equal a (cmacs-secondbrain-tests--frame-bytes buf))))))
+
+(ert-deftest cmacs-secondbrain-test-bloom-adds-light-and-goes-off-again ()
+  "Bloom brightens a landmark's surroundings, and 0 is the plain picture.
+
+An effect of libregnum's that was not initialized draws nothing and says
+nothing: the whole map was black, labels apart.  So \"brighter\" is the
+assertion, and not only \"different\"."
+  (cmacs-secondbrain-tests--skip)
+  (skip-unless (and (fboundp 'cmacs-libregnum-set-bloom)
+                    (fboundp 'cmacs-libregnum-mean-color)))
+  (cmacs-secondbrain-tests--with-view buf
+    (cmacs-libregnum-set-background buf 'none 0 0)
+    (cmacs-secondbrain-set-dressing buf nil)
+    (cmacs-secondbrain-set-graph
+     buf (vector (list :id "a" :title "A" :kind 'hub :ring 'memory)) (vector) 3)
+    (let ((p (cmacs-secondbrain-node-position buf "a")))
+      (cmacs-libregnum-set-camera
+       buf (list (nth 0 p) (nth 1 p) (+ (nth 2 p) 1.6)) p 45.0))
+    (cmacs-libregnum-set-effect-time buf 0.0)
+    (cmacs-libregnum-set-bloom buf 0.0)
+    (let ((off (cmacs-libregnum-mean-color buf)) on)
+      (cmacs-libregnum-set-bloom buf 2.0)
+      (setq on (cmacs-libregnum-mean-color buf))
+      (should-not (equal off on))
+      (cl-mapc (lambda (a b) (should (>= b a))) off on)
+      (cmacs-libregnum-set-bloom buf 0.0)
+      (should (equal off (cmacs-libregnum-mean-color buf))))))
 
 (ert-deftest cmacs-secondbrain-test-glow-breath-moves-with-the-clock ()
   "Breathing halos differ between two instants, and only then.

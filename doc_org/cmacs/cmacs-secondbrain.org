@@ -239,6 +239,8 @@ Key for form, fill for legibility, plus a rim term so a small node's unlit limb 
 
 *Why this is affordable.* A node costs the CPU thirty-two bytes of instance data; all the nodes of one shape are one draw call, and the lighting is worked out on the GPU. Measured at 1500×900 with links, lanes, sky and 4× antialiasing, a frame takes about half the time it did when the nodes were lit per vertex on the CPU, without antialiasing (the numbers are under /What costs something/). The level of detail only decides how round the outline is.
 
+*The nodes are glass.* A note is a marble with a lit core and the light focused on its far side; a department, and the centre, has a slow swirl of light inside, turning on the same clock as the halos. =cmacs-secondbrain-bloom= (0.8, 0 turns it off, up to 2) is how far the brightest of it spills over: the lamp mirrored in a node, the heart of a department, the node you are on. Links and labels stay crisp at any setting.
+
 *A department has a ring round it*, wider the more it holds: the size of a ball says "large" and "small", and a container should not look like a large note. In 3D the ring lies on the disc. A routine has a tight one.
 
 *Dimmed nodes are translucent*, and are drawn after the links, farthest first, so what is behind them shows through.
@@ -315,7 +317,7 @@ A disc fading out toward the innermost band, and three glows stacked on the orig
 
 *** Breathing halos
 
-=cmacs-secondbrain-glow-breath= (0.35) lets every node's halo drift in brightness on its own period and phase, so no two neighbours pulse in step. Brightness, never hue: the category colours survive it. It needs a running clock to be seen, which the particles keep; turn particles off and the halos hold still along with them.
+=cmacs-secondbrain-glow-breath= (0.35) lets every node's halo drift in brightness on its own period and phase, so no two neighbours pulse in step. Brightness, never hue: the category colours survive it. The light inside a department turns by the same clock, and 0 holds that still too. It needs a running clock to be seen, which the particles keep; turn particles off and the halos hold still along with them.
 
 *** The opening fly-in
 

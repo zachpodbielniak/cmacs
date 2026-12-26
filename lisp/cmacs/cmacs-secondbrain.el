@@ -61,6 +61,7 @@
 (declare-function cmacs-secondbrain-toggle-galaxy-shape "cmacs-secondbrain-nav")
 (declare-function cmacs-libregnum-set-orbit-continuous "cmacs-libregnum-defuns")
 (declare-function cmacs-libregnum-set-starfield "cmacs-libregnum-defuns")
+(declare-function cmacs-libregnum-set-bloom "cmacs-libregnum-defuns")
 (declare-function cmacs-libregnum-set-glow-breath "cmacs-libregnum-defuns")
 (declare-function cmacs-libregnum-camera-state "cmacs-libregnum-defuns")
 (declare-function cmacs-libregnum-set-camera "cmacs-libregnum-defuns")
@@ -445,13 +446,24 @@ sits near 45) and inside the renderer\='s far clip plane at 1000."
   :type 'number
   :group 'cmacs-secondbrain)
 
+(defcustom cmacs-secondbrain-bloom 0.8
+  "How far the brightest light in the map spills over, 0.0 (off) to 2.0.
+
+The nodes are glass: only the lamp mirrored in one, the light inside a
+department and the node you are on are bright enough to spill, so links
+and labels stay crisp at any setting."
+  :type 'number
+  :group 'cmacs-secondbrain)
+
 (defcustom cmacs-secondbrain-glow-breath 0.35
   "How much each node\='s halo breathes, 0.0 (steady) to 1.0.
 
 Every halo drifts on its own period and phase, so a field of steady
 lights becomes one that looks alive without any two neighbours pulsing
 in step.  The drift is brightness, never hue, so the category colours
-survive it.  Needs a running clock to be seen; particles keep one."
+survive it.  The light inside a department turns by the same clock, and
+0.0 holds that still too.  Needs a running clock to be seen; particles
+keep one."
   :type 'number
   :group 'cmacs-secondbrain)
 
@@ -673,6 +685,9 @@ useless."
       (ignore-errors
         (cmacs-secondbrain-set-dressing buf cmacs-secondbrain-dressing)))
     (cmacs-secondbrain--apply-starfield buf)
+    (when (fboundp 'cmacs-libregnum-set-bloom)
+      (ignore-errors
+        (cmacs-libregnum-set-bloom buf cmacs-secondbrain-bloom)))
     (when (fboundp 'cmacs-libregnum-set-glow-breath)
       (ignore-errors
         (cmacs-libregnum-set-glow-breath buf cmacs-secondbrain-glow-breath)))

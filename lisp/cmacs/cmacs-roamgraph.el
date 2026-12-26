@@ -42,6 +42,7 @@
 (declare-function cmacs-libregnum-set-animated "cmacs-libregnum")
 (declare-function cmacs-libregnum-default-font-file "cmacs-libregnum")
 (declare-function cmacs-libregnum-set-inscene-labels "cmacs-libregnum")
+(declare-function cmacs-libregnum-set-bloom "cmacs-libregnum-defuns")
 (declare-function cmacs-libregnum-set-label-font "cmacs-libregnum")
 (declare-function cmacs-libregnum-set-label-style "cmacs-libregnum")
 (declare-function cmacs-libregnum-set-node-label-mode "cmacs-libregnum")
@@ -95,6 +96,13 @@ and nil is the plain dark background."
   "How many stars surround the graph, or 0 for none.
 Only with a `cmacs-roamgraph-background\=' of `nebula\='."
   :type 'natnum
+  :group 'cmacs-roamgraph)
+
+(defcustom cmacs-roamgraph-bloom 0.8
+  "How far the brightest light in the graph spills over, 0.0 (off) to 2.0.
+Only the lamp mirrored in a node, the light inside a hub and the selected
+node are bright enough to; links and labels stay crisp."
+  :type 'number
   :group 'cmacs-roamgraph)
 
 (defcustom cmacs-roamgraph-label-size 15
@@ -843,6 +851,9 @@ would be useless."
          buf (if (eq cmacs-roamgraph-background 'nebula)
                  cmacs-roamgraph-starfield 0)
          420.0)))
+    (when (fboundp 'cmacs-libregnum-set-bloom)
+      (ignore-errors
+        (cmacs-libregnum-set-bloom buf cmacs-roamgraph-bloom)))
     (when (fboundp 'cmacs-libregnum-set-inscene-labels)
       (cmacs-libregnum-set-inscene-labels buf t))))
 

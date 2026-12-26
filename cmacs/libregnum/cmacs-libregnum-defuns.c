@@ -1044,6 +1044,24 @@ DEFUN ("cmacs-libregnum-antialiasing", Fcmacs_libregnum_antialiasing,
                         (cmacs_libregnum_view_get_render_ctx (v)));
 }
 
+DEFUN ("cmacs-libregnum-set-bloom", Fcmacs_libregnum_set_bloom,
+       Scmacs_libregnum_set_bloom, 2, 2, 0,
+       doc: /* Let the brightest parts of BUFFER's view spill light by AMOUNT.
+
+Only what is brighter than white blooms: the lamp mirrored in a node, the
+heart of a landmark, what is selected.  Links, labels and the sky do not.
+AMOUNT is 0.0 (off, and the view needs no floating-point target) to 2.0.
+Returns AMOUNT.  */)
+  (Lisp_Object buffer, Lisp_Object amount)
+{
+  CHECK_BUFFER (buffer);
+  CHECK_NUMBER (amount);
+  CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_image_ctx (buffer);
+  if (!ctx) return Qnil;
+  cmacs_libregnum_render_ctx_set_bloom (ctx, (float) XFLOATINT (amount));
+  return amount;
+}
+
 DEFUN ("cmacs-libregnum-set-glow-breath",
        Fcmacs_libregnum_set_glow_breath,
        Scmacs_libregnum_set_glow_breath, 2, 2, 0,
@@ -3387,6 +3405,7 @@ syms_of_cmacs_libregnum_defuns (void)
   defsubr (&Scmacs_libregnum_ribbon_count);
   defsubr (&Scmacs_libregnum_set_starfield);
   defsubr (&Scmacs_libregnum_starfield_count);
+  defsubr (&Scmacs_libregnum_set_bloom);
   defsubr (&Scmacs_libregnum_set_glow_breath);
   defsubr (&Scmacs_libregnum_set_antialiasing);
   defsubr (&Scmacs_libregnum_antialiasing);

@@ -384,6 +384,11 @@ struct CmacsLibregnumRenderCtx
   GfxMsaa         msaa;             /* the 3D scene is drawn here and
                                        resolved into fbo; unused when
                                        antialiasing is off */
+  RenderTexture2D hdr;              /* floating point, the scene before it
+                                       blooms; no id when it does not */
+  LrgBloom       *bloom_fx;         /* owned; libregnum's own effect */
+  float           bloom;            /* 0 = none */
+  gboolean        bloom_failed;     /* no floating-point target here */
   GrlTexture     *fbo_grl_texture;  /* non-owning wrapper of fbo.texture for
                                        the lrg overlay blit; lazily created,
                                        dropped on resize/free */
@@ -840,6 +845,8 @@ ctx_destroy (CmacsLibregnumRenderCtx *r)
   gfx_instances_free (&r->star_vbo);
   gfx_dust_free (&r->dust);
   gfx_msaa_free (&r->msaa);
+  if (r->hdr.id) UnloadRenderTexture (r->hdr);
+  g_clear_object (&r->bloom_fx);
   g_clear_object (&r->glow_tex);
   if (r->bg_tex_ok) UnloadTexture (r->bg_tex);
   if (r->bg_src_notify && r->bg_src_data) r->bg_src_notify (r->bg_src_data);
@@ -2277,6 +2284,91 @@ cmacs_libregnum_render_ctx_clear_billboards (CmacsLibregnumRenderCtx *r)
   if (r && r->billboards) g_array_set_size (r->billboards, 0);
 }
 
+/* ── Bloom ──────────────────────────────────────────────────────────
+ *
+ * The scene is drawn into a floating-point target, where the lamp in a
+ * ball of glass or the heart of a landmark may be brighter than white,
+ * and libregnum's bloom lets exactly that part spill over.  The threshold
+ * is white itself, so links, dust and the sky never haze. */
+
+void
+cmacs_libregnum_render_ctx_set_bloom (CmacsLibregnumRenderCtx *r,
+                                      float amount)
+{
+  if (r) r->bloom = CLAMP (amount, 0.0f, 2.0f);
+}
+
+float
+cmacs_libregnum_render_ctx_bloom (CmacsLibregnumRenderCtx *r)
+{
+  return (r && !r->bloom_failed) ? r->bloom : 0.0f;
+}
+
+/* Have the floating-point target ready.  FALSE: draw as if bloom is off. */
+static gboolean
+ctx_bloom_ensure (CmacsLibregnumRenderCtx *r)
+{
+  if (r->bloom <= 0.0f || r->bloom_failed)
+    {
+      if (r->hdr.id) UnloadRenderTexture (r->hdr);
+      memset (&r->hdr, 0, sizeof r->hdr);
+      return FALSE;
+    }
+  if (r->hdr.id && r->hdr.texture.width == r->width
+      && r->hdr.texture.height == r->height)
+    return TRUE;
+  if (r->hdr.id) UnloadRenderTexture (r->hdr);
+  r->hdr = LoadRenderTextureEx (r->width, r->height,
+                                PIXELFORMAT_UNCOMPRESSED_R16G16B16A16);
+  if (r->hdr.id == 0 || r->hdr.texture.id == 0
+      || !rlFramebufferComplete (r->hdr.id))
+    {
+      if (r->hdr.id) UnloadRenderTexture (r->hdr);
+      memset (&r->hdr, 0, sizeof r->hdr);
+      r->bloom_failed = TRUE;
+      return FALSE;
+    }
+  if (!r->bloom_fx)
+    {
+      r->bloom_fx = lrg_bloom_new ();
+      lrg_bloom_set_threshold (r->bloom_fx, 1.0f);
+      lrg_bloom_set_soft_knee (r->bloom_fx, 0.15f);
+      /* An effect that is not initialized draws nothing, and the view
+         would be black. */
+      if (!lrg_post_effect_initialize (LRG_POST_EFFECT (r->bloom_fx),
+                                       (guint) r->width, (guint) r->height,
+                                       NULL))
+        {
+          g_clear_object (&r->bloom_fx);
+          r->bloom_failed = TRUE;
+          return FALSE;
+        }
+    }
+  return TRUE;
+}
+
+/* The scene, with its light spilling over, into the view's texture. */
+static void
+ctx_bloom_apply (CmacsLibregnumRenderCtx *r)
+{
+  /* The effect shares its intensity out over the levels of its chain. */
+  lrg_bloom_set_intensity (r->bloom_fx, r->bloom * 3.0f);
+  EndTextureMode ();
+  BeginTextureMode (r->fbo);
+  /* The effect wants blending off, as libregnum's own chain has it. */
+  rlDrawRenderBatchActive ();
+  rlDisableColorBlend ();
+  rlDisableDepthTest ();
+  lrg_post_effect_apply (LRG_POST_EFFECT (r->bloom_fx), r->hdr.texture.id,
+                         r->fbo.texture.id, (guint) r->width,
+                         (guint) r->height, 0.0f);
+  rlDrawRenderBatchActive ();
+  rlEnableColorBlend ();
+  /* It left its own viewport and matrices. */
+  EndTextureMode ();
+  BeginTextureMode (r->fbo);
+}
+
 /* ── Lit balls ───────────────────────────────────────────────────── */
 
 gint
@@ -2294,6 +2386,8 @@ cmacs_libregnum_render_ctx_add_orb (CmacsLibregnumRenderCtx *r,
   gfx_rgba (rgba, o.gfx.color);
   o.lod = (guint8) CLAMP (lod, 0, CMACS_LIBREGNUM_ORB_LOD_COUNT - 1);
   o.gfx.mat[2] = (o.lod >= CMACS_LIBREGNUM_ORB_PRISM) ? 255 : 0;
+  /* No two alike, and each the same every time: by place in the list. */
+  o.gfx.mat[3] = (guint8) ((r->orbs->len * 2654435761u) >> 24);
   g_array_append_val (r->orbs, o);
   return (gint) r->orbs->len - 1;
 }
@@ -2357,6 +2451,9 @@ cmacs_libregnum_render_ctx_orb_count (CmacsLibregnumRenderCtx *r)
    OUTLINE round: a leaf is a few pixels across and a hub is a landmark. */
 static const int orb_lod_rings[]  = {  6, 10, 24 };
 static const int orb_lod_slices[] = { 10, 18, 40 };
+
+/* The effect clock, defined with the glows' breath below. */
+static double ctx_effect_time (CmacsLibregnumRenderCtx *r);
 
 /* Which balls ctx_draw_orbs draws. */
 typedef enum { ORBS_OPAQUE, ORBS_TRANSLUCENT } OrbPass;
@@ -2443,7 +2540,10 @@ ctx_draw_orbs (CmacsLibregnumRenderCtx *r, const GfxCamera *cam,
         gfx_gem_make (&ball[k]);
       else
         gfx_ball_make (&ball[k], orb_lod_rings[k], orb_lod_slices[k]);
+      /* What moves inside a landmark is held still along with the glows:
+         0 breath promises that the clock changes nothing. */
       gfx_draw_orbs (&inst[pass][k], &ball[k], cam, key,
+                     r->glow_breath > 0.0f ? ctx_effect_time (r) : 0.0,
                      (const GfxOrb *) (void *) batch->data, batch->len);
     }
 }
@@ -5429,6 +5529,7 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
                   int dst_w, int dst_h)
 {
   gboolean multisampled;
+  gboolean blooms;
 
   /* DST may be NULL: callers that only want the scene rendered INTO the FBO
      (the lrg overlay, which then draws fbo.texture directly) pass NULL to
@@ -5533,9 +5634,10 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
      of its own. */
   if (r->ribbons && r->ribbons->len > 0)
     (void) gfx_dust_map (TRUE);
+  blooms = ctx_bloom_ensure (r);
   multisampled = gfx_msaa_ensure (&r->msaa, r->width, r->height,
-                                  view_samples);
-  BeginTextureMode (r->fbo);
+                                  view_samples, blooms);
+  BeginTextureMode (blooms ? r->hdr : r->fbo);
   /* Same size, so the viewport and matrices raylib has just set up hold
      for the multisampled target too. */
   if (multisampled)
@@ -6154,7 +6256,9 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
     /* From here on the view's own texture: text is drawn at full
      * sharpness over the resolved picture, by itself. */
     if (multisampled)
-      gfx_msaa_resolve (&r->msaa, r->fbo.id);
+      gfx_msaa_resolve (&r->msaa, blooms ? r->hdr.id : r->fbo.id);
+    if (blooms)
+      ctx_bloom_apply (r);
 
     /* Screen-space label pass, INSIDE the FBO bracket.  Drawing labels
      * here rather than in the pgtk cairo overlay is what makes them

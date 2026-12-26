@@ -11110,6 +11110,13 @@ without it the distance comes from the clicked node's own size, which
 says nothing about the scale of the scene around it, so a small node in
 a large graph is framed close enough to fill the view with one dot.
 
+@item cmacs-libregnum-set-bloom
+Let what is brighter than white in BUFFER's view spill over by AMOUNT,
+0.0 (off) to 2.0: the lamp mirrored in a glass node, the light inside a
+landmark, the selected node.  Links, labels and the sky do not.  The maps
+set it from @code{cmacs-secondbrain-bloom} and
+@code{cmacs-roamgraph-bloom}, both 0.8.
+
 @item cmacs-libregnum-set-glow-breath
 Let the glow halos breathe by AMOUNT, 0.0 to 1.0.  Each halo's intensity
 drifts on its own period and phase, so a field of them never pulses in

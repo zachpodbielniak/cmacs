@@ -25,7 +25,7 @@ Each buffer owns a 3D scene that is rendered to an FBO and blitted over the wind
 | `cmacs-libregnum-play` / `-game-quit` (`C-c C-q`) | Host a compiled game module `.so` / quit it |
 | `g g` / `g r` / `g s` | `-redraw-current` / `-reload-from-buffer` / `-save-to-buffer` |
 
-Primitives: `cmacs-libregnum-set-animated BUFFER FLAG &optional FPS`, `cmacs-libregnum-load-game`, `-unload-game`, `-game-loaded-p`, `cmacs-libregnum-set-starfield BUFFER COUNT RADIUS &optional SEED`.
+Primitives: `cmacs-libregnum-set-animated BUFFER FLAG &optional FPS`, `cmacs-libregnum-load-game`, `-unload-game`, `-game-loaded-p`, `cmacs-libregnum-set-starfield BUFFER COUNT RADIUS &optional SEED`, `cmacs-libregnum-set-bloom BUFFER AMOUNT` (0 off to 2; only what is brighter than white spills).
 
 Antialiasing: `cmacs-libregnum-antialias` (4 samples; nil = off; use `setopt`) covers every 3D view; `(cmacs-libregnum-antialiasing BUFFER)` is what a view got.
 

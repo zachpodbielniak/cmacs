@@ -61,6 +61,9 @@
 #ifndef GL_DEPTH_COMPONENT24
 # define GL_DEPTH_COMPONENT24    0x81A6
 #endif
+#ifndef GL_RGBA16F
+# define GL_RGBA16F              0x881A
+#endif
 
 typedef struct
 {
@@ -105,6 +108,7 @@ typedef struct
   guint fbo;
   guint color, depth;     /* renderbuffers */
   int   w, h, samples;
+  gboolean hdr;           /* floating point */
   int   failed;           /* the request that did not work, so it is not
                              tried again every frame; 0 = none */
 } GfxMsaa;
@@ -120,11 +124,12 @@ gfx_msaa_free (GfxMsaa *m)
   m->w = m->h = m->samples = 0;
 }
 
-/* Make M a W x H target of at most WANT samples.  FALSE when multisampling
+/* Make M a W x H target of at most WANT samples, floating point when HDR
+   (it is resolved by a blit, so it has to match what it goes to).  FALSE when multisampling
    is off or not to be had -- the caller then draws straight into the
    view's texture, which is what every frame did before. */
 static gboolean
-gfx_msaa_ensure (GfxMsaa *m, int w, int h, int want)
+gfx_msaa_ensure (GfxMsaa *m, int w, int h, int want, gboolean hdr)
 {
   GLint most = 0;
   int got;
@@ -134,22 +139,25 @@ gfx_msaa_ensure (GfxMsaa *m, int w, int h, int want)
       if (m->fbo) gfx_msaa_free (m);
       return FALSE;
     }
-  if (m->failed == want) return FALSE;
+  if (m->failed == want && m->hdr == hdr) return FALSE;
   if (!gfx_gl_load ()) return FALSE;
 
   glGetIntegerv (GL_MAX_SAMPLES, &most);
   got = MIN (want, most);
   if (got < 2) return FALSE;
-  if (m->fbo && m->w == w && m->h == h && m->samples == got) return TRUE;
+  if (m->fbo && m->w == w && m->h == h && m->samples == got
+      && m->hdr == hdr)
+    return TRUE;
 
   gfx_msaa_free (m);
+  m->hdr = hdr;
   m->fbo = rlLoadFramebuffer ();
   if (m->fbo == 0) { m->failed = want; return FALSE; }
 
   gfx_gl.GenRenderbuffers (1, &m->color);
   gfx_gl.BindRenderbuffer (GL_RENDERBUFFER, m->color);
-  gfx_gl.RenderbufferStorageMultisample (GL_RENDERBUFFER, got, GL_RGBA8,
-                                         w, h);
+  gfx_gl.RenderbufferStorageMultisample (GL_RENDERBUFFER, got,
+                                         hdr ? GL_RGBA16F : GL_RGBA8, w, h);
   gfx_gl.GenRenderbuffers (1, &m->depth);
   gfx_gl.BindRenderbuffer (GL_RENDERBUFFER, m->depth);
   gfx_gl.RenderbufferStorageMultisample (GL_RENDERBUFFER, got,
@@ -263,8 +271,9 @@ static GfxProgram gfx_programs[GFX_N_PROGRAMS];
   "  return s/t;\n" \
   "}\n"
 
-/* ORB: a lit ball.  Lighting is per pixel, from the true normal, so the
-   mesh only has to be round enough for its outline. */
+/* ORB: a ball of coloured glass, or a cut stone.  Everything is per
+   pixel, from the true normal, so the mesh only has to be round enough
+   for its outline. */
 static const char gfx_orb_vs[] =
   GFX_GLSL
   "layout(location=0) in vec3 aPos;\n"
@@ -272,43 +281,109 @@ static const char gfx_orb_vs[] =
   "layout(location=2) in vec4 iColor;\n"
   "layout(location=3) in vec4 iMat;\n"
   "uniform mat4 uView; uniform mat4 uProj; uniform float uPx;\n"
-  "flat out vec4 vColor; flat out vec4 vMat; out vec3 vN; out vec3 vP;\n"
+  "flat out vec4 vColor; flat out vec4 vMat; flat out float vSize;\n"
+  "out vec3 vN; out vec3 vP;\n"
   "void main(){\n"
   "  float dist=max(-(uView*vec4(iSphere.xyz,1.0)).z,0.001);\n"
   /* never smaller than a dot: a node that drops below a pixel blinks in
      and out as the view turns */
   "  float r=max(iSphere.w,1.4*uPx*dist);\n"
+  "  vSize=r/(uPx*dist);\n"
   "  vP=iSphere.xyz+aPos*r; vN=aPos; vColor=iColor; vMat=iMat;\n"
   "  gl_Position=uProj*uView*vec4(vP,1.0);\n"
   "}\n";
 
-/* A key light fixed in the world gives form that turns as the view does;
-   a fill from the eye keeps every node's colour readable, since the
-   colour is the category; a rim holds the silhouette against the sky.
-   vMat: x self-light 0..1, y landmark 0..1, z faceted. */
+/* vMat: x self-light 0..1, y landmark 0..1, z faceted, w seed.
+
+   The colour is the category, so whatever the light does the ball has to
+   stay that colour: the glass is dyed, and only the highlights are not.
+
+   Glass is what light does INSIDE.  The view ray is bent where it enters
+   and followed to where it leaves; what it passes near decides the
+   picture.  A node has a lit core, off centre as the ball turns, and a
+   bright patch on the side away from the light, where a ball focuses it.
+   A landmark has a slow cloud of light instead, marched through.
+
+   A node a few pixels across has room for none of that and gets the
+   plain lit ball; vSize, its radius in pixels, fades one into the other.
+
+   Values above 1 are meant: the view is drawn in floating point when it
+   blooms, and what is above 1 is what blooms. */
 static const char gfx_orb_fs[] =
-  GFX_GLSL
-  "flat in vec4 vColor; flat in vec4 vMat; in vec3 vN; in vec3 vP;\n"
-  "uniform vec3 uEye; uniform vec3 uKey;\n"
+  GFX_GLSL GFX_NOISE
+  "flat in vec4 vColor; flat in vec4 vMat; flat in float vSize;\n"
+  "in vec3 vN; in vec3 vP;\n"
+  "uniform vec3 uEye; uniform vec3 uKey; uniform float uTime;\n"
   "out vec4 oColor;\n"
-  "void main(){\n"
-  "  vec3 N=normalize(vN), V=normalize(uEye-vP), H=normalize(uKey+V);\n"
-  /* a faceted solid: the normal of the face, not of the ball round it */
-  "  if(vMat.z>0.5){ N=normalize(cross(dFdx(vP),dFdy(vP))); if(dot(N,V)<0.0) N=-N; }\n"
-  "  vec3 base=vColor.rgb;\n"
-  "  float ndk=dot(N,uKey), ndv=max(dot(N,V),0.0), ndh=max(dot(N,H),0.0);\n"
-  "  float key=smoothstep(-0.25,1.0,ndk);\n"
-  "  float rim=pow(1.0-ndv,3.0);\n"
-  "  float sky=0.5+0.5*N.y;\n"
+  "vec3 plain(vec3 base,vec3 N,float key,float ndv,float ndh,float sky){\n"
   "  vec3 c=base*mix(vec3(0.20,0.19,0.25),vec3(0.34,0.36,0.42),sky);\n"
   "  c+=base*(0.66*key+0.20*ndv);\n"
-  "  c+=(base*0.55+vec3(0.10,0.13,0.20))*rim*(0.35+0.65*sky);\n"
-  /* a clear coat: one tight highlight and a wide soft one */
-  "  c+=vec3(1.0,0.98,0.94)*(0.62*pow(ndh,70.0)+0.13*pow(ndh,9.0))*(1.0-0.8*vMat.z);\n"
-  /* a landmark is lit from inside as well */
-  "  c+=base*vMat.y*0.30*pow(ndv,2.5);\n"
-  "  c=mix(c,base*(0.75+0.45*ndv)+0.16,vMat.x);\n"
-  "  oColor=vec4(min(c,vec3(1.0)),vColor.a);\n"
+  "  c+=(base*0.55+vec3(0.10,0.13,0.20))*pow(1.0-ndv,3.0)*(0.35+0.65*sky);\n"
+  "  return c+vec3(1.0,0.98,0.94)*(0.62*pow(ndh,70.0)+0.13*pow(ndh,9.0));\n"
+  "}\n"
+  /* the light inside a landmark: a cloud wound round its axis, faster
+     near the middle, and threads where it is folded */
+  "vec3 plasma(vec3 base,vec3 dye,vec3 N,vec3 T,float len){\n"
+  "  float seed=vMat.w*61.0, lit=0.0, thread=0.0;\n"
+  "  for(int i=0;i<9;i++){\n"
+  "    vec3 q=N+T*len*(float(i)+0.5)/9.0; float d=length(q);\n"
+  "    float a=(1.0-d)*3.2+uTime*0.22+seed; float s=sin(a), c=cos(a);\n"
+  "    q=vec3(q.x*c-q.z*s,q.y,q.x*s+q.z*c);\n"
+  "    float f=clamp(fbm(q*vec3(2.3,3.4,2.3)+vec3(seed,uTime*0.05,seed*0.7),3),0.0,1.0);\n"
+  "    float in0=1.0-smoothstep(0.55,1.0,d);\n"
+  "    lit+=smoothstep(0.46,0.78,f)*in0;\n"
+  "    thread+=pow(1.0-abs(2.0*f-1.0),11.0)*in0;\n"
+  "  }\n"
+  "  lit/=9.0; thread/=9.0;\n"
+    /* and a heart, which is what makes it a lamp and not a picture */
+  "  float off=length(cross(N,T)), heart=exp(-16.0*off*off);\n"
+  "  return dye*(0.16+2.6*lit)+base*1.5*thread*thread\n"
+  "         +mix(base,vec3(1.0),0.35*heart)*heart*(0.75+1.6*lit);\n"
+  "}\n"
+  "void main(){\n"
+  "  vec3 N=normalize(vN), V=normalize(uEye-vP);\n"
+  "  bool stone=vMat.z>0.5;\n"
+  /* a faceted solid: the normal of the face, not of the ball round it */
+  "  if(stone){ N=normalize(cross(dFdx(vP),dFdy(vP))); if(dot(N,V)<0.0) N=-N; }\n"
+  "  vec3 base=vColor.rgb, H=normalize(uKey+V), R=reflect(-V,N);\n"
+  "  float ndv=clamp(dot(N,V),0.0,1.0), ndh=clamp(dot(N,H),0.0,1.0);\n"
+  "  float key=smoothstep(-0.25,1.0,dot(N,uKey)), sky=0.5+0.5*N.y;\n"
+  "  float fres=0.04+0.96*pow(1.0-ndv,4.0);\n"
+  /* what the glass mirrors: a dark ground, a cool sky, a lamp */
+  "  vec3 env=mix(vec3(0.05,0.05,0.10),vec3(0.42,0.56,0.92),smoothstep(-0.25,1.0,R.y));\n"
+  "  float lamp=dot(R,uKey);\n"
+  "  vec3 c;\n"
+  "  if(stone){\n"
+  "    float cut=0.5+0.5*sin(dot(refract(-V,N,0.62),vec3(9.0,13.0,7.0))+vMat.w*6.0);\n"
+  "    c=base*(0.26+0.62*key+0.42*cut*cut)+env*fres*0.7;\n"
+  "    c+=mix(base,vec3(1.0),0.45)*0.75*pow(max(lamp,0.0),18.0);\n"
+  "  }else{\n"
+  "    vec3 T=refract(-V,N,0.70); float len=-2.0*dot(N,T);\n"
+  "    vec3 X=N+T*len;\n"
+  "    float off=length(cross(N,T));\n"
+  "    float core=exp(-9.0*off*off), focus=pow(max(dot(X,-uKey),0.0),5.0);\n"
+    /* thick glass is a deeper colour than thin */
+  "    vec3 dye=base*base/max(max(base.r,max(base.g,base.b)),0.01), deep=dye*0.34;\n"
+  "    c=mix(deep,mix(dye,base,0.62)*0.90,0.12+0.62*key)+base*core*0.26;\n"
+  /* a landmark in full, a well linked note in part; faded in by size,
+     so that nothing switches over as the view comes nearer */
+  "    float lum=vMat.y*smoothstep(6.0,10.0,vSize);\n"
+  "    if(lum>0.01) c=mix(c,max(c*0.6*(1.0-vMat.y),plasma(base,dye,N,T,len)),lum);\n"
+  "    c+=mix(dye,base,0.4)*0.42*focus;\n"
+    /* brighter than the colour can go is still that colour */
+  "    c/=mix(max(1.0,max(c.r,max(c.g,c.b))),1.0,vMat.y);\n"
+  "    c=mix(c,env,fres*0.55)+(base*0.55+0.05)*pow(1.0-ndv,3.0)*(0.35+0.65*sky);\n"
+  /* a film on the surface, seen where it is looked at slantwise */
+  "    vec3 film=0.5+0.5*cos(6.2832*(1.35*ndv+vMat.w+vec3(0.0,0.33,0.67)));\n"
+  "    c+=film*pow(1.0-ndv,2.0)*ndv*(0.22+0.38*vMat.y);\n"
+  /* the lamp itself, with an edge, and the haze round it */
+  "    c+=vec3(1.0,0.98,0.94)*(1.15*smoothstep(0.93,1.0,lamp)*smoothstep(0.93,1.0,lamp)+0.10*pow(ndh,14.0));\n"
+  "    c=mix(plain(base,N,key,ndv,ndh,sky),c,smoothstep(3.0,8.0,vSize));\n"
+  "  }\n"
+  "  c=mix(c,base*(0.80+1.15*ndv*ndv)+0.16,vMat.x);\n"
+  /* A bound, because one bad pixel is no longer one bad pixel: bloom
+     averages it into every other. */
+  "  oColor=vec4(clamp(c,0.0,6.0),vColor.a);\n"
   "}\n";
 
 /* LINK: a ribbon along a quadratic curve, a given number of pixels wide
@@ -875,7 +950,7 @@ typedef struct
 {
   float  sphere[4];        /* centre, radius */
   guint8 color[4];
-  guint8 mat[4];           /* self-light, landmark, faceted, - */
+  guint8 mat[4];           /* self-light, landmark, faceted, seed */
 } GfxOrb;
 
 typedef struct
@@ -941,16 +1016,17 @@ gfx_rgba (guint32 rgba, guint8 out[4])
 
 /* ── Drawing ─────────────────────────────────────────────────────── */
 
-/* Draw N balls of mesh BALL lit from KEY. */
+/* Draw N balls of mesh BALL lit from KEY, at NOW on the effect clock. */
 static void
 gfx_draw_orbs (GfxInstances *g, const GfxMesh *ball, const GfxCamera *cam,
-               const float key[3], const GfxOrb *orbs, guint n)
+               const float key[3], double now, const GfxOrb *orbs, guint n)
 {
   GfxProgram *p = gfx_program (GFX_ORB);
 
   if (!p || n == 0) return;
   gfx_begin (p, cam);
   gfx_set3 (p, GFX_U_KEY, key);
+  gfx_set1 (p, GFX_U_TIME, now);
   if (gfx_instances_upload (g, ball->vbo, 3, gfx_orb_attrs,
                             G_N_ELEMENTS (gfx_orb_attrs), orbs, n,
                             (int) sizeof (GfxOrb)))
