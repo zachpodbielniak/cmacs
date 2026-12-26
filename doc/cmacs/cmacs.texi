@@ -17045,6 +17045,8 @@ sessions on CPUs without it (venture #274).
 The rule: shipped code targets the distro baseline, and anything faster
 is chosen at run time --- ggml's per-level backends, or a function that
 asks the CPU first (@code{__builtin_cpu_supports}) and keeps a fallback.
+The Rust crates in lattice's encryption do the same, and the check lists
+their backends by module path.
 @file{admin/cmacs-isa-check.sh} enforces it: the Containerfile runs it
 over @file{/build/stage/usr} after @code{make install}, and
 @kbd{just isa-check} runs it over the tree, with qemu-user CPU models

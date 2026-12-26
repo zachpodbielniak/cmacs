@@ -21,7 +21,8 @@
 #           -- unless the file is a runtime-selected ggml CPU variant
 #           (libggml-cpu-*.so: only ever loaded on a CPU that has what
 #           it was built for), the function is on the allow list
-#           below (it checks the CPU itself before running), or it is
+#           below (it checks the CPU itself before running), it is in a
+#           Rust module on the list after that one, or it is
 #           one version of a GCC target_clones function, which the
 #           compiler's own resolver picks by cpuid (libregnum's air
 #           and liquid solvers).  That is read off the symbol table,
@@ -48,6 +49,28 @@ shopt -s extglob
 #                 fallback otherwise.
 CMACS_ISA_ALLOW_FUNCTIONS=(
 	dot_row_f16c
+)
+
+# The same claim for Rust crates, whose symbols are mangled (they start
+# with _R) and carry a hash that changes with every compiler, so they are
+# matched by module path instead of by name.  Each entry names ONE backend
+# module, never a crate: anything else in the crate is held to the
+# baseline.  They reach the image through the lattice program and its
+# libmatrix-glib (vodozemac's end-to-end encryption).  Where each asks:
+#   aes, chacha20, curve25519-dalek, poly1305, sha2
+#                 cpufeatures::new! ("avx2" / "vaes" / "avx512f"), a
+#                 token tested before each call; portable code otherwise.
+#   memchr        std::is_x86_feature_detected! ("avx2") on first use.
+#   core_arch     the _mm256_* intrinsics themselves, when the compiler
+#                 did not inline them into one of the above.
+CMACS_ISA_ALLOW_RUST=(
+	'3aes8backends11x86_vaes(256|512)'
+	'8chacha208backends4avx2'
+	'16curve25519_dalek7backend6vector'
+	'8poly13057backend4avx2'
+	'4sha26sha5128x86_avx2'
+	'6memchr4arch6x86_646memchr[0-9]+[a-z0-9_]+_raw9find_avx2$'
+	'4core9core_arch3x864avx2'
 )
 
 # Files that may use anything: ggml's per-level CPU backends.  ggml
@@ -143,15 +166,18 @@ isa_scan_file () {
 	local file="${1}"
 	local regs="${2}"
 	local allow
+	local rust
 	local symbols
 
 	allow="$(printf '%s\n' "${CMACS_ISA_ALLOW_FUNCTIONS[@]}")"
+	rust="$(IFS='|'; printf '%s' "${CMACS_ISA_ALLOW_RUST[*]}")"
 	# A stripped file has no symbols, so nothing in it passes as a clone.
 	symbols="$(nm -- "${file}" 2>/dev/null \
 		| awk '$2 == "i" || $3 ~ /\.(default|resolver)$/ { print $2 ":" $3 }' \
 		|| true)"
 	objdump -d --no-show-raw-insn -- "${file}" 2>/dev/null \
 	| awk -v FILE="${file}" -v REGS="${regs}" -v ALLOW="${allow}" \
+		-v RUST="${rust}" \
 		-v SYMS="${symbols}" '
 		# Whether FN is a version that a target_clones resolver picks.
 		function is_clone (name,    dot, root, version) {
@@ -186,7 +212,8 @@ isa_scan_file () {
 			base = fn
 			sub(/\.(constprop|isra|part|cold|lto_priv)\..*$/, "", base)
 			sub(/\.(cold)$/, "", base)
-			if (!(base in ok) && !is_clone(base))
+			if (!(base in ok) && !is_clone(base) \
+			    && !(base ~ /^_R/ && base ~ RUST))
 				hits[fn]++
 		}
 		END {

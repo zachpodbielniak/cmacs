@@ -968,7 +968,12 @@ z-registers on aarch64) outside the =libggml-cpu-*.so= variants and a
 short allow list of functions whose callers check the CPU.  A version of
 a GCC =target_clones= function passes too, when the symbol table shows
 the resolver and the =.default= version beside it (libregnum's air and
-liquid solvers, since 0.36); =.default= itself is held to the baseline.  The
+liquid solvers, since 0.36); =.default= itself is held to the baseline.
+So do the CPU-selected backend modules of the Rust crates in lattice's
+encryption (aes, chacha20, curve25519-dalek, poly1305, sha2, memchr),
+listed by module path because a Rust symbol carries a hash; the rest of
+those crates is held to the baseline.  A crate update that moves a
+backend fails the image build until its new path is checked and listed.  The
 Containerfile runs it over =/build/stage/usr= after =make install=;
 A path that does not exist, or holds no ELF file at all, is an error
 (status 2) and not a clean result.

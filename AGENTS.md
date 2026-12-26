@@ -647,7 +647,7 @@ package install is identical, because it is all `make`.
   `cmacs_whisper_backends_ensure()` (never `ggml_backend_load_all()`: it searches the
   cwd). Faster code elsewhere asks the CPU first (`__builtin_cpu_supports`) and keeps
   a fallback. `admin/cmacs-isa-check.sh` refuses `%ymm`/`%zmm` outside the variants,
-  its allow list and GCC `target_clones` versions (known by their resolver) -- the Containerfile runs it over the staged image, `just
+  its allow lists (functions, and Rust backend modules by path) and GCC `target_clones` versions (known by their resolver) -- the Containerfile runs it over the staged image, `just
   isa-check` over the tree and, with qemu-user, starts Emacs on emulated Nehalem and
   Haswell.
 

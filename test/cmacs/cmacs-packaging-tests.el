@@ -410,6 +410,30 @@ the bug: the right password did not unlock the screen on Debian."
           (should (equal (car r) 2))
           (should-not (string-match-p "clean for the" (cdr r))))))))
 
+;; The refused image: lattice's Rust encryption picks AVX2 code by cpuid.
+(ert-deftest cmacs-packaging-isa-check-knows-rust-backends ()
+  "A Rust crate's CPU-selected backend passes; its other code does not."
+  (skip-unless (and (executable-find "objdump") (executable-find "gcc")
+                    (string-prefix-p "x86_64" system-configuration)))
+  (cmacs-packaging-tests--with-dir scratch
+    (let ((script (cmacs-packaging-tests--file "admin/cmacs-isa-check.sh"))
+          (backend "_RNvMNtNtCs6Xr2vaS6cdc_8poly13057backend4avx2NtB2_5State8finalize"))
+      (pcase-dolist (`(,name . ,status)
+                     `((,backend . 0)
+                       ;; The same crate outside that module, and a C
+                       ;; function that only looks like it.
+                       ("_RNvMNtNtCs6Xr2vaS6cdc_8poly13057backend4softNtB2_5State8finalize" . 1)
+                       (,(concat "my" backend) . 1)))
+        (let ((src (expand-file-name "t.c" scratch))
+              (obj (expand-file-name "t.o" scratch)))
+          (with-temp-file src
+            (insert "typedef double v4 __attribute__ ((vector_size (32)));\n"
+                    (format "void %s (v4 *a) { *a += *a; }\n" name)))
+          (should (equal 0 (car (cmacs-packaging-tests--run
+                                 nil "gcc" "-O2" "-mavx2" "-c" "-o" obj src))))
+          (should (equal status (car (cmacs-packaging-tests--run
+                                      nil script obj)))))))))
+
 ;;; The image build
 
 (ert-deftest cmacs-packaging-build-args-are-declared ()
@@ -445,6 +469,19 @@ Without FORCE the rule asks only whether the file exists."
                    "SCREENSAVER_MODULES_SO" "CMACS_API_SO"))
       (should (string-match-p
                (format "^\\$(%s):[^\n]*\\_<FORCE\\_>[^\n]*\n\t" var) mk)))))
+
+(ert-deftest cmacs-packaging-build-context-keeps-dot-d-directories ()
+  "The image's build context has the directories named something.d.
+`**/*.d' in .containerignore is there for gcc's dependency files, and
+matches a directory just as well.  That took etc/pam.d out of the
+context, and `make install' in the image failed an hour into the build."
+  (let* ((lines (split-string (cmacs-packaging-tests--text ".containerignore")
+                              "\n" t))
+         (after (cdr (member "**/*.d" lines))))
+    (should after)
+    ;; After the exclusion: the last matching line wins.
+    (dolist (dir '("etc/pam.d" "deps/clawtilla/data/connectors.d"))
+      (should (member (concat "!" dir) after)))))
 
 (ert-deftest cmacs-packaging-no-duplicate-definitions-are-allowed ()
   "No flag on the link line lets one definition silently win over another."
