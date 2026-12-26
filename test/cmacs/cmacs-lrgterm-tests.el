@@ -314,6 +314,145 @@ within double-click-time regardless of the real interval)."
         (should (string-match-p "!kb_held (VK_META)" src))
         (should (string-match-p "kb_trigger_up (hand)" src))))))
 
+(ert-deftest cmacs-lrgvr-unfocused-keys-are-dropped ()
+  "What is typed while VR has not the focus never reaches Emacs.
+The grab is off then and another program gets the keys: a password typed
+there must not land in a buffer.  The modifier state is kept for when the
+focus returns.  A source guard, needing a headset and /dev/input."
+  (let ((kbd (expand-file-name "cmacs/lrgterm/cmacs-lrgvr-kbd.c"
+                               cmacs-lrgterm-tests--root))
+        (vr (expand-file-name "cmacs/lrgterm/cmacs-lrgvr.c"
+                              cmacs-lrgterm-tests--root)))
+    (skip-unless (and (file-readable-p kbd) (file-readable-p vr)))
+    (with-temp-buffer
+      (insert-file-contents vr)
+      (should (search-forward "cmacs_lrgvr_kbd_read (f, hold_quit, focused)"
+                              nil t)))
+    (with-temp-buffer
+      (insert-file-contents kbd)
+      (goto-char (point-min))
+      (should (re-search-forward "^cmacs_lrgvr_kbd_read (" nil t))
+      (narrow-to-region (point) (save-excursion (re-search-forward "^}")))
+      ;; What was queued before the focus came is not Emacs's either.
+      (should (search-forward "emit = focused && kbd.was_focused;" nil t))
+      (let ((n 0))
+        (while (search-forward "emit_key (f" nil t)
+          (setq n (1+ n))
+          (should (string-search
+                   "if (emit && (*sent & bit) != 0)"
+                   (buffer-substring (- (line-beginning-position) 80)
+                                     (point)))))
+        (should (= n 1)))
+      ;; Read and tracked whatever the focus.
+      (goto-char (point-min))
+      (should (re-search-forward
+               "^ +if (ev\\[k\\].value == 1)\n +xkb_state_update_key" nil t))
+      (should (re-search-forward
+               "else if (ev\\[k\\].value == 0)\n +xkb_state_update_key"
+               nil t)))))
+
+(ert-deftest cmacs-lrgterm-function-keys-are-mapped ()
+  "F1 to F12, Menu, Print, Pause and the keypad have their keysyms.
+A key without one is dropped.  With Num Lock on a keypad digit is typed,
+as text, so it must have none -- unless Control or Meta is held."
+  (skip-unless (fboundp 'cmacs-lrgterm--keysym))
+  (dotimes (i 12)                       ; GRL_KEY_F1 is 290
+    (should (= (cmacs-lrgterm--keysym (+ 290 i)) (+ #xffbe i))))
+  (should (= (cmacs-lrgterm--keysym 348) #xff67)) ; Menu
+  (should (= (cmacs-lrgterm--keysym 283) #xff61)) ; Print
+  (should (= (cmacs-lrgterm--keysym 284) #xff13)) ; Pause
+  ;; GRL_KEY_KP_0 is 320.
+  (should (= (cmacs-lrgterm--keysym 327 0 nil) #xff95)) ; KP_Home
+  (should (= (cmacs-lrgterm--keysym 330 0 nil) #xff9f)) ; KP_Delete
+  (should (= (cmacs-lrgterm--keysym 327 0 t) 0))
+  (should (= (cmacs-lrgterm--keysym 334 0 nil) 0)) ; + is text either way
+  (should (= (cmacs-lrgterm--keysym 327 (ash 1 26) t) #xffb7)) ; C-kp-7
+  (should (= (cmacs-lrgterm--keysym 334 (ash 1 26) t) #xffab)) ; C-kp-add
+  (should (= (cmacs-lrgterm--keysym 65) 0)))
+
+(defun cmacs-lrgterm-tests--c-function (file name)
+  "The text of the C function NAME in FILE of cmacs/lrgterm, or nil."
+  (let ((path (expand-file-name (concat "cmacs/lrgterm/" file)
+                                cmacs-lrgterm-tests--root)))
+    (when (file-readable-p path)
+      (with-temp-buffer
+        (insert-file-contents path)
+        (goto-char (point-min))
+        (when (re-search-forward (concat "^" (regexp-quote name)
+                                         " ([^;{]*{")
+                                 nil t)
+          (buffer-substring (match-beginning 0)
+                            (progn (re-search-forward "^}") (point))))))))
+
+(ert-deftest cmacs-lrgterm-window-takes-its-textures-along ()
+  "Deleting the frame drops what lived in its window, and the focus.
+The glyph atlas is the display's and outlived the GL context: the next
+frame drew every letter as a block.  A source guard, needing a display."
+  (let ((body (cmacs-lrgterm-tests--c-function "cmacs-lrgterm.c"
+                                               "lrg_free_frame_resources")))
+    (skip-unless body)
+    (let ((gone (string-search "lrg_window_destroy (f);" body)))
+      (should gone)
+      ;; While the context is there to delete them in.
+      (dolist (what '("g_clear_object (&dpyinfo->glyph_atlas);"
+                      "free_frame_faces (f);"
+                      "cmacs_gsurf_lrg_window_going ();"
+                      "lrg_window_make_current ();"))
+        (should (< (string-search what body) gone))))
+    (should (string-search "pgtk.x_focus_frame = NULL;" body))
+    (should (string-search "pgtk.highlight_frame = NULL;" body))))
+
+(ert-deftest cmacs-lrgterm-stretch-under-the-cursor-has-its-colour ()
+  "The box cursor on a TAB is filled with the cursor's colour."
+  (let ((body (cmacs-lrgterm-tests--c-function "cmacs-lrgterm.c"
+                                               "lrg_draw_glyph_string")))
+    (skip-unless body)
+    (let* ((start (string-search "case STRETCH_GLYPH:" body))
+           (end (string-search "else" body start)))
+      (should (string-search "lrg_color (s->xgcv.background)"
+                             (substring body start end))))))
+
+(ert-deftest cmacs-lrgterm-frame-parameters-have-handlers ()
+  "`cursor-type' and `internal-border-width' do something on an lrg frame.
+Without the first the cursor never blinks off."
+  (let ((file (expand-file-name "cmacs/lrgterm/cmacs-lrgfns.c"
+                                cmacs-lrgterm-tests--root)))
+    (skip-unless (file-readable-p file))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (dolist (handler '("lrg_set_cursor_type" "lrg_set_internal_border_width"))
+        (goto-char (point-min))
+        (should (search-forward (concat "    " handler ",\n") nil t)))
+      ;; And the first has a value from the start.
+      (goto-char (point-min))
+      (should (re-search-forward "gui_default_parameter (f, parms, Qcursor_type"
+                                 nil t)))))
+
+(ert-deftest cmacs-lrgterm-page-keys-repeat ()
+  "A key held in a focused page repeats, and only on its own side.
+The repeat scan knew just the keys that went to Emacs."
+  (let ((route (cmacs-lrgterm-tests--c-function "cmacs-lrgterm.c"
+                                                "lrg_route_keys_to_gsurf"))
+        (read (cmacs-lrgterm-tests--c-function "cmacs-lrgterm.c"
+                                               "lrg_read_socket")))
+    (skip-unless (and route read))
+    (should (string-search "lrg_repeat_key = k;" route))
+    (should (string-search "lrg_repeat_to_page = true;" route))
+    (should (string-search "to_page != lrg_repeat_to_page" read))
+    (should (string-search "lrg_send_special_key_to_gsurf (f, lrg_repeat_key"
+                           read))))
+
+(ert-deftest cmacs-lrgterm-live-frame-parameters ()
+  "The border insets the windows and the blinked-off cursor is none."
+  (skip-unless (cmacs-lrgterm-tests--live-p))
+  (unwind-protect
+      (progn
+        (set-frame-parameter nil 'internal-border-width 24)
+        (redisplay t)
+        (should (= (frame-parameter nil 'internal-border-width) 24))
+        (should (= (car (window-pixel-edges (frame-first-window))) 24)))
+    (set-frame-parameter nil 'internal-border-width 0)))
+
 ;; gnuseye under VR: text vanished in runs and the globe would not drag.
 (ert-deftest cmacs-lrgterm-3d-views-leave-depth-test-off ()
   "A libregnum render never leaves the depth test on for the text pass.

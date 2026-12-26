@@ -78,6 +78,8 @@ All of it is asynchronous -- a permission dialog must not freeze Emacs --
 with the cmacs GMainContext pushed as thread-default around the calls so
 the replies and the =Response= signal are dispatched there, on the main
 thread.  ~cmacs-camera-open~ returns =pending= until the user answers.
+Hand tracking waits for that answer: ~cmacs-handtrack-mode~ stays on and
+starts when the camera opens, or turns itself off when it does not.
 
 ** Pipeline and threads
 

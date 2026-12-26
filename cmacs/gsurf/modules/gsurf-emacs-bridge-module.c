@@ -73,7 +73,10 @@ static void
 gsurf_emacs_bridge_after_navigate(GsurfNavigationHook *hook,
                                   GsurfView *view, const gchar *uri)
 {
-	(void) hook; (void) view;
+	(void) hook;
+	/* An address may carry what was typed under a secret hold. */
+	if (view != NULL && !gsurf_view_check_secret_hold(view, NULL, NULL))
+		return;
 	if (uri != NULL && *uri != '\0')
 		emit_event("navigated", uri);
 }
@@ -92,7 +95,8 @@ gsurf_emacs_bridge_load_changed(GsurfNavigationHook *hook,
 	case GSURF_LOAD_FINISHED:  sym = "load-finished";  break;
 	default:                   sym = "load-changed";   break;
 	}
-	uri = (view != NULL) ? gsurf_view_get_uri(view) : NULL;
+	uri = (view != NULL && gsurf_view_check_secret_hold(view, NULL, NULL))
+		? gsurf_view_get_uri(view) : NULL;
 	emit_event(sym, uri);
 }
 

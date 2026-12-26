@@ -214,6 +214,35 @@ Called whenever an explicit navigation, reload, or click is initiated."
   (when cmacs-gsurf-lite--dirty
     (clrhash cmacs-gsurf-lite--dirty)))
 
+;; A password typed inline is never buffer text: the box holds bullets,
+;; one for each character, and the value is here.  Anything that reads the
+;; buffer -- a tool, a copy, an AI action, an auto-save -- gets bullets.
+;; The N-th bullet of the box stands for the N-th character.
+
+(defvar-local cmacs-gsurf-lite--passwords nil
+  "Hash of field id -> the password typed inline into it.
+Kept until the page is rendered anew.")
+
+(defun cmacs-gsurf-lite--password-value (id)
+  "The password typed into field ID so far, a string."
+  (or (and cmacs-gsurf-lite--passwords
+           (gethash id cmacs-gsurf-lite--passwords))
+      ""))
+
+(defun cmacs-gsurf-lite--set-password-value (id value)
+  "Make VALUE the password typed into field ID."
+  (unless cmacs-gsurf-lite--passwords
+    (setq cmacs-gsurf-lite--passwords (make-hash-table :test 'equal)))
+  (puthash id value cmacs-gsurf-lite--passwords))
+
+(defun cmacs-gsurf-lite--password-offset (beg id)
+  "The offset of point in the password of field ID, whose box starts at BEG.
+Point in the padding after the last bullet moves to the end of it."
+  (let ((len (length (cmacs-gsurf-lite--password-value id))))
+    (when (> (- (point) beg) len)
+      (goto-char (+ beg len)))
+    (- (point) beg)))
+
 (defvar cmacs-gsurf-lite-field-keymap
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "RET")   #'cmacs-gsurf-lite-follow)
@@ -285,28 +314,28 @@ Printable keys edit the field in place; RET opens the minibuffer prompt.")
   "Insert an inline-editable text field: LABEL plus an editable VALUE box.
 The editable region is WIDTH columns wide (padded with spaces), carries the
 FIELD plist, and uses `cmacs-gsurf-lite-text-field-keymap' so printable keys
-edit it in place.  For a password TYPE the characters display as bullets."
-  (let ((password (string= type "password")))
-    (insert (format "%s: " label))
-    (let ((vstart (point)))
-      (insert value)
-      (when (and password (> (length value) 0))
-        (put-text-property vstart (point) 'display
-                           (make-string (length value) ?•)))
-      (when (< (length value) width)
-        (insert (make-string (- width (length value)) ?\s)))
-      (add-text-properties
-       vstart (point)
-       (list 'cmacs-gsurf-lite-field field
-             'keymap cmacs-gsurf-lite-text-field-keymap
-             'face 'cmacs-gsurf-lite-field-face
-             'mouse-face 'highlight
-             'front-sticky t
-             'help-echo
-             (format "%s (%s) — type to edit inline, RET for minibuffer prompt"
-                     label type)))
-      ;; A plain trailing space ends the field run cleanly (boundary marker).
-      (insert " "))))
+edit it in place.  For a password TYPE only bullets go in the buffer; the
+value is kept by `cmacs-gsurf-lite--set-password-value'."
+  (when (string= type "password")
+    (cmacs-gsurf-lite--set-password-value (plist-get field :id) value)
+    (setq value (make-string (length value) ?•)))
+  (insert (format "%s: " label))
+  (let ((vstart (point)))
+    (insert value)
+    (when (< (length value) width)
+      (insert (make-string (- width (length value)) ?\s)))
+    (add-text-properties
+     vstart (point)
+     (list 'cmacs-gsurf-lite-field field
+           'keymap cmacs-gsurf-lite-text-field-keymap
+           'face 'cmacs-gsurf-lite-field-face
+           'mouse-face 'highlight
+           'front-sticky t
+           'help-echo
+           (format "%s (%s) — type to edit inline, RET for minibuffer prompt"
+                   label type)))
+    ;; A plain trailing space ends the field run cleanly (boundary marker).
+    (insert " ")))
 
 ;;;; Inline field editing
 ;;
@@ -341,11 +370,13 @@ END is exclusive.  Handles POS sitting just past the end of a field."
 
 (defun cmacs-gsurf-lite--field-value (beg end type)
   "Logical value of the editable field text in [BEG, END) of TYPE.
-Trailing pad spaces are stripped.  Passwords return the real characters
-(the bullets are only a `display' overlay, ignored by the substring)."
-  (ignore type)
-  (replace-regexp-in-string
-   " +\\'" "" (buffer-substring-no-properties beg end)))
+Trailing pad spaces are stripped.  A password is not in the buffer; its
+value is the one typed into the field at BEG."
+  (if (equal type "password")
+      (cmacs-gsurf-lite--password-value
+       (plist-get (get-text-property beg 'cmacs-gsurf-lite-field) :id))
+    (replace-regexp-in-string
+     " +\\'" "" (buffer-substring-no-properties beg end))))
 
 (defun cmacs-gsurf-lite--after-edit ()
   "Record the field at point as dirty and (re)arm the debounced DOM flush."
@@ -398,16 +429,21 @@ Trailing pad spaces are stripped.  Passwords return the real characters
       (let* ((beg (car bounds))
              (field (get-text-property beg 'cmacs-gsurf-lite-field))
              (password (string= (plist-get field :type) "password"))
+             (id (plist-get field :id))
              (props (text-properties-at beg))
              (inhibit-read-only t)
              (buffer-undo-list t))
         (dotimes (_ (max 1 (or n 1)))
+          (when password
+            (cmacs-gsurf-lite--note-secret)
+            (let ((off (cmacs-gsurf-lite--password-offset beg id))
+                  (val (cmacs-gsurf-lite--password-value id)))
+              (cmacs-gsurf-lite--set-password-value
+               id (concat (substring val 0 off) (string ch)
+                          (substring val off)))))
           (let ((p (point)))
-            (insert (char-to-string ch))
-            (set-text-properties p (point) props)
-            (when password
-              (cmacs-gsurf-lite--note-secret)
-              (put-text-property p (point) 'display "•")))
+            (insert (if password ?• ch))
+            (set-text-properties p (point) props))
           ;; Keep the box width stable: consume one trailing pad space.
           (let ((end (cdr (cmacs-gsurf-lite--field-bounds (point)))))
             (when (and end (> end (point)) (eq (char-before end) ?\s))
@@ -432,10 +468,20 @@ Keeps the editable box a stable width as characters are deleted."
     (if (not bounds)
         (user-error "Not in an editable field")
       (let* ((beg (car bounds))
+             (field (get-text-property beg 'cmacs-gsurf-lite-field))
+             (password (equal (plist-get field :type) "password"))
+             (id (plist-get field :id))
              (props (text-properties-at beg))
              (inhibit-read-only t)
              (buffer-undo-list t))
         (dotimes (_ (max 1 (or n 1)))
+          (when password
+            (let ((off (cmacs-gsurf-lite--password-offset beg id))
+                  (val (cmacs-gsurf-lite--password-value id)))
+              (when (> off 0)
+                (cmacs-gsurf-lite--set-password-value
+                 id (concat (substring val 0 (1- off))
+                            (substring val off))))))
           (when (> (point) beg)
             (delete-region (1- (point)) (point))
             (cmacs-gsurf-lite--pad-field-end props)))
@@ -448,10 +494,20 @@ Keeps the editable box a stable width as characters are deleted."
     (if (not bounds)
         (user-error "Not in an editable field")
       (let* ((beg (car bounds))
+             (field (get-text-property beg 'cmacs-gsurf-lite-field))
+             (password (equal (plist-get field :type) "password"))
+             (id (plist-get field :id))
              (props (text-properties-at beg))
              (inhibit-read-only t)
              (buffer-undo-list t))
         (dotimes (_ (max 1 (or n 1)))
+          (when password
+            (let ((off (cmacs-gsurf-lite--password-offset beg id))
+                  (val (cmacs-gsurf-lite--password-value id)))
+              (when (< off (length val))
+                (cmacs-gsurf-lite--set-password-value
+                 id (concat (substring val 0 off)
+                            (substring val (1+ off)))))))
           (let ((end (cdr (cmacs-gsurf-lite--field-bounds (point)))))
             (when (and end (< (point) end))
               (delete-region (point) (1+ (point)))
@@ -714,6 +770,9 @@ Mirrors eww's `eww-document-base'."
          (point-before (point))
          (focus cmacs-gsurf-lite--focus-id))
     (erase-buffer)
+    ;; The boxes start empty again; the page has the values.
+    (when cmacs-gsurf-lite--passwords
+      (clrhash cmacs-gsurf-lite--passwords))
     (when dom
       (shr-insert-document (cmacs-gsurf-lite--with-base dom base-url)))
     (setq cmacs-gsurf-lite--base-url base-url)
@@ -828,7 +887,7 @@ if(!e)return 'nofound';e.click();return 'clicked';})();"
 
 (defun cmacs-gsurf-lite-open (url)
   "Load URL (or a search) in the current lite buffer."
-  (interactive "sOpen URL or search: ")
+  (interactive (list (cmacs-gsurf--read-url "Open URL or search: ")))
   (cmacs-gsurf-lite--reset-edit-state)
   (let ((abs (cmacs-gsurf--normalize-url url)))
     (setq cmacs-gsurf-lite--base-url abs)
@@ -890,8 +949,8 @@ submits.
 (defun cmacs-gsurf-lite (&optional url)
   "Open URL in a gsurf-lite text buffer (offscreen render -> shr text).
 Interactively, prompt for a URL or search query."
-  (interactive (list (read-string "gsurf-lite URL or search: "
-                                   nil nil cmacs-gsurf-home-url)))
+  (interactive (list (cmacs-gsurf--read-url "gsurf-lite URL or search: "
+                                            cmacs-gsurf-home-url)))
   (unless (cmacs-gsurf-supported-p)
     (user-error "cmacs-gsurf not built; reconfigure with --with-cmacs-gsurf"))
   (let* ((target (cmacs-gsurf--normalize-url (or url cmacs-gsurf-home-url)))
@@ -923,7 +982,10 @@ Interactively, prompt for a URL or search query."
 
 (defun cmacs-gsurf-lite--mcp-target (&optional name)
   "Resolve a lite buffer by NAME, or the most recent live one."
-  (or (and name (get-buffer name))
+  (or (and name (or (cmacs-gsurf-buffer-named
+                     name (seq-filter #'buffer-live-p
+                                      cmacs-gsurf-lite--buffers))
+                    (get-buffer name)))
       (cl-find-if #'buffer-live-p cmacs-gsurf-lite--buffers)
       (user-error "No gsurf-lite buffer")))
 
@@ -945,9 +1007,8 @@ view (`cmacs-gsurf-secret-hold-p')."
 
 (defun cmacs-gsurf-lite--masked-text ()
   "The current buffer's text with every password field's text as bullets.
-The characters typed inline into a password field are in the buffer
-(only their display is a bullet); they never leave it this way.  Pad
-spaces are masked too: a space's position is part of a password."
+The box holds bullets for what was typed anyway; the pad spaces after
+them are masked too, so not even the length shows."
   (let ((pos (point-min))
         (parts nil))
     (while (< pos (point-max))

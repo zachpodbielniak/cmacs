@@ -1377,6 +1377,42 @@ is non-nil.  */)
   return cmacs_dispatch_asked_from_aside_p () ? Qt : Qnil;
 }
 
+DEFUN ("cmacs-gsurf--rewrite-typed-uri", Fcmacs_gsurf__rewrite_typed_uri,
+       Scmacs_gsurf__rewrite_typed_uri, 1, 1, 0,
+       doc: /* Internal: what the gsurf modules make of INPUT, or nil.
+INPUT is what the user typed at the prompt for an address.  Return the
+address to load instead, or nil when no module wants the input (or none
+is loaded).
+
+A module may act on the input: `elisp' evaluates it and `open_in_emacs'
+opens a file, both answering "about:blank".  So this is for the user's
+prompt only: it signals `cmacs-gsurf-error' when
+`cmacs-gsurf--asked-from-aside-p' says that the call is not the user's,
+and nothing that loads a given address may call it.  */)
+  (Lisp_Object input)
+{
+  GsurfModuleManager *mgr;
+  gchar *out;
+  Lisp_Object r;
+
+  CHECK_STRING (input);
+  if (cmacs_dispatch_asked_from_aside_p ())
+    xsignal1 (Qcmacs_gsurf_error,
+              build_string ("address keywords are for the user only"));
+  /* The modules load with the first view; this may be before it.  */
+  if (!cmacs_gsurf_runtime_ensure ())
+    return Qnil;
+  mgr = gsurf_module_manager_get_default ();
+  if (mgr == NULL)
+    return Qnil;
+  out = gsurf_module_manager_dispatch_rewrite_uri (mgr, utf8 (input));
+  if (out == NULL)
+    return Qnil;
+  r = build_string (out);
+  g_free (out);
+  return r;
+}
+
 DEFUN ("cmacs-gsurf--fill-secret", Fcmacs_gsurf__fill_secret,
        Scmacs_gsurf__fill_secret, 4, 6, 0,
        doc: /* Internal: type SECRET into a field of BUFFER's page on HOST.
@@ -2007,6 +2043,7 @@ syms_of_cmacs_gsurf_control (void)
   defsubr (&Scmacs_gsurf_secret_hold_p);
   defsubr (&Scmacs_gsurf_set_secret_hold);
   defsubr (&Scmacs_gsurf__asked_from_aside_p);
+  defsubr (&Scmacs_gsurf__rewrite_typed_uri);
   defsubr (&Scmacs_gsurf__fill_secret);
   defsubr (&Scmacs_gsurf_frames);
   defsubr (&Scmacs_gsurf_run_javascript_in_frame);

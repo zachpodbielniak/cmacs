@@ -240,9 +240,10 @@ written to disk.  Killing the buffer stops the refresh, not the camera."
     (cmacs-camera-start))
   (let ((buf (get-buffer-create "*cmacs-camera*")))
     (with-current-buffer buf
-      (cmacs-camera-preview-mode)
+      ;; Before the mode, which forgets the buffer-local timer.
       (when cmacs-camera--preview-timer
         (cancel-timer cmacs-camera--preview-timer))
+      (cmacs-camera-preview-mode)
       (setq cmacs-camera--preview-timer
             (run-with-timer 0 (/ 1.0 (max 1 cmacs-camera-preview-fps))
                             #'cmacs-camera--preview-tick buf)))

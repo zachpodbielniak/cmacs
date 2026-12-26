@@ -363,6 +363,13 @@ also stops top-level navigations.  Nil leaves the module default."
 (declare-function cmacs-gsurf-forward "cmacs-gsurf-defuns.c" (buffer))
 (declare-function cmacs-gsurf-get-uri "cmacs-gsurf-defuns.c" (buffer))
 (declare-function cmacs-gsurf-get-title "cmacs-gsurf-defuns.c" (buffer))
+(declare-function cmacs-gsurf-scroll "cmacs-gsurf-defuns.c"
+                  (buffer dx dy &optional unit))
+(declare-function cmacs-gsurf--frame-going "cmacs-gsurf-defuns.c" (frame))
+(declare-function cmacs-gsurf-secret-hold-p "cmacs-gsurf-control.c" (buffer))
+(declare-function cmacs-gsurf--asked-from-aside-p "cmacs-gsurf-control.c" ())
+(declare-function cmacs-gsurf--rewrite-typed-uri "cmacs-gsurf-control.c"
+                  (input))
 (declare-function cmacs-gsurf-get-progress "cmacs-gsurf-defuns.c" (buffer))
 (declare-function cmacs-gsurf-set-zoom "cmacs-gsurf-defuns.c" (buffer level))
 (declare-function cmacs-gsurf-get-zoom "cmacs-gsurf-defuns.c" (buffer))
@@ -608,21 +615,39 @@ this is a convenience for Lisp.")
 ;; windows, place the widget over the body of any window showing a
 ;; gsurf buffer, and hide the widgets of gsurf buffers not on screen.
 
+(defun cmacs-gsurf--placeable-frames ()
+  "The frames a page can be seen in, the selected one first.
+A hook here runs for one frame, but the views of every frame are looked
+after: one shown in another frame is not to be hidden."
+  (cons (selected-frame)
+        (seq-filter (lambda (f)
+                      (and (not (eq f (selected-frame)))
+                           (frame-visible-p f)
+                           (display-graphic-p f)))
+                    (frame-list))))
+
 (defun cmacs-gsurf--reposition (&rest _)
   (when cmacs-gsurf--buffers
     (let ((shown (make-hash-table :test 'eq)))
-      (dolist (win (window-list nil 'no-minibuffer))
-        (let ((buf (window-buffer win)))
-          (when (and (buffer-live-p buf)
-                     (cmacs-gsurf-attached-p buf)
-                     ;; Offscreen (gsurf-lite) views are headless -- never
-                     ;; place their live widget over the text buffer.
-                     (not (cmacs-gsurf-offscreen-p buf)))
-            (puthash buf t shown)
-            (pcase-let ((`(,l ,top ,r ,bot)
-                         (window-edges win t nil t)))
-              (cmacs-gsurf-place buf (window-frame win) l top
-                                 (max 1 (- r l)) (max 1 (- bot top)))))))
+      ;; BUFFER -> the window its page goes in.  A page is in one place at
+      ;; a time, so a window of the selected frame has it before another's.
+      (dolist (frame (cmacs-gsurf--placeable-frames))
+        (dolist (win (window-list frame 'no-minibuffer))
+          (let* ((buf (window-buffer win))
+                 (had (gethash buf shown)))
+            (when (and (buffer-live-p buf)
+                       (or (null had) (eq (window-frame had) frame))
+                       (cmacs-gsurf-attached-p buf)
+                       ;; Offscreen (gsurf-lite) views are headless --
+                       ;; never place their live widget over the text.
+                       (not (cmacs-gsurf-offscreen-p buf)))
+              (puthash buf win shown)))))
+      (maphash
+       (lambda (buf win)
+         (pcase-let ((`(,l ,top ,r ,bot) (window-edges win t nil t)))
+           (cmacs-gsurf-place buf (window-frame win) l top
+                              (max 1 (- r l)) (max 1 (- bot top)))))
+       shown)
       (dolist (buf (cmacs-gsurf--live-buffers))
         (when (and (cmacs-gsurf-attached-p buf)
                    (not (cmacs-gsurf-offscreen-p buf))
@@ -664,6 +689,15 @@ Focus has already returned to Emacs; drop evil to normal state."
     (ignore-errors (evil-force-normal-state)))
   (force-mode-line-update))
 
+(defun cmacs-gsurf--on-delete-frame (frame)
+  "Take the pages out of FRAME before it goes, so they outlive it."
+  (when (fboundp 'cmacs-gsurf--frame-going)
+    (ignore-errors (cmacs-gsurf--frame-going frame))))
+
+;; Not with the hooks below: gsurf-lite parks its pages in a frame too, and
+;; does not install those.
+(add-hook 'delete-frame-functions #'cmacs-gsurf--on-delete-frame)
+
 (defvar cmacs-gsurf--hooks-installed nil)
 
 (defun cmacs-gsurf--install-hooks ()
@@ -672,6 +706,8 @@ Focus has already returned to Emacs; drop evil to normal state."
     (add-hook 'window-configuration-change-hook #'cmacs-gsurf--reposition)
     (add-hook 'window-size-change-functions #'cmacs-gsurf--reposition)
     (add-hook 'window-buffer-change-functions #'cmacs-gsurf--reposition)
+    ;; A page that was in the deleted frame may be shown in another.
+    (add-hook 'after-delete-frame-functions #'cmacs-gsurf--reposition)
     ;; Selecting another window (e.g. clicking it) must release page focus.
     (add-hook 'window-selection-change-functions #'cmacs-gsurf--update-focus)))
 
@@ -695,6 +731,33 @@ Focus has already returned to Emacs; drop evil to normal state."
      (t (format-spec cmacs-gsurf-search-url
                      `((?s . ,(url-hexify-string s))))))))
 
+;; What the user types at an address prompt goes past the gsurf modules
+;; first, as in gsurf's own address bar: `search_engines' keywords,
+;; `elisp:FORM', `emacs:FILE', `org-capture:TEXT'.  That happens in the
+;; `interactive' form of a command and nowhere else.  Some of these run
+;; Lisp or open files, so an address that comes any other way -- a link,
+;; `browse-url', a tool, D-Bus -- is only ever an address.
+
+(defun cmacs-gsurf--typed-url (input)
+  "The address to open for INPUT, typed at a prompt by the user.
+Quits when a module did what INPUT asked for and there is no page to
+open."
+  (let ((out (and (fboundp 'cmacs-gsurf--rewrite-typed-uri)
+                  (not (cmacs-gsurf--asked-from-aside-p))
+                  (progn (cmacs-gsurf--apply-config)
+                         (cmacs-gsurf--rewrite-typed-uri input)))))
+    (cond ((null out) input)
+          ;; gsurf shows a blank page after `elisp:' and the like; here
+          ;; the page stays, and what was asked for happens from an idle.
+          ((and (equal out "about:blank")
+                (not (equal (string-trim input) "about:blank")))
+           (user-error "Handled by a gsurf module"))
+          (t out))))
+
+(defun cmacs-gsurf--read-url (prompt &optional default)
+  "Read an address or a search with PROMPT; DEFAULT is for empty input."
+  (cmacs-gsurf--typed-url (read-string prompt nil nil default)))
+
 ;;;; Scrolling --------------------------------------------------------
 
 ;; These run while Emacs holds focus (no need to focus the page first):
@@ -703,60 +766,64 @@ Focus has already returned to Emacs; drop evil to normal state."
 ;; expect in a browser.  When the page itself has focus, the gsurf
 ;; `modal' module does the scrolling instead (same keys).
 
-(defun cmacs-gsurf--scroll (js)
-  "Run scroll JS in the current gsurf buffer (no-op if not attached)."
+;; `cmacs-gsurf-scroll' and not a script of ours: that one is refused
+;; while a page holds a secret, and the user must still get to the button.
+
+(defun cmacs-gsurf--scroll (dx dy &optional unit)
+  "Scroll the current gsurf buffer's page (no-op if not attached).
+DX, DY and UNIT are as for `cmacs-gsurf-scroll'."
   (when (cmacs-gsurf-attached-p (current-buffer))
-    (cmacs-gsurf-run-javascript (current-buffer) js)))
+    (cmacs-gsurf-scroll (current-buffer) dx dy unit)))
 
 (defun cmacs-gsurf-scroll-down ()
   "Scroll the page down by `cmacs-gsurf-scroll-step' pixels."
   (interactive)
-  (cmacs-gsurf--scroll (format "window.scrollBy(0,%d);" cmacs-gsurf-scroll-step)))
+  (cmacs-gsurf--scroll 0 cmacs-gsurf-scroll-step))
 
 (defun cmacs-gsurf-scroll-up ()
   "Scroll the page up by `cmacs-gsurf-scroll-step' pixels."
   (interactive)
-  (cmacs-gsurf--scroll (format "window.scrollBy(0,%d);" (- cmacs-gsurf-scroll-step))))
+  (cmacs-gsurf--scroll 0 (- cmacs-gsurf-scroll-step)))
 
 (defun cmacs-gsurf-scroll-left ()
   "Scroll the page left by `cmacs-gsurf-scroll-step' pixels."
   (interactive)
-  (cmacs-gsurf--scroll (format "window.scrollBy(%d,0);" (- cmacs-gsurf-scroll-step))))
+  (cmacs-gsurf--scroll (- cmacs-gsurf-scroll-step) 0))
 
 (defun cmacs-gsurf-scroll-right ()
   "Scroll the page right by `cmacs-gsurf-scroll-step' pixels."
   (interactive)
-  (cmacs-gsurf--scroll (format "window.scrollBy(%d,0);" cmacs-gsurf-scroll-step)))
+  (cmacs-gsurf--scroll cmacs-gsurf-scroll-step 0))
 
 (defun cmacs-gsurf-scroll-half-down ()
   "Scroll the page down half a screen."
   (interactive)
-  (cmacs-gsurf--scroll "window.scrollBy(0,window.innerHeight/2);"))
+  (cmacs-gsurf--scroll 0 0.5 'screen))
 
 (defun cmacs-gsurf-scroll-half-up ()
   "Scroll the page up half a screen."
   (interactive)
-  (cmacs-gsurf--scroll "window.scrollBy(0,-window.innerHeight/2);"))
+  (cmacs-gsurf--scroll 0 -0.5 'screen))
 
 (defun cmacs-gsurf-scroll-screen-down ()
   "Scroll the page down nearly a full screen."
   (interactive)
-  (cmacs-gsurf--scroll "window.scrollBy(0,window.innerHeight*0.9);"))
+  (cmacs-gsurf--scroll 0 0.9 'screen))
 
 (defun cmacs-gsurf-scroll-screen-up ()
   "Scroll the page up nearly a full screen."
   (interactive)
-  (cmacs-gsurf--scroll "window.scrollBy(0,-window.innerHeight*0.9);"))
+  (cmacs-gsurf--scroll 0 -0.9 'screen))
 
 (defun cmacs-gsurf-scroll-top ()
   "Scroll to the top of the page."
   (interactive)
-  (cmacs-gsurf--scroll "window.scrollTo(0,0);"))
+  (cmacs-gsurf--scroll 0 -1 'edge))
 
 (defun cmacs-gsurf-scroll-bottom ()
   "Scroll to the bottom of the page."
   (interactive)
-  (cmacs-gsurf--scroll "window.scrollTo(0,document.body.scrollHeight);"))
+  (cmacs-gsurf--scroll 0 1 'edge))
 
 (defcustom cmacs-gsurf-scroll-line-step 40
   "Pixels scrolled by the line-scroll keys (`C-e' / `C-y') in a gsurf buffer.
@@ -768,14 +835,12 @@ moves a small fixed amount while Emacs keeps focus."
 (defun cmacs-gsurf-scroll-line-down ()
   "Scroll the page down one line (vim/evil `C-e')."
   (interactive)
-  (cmacs-gsurf--scroll
-   (format "window.scrollBy(0,%d);" cmacs-gsurf-scroll-line-step)))
+  (cmacs-gsurf--scroll 0 cmacs-gsurf-scroll-line-step))
 
 (defun cmacs-gsurf-scroll-line-up ()
   "Scroll the page up one line (vim/evil `C-y')."
   (interactive)
-  (cmacs-gsurf--scroll
-   (format "window.scrollBy(0,%d);" (- cmacs-gsurf-scroll-line-step))))
+  (cmacs-gsurf--scroll 0 (- cmacs-gsurf-scroll-line-step)))
 
 (defun cmacs-gsurf-reload-nocache ()
   "Reload the current gsurf buffer, bypassing the cache."
@@ -934,9 +999,34 @@ Escape returns control to Emacs.
   ;; (the C side also grabs focus back on the widget's first show).
   (cmacs-gsurf-release-focus))
 
+;; Under a secret hold C refuses the title and the URI, to everybody, and
+;; pushes no new ones here: a script of the page may have put the secret in
+;; them.  What was pushed before the hold is still ours to show.
+
+(defvar-local cmacs-gsurf--page-uri nil
+  "The last URI C pushed for this gsurf buffer, or nil.")
+
+(defun cmacs-gsurf--on-uri (buffer uri)
+  "Default handler: remember URI, for BUFFER's lines under a secret hold."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq cmacs-gsurf--page-uri (and uri (not (string-empty-p uri)) uri))
+      (force-mode-line-update))))
+
+(add-hook 'cmacs-gsurf-uri-changed-functions #'cmacs-gsurf--on-uri)
+
+(defun cmacs-gsurf-known-uri (buffer)
+  "The URI of gsurf BUFFER's page, or nil.
+Under a secret hold it is the one from before the hold: enough to say
+whose page it is, and nothing the page could have written since."
+  (if (and (fboundp 'cmacs-gsurf-secret-hold-p)
+           (ignore-errors (cmacs-gsurf-secret-hold-p buffer)))
+      (buffer-local-value 'cmacs-gsurf--page-uri buffer)
+    (ignore-errors (cmacs-gsurf-get-uri buffer))))
+
 (defun cmacs-gsurf--mode-line-url ()
   (when (cmacs-gsurf-attached-p (current-buffer))
-    (let ((u (ignore-errors (cmacs-gsurf-get-uri (current-buffer)))))
+    (let ((u (cmacs-gsurf-known-uri (current-buffer))))
       (if (and u (> (length u) 60)) (concat (substring u 0 57) "...") (or u "")))))
 
 ;;;; Page-event default handlers --------------------------------------
@@ -1000,6 +1090,46 @@ Escape returns control to Emacs.
                      buffer))
       (force-mode-line-update))))
 
+(defvar-local cmacs-gsurf--given-names nil
+  "The names this gsurf buffer has had, newest first; not the present one.
+A tool that was told one of them may go on using it.")
+
+(defconst cmacs-gsurf--given-names-max 32
+  "How many earlier names of a gsurf buffer are kept.")
+
+(defun cmacs-gsurf--rename-for-title (buffer title)
+  "Name gsurf BUFFER after TITLE, unless it already is.
+A page may set the same title again and again."
+  (with-current-buffer buffer
+    (let ((base (format "*gsurf: %s*"
+                        (truncate-string-to-width title 40 nil nil "…")))
+          (old (buffer-name)))
+      (unless (string-match-p (concat "\\`" (regexp-quote base)
+                                      "\\(?:<[0-9]+>\\)?\\'")
+                              old)
+        (ignore-errors (rename-buffer base t))
+        (unless (equal old (buffer-name))
+          (setq cmacs-gsurf--given-names
+                (take cmacs-gsurf--given-names-max
+                      (cons old (delete old cmacs-gsurf--given-names)))))))))
+
+(defun cmacs-gsurf-buffer-named (name &optional buffers)
+  "The live gsurf buffer called NAME, or that was called so, or nil.
+BUFFERS are the ones to look among, newest first; without it, the gsurf
+buffers (gsurf-lite's are its own list, and are renamed likewise).
+A page's title renames its buffer, so the name `gsurf_open' answered with
+is soon not its name any more.  A present name comes before an earlier
+one, and of two buffers that had NAME the newest has it."
+  (let ((live (or buffers (cmacs-gsurf--live-buffers)))
+        (now (get-buffer name)))
+    (cond ((memq now live) now)
+          ;; Something else is called that now: it is not meant.
+          (now nil)
+          (t (seq-find (lambda (b)
+                         (member name (buffer-local-value
+                                       'cmacs-gsurf--given-names b)))
+                       live)))))
+
 (defun cmacs-gsurf--on-title (buffer title)
   "Default handler: track TITLE and (optionally) rename BUFFER."
   (when (buffer-live-p buffer)
@@ -1007,12 +1137,7 @@ Escape returns control to Emacs.
       (setq cmacs-gsurf--page-title (and title (not (string-empty-p title))
                                          title))
       (when (and cmacs-gsurf-rename-buffers cmacs-gsurf--page-title)
-        (let ((new (generate-new-buffer-name
-                    (format "*gsurf: %s*"
-                            (truncate-string-to-width
-                             cmacs-gsurf--page-title 40 nil nil "…")))))
-          (unless (string= new (buffer-name))
-            (ignore-errors (rename-buffer new t)))))
+        (cmacs-gsurf--rename-for-title buffer cmacs-gsurf--page-title))
       (force-mode-line-update))))
 
 (declare-function cmacs-podomation-emit-event "cmacs-podomation.c"
@@ -1136,7 +1261,7 @@ customize (persistent)."
   "Origin of the current gsurf buffer's page, or nil."
   (and (cmacs-gsurf-attached-p (current-buffer))
        (cmacs-gsurf--uri-origin
-        (ignore-errors (cmacs-gsurf-get-uri (current-buffer))))))
+        (cmacs-gsurf-known-uri (current-buffer)))))
 
 (defun cmacs-gsurf--permission-notify (buffer origin type)
   "Default handler: report a denied unknown-origin permission request."
@@ -1318,7 +1443,7 @@ With a prefix argument, pipe the page HTML instead of the rendered text."
 
 (defun cmacs-gsurf-open-url (url)
   "Prompt for URL (or search query) and load it in the current view."
-  (interactive "sOpen URL or search: ")
+  (interactive (list (cmacs-gsurf--read-url "Open URL or search: ")))
   (cmacs-gsurf-load-uri (current-buffer) (cmacs-gsurf--normalize-url url)))
 
 (defun cmacs-gsurf-reload-buffer (&optional nocache)
@@ -1370,7 +1495,7 @@ Runs `cmacs-gsurf-zoom-changed-functions' (per-site zoom memory)."
 (defun cmacs-gsurf (&optional url)
   "Open a cmacs-gsurf web browser buffer at URL (prompted if nil)."
   (interactive
-   (list (read-string "URL or search: " nil nil cmacs-gsurf-home-url)))
+   (list (cmacs-gsurf--read-url "URL or search: " cmacs-gsurf-home-url)))
   (unless (cmacs-gsurf-supported-p)
     (user-error "cmacs-gsurf not built; reconfigure with --with-cmacs-gsurf"))
   (let ((buf (cmacs-gsurf--open url)))
@@ -1415,7 +1540,8 @@ Suitable as `browse-url-browser-function'."
   "Return the target gsurf buffer for an MCP call.
 NAME, when non-empty, selects a buffer by name; otherwise the most
 recently opened gsurf buffer is used."
-  (or (and name (not (string-empty-p name)) (get-buffer name))
+  (or (and name (not (string-empty-p name))
+           (or (cmacs-gsurf-buffer-named name) (get-buffer name)))
       (car (cmacs-gsurf--live-buffers))
       (user-error "No gsurf buffer is open")))
 
@@ -1455,8 +1581,8 @@ recently opened gsurf buffer is used."
   (let ((buf (cmacs-gsurf--mcp-target nil)))
     (json-encode
      (list :buffer (buffer-name buf)
-           :uri (or (cmacs-gsurf-get-uri buf) "")
-           :title (or (cmacs-gsurf-get-title buf) "")
+           :uri (or (ignore-errors (cmacs-gsurf-get-uri buf)) "")
+           :title (or (ignore-errors (cmacs-gsurf-get-title buf)) "")
            :progress (cmacs-gsurf-get-progress buf)))))
 
 (defun cmacs-gsurf-mcp-list ()

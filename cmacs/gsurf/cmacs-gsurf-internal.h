@@ -35,6 +35,8 @@ CmacsGsurfView *cmacs_gsurf_view_from_gsurf    (GsurfView *gv);
    cmacs-gsurf-lrg.c).  Kept here so cmacs-gsurf.h stays libregnum-free. */
 gboolean        cmacs_gsurf_view_is_lrg        (CmacsGsurfView *v);
 gboolean        cmacs_gsurf_view_focused_p     (CmacsGsurfView *v);
+gboolean        cmacs_gsurf_lrg_any_secret_held (void);
+struct cmacs_gsurf_lrg_page *cmacs_gsurf_view_lrg_page (CmacsGsurfView *v);
 CmacsGsurfView *cmacs_gsurf_lrg_focused_view   (void);
 #endif
 

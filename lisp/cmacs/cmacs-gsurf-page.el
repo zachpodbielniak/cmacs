@@ -58,6 +58,7 @@
 (declare-function cmacs-gsurf-site-zoom-remember "cmacs-gsurf-control.c"
                   (file uri level default-level))
 (declare-function cmacs-gsurf-get-uri "cmacs-gsurf-defuns.c" (buffer))
+(declare-function cmacs-gsurf-known-uri "cmacs-gsurf" (buffer))
 (declare-function cmacs-gsurf-set-zoom "cmacs-gsurf-defuns.c" (buffer level))
 (declare-function cmacs-gsurf-get-zoom "cmacs-gsurf-defuns.c" (buffer))
 (declare-function cmacs-gsurf-attached-p "cmacs-gsurf-defuns.c" (buffer))
@@ -100,7 +101,7 @@ all, so C is asked first: what it answers no form can change."
 
 (defun cmacs-gsurf-page--host (buffer)
   "Return the lowercased host of gsurf BUFFER's page, or nil."
-  (let* ((uri (ignore-errors (cmacs-gsurf-get-uri buffer)))
+  (let* ((uri (cmacs-gsurf-known-uri buffer))
          (host (and uri (url-host (url-generic-parse-url uri)))))
     (and host (not (string-empty-p host)) (downcase host))))
 
@@ -369,7 +370,7 @@ event.  Does nothing unless `cmacs-gsurf-remember-zoom'."
 (defun cmacs-gsurf-page--remember-site-zoom (buffer level)
   "Remember LEVEL for BUFFER's site (`cmacs-gsurf-zoom-changed-functions')."
   (when (and cmacs-gsurf-remember-zoom (buffer-live-p buffer))
-    (let ((uri (ignore-errors (cmacs-gsurf-get-uri buffer))))
+    (let ((uri (cmacs-gsurf-known-uri buffer)))
       (when uri
         (condition-case err
             (cmacs-gsurf-site-zoom-remember (cmacs-gsurf-page--zoom-file)

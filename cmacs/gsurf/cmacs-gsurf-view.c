@@ -73,6 +73,11 @@ struct CmacsGsurfView
    * our back" safety net or the Escape handoff. */
   gboolean     injecting;
 
+  /* A title or URI change was kept from Emacs because the page is under
+   * a secret hold; the committed load that ends the hold pushes the new
+   * ones (on_load_changed).  */
+  gboolean     push_pending;
+
   /* libregnum (--lrg) backend: there is no GtkWidget; the page is rendered
    * to a GrlTexture and composited by lrgterm into the buffer's window rect.
    * `is_lrg' selects that path in place/hide/focus/etc.; lrg_w/lrg_h are the
@@ -80,6 +85,9 @@ struct CmacsGsurfView
   gboolean     is_lrg;
   int          lrg_w;
   int          lrg_h;
+#ifdef HAVE_CMACS_GSURF_LRG
+  struct cmacs_gsurf_lrg_page lrg_page;
+#endif
 };
 
 /* ── Registries ─────────────────────────────────────────────────────── */
@@ -154,12 +162,26 @@ el_string (const char *str)
   return g_string_free (s, FALSE);
 }
 
+/* Whether what V's page says about itself must stay out of Emacs.  A
+ * script of the page can put a typed secret in the title, the URI or a
+ * link, and from a hook that would reach the buffer name, the journal and
+ * the D-Bus event stream: the same read the secret-hold gate refuses.  */
+static gboolean
+page_text_held (CmacsGsurfView *v)
+{
+  if (!cmacs_gsurf_view_secret_held (v))
+    return FALSE;
+  v->push_pending = TRUE;
+  return TRUE;
+}
+
 static void
 on_uri_changed (GsurfView *view, const gchar *uri, gpointer user)
 {
   CmacsGsurfView *v = user;
   (void) view;
   if (!v || NILP (v->buffer) || !BUFFERP (v->buffer)) return;
+  if (page_text_held (v)) return;
   run_hook2 ("cmacs-gsurf-uri-changed-functions", v->buffer,
              build_string (uri ? uri : ""));
 }
@@ -170,6 +192,7 @@ on_title_changed (GsurfView *view, const gchar *title, gpointer user)
   CmacsGsurfView *v = user;
   (void) view;
   if (!v || NILP (v->buffer) || !BUFFERP (v->buffer)) return;
+  if (page_text_held (v)) return;
   run_hook2 ("cmacs-gsurf-title-changed-functions", v->buffer,
              build_string (title ? title : ""));
 }
@@ -201,6 +224,15 @@ on_load_changed (GsurfView *view, gint event, gpointer user)
       unblock_input ();
     }
 
+  /* This commit ended a secret hold: say what the new document is.  */
+  if (event == GSURF_LOAD_COMMITTED && v->push_pending
+      && !cmacs_gsurf_view_secret_held (v))
+    {
+      v->push_pending = FALSE;
+      on_uri_changed (v->view, gsurf_view_get_uri (v->view), v);
+      on_title_changed (v->view, gsurf_view_get_title (v->view), v);
+    }
+
   /* GsurfLoadEvent: 0 started, 1 redirected, 2 committed, 3 finished. */
   const char *sym;
   switch (event)
@@ -220,6 +252,7 @@ on_hovered_uri_changed (GsurfView *view, const gchar *uri, gpointer user)
   CmacsGsurfView *v = user;
   (void) view;
   if (!v || NILP (v->buffer) || !BUFFERP (v->buffer)) return;
+  if (cmacs_gsurf_view_secret_held (v)) return;
   run_hook2 ("cmacs-gsurf-hovered-uri-changed-functions", v->buffer,
              build_string (uri ? uri : ""));
 }
@@ -621,6 +654,123 @@ cmacs_gsurf_view_new_full (Lisp_Object buffer, CmacsGsurfView *opener,
 #define CMACS_GSURF_OFFSCREEN_W 1280
 #define CMACS_GSURF_OFFSCREEN_H 1024
 
+#ifdef HAVE_PGTK
+/* Park V's widget in frame F, out of sight but realized.  */
+static void
+park_offscreen (CmacsGsurfView *v, struct frame *f)
+{
+  GtkWidget *fixed = FRAME_GTK_WIDGET (f);
+  GtkWidget *cur;
+
+  if (fixed == NULL || !GTK_IS_FIXED (fixed))
+    return;
+  block_input ();
+  v->offscreen = TRUE;
+  cur = gtk_widget_get_parent (v->widget);
+  if (cur != fixed)
+    {
+      if (cur != NULL)
+        gtk_container_remove (GTK_CONTAINER (cur), v->widget);
+      gtk_fixed_put (GTK_FIXED (fixed), v->widget,
+                     CMACS_GSURF_OFFSCREEN_X, CMACS_GSURF_OFFSCREEN_Y);
+      v->parent_fixed = fixed;
+    }
+  else
+    gtk_fixed_move (GTK_FIXED (fixed), v->widget,
+                    CMACS_GSURF_OFFSCREEN_X, CMACS_GSURF_OFFSCREEN_Y);
+  gtk_widget_set_size_request (v->widget,
+                               CMACS_GSURF_OFFSCREEN_W, CMACS_GSURF_OFFSCREEN_H);
+  /* Showing it inside the already-realized frame realizes the widget ->
+     WebKit spawns its web process and starts running JS / laying out. */
+  gtk_widget_show (v->widget);
+  v->shown = TRUE;
+  set_webview_focusable (v, FALSE);
+  unblock_input ();
+}
+
+/* A top-level pgtk frame to park a widget in, not EXCEPT; the selected
+   one when it will do.  NULL when there is none.  */
+static struct frame *
+parking_frame (struct frame *except)
+{
+  struct frame *sf = SELECTED_FRAME ();
+  Lisp_Object tail, frame;
+
+  if (sf != NULL && sf != except && FRAME_LIVE_P (sf) && FRAME_PGTK_P (sf))
+    return sf;
+  FOR_EACH_FRAME (tail, frame)
+    {
+      struct frame *f = XFRAME (frame);
+
+      if (f != except && FRAME_LIVE_P (f) && FRAME_PGTK_P (f)
+          && FRAME_PARENT_FRAME (f) == NULL && !FRAME_TOOLTIP_P (f))
+        return f;
+    }
+  return NULL;
+}
+#endif
+
+/* An offscreen view whose frame went away while no other could take it is
+   not realized: give it a home again before it is asked to load.  */
+static void
+ensure_parked (CmacsGsurfView *v)
+{
+#ifdef HAVE_PGTK
+  if (v != NULL && v->offscreen && !v->is_lrg && v->widget != NULL
+      && gtk_widget_get_parent (v->widget) == NULL)
+    {
+      struct frame *f = parking_frame (NULL);
+
+      if (f != NULL)
+        park_offscreen (v, f);
+    }
+#else
+  (void) v;
+#endif
+}
+
+/* FRAME is about to be deleted.  GTK destroys the widgets in it, and with
+   a WebKitWebView its page: take ours out first.  The next
+   `cmacs-gsurf-place' puts a view in whatever frame shows its buffer; an
+   offscreen one moves to another frame now.  */
+void
+cmacs_gsurf_frame_going (Lisp_Object frame)
+{
+#ifdef HAVE_PGTK
+  struct frame *f = XFRAME (frame);
+  GtkWidget *fixed;
+  GHashTableIter it;
+  gpointer val;
+
+  if (!cmacs_gsurf__views || !FRAME_LIVE_P (f) || !FRAME_PGTK_P (f))
+    return;
+  fixed = FRAME_GTK_WIDGET (f);
+  if (fixed == NULL)
+    return;
+  block_input ();
+  g_hash_table_iter_init (&it, cmacs_gsurf__views);
+  while (g_hash_table_iter_next (&it, NULL, &val))
+    {
+      CmacsGsurfView *v = val;
+      struct frame *to;
+
+      if (v == NULL || v->widget == NULL
+          || gtk_widget_get_parent (v->widget) != fixed)
+        continue;
+      set_webview_focusable (v, FALSE);
+      v->focused = FALSE;
+      gtk_container_remove (GTK_CONTAINER (fixed), v->widget);
+      v->parent_fixed = NULL;
+      v->shown = FALSE;
+      if (v->offscreen && (to = parking_frame (f)) != NULL)
+        park_offscreen (v, to);
+    }
+  unblock_input ();
+#else
+  (void) frame;
+#endif
+}
+
 void
 cmacs_gsurf_view_make_offscreen (CmacsGsurfView *v)
 {
@@ -642,33 +792,7 @@ cmacs_gsurf_view_make_offscreen (CmacsGsurfView *v)
   struct frame *f = SELECTED_FRAME ();
   if (f == NULL || !FRAME_LIVE_P (f) || !FRAME_PGTK_P (f))
     return;
-  GtkWidget *fixed = FRAME_GTK_WIDGET (f);
-  if (fixed == NULL || !GTK_IS_FIXED (fixed))
-    return;
-  block_input ();
-  v->offscreen = TRUE;
-  GtkWidget *cur = gtk_widget_get_parent (v->widget);
-  if (cur != fixed)
-    {
-      if (cur != NULL)
-        gtk_container_remove (GTK_CONTAINER (cur), v->widget);
-      gtk_fixed_put (GTK_FIXED (fixed), v->widget,
-                     CMACS_GSURF_OFFSCREEN_X, CMACS_GSURF_OFFSCREEN_Y);
-      v->parent_fixed = fixed;
-    }
-  else
-    gtk_fixed_move (GTK_FIXED (fixed), v->widget,
-                    CMACS_GSURF_OFFSCREEN_X, CMACS_GSURF_OFFSCREEN_Y);
-  gtk_widget_set_size_request (v->widget,
-                               CMACS_GSURF_OFFSCREEN_W, CMACS_GSURF_OFFSCREEN_H);
-  /* Showing it inside the already-realized frame realizes the widget ->
-     WebKit spawns its web process and starts running JS / laying out. */
-  gtk_widget_show (v->widget);
-  v->shown = TRUE;
-  set_webview_focusable (v, FALSE);
-  unblock_input ();
-#else
-  (void) v;
+  park_offscreen (v, f);
 #endif
 }
 
@@ -713,6 +837,9 @@ cmacs_gsurf_view_destroy (CmacsGsurfView *v)
   if (!NILP (Vcmacs_gsurf__buffers))
     Fremhash (v->buffer, Vcmacs_gsurf__buffers);
 
+#ifdef HAVE_CMACS_GSURF_LRG
+  g_clear_object (&v->lrg_page.texture);
+#endif
   if (v->view != NULL)
     g_object_unref (v->view);
   g_free (v);
@@ -777,6 +904,45 @@ gboolean
 cmacs_gsurf_view_focused_p (CmacsGsurfView *v)
 {
   return v != NULL && v->focused;
+}
+
+struct cmacs_gsurf_lrg_page *
+cmacs_gsurf_view_lrg_page (CmacsGsurfView *v)
+{
+  return &v->lrg_page;
+}
+
+void
+cmacs_gsurf_lrg_window_going (void)
+{
+  if (cmacs_gsurf__views)
+    {
+      GHashTableIter it;
+      gpointer val;
+      g_hash_table_iter_init (&it, cmacs_gsurf__views);
+      while (g_hash_table_iter_next (&it, NULL, &val))
+        g_clear_object (&((CmacsGsurfView *) val)->lrg_page.texture);
+    }
+}
+
+/* Whether an LRG view that can be on screen is under a secret hold.  */
+gboolean
+cmacs_gsurf_lrg_any_secret_held (void)
+{
+  if (cmacs_gsurf__views)
+    {
+      GHashTableIter it;
+      gpointer val;
+      g_hash_table_iter_init (&it, cmacs_gsurf__views);
+      while (g_hash_table_iter_next (&it, NULL, &val))
+        {
+          CmacsGsurfView *v = val;
+          if (v && v->is_lrg && !v->offscreen
+              && cmacs_gsurf_view_secret_held (v))
+            return TRUE;
+        }
+    }
+  return FALSE;
 }
 
 /* The LRG view that currently holds page focus (keys go to it), or NULL. */
@@ -1053,11 +1219,17 @@ cmacs_gsurf_view_hide (CmacsGsurfView *v)
 
 void
 cmacs_gsurf_view_load_uri (CmacsGsurfView *v, const char *uri)
-{ if (v && v->view) gsurf_view_load_uri (v->view, uri); }
+{
+  ensure_parked (v);
+  if (v && v->view) gsurf_view_load_uri (v->view, uri);
+}
 
 void
 cmacs_gsurf_view_reload (CmacsGsurfView *v, bool nocache)
-{ if (v && v->view) gsurf_view_reload (v->view, nocache); }
+{
+  ensure_parked (v);
+  if (v && v->view) gsurf_view_reload (v->view, nocache);
+}
 
 void
 cmacs_gsurf_view_stop (CmacsGsurfView *v)
@@ -1347,6 +1519,10 @@ cmacs_gsurf_view_find_next (CmacsGsurfView *v, bool forward)
 }
 
 void
+cmacs_gsurf_format_number (char *buf, int size, double d)
+{ g_ascii_formatd (buf, size, "%.6g", d); }
+
+void
 cmacs_gsurf_string_free (char *s)
 { g_free (s); }
 
@@ -1401,6 +1577,10 @@ cmacs_gsurf_js_message (void *gsurf_view, const char *message)
     return;
   CmacsGsurfView *v = g_hash_table_lookup (cmacs_gsurf__by_view, gsurf_view);
   if (!v || NILP (v->buffer) || !BUFFERP (v->buffer))
+    return;
+  /* What a page sends is page content: the secret-hold gate drops it, as
+     it drops the value of a script that was already running.  */
+  if (cmacs_gsurf_view_secret_held (v))
     return;
   cmacs_dispatch_safe_call2 (intern ("cmacs-gsurf--js-message"),
                              v->buffer, build_string (message));

@@ -75,6 +75,9 @@ extern void cmacs_gsurf_view_hide  (CmacsGsurfView *v);
    text.  cmacs_gsurf_view_place/hide become no-ops for such a view. */
 extern void cmacs_gsurf_view_make_offscreen (CmacsGsurfView *v);
 extern bool cmacs_gsurf_view_offscreen_p     (CmacsGsurfView *v);
+/* FRAME is about to be deleted: take the web widgets out of it, so that
+   GTK does not destroy them with it. */
+extern void cmacs_gsurf_frame_going (Lisp_Object frame);
 
 /* Focus handoff: grab GTK keyboard focus to V's web widget (so the page
    receives keys), report whether it currently has focus, or hand focus
@@ -231,6 +234,8 @@ extern void   cmacs_gsurf_view_add_user_script (CmacsGsurfView *v,
 extern void   cmacs_gsurf_view_find        (CmacsGsurfView *v,
                                             const char *text, bool forward);
 extern void   cmacs_gsurf_view_find_next   (CmacsGsurfView *v, bool forward);
+/* D as JavaScript writes a number, whatever the locale. */
+extern void   cmacs_gsurf_format_number    (char *buf, int size, double d);
 /* Free a string returned by the get_* wrappers above. */
 extern void   cmacs_gsurf_string_free      (char *s);
 
@@ -239,14 +244,26 @@ extern void   cmacs_gsurf_string_free      (char *s);
 
 struct frame;
 
+/* A page as lrgterm draws it.  The texture is lrgterm's to make and fill,
+   in the GL context of its window, and is kept with the view; the one the
+   gsurf view can make outlives that context and has no way to be dropped.  */
+struct cmacs_gsurf_lrg_page
+{
+  const unsigned char *pixels;  /* RGBA, top row first; the view's */
+  int w, h;                     /* their size */
+  bool fresh;                   /* TEXTURE has not got them yet */
+  void *texture;                /* a GrlTexture (owned), or NULL */
+  int tex_w, tex_h;
+};
+
 /* Composite hook (called by lrgterm during present): lay BUFFER's gsurf-lrg
-   page out at the window-body size (W x H), capture it, and return its
-   libregnum texture (a GrlTexture* returned as void* so this header stays
-   libregnum-free).  *OUT_TW / *OUT_TH receive the texture's pixel size.
-   Returns NULL if BUFFER has no gsurf-lrg view / no frame yet. */
-extern void *cmacs_gsurf_lrg_texture_for_window (Lisp_Object buffer,
-                                                 int w, int h,
-                                                 int *out_tw, int *out_th);
+   page out at the window-body size (W x H) and capture it.  Returns NULL if
+   BUFFER has no gsurf-lrg view / no frame yet. */
+extern struct cmacs_gsurf_lrg_page *
+cmacs_gsurf_lrg_page_for_window (Lisp_Object buffer, int w, int h);
+/* The lrg window is about to go, its GL context with it: drop the textures
+   of all the pages while that context can still delete them. */
+extern void cmacs_gsurf_lrg_window_going (void);
 
 /* Input routing (called by lrgterm's read_socket).  Coordinates are frame
    pixels.  Each returns true if the event was over a gsurf-lrg page and was
@@ -274,6 +291,12 @@ extern bool cmacs_gsurf_lrg_page_focused_p (struct frame *f);
    suppressed over it (honours `cmacs-gsurf-lrg-hide-cursor').  lrgterm's
    window-cursor draw consults this so the page body carries no Emacs cursor. */
 extern bool cmacs_gsurf_lrg_hide_cursor_p (Lisp_Object buffer);
+
+/* A picture of frame F (with ALL_PANELS, one that may also hold the
+   panels of windows not in F now) is about to be written: true when a
+   page in it is under a secret hold.  The _require_ form signals. */
+extern bool cmacs_gsurf_lrg_capture_held (struct frame *f, bool all_panels);
+extern void cmacs_gsurf_lrg_require_capture (struct frame *f, bool all_panels);
 
 #endif /* HAVE_CMACS_GSURF_LRG */
 

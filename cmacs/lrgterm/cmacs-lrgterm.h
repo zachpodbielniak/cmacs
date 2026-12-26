@@ -322,7 +322,8 @@ extern void syms_of_cmacs_lrgvr (void);
    (cmacs-lrgvr-kbd.c).  */
 extern void cmacs_lrgvr_kbd_start (void);
 extern void cmacs_lrgvr_kbd_stop (void);
-extern int cmacs_lrgvr_kbd_read (struct frame *, struct input_event *);
+extern int cmacs_lrgvr_kbd_read (struct frame *, struct input_event *,
+                                 bool focused);
 extern void cmacs_lrgvr_kbd_set_grab (bool);
 extern int cmacs_lrgvr_kbd_count (void);
 #endif

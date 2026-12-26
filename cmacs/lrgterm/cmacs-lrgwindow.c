@@ -49,7 +49,10 @@ extern void *glfwGetEGLContext (GLFWwindow *);
 extern void glfwPollEvents (void);
 extern const char *GetKeyName (int);           /* raylib's */
 
-enum { LRG_GLFW_PLATFORM_WAYLAND = 0x00060003 };
+extern void glfwSetInputMode (GLFWwindow *, int, int);
+
+enum { LRG_GLFW_PLATFORM_WAYLAND = 0x00060003,
+       LRG_GLFW_LOCK_KEY_MODS = 0x00033004 };
 
 static void lrg_window_services_up (GrlWindow *);
 static void lrg_window_services_down (void);
@@ -1192,6 +1195,8 @@ lrg_window_services_up (GrlWindow *win)
   lrg_served_window = win;
   lrg_shown_pointer = -1;
   glfwSetCharModsCallback (glfwGetCurrentContext (), lrg_char_mods_cb);
+  /* Num Lock in the modifiers of each event, for the keypad.  */
+  glfwSetInputMode (glfwGetCurrentContext (), LRG_GLFW_LOCK_KEY_MODS, 1);
   if (!lrg_on_wayland ())
     return;
   lrg_im = lrg_input_method_new ();

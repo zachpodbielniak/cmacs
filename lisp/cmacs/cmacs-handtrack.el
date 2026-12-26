@@ -378,6 +378,65 @@ Only ever run by you: nothing in cmacs fetches a model by itself."
                                     (if (plist-get (cdr h) :palm-up) " palm-up" "")))
                           (cmacs-handtrack-hands) ", ")))))
 
+(defvar cmacs-handtrack-mode)
+
+(defvar cmacs-handtrack--camera-timer nil
+  "Timer waiting for a camera the desktop asks the user about, or nil.")
+
+(defun cmacs-handtrack--camera-pending-p ()
+  "Non-nil while the camera portal has not answered."
+  (plist-get (cmacs-camera-status) :pending))
+
+(defun cmacs-handtrack--give-up ()
+  "Turn hand tracking off again: it could not start."
+  (setq cmacs-handtrack-mode nil)
+  (cmacs-camera-release 'cmacs-handtrack)
+  (force-mode-line-update t))
+
+(defun cmacs-handtrack--open ()
+  "Track the hands of the open camera; on an error, give up and signal it."
+  (condition-case err
+      (cmacs-handtrack-open
+       (cmacs-handtrack-model-path cmacs-handtrack-palm-model)
+       (cmacs-handtrack-model-path cmacs-handtrack-landmark-model)
+       cmacs-handtrack-threads
+       (if cmacs-handtrack-mirror t 'no))
+    (error
+     (cmacs-handtrack--give-up)
+     (signal (car err) (cdr err)))))
+
+(defun cmacs-handtrack--stop-waiting ()
+  "Stop waiting for the camera portal."
+  (when cmacs-handtrack--camera-timer
+    (cancel-timer cmacs-handtrack--camera-timer)
+    (setq cmacs-handtrack--camera-timer nil)))
+
+(defun cmacs-handtrack--wait-for-camera ()
+  "Start tracking once the camera portal has let us have the camera.
+In a Flatpak the desktop asks the user, and the camera opens later."
+  (cmacs-handtrack--stop-waiting)
+  (message "Hands: waiting for permission to use the camera")
+  (setq cmacs-handtrack--camera-timer
+        (run-with-timer 0.25 0.25 #'cmacs-handtrack--camera-tick)))
+
+(defun cmacs-handtrack--camera-tick ()
+  "Start tracking when the camera has opened, give up when it has not."
+  (cond
+   ((not cmacs-handtrack-mode) (cmacs-handtrack--stop-waiting))
+   ((cmacs-handtrack--camera-pending-p))
+   (t
+    (cmacs-handtrack--stop-waiting)
+    (let ((status (cmacs-camera-status)))
+      (condition-case err
+          (if (plist-get status :open)
+              (cmacs-handtrack--open)
+            (cmacs-handtrack--give-up)
+            (message "Hands: no camera%s"
+                     (if (plist-get status :error)
+                         (format " (%s)" (plist-get status :error))
+                       "")))
+        (error (message "Hands: %s" (error-message-string err))))))))
+
 (defvar-keymap cmacs-handtrack-mode-map
   :doc "Keymap for `cmacs-handtrack-mode': the camera's hand gestures."
   "<hand-left-palm-up>"    #'cmacs-handtrack-describe
@@ -399,6 +458,7 @@ on onnxruntime.  Needs the models: \\[cmacs-handtrack-download-models]."
   :group 'cmacs-handtrack
   (cond
    ((not cmacs-handtrack-mode)
+    (cmacs-handtrack--stop-waiting)
     (when cmacs-handtrack-pointer-mode
       (cmacs-handtrack-pointer-mode -1))
     (when (cmacs-handtrack-built-p)
@@ -419,16 +479,9 @@ on onnxruntime.  Needs the models: \\[cmacs-handtrack-download-models]."
     (cmacs-handtrack--install-translations)
     (cmacs-handtrack--apply-options)
     (cmacs-camera-acquire 'cmacs-handtrack)
-    (condition-case err
-        (cmacs-handtrack-open
-         (cmacs-handtrack-model-path cmacs-handtrack-palm-model)
-         (cmacs-handtrack-model-path cmacs-handtrack-landmark-model)
-         cmacs-handtrack-threads
-         (if cmacs-handtrack-mirror t 'no))
-      (error
-       (setq cmacs-handtrack-mode nil)
-       (cmacs-camera-release 'cmacs-handtrack)
-       (signal (car err) (cdr err)))))))
+    (if (cmacs-handtrack--camera-pending-p)
+        (cmacs-handtrack--wait-for-camera)
+      (cmacs-handtrack--open)))))
 
 ;;;###autoload
 (define-minor-mode cmacs-handtrack-pointer-mode

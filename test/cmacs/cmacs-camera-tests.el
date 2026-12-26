@@ -131,6 +131,24 @@
     (should (= (length d) 3))
     (should (cl-every #'stringp d))))
 
+(ert-deftest cmacs-camera-preview-has-one-timer ()
+  "Calling the preview again replaces its timer.
+The mode forgets buffer-local variables, the old timer among them."
+  (require 'cmacs-camera)
+  (let ((timers (lambda ()
+                  (cl-count #'cmacs-camera--preview-tick timer-list
+                            :key #'timer--function))))
+    (cl-letf (((symbol-function 'cmacs-camera-open-p) #'always)
+              ((symbol-function 'cmacs-camera-frame-ppm) #'ignore)
+              ((symbol-function 'pop-to-buffer) #'ignore))
+      (unwind-protect
+          (progn
+            (dotimes (_ 3) (cmacs-camera-preview))
+            (should (= (funcall timers) 1)))
+        (when (get-buffer "*cmacs-camera*")
+          (kill-buffer "*cmacs-camera*")))
+      (should (= (funcall timers) 0)))))
+
 (provide 'cmacs-camera-tests)
 
 ;;; cmacs-camera-tests.el ends here

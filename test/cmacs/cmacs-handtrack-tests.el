@@ -23,6 +23,11 @@
 (require 'cl-lib)
 (require 'cmacs nil t)
 
+(defvar cmacs-handtrack-mode)
+(defvar cmacs-handtrack--camera-timer)
+(declare-function cmacs-handtrack--camera-tick "cmacs-handtrack" ())
+(declare-function cmacs-handtrack--stop-waiting "cmacs-handtrack" ())
+
 (defun cmacs-handtrack-tests--built-p ()
   (fboundp 'cmacs-handtrack--map))
 
@@ -457,6 +462,64 @@
                   :type 'args-out-of-range)
     (should (null (cmacs-handtrack-set-option 'pointer nil)))
     (should-not (plist-get (cmacs-handtrack-status) :pointer-held))))
+
+(ert-deftest cmacs-handtrack-waits-for-the-camera-portal ()
+  "With a camera that is only asked for, tracking starts once it opens.
+The worker refuses a camera that is not open, and giving up on that
+withdrew the question to the user."
+  (require 'cmacs-handtrack)
+  (let ((camera '(:pending t)) (opened 0) (released 0)
+        (cmacs-handtrack-mode nil)
+        (cmacs-handtrack--camera-timer nil))
+    (cl-letf (((symbol-function 'cmacs-handtrack-built-p) #'always)
+              ((symbol-function 'cmacs-handtrack-available-p) #'always)
+              ((symbol-function 'cmacs-handtrack-models-present-p) #'always)
+              ((symbol-function 'cmacs-handtrack-model-path) #'identity)
+              ((symbol-function 'cmacs-handtrack--install-translations)
+               #'ignore)
+              ((symbol-function 'cmacs-handtrack--apply-options) #'ignore)
+              ((symbol-function 'cmacs-camera-acquire) #'ignore)
+              ((symbol-function 'cmacs-camera-release)
+               (lambda (_) (setq released (1+ released))))
+              ((symbol-function 'cmacs-camera-status) (lambda () camera))
+              ((symbol-function 'cmacs-handtrack-close) #'ignore)
+              ((symbol-function 'cmacs-handtrack-open)
+               (lambda (&rest _)
+                 (unless (plist-get camera :open)
+                   (error "The camera is not open"))
+                 (setq opened (1+ opened)))))
+      (unwind-protect
+          (progn
+            (cmacs-handtrack-mode 1)
+            (should cmacs-handtrack-mode)
+            (should cmacs-handtrack--camera-timer)
+            (cmacs-handtrack--camera-tick)
+            (should (= opened 0))
+            (setq camera '(:open t))
+            (cmacs-handtrack--camera-tick)
+            (should (= opened 1))
+            (should-not cmacs-handtrack--camera-timer)
+            (should (= released 0))
+            (cmacs-handtrack-mode -1)
+            ;; The user said no.
+            (setq camera '(:pending t) released 0)
+            (cmacs-handtrack-mode 1)
+            (setq camera '(:error "denied"))
+            (cmacs-handtrack--camera-tick)
+            (should-not cmacs-handtrack-mode)
+            (should-not cmacs-handtrack--camera-timer)
+            (should (= released 1))
+            ;; Turned off while the question is up.
+            (setq camera '(:pending t))
+            (cmacs-handtrack-mode 1)
+            (cmacs-handtrack-mode -1)
+            (should-not cmacs-handtrack--camera-timer)
+            ;; An open camera needs no waiting.
+            (setq camera '(:open t))
+            (cmacs-handtrack-mode 1)
+            (should (= opened 2)))
+        (cmacs-handtrack--stop-waiting)
+        (cmacs-handtrack-mode -1)))))
 
 (provide 'cmacs-handtrack-tests)
 

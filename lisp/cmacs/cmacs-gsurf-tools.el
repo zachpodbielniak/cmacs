@@ -144,6 +144,9 @@
                   (&optional name))
 (declare-function cmacs-gsurf-get-uri "cmacs-gsurf-defuns.c" (buffer))
 (declare-function cmacs-gsurf-get-title "cmacs-gsurf-defuns.c" (buffer))
+(declare-function cmacs-gsurf-secret-hold-p "cmacs-gsurf-control.c" (buffer))
+(declare-function cmacs-gsurf-known-uri "cmacs-gsurf" (buffer))
+(declare-function cmacs-gsurf-buffer-named "cmacs-gsurf" (name &optional buffers))
 (declare-function cmacs-gsurf-get-progress "cmacs-gsurf-defuns.c" (buffer))
 (declare-function cmacs-gsurf-modules-list "cmacs-gsurf-defuns.c" ())
 (declare-function cmacs-gsurf-snapshot "cmacs-gsurf-defuns.c"
@@ -193,8 +196,12 @@ too is withheld when the rules fail closed."
   (cmacs-redact-text (or text "")))
 
 (defun cmacs-gsurf-tools--view-url (buffer)
-  "Return the URL gsurf view BUFFER is showing, or nil."
-  (ignore-errors (cmacs-gsurf-get-uri buffer)))
+  "Return the URL to judge gsurf view BUFFER by, or nil.
+For the rules only.  Under a secret hold it is the URL from before the
+hold, so that a page the rules exclude stays excluded; what a tool
+prints comes from `cmacs-gsurf-get-uri', which refuses then."
+  (require 'cmacs-gsurf)
+  (cmacs-gsurf-known-uri buffer))
 
 (defun cmacs-gsurf-tools--visible-p (buffer)
   "Non-nil when gsurf view BUFFER may be shown to the current caller."
@@ -217,8 +224,7 @@ which only `gsurf_navigate' passes.  Every refusal signals
   (let* ((live (cmacs-gsurf--live-buffers))
          (buf (cond
                ((cmacs-gsurf-tools--named-p name)
-                (let ((b (get-buffer name)))
-                  (and b (memq b live) b)))
+                (cmacs-gsurf-buffer-named name))
                (allow-excluded (car live))
                (t (seq-find #'cmacs-gsurf-tools--visible-p live)))))
     (unless (and buf
@@ -258,8 +264,7 @@ Refusals are as in `cmacs-gsurf-tools--target'."
                   (buffer-local-value 'cmacs-gsurf-lite--base-url b))
                  t)))
          (buf (if (cmacs-gsurf-tools--named-p name)
-                  (let ((b (get-buffer name)))
-                    (and b (memq b live) b))
+                  (and live (cmacs-gsurf-buffer-named name live))
                 (seq-find visible-p live))))
     (unless (and buf (funcall visible-p buf))
       (error "%s" cmacs-gsurf-tools--unavailable))
@@ -375,8 +380,9 @@ the buffer name."
   :example "emacsctl tool gsurf get-uri"
   (let ((buf (cmacs-gsurf-tools--target buffer)))
     ;; The target is visible, so this is a string: the URL as the rules
-    ;; rewrote it, which is not necessarily the URL as loaded.
-    (or (cmacs-gsurf-tools--shown-url (cmacs-gsurf-tools--view-url buf))
+    ;; rewrote it, which is not necessarily the URL as loaded.  Under a
+    ;; secret hold the primitive signals the refusal.
+    (or (cmacs-gsurf-tools--shown-url (cmacs-gsurf-get-uri buf))
         (error "%s" cmacs-gsurf-tools--unavailable))))
 
 (cmacs-brigade-deftool gsurf-get-title
@@ -386,15 +392,19 @@ the buffer name."
   :group 'gsurf
   :example "emacsctl tool gsurf get-title"
   (let ((buf (cmacs-gsurf-tools--target buffer)))
-    (cmacs-gsurf-tools--shown-text
-     (ignore-errors (cmacs-gsurf-get-title buf)))))
+    (cmacs-gsurf-tools--shown-text (cmacs-gsurf-get-title buf))))
 
 (defun cmacs-gsurf-tools--describe (buffer url)
-  "Return the plist `gsurf_list' reports for BUFFER, shown as URL."
-  (list :buffer (buffer-name buffer)
-        :uri url
-        :title (cmacs-gsurf-tools--shown-text
-                (ignore-errors (cmacs-gsurf-get-title buffer)))))
+  "Return the plist `gsurf_list' reports for BUFFER, shown as URL.
+A page under a secret hold has neither URL nor title to report, only
+that it is held."
+  (if (and (fboundp 'cmacs-gsurf-secret-hold-p)
+           (ignore-errors (cmacs-gsurf-secret-hold-p buffer)))
+      (list :buffer (buffer-name buffer) :uri "" :title "" :secret_hold t)
+    (list :buffer (buffer-name buffer)
+          :uri url
+          :title (cmacs-gsurf-tools--shown-text
+                  (ignore-errors (cmacs-gsurf-get-title buffer))))))
 
 (cmacs-brigade-deftool gsurf-current
     "Return JSON for the current gsurf buffer \

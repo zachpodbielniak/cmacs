@@ -311,13 +311,27 @@ unsafe; the policy table is the non-blocking equivalent.)
 Both snapshot and print are asynchronous (WebKit renders off the main
 loop); pass a callback to learn when the file is ready.
 
+* What you type at the address prompt
+
+What *you* type at a prompt for an address (=M-x cmacs-gsurf=, =o=, the container and gsurf-lite prompts) is offered to the gsurf modules first, as in gsurf's own address bar:
+
+| Input | Module | What happens |
+|-------+--------+--------------|
+| a keyword of yours and a query | =search_engines= (on by default; the engines are its =:engines=) | the engine's page |
+| =elisp:FORM= | =elisp= (off by default) | FORM is evaluated; no page opens |
+| =emacs:FILE=, =eww:URL=, =org-capture:TEXT= | =open_in_emacs= (off by default) | opened or captured; no page opens |
+
+An address that comes any other way -- a link, =browse-url=, =gsurf_open=, =gsurf_navigate=, D-Bus -- never goes there: it is only ever loaded.  The primitive behind it refuses, in C, a call that is not the user's own command.
+
 * AI: summarize & ask
 
-With cmacs-ai configured, =cmacs-gsurf-summarize= (=C-c C-s=) extracts the
-page text and opens an Org =*gsurf-summary*= side window; =cmacs-gsurf-ask=
-(=C-c C-a=) answers a question about the page from its text.  Page text is
-read with the result-returning JS primitive (no page focus needed) and fed
-to =cmacs-ai-prompt-sync=; long pages are truncated to
+With cmacs-ai configured, =cmacs-gsurf-summarize= (=C-c C-s=) summarizes the
+page; =cmacs-gsurf-ask= (=C-c C-a=) answers a question about it from its
+text.  The answer streams into the result window every cmacs-ai action uses
+(=C-c C-c= there asks a follow-up), so Emacs never waits for the model.  Page
+text is read with the result-returning JS primitive (no page focus needed),
+goes through your redaction rules together with the title and the URL (see
+[[file:cmacs-redact.org][cmacs-redact]]; a page they exclude is not sent), and is then cut to
 =cmacs-gsurf-ai-max-chars=.  (These live in =cmacs-gsurf-ai.el=, loaded on
 demand so the AI stack stays optional.)
 
@@ -550,7 +564,7 @@ The gate lives in C, in the primitives, so every surface built on them inherits 
 Refused: this gsurf page is under a secret hold until it navigates away
 #+end_example
 
-It never names the page, the field, the caller or what was typed.  An asynchronous read whose answer arrives after a hold went on (a script that was already running when the secret was typed) drops its answer the same way.
+It never names the page, the field, the caller or what was typed.  The page's title and URI are reads too, because a script of the page can put the secret in either: the primitives refuse them, and while a hold lasts C pushes no title, URI, hovered link or =window.cmacs.send= message to Emacs, so none reaches the buffer name, a hook or the D-Bus event stream.  Your mode line and header line keep what was pushed before the hold (=cmacs-gsurf-known-uri=); the navigation that ends it brings the new ones.  An asynchronous read whose answer arrives after a hold went on (a script that was already running when the secret was typed) drops its answer the same way.
 
 | Function | What it does |
 |----------+--------------|
@@ -565,14 +579,16 @@ Every cmacs path that reads page content or pixels, and what it does on a held p
 |------+----------+----------------|
 | =cmacs-gsurf-run-javascript= (fire-and-forget; a script can read and send) | Lisp, =gsurf_eval_js=, D-Bus =EvalJs=, =emacsctl gsurf js= | refused |
 | =cmacs-gsurf-run-javascript-async= (value returned) | Lisp; caret mode, gsurf-lite rendering, the inspector, =cmacs-gsurf-summarize=/AI, deixis, secondbrain ingest =--web gsurf= | refused up front; a value that arrives after the hold went on is replaced by =""= |
+| =cmacs-gsurf-get-title=, =cmacs-gsurf-get-uri= | Lisp, =gsurf_get_title=, =gsurf_get_uri=, D-Bus =GetTitle= =GetUri= | refused; =gsurf_list= and =gsurf_current= give the buffer name and =secret_hold: true= with both empty |
+| =lrg-capture-screen=, =cmacs-lrg-vr-screenshot= (the frame the page is drawn in, under =--lrg=) | Lisp, =lrgterm_dump_screen= | refused while a held page is in the picture; in 3D and VR, while any page is held |
 | =cmacs-gsurf-snapshot= | Lisp, =gsurf_snapshot=, D-Bus =Snapshot=, =emacsctl gsurf snapshot= | refused |
 | =cmacs-gsurf-print-to-pdf= | Lisp, =gsurf_print_pdf=, D-Bus =PrintPdf=, =emacsctl gsurf pdf= | refused |
 | =cmacs-gsurf-export-page= (MHTML, PDF, print dialog) | =cmacs-gsurf-export=, =gsurf_export=, D-Bus =Export=, =emacsctl gsurf export= | refused |
 | =cmacs-gsurf-frames= (frame URIs and boxes) | =cmacs-gsurf-list-frames=, =gsurf_frames=, D-Bus =Frames=, =emacsctl gsurf frames= | refused; late answer dropped |
 | =cmacs-gsurf-run-javascript-in-frame= | =cmacs-gsurf-eval-in-frame=, =gsurf_eval_js= with =frame= | refused; late answer dropped |
-| gsurf-lite text (=gsurf_extract_text=, D-Bus =ExtractText=, =emacsctl gsurf text=) | agents | refused while the lite page a password was typed into is still shown, or its view is held; password fields always read as bullets |
+| gsurf-lite text (=gsurf_extract_text=, D-Bus =ExtractText=, =emacsctl gsurf text=) | agents | refused while the lite page a password was typed into is still shown, or its view is held; password fields always read as bullets.  A password typed inline is not in the buffer at all, which holds bullets, so =get_buffer_content= and the like have nothing to read |
 
-Not reads, so not refused: navigation, reload, zoom, clicks (=cmacs-gsurf-click=, =cmacs-gsurf-click-element=, =cmacs-gsurf-click-in-frame=), typing (=cmacs-gsurf-type=, =cmacs-gsurf-type-in-frame=), cookies, actions.  =cmacs-gsurf-send-key= sends typing and movement only: a key with control, meta or super, and shift with a movement or deletion key, can put page text on a clipboard, so on a held page they are refused.  =cmacs-gsurf-add-user-script= only affects later loads, which are new documents.
+Not reads, so not refused: navigation, reload, zoom, scrolling (=cmacs-gsurf-scroll=, and the scroll keys built on it), clicks (=cmacs-gsurf-click=, =cmacs-gsurf-click-element=, =cmacs-gsurf-click-in-frame=), typing (=cmacs-gsurf-type=, =cmacs-gsurf-type-in-frame=), cookies, actions.  =cmacs-gsurf-send-key= sends typing and movement only: a key with control, meta or super, and shift with a movement or deletion key, can put page text on a clipboard, so on a held page they are refused.  =cmacs-gsurf-add-user-script= only affects later loads, which are new documents.
 
 Not covered by this gate: a capture of the whole screen or a window through gowl (=gowl_screenshot=, =desktop_screenshot=, recording) sees the page's pixels like any other window -- those are governed by the redaction rules (=cmacs-redact-capture-refused-p=), not by the view's hold.  gsurf-lite does not put its own view under a real hold, because its fixed scripts push the password and submit the form; its agent read path is gated as above instead.
 
@@ -995,7 +1011,7 @@ cmacs-ai via the MCP bridge — =^gsurf_= is in the default allowlist):
 
 | Tool | Args | Notes |
 |------+------+-------|
-| =gsurf_open= | url | new buffer; returns its name |
+| =gsurf_open= | url | new buffer; returns its name, which the gsurf tools keep accepting after the page's title renamed the buffer |
 | =gsurf_navigate= | url, [buffer] | |
 | =gsurf_back= / =gsurf_forward= / =gsurf_reload= / =gsurf_stop= | [buffer] | |
 | =gsurf_get_uri= / =gsurf_get_title= | [buffer] | read-only |

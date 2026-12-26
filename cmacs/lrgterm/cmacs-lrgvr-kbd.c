@@ -89,6 +89,8 @@ static struct
   int n;
   gint64 last_scan;
   bool want_grab;
+  bool was_focused;                      /* at the last read */
+  unsigned long sent[NLONGS (KEY_CNT)];  /* keys down that Emacs was told of */
   struct xkb_context *ctx;
   struct xkb_keymap *keymap;
   struct xkb_state *state;
@@ -197,6 +199,8 @@ cmacs_lrgvr_kbd_start (void)
     }
   kbd.state = xkb_state_new (kbd.keymap);
   kbd.running = true;
+  kbd.was_focused = false;
+  memset (kbd.sent, 0, sizeof kbd.sent);
   kbd.n = 0;
   scan ();
 }
@@ -302,14 +306,23 @@ emit_key (struct frame *f, struct input_event *hold_quit, xkb_keycode_t code)
 }
 
 /* Drain every keyboard; store a key event per press and auto-repeat.
-   Called on each read_socket wakeup while VR is active.  */
+   Called on each read_socket wakeup while VR is active.
+
+   Not FOCUSED, the keys belong to another program, which gets them too (the
+   grab is off): a password typed there must not land in a buffer.  They are
+   read all the same, and only the modifier state is kept, so that Control
+   held across the change of focus still counts and a release is not
+   missed.  What was queued before the focus came is dropped likewise.  */
 int
-cmacs_lrgvr_kbd_read (struct frame *f, struct input_event *hold_quit)
+cmacs_lrgvr_kbd_read (struct frame *f, struct input_event *hold_quit,
+                      bool focused)
 {
   int count = 0, i;
+  bool emit = focused && kbd.was_focused;
 
   if (!kbd.running)
     return 0;
+  kbd.was_focused = focused;
   if (g_get_monotonic_time () - kbd.last_scan > KBD_RESCAN_US)
     scan ();
 
@@ -334,8 +347,21 @@ cmacs_lrgvr_kbd_read (struct frame *f, struct input_event *hold_quit)
               if (ev[k].type != EV_KEY)
                 continue;
               code = ev[k].code + 8;   /* evdev -> xkb keycode */
-              if (ev[k].value == 1 || ev[k].value == 2)
-                count += emit_key (f, hold_quit, code);
+              if (ev[k].code < KEY_CNT)
+                {
+                  unsigned long bit = 1UL << (ev[k].code % BITS_PER_LONG_);
+                  unsigned long *sent
+                    = &kbd.sent[ev[k].code / BITS_PER_LONG_];
+
+                  if (ev[k].value != 2)
+                    *sent &= ~bit;
+                  if (emit && ev[k].value == 1)
+                    *sent |= bit;
+                  /* A repeat only of a key Emacs was sent: not of one
+                     pressed for the other program and still down.  */
+                  if (emit && (*sent & bit) != 0)
+                    count += emit_key (f, hold_quit, code);
+                }
               /* Presses and releases move the modifier state; repeats do
                  not.  Update after emitting, so the key sees the state it
                  was pressed in.  */

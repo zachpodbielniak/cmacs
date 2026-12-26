@@ -10,8 +10,8 @@
  * raylib input that lrgterm receives is forwarded back into the page here.
  *
  * This translation unit is GTK-free and libregnum-free: it talks to the page
- * only through the gsurf LRG view API (GsurfLrgView) and returns the texture
- * as an opaque void* (lrgterm, which links libregnum, casts it).  The per-
+ * only through the gsurf LRG view API (GsurfLrgView) and hands out its pixels
+ * (lrgterm, which links libregnum, makes the texture of them).  The per-
  * buffer view registry + focus state live in cmacs-gsurf-view.c; this file
  * reaches them through the internal accessors. */
 
@@ -23,6 +23,7 @@
 #include "frame.h"
 #include "window.h"
 #include "buffer.h"
+#include "dispextern.h"
 #include "cmacs-gsurf.h"
 #include "cmacs-gsurf-internal.h"
 #include "cmacs-glib-loop.h"
@@ -83,6 +84,29 @@ lrg_hash_pixels (guint64 h, const guint8 *data, size_t size)
   return h;
 }
 
+/* The view whose page is drawn over BUFFER's windows, or NULL.  An
+   offscreen one (gsurf-lite) is not: its window shows the buffer's text,
+   and gets the clicks.  */
+static CmacsGsurfView *
+lrg_shown_view (Lisp_Object buffer)
+{
+  CmacsGsurfView *v = cmacs_gsurf_view_for_buffer (buffer);
+
+  return (v != NULL && cmacs_gsurf_view_is_lrg (v)
+          && !cmacs_gsurf_view_offscreen_p (v)) ? v : NULL;
+}
+
+/* Capture V's page.  True when there is anything new, which the page's
+   texture then has to get, whoever asked for the capture.  */
+static bool
+lrg_capture (CmacsGsurfView *v)
+{
+  if (!gsurf_lrg_view_capture (GSURF_LRG_VIEW (cmacs_gsurf_view_gsurf (v))))
+    return false;
+  cmacs_gsurf_view_lrg_page (v)->fresh = true;
+  return true;
+}
+
 /* Go through the pages shown in W's subtree.  With HASH NULL, capture each
    and return true if anything new arrived; else add what each looks like to
    *HASH.  */
@@ -99,18 +123,17 @@ walk_window_tree (Lisp_Object w, guint64 *hash)
         fresh |= walk_window_tree (contents, hash);
       else if (BUFFERP (contents))
         {
-          CmacsGsurfView *v = cmacs_gsurf_view_for_buffer (contents);
+          CmacsGsurfView *v = lrg_shown_view (contents);
           GsurfLrgView *lv;
           const guint8 *px;
           int pw = 0, ph = 0;
 
-          if (v == NULL || !cmacs_gsurf_view_is_lrg (v)
-              || cmacs_gsurf_view_gsurf (v) == NULL)
+          if (v == NULL || cmacs_gsurf_view_gsurf (v) == NULL)
             continue;
           lv = GSURF_LRG_VIEW (cmacs_gsurf_view_gsurf (v));
           if (hash == NULL)
             {
-              fresh |= gsurf_lrg_view_capture (lv) != FALSE;
+              fresh |= lrg_capture (v);
               continue;
             }
           px = gsurf_lrg_view_peek_pixels (lv, &pw, &ph);
@@ -154,12 +177,8 @@ window_tree_has_gsurf_lrg (Lisp_Object w)
           if (window_tree_has_gsurf_lrg (contents))
             return true;
         }
-      else if (BUFFERP (contents))
-        {
-          CmacsGsurfView *v = cmacs_gsurf_view_for_buffer (contents);
-          if (v != NULL && cmacs_gsurf_view_is_lrg (v))
-            return true;
-        }
+      else if (BUFFERP (contents) && lrg_shown_view (contents) != NULL)
+        return true;
       w = win->next;
     }
   return false;
@@ -247,36 +266,31 @@ cmacs_gsurf_lrg_wake_present_clock (void)
 
 /* ── Composite ──────────────────────────────────────────────────────── */
 
-void *
-cmacs_gsurf_lrg_texture_for_window (Lisp_Object buffer, int w, int h,
-                                    int *out_tw, int *out_th)
+struct cmacs_gsurf_lrg_page *
+cmacs_gsurf_lrg_page_for_window (Lisp_Object buffer, int w, int h)
 {
-  CmacsGsurfView *v = cmacs_gsurf_view_for_buffer (buffer);
-  GsurfView *gv;
+  CmacsGsurfView *v = lrg_shown_view (buffer);
+  struct cmacs_gsurf_lrg_page *page;
   GsurfLrgView *lv;
 
-  if (out_tw) *out_tw = 0;
-  if (out_th) *out_th = 0;
-
-  if (v == NULL || !cmacs_gsurf_view_is_lrg (v))
+  if (v == NULL || cmacs_gsurf_view_gsurf (v) == NULL)
     return NULL;
-  gv = cmacs_gsurf_view_gsurf (v);
-  if (gv == NULL)
-    return NULL;
-  lv = GSURF_LRG_VIEW (gv);
+  lv = GSURF_LRG_VIEW (cmacs_gsurf_view_gsurf (v));
+  page = cmacs_gsurf_view_lrg_page (v);
 
   /* Keep the page laid out at the window-body size, then read back this
-     frame.  get_texture performs the GPU upload and must run here (lrgterm's
-     present owns the GL context). */
+     frame.  */
   if (w > 0 && h > 0)
     gsurf_lrg_view_resize (lv, w, h, 1.0);
-  gsurf_lrg_view_capture (lv);
+  lrg_capture (v);
 
   /* The page is being displayed -- make sure the present clock is running so
      it keeps refreshing at ~60 fps (it stops itself when no page is shown).  */
   cmacs_gsurf_lrg_kick_present_clock ();
 
-  return gsurf_lrg_view_get_texture (lv, out_tw, out_th);
+  page->w = page->h = 0;
+  page->pixels = gsurf_lrg_view_peek_pixels (lv, &page->w, &page->h);
+  return (page->pixels != NULL && page->w > 0 && page->h > 0) ? page : NULL;
 }
 
 /* TRUE if BUFFER shows a gsurf-lrg page and the Emacs text cursor should be
@@ -287,14 +301,45 @@ cmacs_gsurf_lrg_texture_for_window (Lisp_Object buffer, int w, int h,
 bool
 cmacs_gsurf_lrg_hide_cursor_p (Lisp_Object buffer)
 {
-  CmacsGsurfView *v;
-
   if (!cmacs_gsurf_lrg_hide_cursor)
     return false;
   if (!BUFFERP (buffer))
     return false;
-  v = cmacs_gsurf_view_for_buffer (buffer);
-  return v != NULL && cmacs_gsurf_view_is_lrg (v);
+  return lrg_shown_view (buffer) != NULL;
+}
+
+/* ── Captures ───────────────────────────────────────────────────────── */
+
+/* Whether a window in W's subtree shows a page under a secret hold.  */
+static bool
+window_tree_has_held_page (Lisp_Object w)
+{
+  for (; !NILP (w) && WINDOWP (w); w = XWINDOW (w)->next)
+    {
+      Lisp_Object contents = XWINDOW (w)->contents;
+
+      if (WINDOWP (contents))
+        {
+          if (window_tree_has_held_page (contents))
+            return true;
+        }
+      else if (BUFFERP (contents))
+        {
+          CmacsGsurfView *v = lrg_shown_view (contents);
+
+          if (v != NULL && cmacs_gsurf_view_secret_held (v))
+            return true;
+        }
+    }
+  return false;
+}
+
+bool
+cmacs_gsurf_lrg_capture_held (struct frame *f, bool all_panels)
+{
+  if (all_panels)
+    return cmacs_gsurf_lrg_any_secret_held () != FALSE;
+  return FRAME_LIVE_P (f) && window_tree_has_held_page (f->root_window);
 }
 
 /* ── Window hit-testing ─────────────────────────────────────────────── */
@@ -319,15 +364,15 @@ lrg_view_at_pixel (Lisp_Object w, int x, int y,
         }
       else if (BUFFERP (contents))
         {
-          int px = WINDOW_LEFT_PIXEL_EDGE (win);
-          int py = WINDOW_TOP_PIXEL_EDGE  (win);
-          int pw = WINDOW_PIXEL_WIDTH      (win);
-          int ph = WINDOW_PIXEL_HEIGHT     (win);
+          CmacsGsurfView *v = lrg_shown_view (contents);
 
-          if (x >= px && x < px + pw && y >= py && y < py + ph)
+          if (v != NULL)
             {
-              CmacsGsurfView *v = cmacs_gsurf_view_for_buffer (contents);
-              if (v != NULL && cmacs_gsurf_view_is_lrg (v))
+              /* Where lrg_paint_libregnum_window draws it.  */
+              int px, py, pw, ph;
+
+              window_box (win, TEXT_AREA, &px, &py, &pw, &ph);
+              if (x >= px && x < px + pw && y >= py && y < py + ph)
                 {
                   *bx = px; *by = py; *bw = pw; *bh = ph;
                   return v;

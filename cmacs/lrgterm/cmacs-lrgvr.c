@@ -58,6 +58,9 @@ Default controls (right hand points, left hand moves; see cmacs-lrg-vr.el):
 
 #include "lisp.h"
 #include "frame.h"
+#ifdef HAVE_CMACS_GSURF_LRG
+#include "cmacs-gsurf.h"   /* the secret-hold gate for pictures */
+#endif
 #include "window.h"
 #include "keyboard.h"
 #include "termhooks.h"
@@ -1068,7 +1071,18 @@ vr_overlay (Lrg3DSurface *s3, guint view, gpointer data)
     }
 
   if (view == 0 && vr.shot_path != NULL)
-    vr_write_eye (vr.shot_path);
+    {
+#ifdef HAVE_CMACS_GSURF_LRG
+      /* A secret was typed since the picture was asked for: none then.  */
+      if (cmacs_gsurf_lrg_capture_held (vr.f, true))
+        {
+          xfree (vr.shot_path);
+          vr.shot_path = NULL;
+        }
+      else
+#endif
+        vr_write_eye (vr.shot_path);
+    }
 }
 
 /* ----------------------------------------------------------- input ------ */
@@ -2091,11 +2105,14 @@ cmacs_lrgvr_tick (struct frame *f, struct input_event *hold_quit)
 
   /* Physical keyboards, on every wakeup -- a key press must not wait for
      the next headset frame.  Grabbed only while VR has focus, so the
-     dashboard gets the keyboard when it is up.  */
+     dashboard gets the keyboard when it is up -- and then what is typed is
+     the dashboard's, and only read to be dropped.  */
   if (vr.window_hidden)
     {
-      cmacs_lrgvr_kbd_set_grab (cmacs_lrgvr_focused_p ());
-      count += cmacs_lrgvr_kbd_read (f, hold_quit);
+      bool focused = cmacs_lrgvr_focused_p ();
+
+      cmacs_lrgvr_kbd_set_grab (focused);
+      count += cmacs_lrgvr_kbd_read (f, hold_quit, focused);
     }
 
   if (lrg_vr_service_should_quit (vr_service ()))
@@ -2496,13 +2513,19 @@ PREFIX-eye.png gets the left eye of the next headset frame, lasers and
 keyboard included; PREFIX-frame.png gets the flat Emacs frame as last
 captured onto the panels.  The eye image appears once that frame is
 drawn -- a moment later, and not while the headset is asleep.  Return
-the list of the two file names.  */)
+the list of the two file names.
+
+Signals `cmacs-gsurf-secret-hold' while a gsurf page is under a secret
+hold.  */)
   (Lisp_Object prefix)
 {
   Lisp_Object eye, flat;
 
   check_vr_active ();
   CHECK_STRING (prefix);
+#ifdef HAVE_CMACS_GSURF_LRG
+  cmacs_gsurf_lrg_require_capture (vr.f, true);
+#endif
   prefix = Fexpand_file_name (prefix, Qnil);
   eye = concat2 (prefix, build_string ("-eye.png"));
   flat = concat2 (prefix, build_string ("-frame.png"));

@@ -88,6 +88,8 @@
 (declare-function cmacs-gsurf--live-buffers "cmacs-gsurf" ())
 (declare-function cmacs-gsurf--normalize-url "cmacs-gsurf" (input))
 (declare-function cmacs-gsurf--mcp-target "cmacs-gsurf" (&optional name))
+(declare-function cmacs-gsurf--read-url "cmacs-gsurf" (prompt &optional default))
+(declare-function cmacs-gsurf-known-uri "cmacs-gsurf" (buffer))
 (defvar cmacs-gsurf-home-url)
 (defvar cmacs-gsurf-mode-map)
 
@@ -300,7 +302,7 @@ Vimium's `gi': type straight away; Escape returns to Emacs."
 
 (defun cmacs-gsurf--current-host (buffer)
   "The host of BUFFER's current URI, or nil."
-  (let ((uri (ignore-errors (cmacs-gsurf-get-uri buffer))))
+  (let ((uri (cmacs-gsurf-known-uri buffer)))
     (and uri (url-host (url-generic-parse-url uri)))))
 
 (defun cmacs-gsurf-cookie-add (name value domain &optional path secure)
@@ -346,7 +348,7 @@ session; use a container for a per-identity proxy."
 (defun cmacs-gsurf--current-uri-or-home ()
   "The current gsurf buffer's URI, else `cmacs-gsurf-home-url'."
   (or (and (derived-mode-p 'cmacs-gsurf-mode)
-           (ignore-errors (cmacs-gsurf-get-uri (current-buffer))))
+           (cmacs-gsurf-known-uri (current-buffer)))
       cmacs-gsurf-home-url))
 
 (defun cmacs-gsurf-open-in-container (url container)
@@ -355,8 +357,9 @@ CONTAINER is a container id, \"temporary\" (a fresh throw-away
 container) or \"default\".  The current gsurf buffer, if any, is
 recorded as the opener."
   (interactive
-   (list (read-string (format-prompt "URL" (cmacs-gsurf--current-uri-or-home))
-                      nil nil (cmacs-gsurf--current-uri-or-home))
+   (list (cmacs-gsurf--read-url
+          (format-prompt "URL" (cmacs-gsurf--current-uri-or-home))
+          (cmacs-gsurf--current-uri-or-home))
          (cmacs-gsurf--read-container "Container: ")))
   (let* ((opener (and (derived-mode-p 'cmacs-gsurf-mode) (current-buffer)))
          (buf (cmacs-gsurf--open url container opener)))
@@ -367,8 +370,9 @@ recorded as the opener."
   "Open URL in a new gsurf buffer in a new temporary container.
 Its cookies and storage vanish shortly after the buffer is killed."
   (interactive
-   (list (read-string (format-prompt "URL" (cmacs-gsurf--current-uri-or-home))
-                      nil nil (cmacs-gsurf--current-uri-or-home))))
+   (list (cmacs-gsurf--read-url
+          (format-prompt "URL" (cmacs-gsurf--current-uri-or-home))
+          (cmacs-gsurf--current-uri-or-home))))
   (cmacs-gsurf-open-in-container url "temporary"))
 
 (defun cmacs-gsurf-reopen-in-container (container)
@@ -378,7 +382,7 @@ buffer (same opener) in CONTAINER, shows it in this window and kills
 the old one."
   (interactive (list (cmacs-gsurf--read-container "Reopen in container: ")))
   (let* ((old (cmacs-gsurf--target-buffer))
-         (uri (or (cmacs-gsurf-get-uri old) cmacs-gsurf-home-url))
+         (uri (or (cmacs-gsurf-known-uri old) cmacs-gsurf-home-url))
          (buf (cmacs-gsurf--open uri container
                                  (bound-and-true-p cmacs-gsurf--opener))))
     (switch-to-buffer buf)

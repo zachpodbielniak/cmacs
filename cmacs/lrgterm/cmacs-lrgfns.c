@@ -85,6 +85,32 @@ lrg_set_cursor_color (struct frame *f, Lisp_Object arg, Lisp_Object oldval)
     }
 }
 
+static void
+lrg_set_cursor_type (struct frame *f, Lisp_Object arg, Lisp_Object oldval)
+{
+  (void) oldval;
+  set_frame_cursor_types (f, arg);
+}
+
+static void
+lrg_set_internal_border_width (struct frame *f, Lisp_Object arg,
+                               Lisp_Object oldval)
+{
+  int border = check_int_nonnegative (arg);
+
+  (void) oldval;
+  if (border == FRAME_INTERNAL_BORDER_WIDTH (f))
+    return;
+  f->internal_border_width = border;
+  /* While the frame is being made its size is worked out later.  Not the
+     surface: a child frame never has one.  */
+  if (f->after_make_frame)
+    {
+      adjust_frame_size (f, -1, -1, 3, false, Qinternal_border_width);
+      SET_FRAME_GARBAGED (f);
+    }
+}
+
 /* Handler table -- order matches the frame-parameter table (see frame.c).
    Generic gui_* handlers are used where they suffice; lrg-specific colour
    setters are wired; the rest are NULL (skipped) for the v1 boot.  */
@@ -96,13 +122,13 @@ frame_parm_handler lrg_frame_parm_handlers[] =
     NULL,                       /* border_color */
     gui_set_border_width,
     lrg_set_cursor_color,
-    NULL,                       /* cursor_type */
+    lrg_set_cursor_type,
     gui_set_font,
     lrg_set_foreground_color,
     NULL,                       /* icon_name */
     NULL,                       /* icon_type */
     NULL,                       /* child_frame_border_width */
-    NULL,                       /* internal_border_width */
+    lrg_set_internal_border_width,
     gui_set_right_divider_width,
     gui_set_bottom_divider_width,
     NULL,                       /* menu_bar_lines */
@@ -292,6 +318,9 @@ The argument is an alist of frame parameters.  */)
                          NULL, NULL, RES_TYPE_STRING);
   gui_default_parameter (f, parms, Qcursor_color, build_string ("black"),
                          NULL, NULL, RES_TYPE_STRING);
+  /* Sets what the cursor is while it blinks off, too.  */
+  gui_default_parameter (f, parms, Qcursor_type, Qbox,
+                         NULL, NULL, RES_TYPE_SYMBOL);
 
   /* Set `display-type' before realizing faces: defface specs gate colours on
      (class color), which matches against this frame parameter.  Without it,

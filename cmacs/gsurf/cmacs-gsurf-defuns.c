@@ -45,6 +45,17 @@ cmacs_gsurf_require_no_secret (CmacsGsurfView *v)
               build_string (CMACS_GSURF_SECRET_HOLD_MESSAGE));
 }
 
+#ifdef HAVE_CMACS_GSURF_LRG
+/* The same gate for a picture of a whole --lrg frame.  */
+void
+cmacs_gsurf_lrg_require_capture (struct frame *f, bool all_panels)
+{
+  if (cmacs_gsurf_lrg_capture_held (f, all_panels))
+    xsignal1 (Qcmacs_gsurf_secret_hold,
+              build_string (CMACS_GSURF_SECRET_HOLD_MESSAGE));
+}
+#endif
+
 /* Convert a freshly g_malloc'd C string to a Lisp string (or nil),
    freeing the C string.  */
 static Lisp_Object
@@ -167,6 +178,17 @@ with the window showing the buffer.  */)
   cmacs_gsurf_view_place (v, frame, XFIXNUM (x), XFIXNUM (y),
                           XFIXNUM (width), XFIXNUM (height));
   return Qt;
+}
+
+DEFUN ("cmacs-gsurf--frame-going", Fcmacs_gsurf__frame_going,
+       Scmacs_gsurf__frame_going, 1, 1, 0,
+       doc: /* Take the web widgets out of FRAME, which is about to be deleted.
+GTK would destroy them with it, and their pages.  */)
+  (Lisp_Object frame)
+{
+  CHECK_FRAME (frame);
+  cmacs_gsurf_frame_going (frame);
+  return Qnil;
 }
 
 DEFUN ("cmacs-gsurf-hide", Fcmacs_gsurf_hide,
@@ -301,18 +323,26 @@ DEFUN ("cmacs-gsurf-can-go-forward-p", Fcmacs_gsurf_can_go_forward_p,
 
 DEFUN ("cmacs-gsurf-get-uri", Fcmacs_gsurf_get_uri,
        Scmacs_gsurf_get_uri, 1, 1, 0,
-       doc: /* Return the current URI of BUFFER's gsurf view, or nil.  */)
+       doc: /* Return the current URI of BUFFER's gsurf view, or nil.
+Signals `cmacs-gsurf-secret-hold' while a secret has been typed into the
+page: a script of the page can put the secret in its address.  */)
   (Lisp_Object buffer)
 {
-  return take_string (cmacs_gsurf_view_get_uri (require_view (buffer)));
+  CmacsGsurfView *v = require_view (buffer);
+  cmacs_gsurf_require_no_secret (v);
+  return take_string (cmacs_gsurf_view_get_uri (v));
 }
 
 DEFUN ("cmacs-gsurf-get-title", Fcmacs_gsurf_get_title,
        Scmacs_gsurf_get_title, 1, 1, 0,
-       doc: /* Return the current title of BUFFER's gsurf view, or nil.  */)
+       doc: /* Return the current title of BUFFER's gsurf view, or nil.
+Signals `cmacs-gsurf-secret-hold' while a secret has been typed into the
+page: a script of the page can put the secret in its title.  */)
   (Lisp_Object buffer)
 {
-  return take_string (cmacs_gsurf_view_get_title (require_view (buffer)));
+  CmacsGsurfView *v = require_view (buffer);
+  cmacs_gsurf_require_no_secret (v);
+  return take_string (cmacs_gsurf_view_get_title (v));
 }
 
 DEFUN ("cmacs-gsurf-get-progress", Fcmacs_gsurf_get_progress,
@@ -372,6 +402,47 @@ page (see `cmacs-gsurf-secret-hold-p').  */)
   cmacs_gsurf_require_no_secret (v);
   CHECK_STRING (script);
   cmacs_gsurf_view_run_js_cb (v, utf8 (script), callback);
+  return Qt;
+}
+
+DEFUN ("cmacs-gsurf-scroll", Fcmacs_gsurf_scroll,
+       Scmacs_gsurf_scroll, 3, 4, 0,
+       doc: /* Scroll BUFFER's page by DX, DY.
+UNIT says in what: nil for CSS pixels, `screen' for page widths and
+heights of the view (0.5 is half a screen), `edge' for the end of the
+page a negative or positive DY points to.
+
+Works under a secret hold, which refuses `cmacs-gsurf-run-javascript':
+the script is made here from the numbers alone, and nothing comes back.  */)
+  (Lisp_Object buffer, Lisp_Object dx, Lisp_Object dy, Lisp_Object unit)
+{
+  CmacsGsurfView *v = require_view (buffer);
+  /* A double of this size prints in at most 32 characters.  */
+  const double limit = 1e9;
+  char xs[64], ys[64], js[256];
+  double x, y;
+
+  CHECK_NUMBER (dx);
+  CHECK_NUMBER (dy);
+  x = XFLOATINT (dx);
+  y = XFLOATINT (dy);
+  /* False for a NaN too.  */
+  if (!(x >= -limit && x <= limit && y >= -limit && y <= limit))
+    args_out_of_range (dx, dy);
+  cmacs_gsurf_format_number (xs, sizeof xs, x);
+  cmacs_gsurf_format_number (ys, sizeof ys, y);
+  if (NILP (unit))
+    snprintf (js, sizeof js, "window.scrollBy(%s,%s);", xs, ys);
+  else if (EQ (unit, intern_c_string ("screen")))
+    snprintf (js, sizeof js,
+              "window.scrollBy(window.innerWidth*(%s),"
+              "window.innerHeight*(%s));", xs, ys);
+  else if (EQ (unit, intern_c_string ("edge")))
+    snprintf (js, sizeof js, "window.scrollTo(0,%s);",
+              y < 0 ? "0" : "document.body.scrollHeight");
+  else
+    xsignal2 (Qcmacs_gsurf_error, build_string ("unknown scroll unit"), unit);
+  cmacs_gsurf_view_run_js (v, js);
   return Qt;
 }
 
@@ -618,6 +689,7 @@ syms_of_cmacs_gsurf_defuns (void)
   defsubr (&Scmacs_gsurf_detach);
   defsubr (&Scmacs_gsurf_attached_p);
   defsubr (&Scmacs_gsurf_place);
+  defsubr (&Scmacs_gsurf__frame_going);
   defsubr (&Scmacs_gsurf_hide);
   defsubr (&Scmacs_gsurf_focus_page);
   defsubr (&Scmacs_gsurf_release_focus);
@@ -637,6 +709,7 @@ syms_of_cmacs_gsurf_defuns (void)
   defsubr (&Scmacs_gsurf_get_zoom);
   defsubr (&Scmacs_gsurf_run_javascript);
   defsubr (&Scmacs_gsurf_run_javascript_async);
+  defsubr (&Scmacs_gsurf_scroll);
   defsubr (&Scmacs_gsurf_add_user_script);
   defsubr (&Scmacs_gsurf_find);
   defsubr (&Scmacs_gsurf_find_next);

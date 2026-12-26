@@ -27,7 +27,12 @@ Refused: this gsurf page is under a secret hold until it navigates away
 @end example
 
 @noindent
-It never names the page, the field, the caller or what was typed.  An
+It never names the page, the field, the caller or what was typed.  The
+page's title and URI are reads too, because a script of the page can put
+the secret in either: the primitives refuse them, and while a hold lasts
+no title, URI, hovered link or @code{window.cmacs.send} message is pushed
+to Emacs.  Your mode line keeps the URI from before the hold
+(@code{cmacs-gsurf-known-uri}).  An
 asynchronous read whose answer arrives after a hold went on drops its
 answer the same way.
 
@@ -50,6 +55,13 @@ The paths it covers:
 @item @code{cmacs-gsurf-run-javascript-async}
 @tab Lisp: caret mode, gsurf-lite, the inspector, AI, deixis, ingest
 @tab refused; a late value becomes @code{""}
+@item @code{cmacs-gsurf-get-title}, @code{cmacs-gsurf-get-uri}
+@tab Lisp, @code{gsurf_get_title}, @code{gsurf_get_uri}
+@tab refused; @code{gsurf_list} and @code{gsurf_current} say
+@code{secret_hold} and leave both empty
+@item @code{lrg-capture-screen}, @code{cmacs-lrg-vr-screenshot}
+@tab Lisp, @code{lrgterm_dump_screen}
+@tab refused while a held page is in the picture (in 3D, while any is held)
 @item @code{cmacs-gsurf-snapshot}
 @tab Lisp, @code{gsurf_snapshot}, @code{Snapshot}, @samp{gsurf snapshot}
 @tab refused
@@ -71,7 +83,9 @@ The paths it covers:
 password fields always read as bullets
 @end multitable
 
-Navigation, reload, zoom, clicks, typing, cookies and actions are not
+A password typed inline into gsurf-lite is not in its buffer, which holds
+bullets.  Navigation, reload, zoom, scrolling
+(@code{cmacs-gsurf-scroll}), clicks, typing, cookies and actions are not
 reads and are not refused.  @code{cmacs-gsurf-send-key} sends typing and
 movement only: a key with control, meta or super, and shift with a
 movement or deletion key, can put page text on a clipboard, so on a held

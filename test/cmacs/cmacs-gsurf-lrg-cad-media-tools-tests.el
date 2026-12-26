@@ -302,6 +302,13 @@ helper and primitive the tools reach."
                       (lambda (&rest _) buffers))
                      ((symbol-function 'cmacs-gsurf-get-uri)
                       (lambda (b &rest _) (nth 1 (funcall spec-of b))))
+                     ;; What the rules judge a view by, and names: both
+                     ;; are cmacs-gsurf.el's, which is not loaded.
+                     ((symbol-function 'cmacs-gsurf-known-uri)
+                      (lambda (b &rest _) (nth 1 (funcall spec-of b))))
+                     ((symbol-function 'cmacs-gsurf-buffer-named)
+                      (lambda (name &optional among)
+                        (car (memq (get-buffer name) (or among buffers)))))
                      ((symbol-function 'cmacs-gsurf-get-title)
                       (lambda (b &rest _) (nth 2 (funcall spec-of b))))
                      ((symbol-function 'cmacs-gsurf-get-progress)
@@ -799,6 +806,59 @@ helper and primitive the tools reach."
           (should (eq (car (cmacs-libregnum-tools--undo-request "mesh.build"))
                       'irreversible)))))))
 
+(ert-deftest cmacs-ftools-test-lrgeditor-action-allowlist ()
+  "`lrgeditor_action' passes on what is listed and refuses the rest.
+run.start starts a program a file names; the protocol tools refused it
+and this one did not."
+  (cmacs-ftools-tests--with-family "libregnum" '(cmacs-lrgeditor)
+    (let ((shell (get-buffer-create "*lrgeditor*"))
+          (unsaved nil) (enabled t) (ran nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'cmacs-lrgeditor-attached-p)
+                     (lambda (&rest _) t))
+                    ((symbol-function 'cmacs-libregnum-editor-active-p)
+                     (lambda (&rest _) t))
+                    ((symbol-function 'cmacs-lrgeditor-unsaved)
+                     (lambda (&rest _) unsaved))
+                    ((symbol-function 'cmacs-lrgeditor-actions)
+                     (lambda (&rest _) '("file.save" "run.start" "new.one")))
+                    ((symbol-function 'cmacs-lrgeditor-activate-action)
+                     (lambda (_buf id &rest _) (push id ran) enabled)))
+            (dolist (id '("file.save" "edit.undo" "edit.redo" "view.top"
+                          "view.zoom-in" "tool.move" "play.stop"
+                          "node.group" "file.new-level"))
+              (should (equal (cmacs-ftools-tests--call "lrgeditor_action"
+                                                       "id" id)
+                             "done"))
+              (should (equal (pop ran) id)))
+            (dolist (id '("run.start" "run.stop" "script.run" "script.reload"
+                          "debug.continue" "code.save" "play.start"
+                          "file.open-project" "file.open-level" "file.reload"
+                          "file.import-scene" "file.export" "file.quit"
+                          "edit.paste" "node.attach-script"
+                          "node.instantiate-prefab" "tools.open-level-yaml"
+                          "data.revert" "added.later" "" "FILE.SAVE"))
+              (should (string-match-p
+                       "\\`Error: .*not available here"
+                       (cmacs-ftools-tests--call "lrgeditor_action" "id" id)))
+              (should-not ran))
+            ;; A listed action the shell will not run right now.
+            (setq enabled nil)
+            (should (equal (cmacs-ftools-tests--call "lrgeditor_action"
+                                                     "id" "edit.undo")
+                           "Error: Unknown or disabled action: edit.undo"))
+            ;; The person's level goes only when the person says so.
+            (setq unsaved '("one.rlevel") ran nil)
+            (should (string-match-p
+                     "one\\.rlevel"
+                     (cmacs-ftools-tests--call "lrgeditor_action"
+                                               "id" "file.new-level")))
+            (should-not ran)
+            ;; And only what it takes is listed.
+            (should (equal (cmacs-ftools-tests--call "lrgeditor_actions")
+                           "file.save")))
+        (kill-buffer shell)))))
+
 (ert-deftest cmacs-ftools-test-lrgeditor-shell-and-panel ()
   "The shell's own actions are preferred when the shell is the editor."
   (cmacs-ftools-tests--with-family "libregnum" '(cmacs-lrgeditor)
@@ -813,7 +873,7 @@ helper and primitive the tools reach."
                     ((symbol-function 'cmacs-lrgeditor-activate-action)
                      (lambda (_buf id &rest _)
                        (push (list 'action id) calls)
-                       (not (equal id "no.such"))))
+                       t))
                     ((symbol-function 'cmacs-libregnum-editor-play)
                      (lambda (&rest _) (push '(play) calls) t))
                     ((symbol-function 'cmacs-libregnum-editor-select)
@@ -838,9 +898,10 @@ helper and primitive the tools reach."
             (should (equal (cmacs-ftools-tests--call "lrgeditor_play")
                            "playing"))
             (should (equal calls '((action "play.start"))))
-            (should (equal (cmacs-ftools-tests--call "lrgeditor_action"
-                                                     "id" "no.such")
-                           "Error: Unknown or disabled action: no.such"))
+            (should (string-prefix-p
+                     "Error: The action no.such is not available here"
+                     (cmacs-ftools-tests--call "lrgeditor_action"
+                                               "id" "no.such")))
             ;; The old name is the same tool.
             (setq calls nil)
             (should (equal (cmacs-ftools-tests--call "lrg_editor_select"
@@ -895,7 +956,8 @@ helper and primitive the tools reach."
   (cmacs-ftools-tests--with-family "cad" '(cmacs-cad-mcp cmacs-cad-slicer)
     (let ((calls nil))
       (cl-letf (((symbol-function 'cmacs-cad-mcp-eval)
-                 (lambda (&rest _) "error: Wrong type argument: numberp"))
+                 (lambda (_path callback)
+                   (funcall callback "error: Wrong type argument: numberp")))
                 ((symbol-function 'cmacs-cad-mcp-params)
                  (lambda (&rest _) "width = 10"))
                 ((symbol-function 'cmacs-cad-mcp-export)
@@ -940,6 +1002,8 @@ helper and primitive the tools reach."
     (let ((callback nil) (exported nil))
       (cl-letf (((symbol-function 'cmacs-cad-export)
                  (lambda (&rest args) (setq exported args)))
+                ((symbol-function 'cmacs-cad-slicer-temp-stl)
+                 (lambda () "/stage/p.stl"))
                 ((symbol-function 'cmacs-cad-slice)
                  (lambda (_stl _out _extra cb &rest _) (setq callback cb))))
         (should (plist-get (cmacs-capability-describe-tool "cad_slice")
@@ -949,7 +1013,7 @@ helper and primitive the tools reach."
           ;; Started and returned: the slicer has not finished.
           (should-not (car cell))
           (should (equal (car exported) "/p.cad"))
-          (should (eq (nth 2 exported) 'stl))
+          (should (equal (cdr exported) '("/stage/p.stl" stl)))
           (funcall callback 'done "/stage/p.gcode")
           (should (equal (car cell) '(ok "sliced: /stage/p.gcode")))
           ;; A second report cannot answer twice.
@@ -1072,6 +1136,8 @@ helper and primitive the tools reach."
     (let ((spawned nil) (sources nil))
       (cl-letf (((symbol-function 'cmacs-vidstudio-serialize)
                  (lambda (&rest _) "(vstudio)"))
+                ((symbol-function 'cmacs-vidstudio-export-quality)
+                 (lambda (&rest _) '(31)))
                 ((symbol-function 'make-process)
                  (lambda (&rest args)
                    (setq spawned (list args (copy-sequence
@@ -1109,13 +1175,61 @@ helper and primitive the tools reach."
                 ;; ... and the path travels in the environment.
                 (should (member (concat "CMACS_VIDSTUDIO_EXPORT_OUT=" evil)
                                 env))
-                (should (member "CMACS_VIDSTUDIO_EXPORT_FORMAT=gif" env))))
+                (should (member "CMACS_VIDSTUDIO_EXPORT_FORMAT=gif" env))
+                ;; What the open project was set to, which its file lacks.
+                (should (member "CMACS_VIDSTUDIO_EXPORT_CRF=31" env))
+                (should (member "CMACS_VIDSTUDIO_EXPORT_BITRATE=" env))))
           ;; The serialized project the tool wrote for the child.
           (dolist (s sources)
             (when s
               (ignore-errors
                 (delete-file (substring s (length
                                            "CMACS_VIDSTUDIO_EXPORT_SRC=")))))))))))
+
+(ert-deftest cmacs-ftools-test-gsurf-a-held-page-says-nothing-of-itself ()
+  "Under a secret hold no tool gives a page's title or URI.
+A script of the page can have put the secret in them.  The page is still
+judged by its URI from before the hold, so an excluded one stays hidden."
+  (skip-unless (fboundp 'cmacs-gsurf-supported-p))
+  (require 'cmacs-gsurf)
+  (cmacs-ftools-tests--with-family "gsurf"
+      '(cmacs-gsurf-lite cmacs-gsurf-downloads cmacs-redact)
+    (let* ((buf (generate-new-buffer "*gsurf-held*"))
+           (cmacs-gsurf--buffers (list buf))
+           (refuse (lambda (_)
+                     (signal 'cmacs-gsurf-secret-hold '("Refused: held"))))
+           (excluded nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'cmacs-gsurf-attached-p) #'always)
+                    ((symbol-function 'cmacs-gsurf-secret-hold-p) #'always)
+                    ((symbol-function 'cmacs-gsurf-get-uri) refuse)
+                    ((symbol-function 'cmacs-gsurf-get-title) refuse)
+                    ((symbol-function 'cmacs-gsurf-get-progress)
+                     (lambda (_) 1.0))
+                    ((symbol-function 'cmacs-redact-text) #'identity)
+                    ((symbol-function 'cmacs-redact-url)
+                     (lambda (u)
+                       (and (not (and excluded
+                                      (string-search "bank" u)))
+                            u))))
+            (with-current-buffer buf
+              (setq cmacs-gsurf--page-uri "https://bank.example/"))
+            (dolist (tool '("gsurf_get_uri" "gsurf_get_title"))
+              (let ((out (condition-case err
+                             (format "%s" (cmacs-ftools-tests--call
+                                           tool "buffer" (buffer-name buf)))
+                           (error (error-message-string err)))))
+                (should (string-search "Refused: held" out))))
+            (dolist (tool '("gsurf_list" "gsurf_current"))
+              (let ((out (format "%s" (cmacs-ftools-tests--call tool))))
+                (should (string-search "secret_hold" out))
+                (should-not (string-search "bank.example" out))))
+            (setq excluded t)
+            (should-not (string-search
+                         "gsurf-held"
+                         (format "%s" (cmacs-ftools-tests--call
+                                       "gsurf_list")))))
+        (kill-buffer buf)))))
 
 (provide 'cmacs-gsurf-lrg-cad-media-tools-tests)
 

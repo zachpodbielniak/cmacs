@@ -550,7 +550,7 @@ lrg_draw_glyph_string (struct glyph_string *s)
            pgtk_clear_glyph_string_rect.  */
         if (s->hl == DRAW_CURSOR)
           {
-            g_autoptr (GrlColor) bg = lrg_color (s->face->background);
+            g_autoptr (GrlColor) bg = lrg_color (s->xgcv.background);
             lrg_frame_surface_fill_rect (surf, s->x, s->y,
                                          s->background_width, s->height, bg);
           }
@@ -781,6 +781,37 @@ lrg_update_end (struct frame *f)
 }
 
 #ifdef HAVE_CMACS_LIBREGNUM
+#ifdef HAVE_CMACS_GSURF_LRG
+/* PAGE's texture with its present pixels in it, or NULL.  */
+static GrlTexture *
+lrg_texture_for_page (struct cmacs_gsurf_lrg_page *page)
+{
+  if (page->texture == NULL || page->tex_w != page->w
+      || page->tex_h != page->h)
+    {
+      g_autoptr (GrlColor) clear = grl_color_new (0, 0, 0, 0);
+      g_autoptr (GrlImage) img = grl_image_new_color (page->w, page->h, clear);
+
+      g_clear_object (&page->texture);
+      grl_image_set_format (img, GRL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+      page->texture = grl_texture_new_from_image (img);
+      page->tex_w = page->w;
+      page->tex_h = page->h;
+      page->fresh = true;
+    }
+  if (page->texture != NULL && page->fresh)
+    {
+      g_autoptr (GrlRectangle) rect
+        = grl_rectangle_new (0.0f, 0.0f, (gfloat) page->w, (gfloat) page->h);
+
+      grl_texture_update_rec ((GrlTexture *) page->texture, rect,
+                              page->pixels);
+      page->fresh = false;
+    }
+  return (GrlTexture *) page->texture;
+}
+#endif
+
 /* Composite cmacs-libregnum 3D buffers into the lrg frame.  Mirrors the pgtk
    overlay (cmacs_libregnum_overlay_paint) but draws the view's FBO colour
    texture through the LrgFrameSurface instead of a cairo blit.  The view's
@@ -836,18 +867,23 @@ lrg_paint_libregnum_window (struct frame *f, LrgFrameSurface *surf, Lisp_Object 
              readback is top-down (cairo origin top-left), so no Y-flip. */
           if (tex == NULL)
             {
-              int px = WINDOW_LEFT_PIXEL_EDGE (win);
-              int py = WINDOW_TOP_PIXEL_EDGE  (win);
-              int pw = WINDOW_PIXEL_WIDTH      (win);
-              int ph = WINDOW_PIXEL_HEIGHT     (win);
-              int gw = 0, gh = 0;
-              GrlTexture *gtex
-                = cmacs_gsurf_lrg_texture_for_window (contents, pw, ph,
-                                                      &gw, &gh);
-              if (gtex != NULL && gw > 0 && gh > 0)
+              /* The text area, as above: the mode line and the header line
+                 are the user's, not the page's.  lrg_view_at_pixel
+                 (cmacs-gsurf-lrg.c) maps clicks with the same box.  */
+              int px, py, pw, ph;
+              struct cmacs_gsurf_lrg_page *page = NULL;
+              GrlTexture *gtex = NULL;
+
+              window_box (win, TEXT_AREA, &px, &py, &pw, &ph);
+              if (pw > 0 && ph > 0)
+                page = cmacs_gsurf_lrg_page_for_window (contents, pw, ph);
+              if (page != NULL)
+                gtex = lrg_texture_for_page (page);
+              if (gtex != NULL)
                 {
                   g_autoptr (GrlRectangle) gsrc
-                    = grl_rectangle_new (0.0f, 0.0f, (gfloat) gw, (gfloat) gh);
+                    = grl_rectangle_new (0.0f, 0.0f, (gfloat) page->w,
+                                         (gfloat) page->h);
                   g_autoptr (GrlColor) gwhite
                     = grl_color_new (255, 255, 255, 255);
                   lrg_frame_surface_draw_texture_region
@@ -1629,6 +1665,42 @@ static const struct lrg_keymap lrg_function_keys[] =
     { GRL_KEY_PAGE_DOWN, 0xff56 }, /* Next      */
     { GRL_KEY_HOME,      0xff50 }, /* Home      */
     { GRL_KEY_END,       0xff57 }, /* End       */
+    { GRL_KEY_F1,        0xffbe }, /* F1        */
+    { GRL_KEY_F2,        0xffbf }, /* F2        */
+    { GRL_KEY_F3,        0xffc0 }, /* F3        */
+    { GRL_KEY_F4,        0xffc1 }, /* F4        */
+    { GRL_KEY_F5,        0xffc2 }, /* F5        */
+    { GRL_KEY_F6,        0xffc3 }, /* F6        */
+    { GRL_KEY_F7,        0xffc4 }, /* F7        */
+    { GRL_KEY_F8,        0xffc5 }, /* F8        */
+    { GRL_KEY_F9,        0xffc6 }, /* F9        */
+    { GRL_KEY_F10,       0xffc7 }, /* F10       */
+    { GRL_KEY_F11,       0xffc8 }, /* F11       */
+    { GRL_KEY_F12,       0xffc9 }, /* F12       */
+    { GRL_KEY_KB_MENU,   0xff67 }, /* Menu      */
+    { GRL_KEY_PRINT_SCREEN, 0xff61 }, /* Print  */
+    { GRL_KEY_PAUSE,     0xff13 }, /* Pause     */
+  };
+
+/* The keypad: its keysym with Num Lock on, and without.  Those of the
+   operators do not depend on it.  */
+static const struct { int grl; int on; int off; } lrg_keypad_keys[] =
+  {
+    { GRL_KEY_KP_0,        0xffb0, 0xff9e }, /* KP_Insert */
+    { GRL_KEY_KP_1,        0xffb1, 0xff9c }, /* KP_End    */
+    { GRL_KEY_KP_2,        0xffb2, 0xff99 }, /* KP_Down   */
+    { GRL_KEY_KP_3,        0xffb3, 0xff9b }, /* KP_Next   */
+    { GRL_KEY_KP_4,        0xffb4, 0xff96 }, /* KP_Left   */
+    { GRL_KEY_KP_5,        0xffb5, 0xff9d }, /* KP_Begin  */
+    { GRL_KEY_KP_6,        0xffb6, 0xff98 }, /* KP_Right  */
+    { GRL_KEY_KP_7,        0xffb7, 0xff95 }, /* KP_Home   */
+    { GRL_KEY_KP_8,        0xffb8, 0xff97 }, /* KP_Up     */
+    { GRL_KEY_KP_9,        0xffb9, 0xff9a }, /* KP_Prior  */
+    { GRL_KEY_KP_DECIMAL,  0xffae, 0xff9f }, /* KP_Delete */
+    { GRL_KEY_KP_DIVIDE,   0xffaf, 0xffaf },
+    { GRL_KEY_KP_MULTIPLY, 0xffaa, 0xffaa },
+    { GRL_KEY_KP_SUBTRACT, 0xffad, 0xffad },
+    { GRL_KEY_KP_ADD,      0xffab, 0xffab },
   };
 
 /* X keysym for the non-character GrlKey K (for NON_ASCII_KEYSTROKE_EVENT),
@@ -1642,6 +1714,47 @@ lrg_keysym_for (GrlKey k)
     if (lrg_function_keys[i].grl == (int) k)
       return lrg_function_keys[i].keysym;
   return 0;
+}
+
+/* The same for a keypad key, or 0 when it is to be typed as text: GLFW
+   sends the character it makes then, and both would be the key twice.
+   There is no character with Control or Meta held (MODS), nor for a key
+   that moves point because Num Lock is off.  */
+static int
+lrg_keypad_keysym_for (GrlKey k, int mods, bool num_lock)
+{
+  size_t i;
+
+  for (i = 0; i < countof (lrg_keypad_keys); i++)
+    if (lrg_keypad_keys[i].grl == (int) k)
+      {
+        int sym = num_lock ? lrg_keypad_keys[i].on : lrg_keypad_keys[i].off;
+
+        if ((mods & (ctrl_modifier | meta_modifier)) != 0
+            || sym != lrg_keypad_keys[i].on)
+          return sym;
+        return 0;
+      }
+  return 0;
+}
+
+/* GLFW_MOD_NUM_LOCK, reported because of GLFW_LOCK_KEY_MODS
+   (cmacs-lrgwindow.c).  */
+#define LRG_EVENT_MOD_NUM_LOCK 0x20
+
+/* The keysym for K with the modifiers MODS, the keypad included.  Num
+   Lock counts as on until an event has said otherwise: a digit is then
+   typed, and not a motion made up.  */
+static int
+lrg_keysym_with_mods (GrlKey k, int mods)
+{
+  int keysym = lrg_keysym_for (k);
+
+  if (keysym != 0)
+    return keysym;
+  return lrg_keypad_keysym_for
+    (k, mods, (grl_input_get_event_mods_serial () == 0
+               || (grl_input_get_event_mods () & LRG_EVENT_MOD_NUM_LOCK) != 0));
 }
 
 /* Return the live output_lrg frame that OWNS the raylib window, or NULL.
@@ -2130,6 +2243,11 @@ lrg_keylog_on (void)
    repeat via the char queue, so they are NOT tracked here.  */
 static GrlKey lrg_repeat_key = GRL_KEY_NULL;
 
+/* Whether that key went to a gsurf page and not to Emacs.  Its repeats go
+   where it went, or nowhere: a key held while the focus moves (RET, which
+   gives a page the focus) is not meant for the other side.  */
+static bool lrg_repeat_to_page;
+
 /* The character that key made when it is a printable one: what the layout
    has there, not what a US keyboard would (see lrg_take_chord_char).  */
 static int lrg_repeat_char;
@@ -2150,7 +2268,7 @@ static int
 lrg_emit_special_key (struct frame *f, struct input_event *hold_quit,
                       GrlKey k, int c, int mods)
 {
-  int keysym = lrg_keysym_for (k);
+  int keysym = lrg_keysym_with_mods (k, mods);
 
   if (keysym != 0)
     {
@@ -2285,7 +2403,7 @@ lrg_drain_keys (struct frame *f, struct input_event *hold_quit, int mods)
       bool printable;
 
       k = lrg_keyq[i];
-      keysym = lrg_keysym_for (k);
+      keysym = lrg_keysym_with_mods (k, km);
       printable = lrg_printable_key (k);
 
       if (keysym != 0 || (printable && kcm))
@@ -2304,6 +2422,7 @@ lrg_drain_keys (struct frame *f, struct input_event *hold_quit, int mods)
           count += lrg_emit_special_key (f, hold_quit, k, c, km);
           lrg_repeat_key = k;
           lrg_repeat_char = c;
+          lrg_repeat_to_page = false;
           lrg_keyq_wait = 0;
           i++;
         }
@@ -2339,7 +2458,8 @@ lrg_drain_keys (struct frame *f, struct input_event *hold_quit, int mods)
         }
       else
         {
-          /* A modifier or unmapped/keypad key: drop it. */
+          /* A modifier or unmapped key, or a keypad key whose character
+             is text (it trails, below): drop it. */
           if (lrg_keylog_on ())
             fprintf (stderr, "[lrgkey] key=%d -> skipped (modifier/unmapped)\n",
                      (int) k);
@@ -2380,6 +2500,20 @@ lrg_drain_keys (struct frame *f, struct input_event *hold_quit, int mods)
 }
 
 #ifdef HAVE_CMACS_GSURF_LRG
+/* Send the focused page a key that types no text: its keysym, or for a
+   printable one with Ctrl/Meta held the character C.  For the press and the
+   repeats alike, as lrg_emit_special_key is for Emacs.  */
+static void
+lrg_send_special_key_to_gsurf (struct frame *f, GrlKey k, int c, int mods)
+{
+  int keysym = lrg_keysym_with_mods (k, mods);
+
+  if (keysym != 0)
+    cmacs_gsurf_lrg_handle_key (f, keysym, 0, mods);
+  else if (c != 0 && (mods & (ctrl_modifier | meta_modifier)) != 0)
+    cmacs_gsurf_lrg_handle_key (f, 0, c, mods);
+}
+
 /* When a gsurf-lrg web page holds focus, route raylib keys to it instead of
    to Emacs.  Escape always returns control to Emacs (releases page focus).
    Reuses the same key/char primitives as lrg_drain_keys so the queues are
@@ -2403,19 +2537,24 @@ lrg_route_keys_to_gsurf (struct frame *f, int mods)
              Emacs -- Escape is always "return to the editor".  */
           cmacs_gsurf_lrg_handle_key (f, 0xFF1B /* XK_Escape */, 0, mods);
           cmacs_gsurf_release_focus ();
+          lrg_repeat_key = GRL_KEY_NULL;
           continue;
         }
-      keysym = lrg_keysym_for (k);
+      keysym = lrg_keysym_with_mods (k, mods);
       printable = lrg_printable_key (k);
-      if (keysym != 0)
-        cmacs_gsurf_lrg_handle_key (f, keysym, 0, mods);
-      else if (printable && kcm)
+      if (keysym != 0 || (printable && kcm))
         {
           /* Ctrl/Meta + printable: send the layout's character, a letter in
              lower case, so the page sees e.g. C-a / C-c. */
-          int c = lrg_take_chord_char ((int) k, (mods & shift_modifier) != 0,
-                                       true);
-          cmacs_gsurf_lrg_handle_key (f, 0, c < 128 ? c_tolower (c) : c, mods);
+          int c = (keysym != 0 ? 0
+                   : lrg_take_chord_char ((int) k,
+                                          (mods & shift_modifier) != 0, true));
+          if (c < 128)
+            c = c_tolower (c);
+          lrg_send_special_key_to_gsurf (f, k, c, mods);
+          lrg_repeat_key = k;
+          lrg_repeat_char = c;
+          lrg_repeat_to_page = true;
         }
       /* plain printable keys are delivered as text below */
     }
@@ -2606,11 +2745,25 @@ lrg_read_socket (struct terminal *terminal, struct input_event *hold_quit)
      fire once per physical press (e.g. holding C-e would not scroll).  */
   if (lrg_repeat_key != GRL_KEY_NULL)
     {
-      if (!grl_input_is_key_down (lrg_repeat_key))
+      bool to_page = false;
+
+#ifdef HAVE_CMACS_GSURF_LRG
+      to_page = cmacs_gsurf_lrg_page_focused_p (f);
+#endif
+      if (!grl_input_is_key_down (lrg_repeat_key)
+          || to_page != lrg_repeat_to_page)
         lrg_repeat_key = GRL_KEY_NULL;
       else if (grl_input_is_key_pressed_repeat (lrg_repeat_key))
-        count += lrg_emit_special_key (f, hold_quit, lrg_repeat_key,
-                                       lrg_repeat_char, mods);
+        {
+#ifdef HAVE_CMACS_GSURF_LRG
+          if (to_page)
+            lrg_send_special_key_to_gsurf (f, lrg_repeat_key,
+                                           lrg_repeat_char, mods);
+          else
+#endif
+            count += lrg_emit_special_key (f, hold_quit, lrg_repeat_key,
+                                           lrg_repeat_char, mods);
+        }
     }
 
   /* 3D spatial navigation (precedes the generic mouse handling on a 3D lrg
@@ -3332,7 +3485,40 @@ lrg_focus_frame (struct frame *f, bool noactivate)
 void
 lrg_free_frame_resources (struct frame *f)
 {
+  struct lrg_display_info *dpyinfo
+    = FRAME_LRG_OUTPUT (f) != NULL ? FRAME_LRG_DISPLAY_INFO (f) : NULL;
+
   block_input ();
+  if (dpyinfo != NULL)
+    {
+      if (FRAME_LRG_SURFACE (f) != NULL)
+        lrg_window_make_current ();
+      /* The image cache goes with its last frame, and with it the textures
+         of its images -- while the GL context that has them is still there.
+         They cannot stay: in the next window's context their names are other
+         textures.  */
+      free_frame_faces (f);
+      /* The glyph atlas is the display's, but its texture is the window's.
+         The next frame makes a new one (lrg_frame_glyph_atlas).  */
+      if (FRAME_LRG_SURFACE (f) != NULL)
+        {
+          g_clear_object (&dpyinfo->glyph_atlas);
+#ifdef HAVE_CMACS_GSURF_LRG
+          cmacs_gsurf_lrg_window_going ();
+#endif
+        }
+
+      /* The focus was this frame's: were it to stay, the next frame would
+         never be told that it has it (see lrg_read_socket).  */
+      if (dpyinfo->pgtk.x_focus_frame == f)
+        dpyinfo->pgtk.x_focus_frame = NULL;
+      if (dpyinfo->pgtk.highlight_frame == f)
+        dpyinfo->pgtk.highlight_frame = NULL;
+      if (dpyinfo->pgtk.last_mouse_frame == f)
+        dpyinfo->pgtk.last_mouse_frame = NULL;
+      if (MOUSE_HL_INFO (f)->mouse_face_mouse_frame == f)
+        reset_mouse_highlight (MOUSE_HL_INFO (f));
+    }
   lrg_window_destroy (f);
   if (FRAME_LRG_OUTPUT (f) != NULL)
     {
@@ -3825,7 +4011,10 @@ selected frame and must be an lrg (libregnum) frame.  Returns FILENAME.
 This repaints the frame from its current glyph matrix into the back buffer,
 reads the pixels back, and writes them out -- it does not depend on any
 external screen capture, so it works as a deterministic rendering oracle for
-tests and as the basis of the lrgterm_dump_screen MCP tool.  */)
+tests and as the basis of the lrgterm_dump_screen MCP tool.
+
+Signals `cmacs-gsurf-secret-hold' when a gsurf page in the picture is under
+a secret hold.  */)
   (Lisp_Object filename, Lisp_Object frame)
 {
   struct frame *f = decode_window_system_frame (frame);
@@ -3839,6 +4028,10 @@ tests and as the basis of the lrgterm_dump_screen MCP tool.  */)
   surf = FRAME_LRG_SURFACE (f);
   if (surf == NULL)
     error ("lrg frame has no surface");
+#ifdef HAVE_CMACS_GSURF_LRG
+  /* A 3D scene shows other workspaces' windows too, as last drawn.  */
+  cmacs_gsurf_lrg_require_capture (f, LRG_IS_3D_SURFACE (surf) != FALSE);
+#endif
 
   encoded = ENCODE_FILE (filename);
 
@@ -3993,6 +4186,26 @@ DEFUN ("cmacs-lrgterm--present-count", Fcmacs_lrgterm__present_count,
   (void)
 {
   return make_int (lrg_n_presents);
+}
+
+DEFUN ("cmacs-lrgterm--keysym", Fcmacs_lrgterm__keysym,
+       Scmacs_lrgterm__keysym, 1, 3, 0,
+       doc: /* TESTING: the X keysym KEY, a GrlKey number, is sent as, or 0.
+MODS are the Emacs modifier bits held.  NUM-LOCK non-nil means it is on.
+0 is a key that is typed as text, or not mapped.  */)
+  (Lisp_Object key, Lisp_Object mods, Lisp_Object num_lock)
+{
+  int keysym;
+
+  CHECK_FIXNUM (key);
+  if (!NILP (mods))
+    CHECK_FIXNUM (mods);
+  keysym = lrg_keysym_for ((GrlKey) XFIXNUM (key));
+  if (keysym == 0)
+    keysym = lrg_keypad_keysym_for ((GrlKey) XFIXNUM (key),
+                                    NILP (mods) ? 0 : (int) XFIXNUM (mods),
+                                    !NILP (num_lock));
+  return make_fixnum (keysym);
 }
 
 DEFUN ("cmacs-lrgterm--inject-key", Fcmacs_lrgterm__inject_key,
@@ -4815,6 +5028,7 @@ syms_of_cmacs_lrgterm (void)
   defsubr (&Slrg_capture_screen);
   defsubr (&Slrg_popup_menu);
   defsubr (&Slrg_display_pixel_size);
+  defsubr (&Scmacs_lrgterm__keysym);
   defsubr (&Scmacs_lrgterm__inject_key);
   defsubr (&Scmacs_lrgterm__present_count);
   defsubr (&Scmacs_lrgterm_input_state);

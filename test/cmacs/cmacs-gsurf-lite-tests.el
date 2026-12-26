@@ -223,13 +223,61 @@ without point escaping the editable box."
         (dolist (ch '(?s ?e ?c))
           (let ((last-command-event ch))
             (cmacs-gsurf-lite--self-insert 1))))
-      ;; Visible text is masked...
-      (should (get-text-property pos 'display))
-      ;; ...but the logical value recovers the plaintext.
+      ;; The buffer has bullets and nothing else, for whoever reads it...
+      (should (string-search "•••" (buffer-substring-no-properties
+                                    pos (point-max))))
+      (should-not (string-search "s" (buffer-substring-no-properties
+                                      pos (point-max))))
+      ;; ...and the value is kept outside it.
       (let ((bounds (cmacs-gsurf-lite--field-bounds (point))))
         (should (equal (cmacs-gsurf-lite--field-value
                         (car bounds) (cdr bounds) "password")
                        "sec"))))))
+
+(ert-deftest cmacs-gsurf-lite-password-edits-keep-the-value ()
+  "Editing in the middle of the bullets edits the password there.
+Spaces are part of it, the last one too, and it is pushed to the page as
+typed."
+  (with-temp-buffer
+    (let ((shr-width 80) (pushed nil))
+      (cmacs-gsurf-lite--tag-input
+       (dom-node 'input '((type . "password") (name . "pass")
+                          (data-cmlite-id . "cml4"))))
+      (let* ((beg (cmacs-gsurf-lite-tests--first-field))
+             (type (lambda (text)
+                     (dolist (ch (string-to-list text))
+                       (let ((last-command-event ch))
+                         (cmacs-gsurf-lite--self-insert 1)))))
+             (value (lambda () (cmacs-gsurf-lite--password-value "cml4")))
+             (box (lambda ()
+                    (let ((b (cmacs-gsurf-lite--field-bounds beg)))
+                      (buffer-substring-no-properties (car b) (cdr b))))))
+        (cl-letf (((symbol-function 'cmacs-gsurf-lite--schedule-flush)
+                   #'ignore)
+                  ((symbol-function 'cmacs-gsurf-lite--set-field-quiet)
+                   (lambda (_buf id val) (push (cons id val) pushed))))
+          (goto-char beg)
+          (funcall type "hnter ")
+          (should (equal (funcall value) "hnter "))
+          (goto-char (1+ beg))
+          (funcall type "u")
+          (should (equal (funcall value) "hunter "))
+          (should (equal (string-trim-right (funcall box)) "•••••••"))
+          (should (= (length (funcall box)) 24))
+          (cmacs-gsurf-lite--delete-backward 1)
+          (cmacs-gsurf-lite--delete-forward 1)
+          (should (equal (funcall value) "hter "))
+          ;; In the padding, past the last bullet: the end is meant.
+          (goto-char (+ beg 15))
+          (funcall type "2")
+          (should (equal (funcall value) "hter 2"))
+          (goto-char (+ beg 15))
+          (cmacs-gsurf-lite--delete-backward 1)
+          (should (equal (funcall value) "hter "))
+          (should (equal (string-trim-right (funcall box)) "•••••"))
+          (cmacs-gsurf-lite--flush-pending)
+          (should (equal pushed '(("cml4" . "hter "))))
+          (should-not (string-match-p "[hter]\\{2\\}" (funcall box))))))))
 
 (ert-deftest cmacs-gsurf-lite-delete-backward-shrinks-value ()
   "DEL inside a field removes the preceding character from the value."

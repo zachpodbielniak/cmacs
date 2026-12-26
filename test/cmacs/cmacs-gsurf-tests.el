@@ -22,6 +22,9 @@
 (defvar cmacs-gsurf-remember-zoom)
 (defvar cmacs-gsurf-site-zoom-file)
 (defvar cmacs-gsurf-fill-secret-refusal)
+(defvar cmacs-gsurf-ai-max-chars)
+(defvar cmacs-gsurf--buffers)
+(defvar cmacs-gsurf-rename-buffers)
 (defvar cmacs-brigade-current-call)
 (defvar cmacs-redact--as-model)
 (defvar cmacs-redact--in-tool-call)
@@ -735,7 +738,9 @@ so this is what keeps a new or edited read primitive from skipping it."
                   "cmacs/gsurf/cmacs-gsurf-control.c")))
     (skip-unless (and defuns control))
     (pcase-dolist (`(,text . ,names)
-                   `((,defuns "cmacs-gsurf-run-javascript"
+                   `((,defuns "cmacs-gsurf-get-uri"
+                              "cmacs-gsurf-get-title"
+                              "cmacs-gsurf-run-javascript"
                               "cmacs-gsurf-run-javascript-async"
                               "cmacs-gsurf-snapshot"
                               "cmacs-gsurf-print-to-pdf")
@@ -751,7 +756,30 @@ so this is what keeps a new or edited read primitive from skipping it."
     (should (string-search "c->gated && cmacs_gsurf_view_secret_held" control))
     (let ((view (cmacs-gsurf-tests--source "cmacs/gsurf/cmacs-gsurf-view.c")))
       (should (string-search "cmacs_gsurf_view_secret_held (\n    cmacs_gsurf_view_from_gsurf (c->view))"
-                             view)))
+                             view))
+      ;; Nor does C push what the page says about itself: a title event
+      ;; renames the buffer, and goes out on D-Bus.
+      (dolist (fn '("on_uri_changed" "on_title_changed"))
+        (ert-info (fn :prefix "handler: ")
+          (should (string-match-p
+                   (concat "^" fn " ([^)]*)\n{\\(?:.\\|\n\\)\\{0,300\\}?"
+                           "page_text_held (v)) return;")
+                   view))))
+      (should (string-match-p
+               (concat "^cmacs_gsurf_js_message ([^)]*)\n{"
+                       "\\(?:.\\|\n\\)\\{0,700\\}?"
+                       "cmacs_gsurf_view_secret_held (v))\n    return;")
+               view)))
+    ;; A picture of an --lrg frame has the page in it.
+    (dolist (file '("cmacs/lrgterm/cmacs-lrgterm.c"
+                    "cmacs/lrgterm/cmacs-lrgvr.c"))
+      (let ((text (cmacs-gsurf-tests--source file)))
+        (when text
+          (dolist (name '("lrg-capture-screen" "cmacs-lrg-vr-screenshot"))
+            (let ((body (cmacs-gsurf-tests--defun-body text name)))
+              (when body
+                (should (string-search "cmacs_gsurf_lrg_require_capture"
+                                       body))))))))
     ;; The words are fixed and say nothing about the page.
     (should (string-search
              (format "\"%s\"" cmacs-gsurf-tests--hold-message)
@@ -771,6 +799,8 @@ Needs a display and a WebKit process; skipped in batch."
           (should (cmacs-gsurf-secret-hold-p buf))
           (dolist (form `((cmacs-gsurf-run-javascript ,buf "1")
                           (cmacs-gsurf-run-javascript-async ,buf "1" #'ignore)
+                          (cmacs-gsurf-get-uri ,buf)
+                          (cmacs-gsurf-get-title ,buf)
                           (cmacs-gsurf-snapshot ,buf "/tmp/x.png")
                           (cmacs-gsurf-print-to-pdf ,buf "/tmp/x.pdf")
                           (cmacs-gsurf-frames ,buf #'ignore)
@@ -1137,6 +1167,285 @@ into is still shown the read is refused with the secret-hold words."
           (should (stringp (cmacs-gsurf-lite-mcp-extract-text
                             (buffer-name buf)))))
       (kill-buffer buf))))
+
+;;;; Held pages, frames, names, prompts -------------------------------
+
+(ert-deftest cmacs-gsurf-held-page-shows-what-was-pushed-before ()
+  "Under a hold the mode line keeps the URI from before it.
+The primitives refuse, and the line must not fall back to nothing."
+  (skip-unless (featurep 'cmacs-gsurf))
+  (with-temp-buffer
+    (let ((held nil))
+      (cl-letf (((symbol-function 'cmacs-gsurf-attached-p) #'always)
+                ((symbol-function 'cmacs-gsurf-secret-hold-p)
+                 (lambda (_) held))
+                ((symbol-function 'cmacs-gsurf-get-uri)
+                 (lambda (_)
+                   (if held
+                       (signal 'cmacs-gsurf-secret-hold '("no"))
+                     "https://login.example/"))))
+        (cmacs-gsurf--on-uri (current-buffer) "https://login.example/")
+        (should (equal (cmacs-gsurf--mode-line-url) "https://login.example/"))
+        (setq held t)
+        (should (equal (cmacs-gsurf--mode-line-url)
+                       "https://login.example/"))
+        (should (equal (cmacs-gsurf-known-uri (current-buffer))
+                       "https://login.example/"))))))
+
+(ert-deftest cmacs-gsurf-reposition-looks-after-every-frame ()
+  "A page shown in another frame is placed there, not hidden.
+The hooks run for one frame; its windows alone say nothing about the
+views of the others."
+  (skip-unless (featurep 'cmacs-gsurf))
+  (let* ((buf (generate-new-buffer " *gsurf-frame-test*"))
+         (gone (generate-new-buffer " *gsurf-frame-test-2*"))
+         (win (selected-window))
+         (cmacs-gsurf--buffers (list buf gone))
+         placed hidden)
+    (unwind-protect
+        (cl-letf (((symbol-function 'cmacs-gsurf--placeable-frames)
+                   (lambda () '(frame-a frame-b)))
+                  ((symbol-function 'window-list)
+                   (lambda (frame &rest _) (and (eq frame 'frame-b) (list win))))
+                  ((symbol-function 'window-frame) (lambda (_) 'frame-b))
+                  ((symbol-function 'window-buffer) (lambda (&rest _) buf))
+                  ((symbol-function 'window-edges) (lambda (&rest _) '(1 2 11 22)))
+                  ((symbol-function 'cmacs-gsurf-attached-p) #'always)
+                  ((symbol-function 'cmacs-gsurf-offscreen-p) #'ignore)
+                  ((symbol-function 'cmacs-gsurf-place)
+                   (lambda (&rest args) (push args placed)))
+                  ((symbol-function 'cmacs-gsurf-hide)
+                   (lambda (b) (push b hidden)))
+                  ((symbol-function 'cmacs-gsurf--update-focus) #'ignore))
+          (cmacs-gsurf--reposition)
+          (should (equal placed (list (list buf 'frame-b 1 2 10 20))))
+          (should (equal hidden (list gone))))
+      (kill-buffer buf)
+      (kill-buffer gone))))
+
+(ert-deftest cmacs-gsurf-frame-deletion-keeps-the-pages ()
+  "The widgets leave a frame before GTK destroys them with it.
+The C half is a source guard, a widget needing a display."
+  (skip-unless (featurep 'cmacs-gsurf))
+  (should (memq 'cmacs-gsurf--on-delete-frame
+                (default-value 'delete-frame-functions)))
+  (let (went)
+    (cl-letf (((symbol-function 'cmacs-gsurf--frame-going)
+               (lambda (f) (push f went))))
+      (cmacs-gsurf--on-delete-frame 'a-frame))
+    (should (equal went '(a-frame))))
+  (let ((view (cmacs-gsurf-tests--source "cmacs/gsurf/cmacs-gsurf-view.c")))
+    (skip-unless view)
+    (let* ((start (string-search "\ncmacs_gsurf_frame_going (Lisp_Object frame)\n{"
+                                 view))
+           (body (and start
+                      (substring view start (string-search "\n}\n" view start)))))
+      (should body)
+      (should (string-search "gtk_container_remove" body))
+      ;; A gsurf-lite page is parked in a frame, and needs another one.
+      (should (string-search "park_offscreen" body)))))
+
+(ert-deftest cmacs-gsurf-name-given-out-keeps-working ()
+  "The name `gsurf_open' answered with works after the title renamed it.
+And the same title again does not flip the name to NAME<2> and back."
+  (skip-unless (featurep 'cmacs-gsurf))
+  (let* ((buf (generate-new-buffer "*gsurf*"))
+         (given (buffer-name buf))
+         (cmacs-gsurf--buffers (list buf))
+         (cmacs-gsurf-rename-buffers t))
+    (unwind-protect
+        (progn
+          (cmacs-gsurf--on-title buf "One")
+          (let ((named (buffer-name buf)))
+            (should (string-prefix-p "*gsurf: One*" named))
+            (cmacs-gsurf--on-title buf "One")
+            (should (equal (buffer-name buf) named))
+            (cmacs-gsurf--on-title buf "One (1)")
+            (should (string-prefix-p "*gsurf: One (1)*" (buffer-name buf)))
+            (should (eq (cmacs-gsurf-buffer-named given) buf))
+            (should (eq (cmacs-gsurf-buffer-named named) buf))
+            (should (eq (cmacs-gsurf--mcp-target given) buf)))
+          ;; Something else that has the name now is what is meant by it.
+          (let ((other (get-buffer-create given)))
+            (unwind-protect
+                (should-not (cmacs-gsurf-buffer-named given))
+              (kill-buffer other)))
+          (should-not (cmacs-gsurf-buffer-named "*no such view*"))
+          ;; gsurf-lite keeps its own list, and is renamed the same way.
+          (let ((cmacs-gsurf--buffers nil))
+            (should-not (cmacs-gsurf-buffer-named given))
+            (should (eq (cmacs-gsurf-buffer-named given (list buf)) buf))))
+      (kill-buffer buf))))
+
+(ert-deftest cmacs-gsurf-scroll-is-no-script-of-the-callers ()
+  "The scroll commands go through `cmacs-gsurf-scroll'.
+`cmacs-gsurf-run-javascript' is refused under a secret hold, and then a
+user who filled a password could not get to the button."
+  (skip-unless (and (featurep 'cmacs-gsurf) (fboundp 'cmacs-gsurf-scroll)))
+  (let (calls)
+    (cl-letf (((symbol-function 'cmacs-gsurf-attached-p) #'always)
+              ((symbol-function 'cmacs-gsurf-run-javascript)
+               (lambda (&rest _) (signal 'cmacs-gsurf-secret-hold '("no"))))
+              ((symbol-function 'cmacs-gsurf-scroll)
+               (lambda (_buf dx dy &optional unit)
+                 (push (list dx dy unit) calls))))
+      (dolist (cmd '(cmacs-gsurf-scroll-down cmacs-gsurf-scroll-up
+                     cmacs-gsurf-scroll-left cmacs-gsurf-scroll-right
+                     cmacs-gsurf-scroll-half-down cmacs-gsurf-scroll-half-up
+                     cmacs-gsurf-scroll-screen-down
+                     cmacs-gsurf-scroll-screen-up
+                     cmacs-gsurf-scroll-top cmacs-gsurf-scroll-bottom
+                     cmacs-gsurf-scroll-line-down cmacs-gsurf-scroll-line-up))
+        (call-interactively cmd))
+      (should (equal (nreverse calls)
+                     `((0 ,cmacs-gsurf-scroll-step nil)
+                       (0 ,(- cmacs-gsurf-scroll-step) nil)
+                       (,(- cmacs-gsurf-scroll-step) 0 nil)
+                       (,cmacs-gsurf-scroll-step 0 nil)
+                       (0 0.5 screen) (0 -0.5 screen)
+                       (0 0.9 screen) (0 -0.9 screen)
+                       (0 -1 edge) (0 1 edge)
+                       (0 ,cmacs-gsurf-scroll-line-step nil)
+                       (0 ,(- cmacs-gsurf-scroll-line-step) nil))))))
+  (let ((defuns (cmacs-gsurf-tests--source
+                 "cmacs/gsurf/cmacs-gsurf-defuns.c")))
+    (skip-unless defuns)
+    ;; It takes numbers and gives nothing back, so it needs no gate.
+    (let ((body (cmacs-gsurf-tests--defun-body defuns "cmacs-gsurf-scroll")))
+      (should body)
+      (should-not (string-search "CHECK_STRING" body))
+      (should-not (string-search "SSDATA" body)))))
+
+(ert-deftest cmacs-gsurf-typed-address-goes-past-the-modules ()
+  "What the user types at a prompt is offered to the gsurf modules.
+A keyword gives the address; `elisp:' is done and opens no page; what no
+module wants is what was typed."
+  (skip-unless (featurep 'cmacs-gsurf))
+  (let ((answer nil) (aside nil) asked)
+    (cl-letf (((symbol-function 'cmacs-gsurf--apply-config) #'ignore)
+              ((symbol-function 'cmacs-gsurf--asked-from-aside-p)
+               (lambda () aside))
+              ((symbol-function 'cmacs-gsurf--rewrite-typed-uri)
+               (lambda (s) (push s asked) answer)))
+      (should (equal (cmacs-gsurf--typed-url "gnu.org") "gnu.org"))
+      (setq answer "https://wiki.example/?q=emacs")
+      (should (equal (cmacs-gsurf--typed-url "w emacs") answer))
+      (setq answer "about:blank")
+      (should-error (cmacs-gsurf--typed-url "elisp:(ignore)")
+                    :type 'user-error)
+      ;; Not the user: never offered.
+      (setq aside t asked nil)
+      (should (equal (cmacs-gsurf--typed-url "elisp:(ignore)")
+                     "elisp:(ignore)"))
+      (should-not asked))))
+
+(ert-deftest cmacs-gsurf-rewriter-is-for-the-prompt-only ()
+  "Nothing that is handed an address offers it to the gsurf modules.
+`elisp:FORM' runs FORM: from `gsurf_navigate' or a link that would be a
+way to evaluate Lisp."
+  (skip-unless (featurep 'cmacs-gsurf))
+  (cl-letf (((symbol-function 'cmacs-gsurf--rewrite-typed-uri)
+             (lambda (_) (ert-fail "offered to the modules")))
+            ((symbol-function 'cmacs-gsurf-supported-p) #'always)
+            ((symbol-function 'cmacs-gsurf-load-uri) #'ignore)
+            ((symbol-function 'cmacs-gsurf-mode) #'ignore)
+            ((symbol-function 'switch-to-buffer) #'ignore)
+            ((symbol-function 'cmacs-gsurf--mcp-target)
+             (lambda (&rest _) (current-buffer))))
+    (with-temp-buffer
+      (cmacs-gsurf-mcp-navigate "elisp:(ignore)")
+      (cmacs-gsurf-open-url "elisp:(ignore)")
+      (dolist (fn '(cmacs-gsurf cmacs-gsurf-browse-url cmacs-gsurf-mcp-open))
+        (let ((b (funcall fn "elisp:(ignore)")))
+          (kill-buffer b)))))
+  (let ((dir (expand-file-name "cmacs/gsurf"
+                               (locate-dominating-file
+                                (or (locate-library "cmacs-gsurf") "/")
+                                "AGENTS.md"))))
+    (skip-unless (file-directory-p dir))
+    (let (callers)
+      (dolist (file (directory-files dir t "\\.c\\'"))
+        (with-temp-buffer
+          (insert-file-contents file)
+          (while (search-forward "dispatch_rewrite_uri" nil t)
+            (push (file-name-nondirectory file) callers))))
+      (should (equal callers '("cmacs-gsurf-control.c")))
+      (let ((body (cmacs-gsurf-tests--defun-body
+                   (cmacs-gsurf-tests--source
+                    "cmacs/gsurf/cmacs-gsurf-control.c")
+                   "cmacs-gsurf--rewrite-typed-uri")))
+        (should (< (string-search "cmacs_dispatch_asked_from_aside_p ()" body)
+                   (string-search "dispatch_rewrite_uri" body)))))))
+
+(ert-deftest cmacs-gsurf-ai-sends-the-page-through-the-rules ()
+  "Summarize and ask stream, and send the page as the rules rewrote it."
+  (skip-unless (featurep 'cmacs-gsurf))
+  (require 'cmacs-gsurf-ai)
+  (require 'cmacs-ai-textops nil t)
+  (skip-unless (featurep 'cmacs-ai-textops))
+  (require 'cmacs-redact)
+  (let ((cmacs-gsurf-ai-max-chars 24)
+        sent excluded)
+    (cl-letf (((symbol-function 'cmacs-gsurf-attached-p) #'always)
+              ((symbol-function 'cmacs-gsurf-get-uri)
+               (lambda (_) "https://a.example/?token=s3cret"))
+              ((symbol-function 'cmacs-gsurf-get-title)
+               (lambda (_) "about s3cret"))
+              ((symbol-function 'cmacs-gsurf--page-text)
+               (lambda (_ callback)
+                 (funcall callback "the word is s3cret and then more text")))
+              ((symbol-function 'cmacs-redact-buffer-p)
+               (lambda (_) (and cmacs-redact--as-model excluded)))
+              ((symbol-function 'cmacs-redact-url)
+               (lambda (u) (if cmacs-redact--as-model
+                               (string-replace "s3cret" "X" u) u)))
+              ((symbol-function 'cmacs-redact-text)
+               (lambda (s) (if cmacs-redact--as-model
+                               (string-replace "s3cret" "X" s) s)))
+              ;; The one that waited for the whole answer.
+              ((symbol-function 'cmacs-ai-prompt-sync)
+               (lambda (&rest _) (ert-fail "blocked on the model")))
+              ((symbol-function 'cmacs-ai-textops-stream)
+               (lambda (_title _sub _system prompt &rest _)
+                 (push prompt sent))))
+      (with-temp-buffer
+        (cmacs-gsurf-summarize)
+        (cmacs-gsurf-ask "what is it?")
+        (should (= (length sent) 2))
+        (dolist (prompt sent)
+          (should-not (string-search "s3cret" prompt))
+          (should (string-search "https://a.example/?token=X" prompt))
+          ;; Cut after the rules, not before: no half of a match goes out.
+          (should (string-search "the word is X and then m" prompt))
+          (should-not (string-search "more text" prompt)))
+        (should (string-search "Question: what is it?" (car sent)))
+        (setq excluded t sent nil)
+        (should-error (cmacs-gsurf-summarize) :type 'user-error)
+        (should-error (cmacs-gsurf-ask "?") :type 'user-error)
+        (should-not sent)))))
+
+(ert-deftest cmacs-gsurf-lrg-offscreen-pages-are-not-drawn ()
+  "Under --lrg a gsurf-lite page is neither drawn nor clicked.
+Its window shows the buffer's text.  And a page is drawn, and clicks are
+mapped, in the text area: the mode line and the header line are the
+user's.  A source guard, needing a display."
+  (let ((lrg (cmacs-gsurf-tests--source "cmacs/gsurf/cmacs-gsurf-lrg.c"))
+        (term (cmacs-gsurf-tests--source "cmacs/lrgterm/cmacs-lrgterm.c")))
+    (skip-unless (and lrg term))
+    ;; Every lookup is the one that leaves offscreen views out.
+    (should (= 1 (with-temp-buffer
+                   (insert lrg)
+                   (count-matches "cmacs_gsurf_view_for_buffer (" (point-min)
+                                  (point-max)))))
+    (let ((shown (substring lrg (string-search "\nlrg_shown_view (" lrg))))
+      (should (< (string-search "!cmacs_gsurf_view_offscreen_p (v)" shown)
+                 (string-search "\n}\n" shown))))
+    (should-not (string-search "WINDOW_PIXEL_HEIGHT" lrg))
+    (let* ((call (string-search "cmacs_gsurf_lrg_page_for_window (contents"
+                                term))
+           (before (substring term (- call 700) call)))
+      (should (string-search "window_box (win, TEXT_AREA" before))
+      (should-not (string-search "WINDOW_PIXEL_HEIGHT" before)))))
 
 (provide 'cmacs-gsurf-tests)
 ;;; cmacs-gsurf-tests.el ends here
