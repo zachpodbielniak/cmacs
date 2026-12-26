@@ -12,7 +12,6 @@
 
 #include "ctl-alias.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 /* ── The row, taken apart ────────────────────────────────────────── */
@@ -207,69 +206,43 @@ ctl_alias_spec_problem (const CtlAliasSpec *spec)
 
 /* ── Arguments ───────────────────────────────────────────────────── */
 
-/* Add VALUE to BUILDER as the member PARAM, converted by the argspec
- * letter TYPE exactly as build_params in ctl-command.c converts it for
- * the D-Bus call -- lenient strtol and all -- so the tool is handed
- * the number the old method was. */
-static void
-alias_add_member (JsonBuilder *builder, const gchar *param, gchar type,
-                  const gchar *value)
-{
-  json_builder_set_member_name (builder, param);
-  switch (type)
-    {
-    case 'i':
-      json_builder_add_int_value (builder, (gint) strtol (value, NULL, 10));
-      break;
-    case 'u':
-      json_builder_add_int_value (
-        builder, (guint32) g_ascii_strtoull (value, NULL, 10));
-      break;
-    case 'x':
-      json_builder_add_int_value (builder,
-                                  g_ascii_strtoll (value, NULL, 10));
-      break;
-    case 't':
-      json_builder_add_int_value (
-        builder, (gint64) g_ascii_strtoull (value, NULL, 10));
-      break;
-    case 'd':
-      json_builder_add_double_value (builder, g_ascii_strtod (value, NULL));
-      break;
-    case 'b':
-      json_builder_add_boolean_value (builder,
-                                      g_strcmp0 (value, "true") == 0
-                                      || g_strcmp0 (value, "t") == 0
-                                      || g_strcmp0 (value, "1") == 0);
-      break;
-    default:
-      json_builder_add_string_value (builder, value);
-    }
-}
-
-/* Whether VALUE, converted by the argspec letter TYPE, is what the
- * old method command sent for a positional that was not given. */
+/* Add VALUE to BUILDER as the member PARAM, typed by the argspec letter
+ * TYPE as build_params in ctl-command.c types it for the D-Bus call.
+ * An OPTIONAL value that is what the old wire sent for "not given" --
+ * "", 0 or false -- is no member; *ADDED says whether it became one.
+ * FALSE, with an error about NAME, when VALUE is not of that type. */
 static gboolean
-alias_wire_zero_p (gchar type, const gchar *value)
+alias_add_member (JsonBuilder *builder, const gchar *param, gchar type,
+                  const gchar *name, const gchar *value, gboolean optional,
+                  gboolean *added, GError **error)
 {
-  switch (type)
+  CtlArgValue typed = { 0, 0.0, FALSE };
+  gboolean zero;
+
+  *added = FALSE;
+  if (optional && *value == '\0')
+    return TRUE;
+  if (strchr ("iuxtdb", type) != NULL)
     {
-    case 'i':
-      return strtol (value, NULL, 10) == 0;
-    case 'u':
-    case 't':
-      return g_ascii_strtoull (value, NULL, 10) == 0;
-    case 'x':
-      return g_ascii_strtoll (value, NULL, 10) == 0;
-    case 'd':
-      return g_ascii_strtod (value, NULL) == 0.0;
-    case 'b':
-      return !(g_strcmp0 (value, "true") == 0
-               || g_strcmp0 (value, "t") == 0
-               || g_strcmp0 (value, "1") == 0);
-    default:
-      return *value == '\0';
+      if (!ctl_parse_arg (type, name, value, &typed, error))
+        return FALSE;
+      zero = type == 'd' ? typed.real == 0.0
+        : (type == 'b' ? !typed.flag : typed.num == 0);
+      if (optional && zero)
+        return TRUE;
     }
+
+  *added = TRUE;
+  json_builder_set_member_name (builder, param);
+  if (type == 'd')
+    json_builder_add_double_value (builder, typed.real);
+  else if (type == 'b')
+    json_builder_add_boolean_value (builder, typed.flag);
+  else if (strchr ("iuxt", type) != NULL)
+    json_builder_add_int_value (builder, typed.num);
+  else
+    json_builder_add_string_value (builder, value);
+  return TRUE;
 }
 
 gchar *
@@ -296,12 +269,18 @@ ctl_alias_build_args (const CtlAliasSpec *spec, gchar **argv, gint argc,
       return NULL;
     }
 
+  if (!ctl_check_n_args (argv, argc, (gint) n, error))
+    {
+      alias_args_free (args, specs, params);
+      return NULL;
+    }
+
   builder = json_builder_new ();
   json_builder_begin_object (builder);
   for (k = 0; k < n; k++)
     {
       const gchar *value = (gint) k < argc ? argv[k] : NULL;
-      gchar *fallback = NULL;
+      gboolean added = FALSE;
 
       if (value == NULL && !args[k].optional)
         {
@@ -318,18 +297,26 @@ ctl_alias_build_args (const CtlAliasSpec *spec, gchar **argv, gint argc,
        * tool reads a missing member that way.  So an optional value
        * that is the wire's zero is no member -- `emacsctl db query c
        * SQL 0' goes on meaning "the default row limit". */
-      if (args[k].optional && value != NULL
-          && alias_wire_zero_p (args[k].type, value))
-        value = NULL;
-
-      if (value == NULL)
+      if (value != NULL
+          && !alias_add_member (builder, args[k].param, args[k].type,
+                                args[k].argname, value, args[k].optional,
+                                &added, error))
         {
-          fallback = alias_default (spec, args[k].param);
-          value = fallback;
+          g_object_unref (builder);
+          alias_args_free (args, specs, params);
+          return NULL;
         }
-      if (value != NULL)
-        alias_add_member (builder, args[k].param, args[k].type, value);
-      g_free (fallback);
+
+      if (!added)
+        {
+          gchar *fallback = alias_default (spec, args[k].param);
+
+          if (fallback != NULL)
+            alias_add_member (builder, args[k].param, args[k].type,
+                              args[k].argname, fallback, FALSE, &added,
+                              NULL);
+          g_free (fallback);
+        }
     }
   json_builder_end_object (builder);
 

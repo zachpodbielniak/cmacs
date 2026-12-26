@@ -35,6 +35,10 @@
 
 #include "cmacs-api.h"
 
+/* The handlers get cmacsgi's whole argv: "cmacsgi" "brigade" VERB ARG...
+ * The verb is argv[2], and what belongs to it starts here. */
+#define ARGS_FROM 3
+
 /* ── JSON argument assembly ───────────────────────────────────────── */
 
 /* Escape S for inclusion in a JSON string literal.  Control characters
@@ -182,7 +186,7 @@ brigade_spawn(CmacsApiTransport *transport, gint argc, gchar **argv)
     const gchar *task;
     g_autofree gchar *args = NULL;
 
-    task = positional(argc, argv, 2, 0);
+    task = positional(argc, argv, ARGS_FROM, 0);
     if (task == NULL)
     {
         g_printerr("usage: brigade spawn TASK [-a AGENT] [-t TITLE] "
@@ -190,15 +194,15 @@ brigade_spawn(CmacsApiTransport *transport, gint argc, gchar **argv)
         return 1;
     }
     args = build_args("task", task,
-                      "agent", flag_value(argc, argv, 2, "-a"),
-                      "title", flag_value(argc, argv, 2, "-t"),
-                      "model", flag_value(argc, argv, 2, "-m"),
+                      "agent", flag_value(argc, argv, ARGS_FROM, "-a"),
+                      "title", flag_value(argc, argv, ARGS_FROM, "-t"),
+                      "model", flag_value(argc, argv, ARGS_FROM, "-m"),
                       NULL);
     return call_tool(transport, "agent_spawn", args);
 }
 
 /* Every verb whose only argument is a task id.  One handler rather than
- * six near-identical ones; the tool name comes from argv[1]. */
+ * six near-identical ones; the tool name comes from the verb. */
 static gint
 brigade_by_id(CmacsApiTransport *transport, gint argc, gchar **argv)
 {
@@ -206,25 +210,25 @@ brigade_by_id(CmacsApiTransport *transport, gint argc, gchar **argv)
     const gchar *tool;
     g_autofree gchar *args = NULL;
 
-    id = positional(argc, argv, 2, 0);
+    id = positional(argc, argv, ARGS_FROM, 0);
     if (id == NULL)
     {
-        g_printerr("usage: brigade %s ID\n", argc > 1 ? argv[1] : "VERB");
+        g_printerr("usage: brigade %s ID\n", argv[2]);
         return 1;
     }
 
-    if (strcmp(argv[1], "status") == 0)      tool = "agent_status";
-    else if (strcmp(argv[1], "cancel") == 0) tool = "agent_cancel";
-    else if (strcmp(argv[1], "inbox") == 0)  tool = "agent_inbox";
-    else if (strcmp(argv[1], "close") == 0)  tool = "agent_close";
+    if (strcmp(argv[2], "status") == 0)      tool = "agent_status";
+    else if (strcmp(argv[2], "cancel") == 0) tool = "agent_cancel";
+    else if (strcmp(argv[2], "inbox") == 0)  tool = "agent_inbox";
+    else if (strcmp(argv[2], "close") == 0)  tool = "agent_close";
     else                                     tool = "agent_result";
 
     /* `result' alone takes an optional turn, so that the reply to one
      * message of a conversation can be read after later ones have
      * arrived. */
     args = build_args("id", id,
-                      "turn", (strcmp(argv[1], "result") == 0)
-                              ? flag_value(argc, argv, 2, "-t") : NULL,
+                      "turn", (strcmp(argv[2], "result") == 0)
+                              ? flag_value(argc, argv, ARGS_FROM, "-t") : NULL,
                       NULL);
     return call_tool(transport, tool, args);
 }
@@ -260,7 +264,7 @@ brigade_models(CmacsApiTransport *transport, gint argc, gchar **argv)
     const gchar *provider;
     g_autofree gchar *args = NULL;
 
-    provider = positional(argc, argv, 2, 0);
+    provider = positional(argc, argv, ARGS_FROM, 0);
     if (provider == NULL)
     {
         g_printerr("usage: brigade models PROVIDER\n");
@@ -277,8 +281,8 @@ brigade_send(CmacsApiTransport *transport, gint argc, gchar **argv)
     const gchar *message;
     g_autofree gchar *args = NULL;
 
-    id = positional(argc, argv, 2, 0);
-    message = positional(argc, argv, 2, 1);
+    id = positional(argc, argv, ARGS_FROM, 0);
+    message = positional(argc, argv, ARGS_FROM, 1);
     if (id == NULL || message == NULL)
     {
         g_printerr("usage: brigade send ID MESSAGE\n");
@@ -295,7 +299,7 @@ brigade_drop(CmacsApiTransport *transport, gint argc, gchar **argv)
     const gchar *index;
     g_autofree gchar *args = NULL;
 
-    id = positional(argc, argv, 2, 0);
+    id = positional(argc, argv, ARGS_FROM, 0);
     if (id == NULL)
     {
         g_printerr("usage: brigade drop ID [INDEX]\n");
@@ -303,7 +307,7 @@ brigade_drop(CmacsApiTransport *transport, gint argc, gchar **argv)
     }
     /* An absent index reaches the tool as an absent argument, which is
      * what makes it mean "clear the whole queue". */
-    index = positional(argc, argv, 2, 1);
+    index = positional(argc, argv, ARGS_FROM, 1);
     args = build_args("id", id, "index", index, NULL);
     return call_tool(transport, "agent_drop", args);
 }
@@ -314,15 +318,15 @@ brigade_log(CmacsApiTransport *transport, gint argc, gchar **argv)
     const gchar *id;
     g_autofree gchar *args = NULL;
 
-    id = positional(argc, argv, 2, 0);
+    id = positional(argc, argv, ARGS_FROM, 0);
     if (id == NULL)
     {
         g_printerr("usage: brigade log ID [-f FROM-TURN] [-k KINDS]\n");
         return 1;
     }
     args = build_args("id", id,
-                      "from_turn", flag_value(argc, argv, 2, "-f"),
-                      "kinds", flag_value(argc, argv, 2, "-k"),
+                      "from_turn", flag_value(argc, argv, ARGS_FROM, "-f"),
+                      "kinds", flag_value(argc, argv, ARGS_FROM, "-k"),
                       NULL);
     return call_tool(transport, "agent_log", args);
 }

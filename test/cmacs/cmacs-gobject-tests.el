@@ -196,14 +196,14 @@ GLib CRITICAL; now it is simply the nil answer."
     (should (equal (gobject-type-name obj) "GObject"))))
 
 (ert-deftest cmacs-gobject-connect-invalid-signal ()
-  "Connecting to a nonexistent signal returns 0 (no valid handler)."
+  "Connecting to a signal the object does not have signals an error.
+GLib answers 0, which reads like a handler id, and the callback never
+runs."
   (skip-unless (and (fboundp 'gobject-new) (fboundp 'gobject-connect)))
-  ;; g_signal_connect_closure returns 0 for invalid signals rather
-  ;; than raising an error — it emits a GLib warning instead.
-  (let* ((obj (gobject-new "GObject"))
-         (handler-id (gobject-connect obj "nonexistent-signal-xyz" #'ignore)))
-    (should (integerp handler-id))
-    (should (= handler-id 0))))
+  (let ((obj (gobject-new "GObject")))
+    (should-error (gobject-connect obj "nonexistent-signal-xyz" #'ignore))
+    ;; A detail is only for a signal that takes one.
+    (should (> (gobject-connect obj "notify::anything" #'ignore) 0))))
 
 (ert-deftest cmacs-gobject-disconnect-invalid-id ()
   "Disconnecting an invalid handler ID should not crash."
@@ -404,6 +404,45 @@ fix it killed the Emacs that evaluated it."
       (should-error (gobject-set client "tls-validation-flags" (expt 2 32))
                     :type 'args-out-of-range)
       (should (= (gobject-get client "tls-validation-flags") all)))))
+
+(ert-deftest cmacs-gobject-test-new-sets-construct-only-properties ()
+  "`gobject-new' creates the object with its properties, not then sets them.
+A construct-only one was dropped with a GLib CRITICAL and no Lisp error."
+  (skip-unless (and (fboundp 'gobject-new) (fboundp 'gi-require)))
+  (gi-require "Gio" "2.0")
+  (should (equal (gobject-get (gobject-new "GUnixSocketAddress"
+                                           "path" "/tmp/cmacs-test")
+                              "path")
+                 "/tmp/cmacs-test"))
+  ;; Two at once, and an ordinary one still works.
+  (let ((action (gobject-new "GSimpleAction" "name" "act" "enabled" nil)))
+    (should (equal (gobject-get action "name") "act"))
+    (should-not (gobject-get action "enabled")))
+  ;; Errors half way leave nothing behind and still say what is wrong.
+  (should-error (gobject-new "GSimpleAction" "name" "act" "nonsense" 1))
+  (should-error (gobject-new "GSimpleAction" "name" 5)))
+
+(ert-deftest cmacs-gobject-test-gtk-embed-view-takes-its-handlers-back ()
+  "Deleting a gtk-embed xwidget view disconnects what the view connected.
+A source guard: the widget outlives the view, and its handlers were given
+the view's frame, so it takes a display and a closed frame to crash."
+  (let ((file (expand-file-name "src/xwidget.c" source-directory))
+        (count (lambda (what)
+                 (goto-char (point-min))
+                 (how-many what))))
+    (skip-unless (file-readable-p file))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (dolist (callback '("xwidget_gtk_embed_focus_in_cb"
+                          "xwidget_gtk_embed_key_press_cb"))
+        (should (= 1 (funcall count (concat "G_CALLBACK (" callback ")"))))
+        (goto-char (point-min))
+        (re-search-forward "^DEFUN (\"delete-xwidget-view\"")
+        (let ((end (save-excursion (re-search-forward "^}") (point))))
+          (should (re-search-forward
+                   (concat "g_signal_handlers_disconnect_by_func\\s-*"
+                           "(xv->widget, " callback ", f)")
+                   end t)))))))
 
 (provide 'cmacs-gobject-tests)
 ;;; cmacs-gobject-tests.el ends here

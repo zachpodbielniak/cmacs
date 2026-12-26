@@ -273,4 +273,170 @@ Eight were not, and a rule that used one did nothing."
           (should (re-search-forward
                    (format "g_strcmp0 (event_name, \"%s\") == 0" name) nil t)))))))
 
+(defun cmacs-podomation-tests--in-child (form)
+  "The output of FORM in a new batch Emacs, which must exit 0."
+  (with-temp-buffer
+    (let ((status (call-process
+                   (expand-file-name invocation-name invocation-directory)
+                   nil t nil "--batch" "-Q" "-L"
+                   (file-name-directory (locate-library "cmacs-podomation"))
+                   "--eval" (prin1-to-string form))))
+      (ert-info ((buffer-string) :prefix "child: ")
+        (should (equal status 0)))
+      (buffer-string))))
+
+(ert-deftest cmacs-podomation-every-start-feeds-the-events ()
+  "Whoever starts the engine, a declared pod hears of Emacs's events.
+Only `cmacs-podomation-start-with-config' put the hooks in place."
+  (skip-unless (fboundp 'cmacs-podomation-start))
+  (let ((out (cmacs-podomation-tests--in-child
+              '(let ((file (make-temp-file "pod")))
+                 (set 'pod-seen nil)
+                 (cmacs-podomation-start)
+                 (cmacs-podomation-eval-dsl
+                  (concat "pod e = cmacs->new();"
+                          "e->on_buffer_save => "
+                          "cmacs->eval(\"(set 'pod-seen t)\");"))
+                 (with-current-buffer (find-file-noselect file)
+                   (insert "x") (save-buffer))
+                 (let ((end (+ (float-time) 20)))
+                   (while (and (not (symbol-value 'pod-seen))
+                               (< (float-time) end))
+                     (accept-process-output nil 0.05)))
+                 (delete-file file)
+                 (message "seen=%s" (symbol-value 'pod-seen))))))
+    (should (string-match-p "^seen=t$" out))))
+
+(ert-deftest cmacs-podomation-module-dirs-are-read ()
+  "A module in `cmacs-podomation-module-dirs' is there after the start."
+  (skip-unless (fboundp 'cmacs-podomation-start))
+  (let* ((process-environment (cons "G_MESSAGES_DEBUG=all"
+                                    process-environment))
+         (dir (make-temp-file "pod-modules" t))
+         (junk (expand-file-name "zz-not-a-module.so" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file junk (insert "junk"))
+          ;; What cannot be loaded is named in the debug log.
+          (should (string-match-p
+                   "zz-not-a-module"
+                   (cmacs-podomation-tests--in-child
+                    `(progn (setq cmacs-podomation-module-dirs '(,dir))
+                            (cmacs-podomation-start))))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-podomation-advertised-events-have-an-emitter ()
+  "Every event the cmacs module lists is one something fires."
+  (require 'cmacs-podomation)
+  (let ((lisp (file-name-directory
+               (or (locate-library "cmacs-podomation.el") "/")))
+        (c (expand-file-name "cmacs/podomation/pod-cmacs-module.c"
+                             source-directory))
+        (names nil))
+    (skip-unless (and lisp (file-readable-p c)))
+    (with-temp-buffer
+      (insert-file-contents c)
+      (re-search-forward "source_events\\[\\] = {")
+      (let ((end (save-excursion (search-forward "};") (point))))
+        (while (re-search-forward "\"\\(on_[a-z_]+\\)\"" end t)
+          (push (match-string 1) names))))
+    (should (> (length names) 10))
+    (with-temp-buffer
+      (dolist (file (directory-files lisp t "\\`cmacs-.*\\.el\\'"))
+        (unless (string-suffix-p "-tests.el" file)
+          (insert-file-contents file)))
+      (dolist (name names)
+        (goto-char (point-min))
+        (ert-info (name)
+          (should (search-forward (format "\"%s\"" name) nil t)))))))
+
+(defvar compilation-finish-functions)
+(defvar cmacs-podomation-auto-start)
+(defvar cmacs-podomation--installed-hooks)
+(defvar cmacs-podomation--idle-timer)
+(defvar cmacs-podomation--focused)
+(defvar cmacs-podomation--region)
+(declare-function cmacs-podomation--maybe-auto-start "cmacs-podomation")
+
+(ert-deftest cmacs-podomation-events-carry-their-data ()
+  "Each emitter gives the fields the manual lists."
+  (require 'cmacs-podomation)
+  (let ((after-load-functions nil) (pre-command-hook nil)
+        (post-command-hook nil) (buffer-list-update-hook nil)
+        (compilation-finish-functions nil)
+        (after-focus-change-function #'ignore)
+        (cmacs-podomation--installed-hooks nil)
+        (cmacs-podomation--idle-timer nil)
+        (cmacs-podomation--focused nil)
+        (cmacs-podomation--region nil)
+        (kill-buffer-hook nil) (after-save-hook nil) (after-init-hook nil)
+        (focus t) (fired nil))
+    (cl-letf (((symbol-function 'cmacs-podomation-running-p) (lambda () t))
+              ((symbol-function 'frame-focus-state) (lambda (&rest _) focus))
+              ((symbol-function 'cmacs-podomation-emit-event)
+               (lambda (event data) (push (cons event data) fired))))
+      (unwind-protect
+          (cl-flet ((got (event) (prog1 (cdr (assoc event fired))
+                                   (setq fired nil))))
+            (cmacs-podomation--install-hooks)
+            (let ((this-command (lambda () (interactive)))
+                  (current-prefix-arg '(4)))
+              (run-hooks 'pre-command-hook)
+              (should (equal (got "on_command")
+                             '((command_name . "lambda")
+                               (prefix_arg . "(4)")))))
+            (run-hook-with-args 'after-load-functions
+                                (car (assoc (locate-library "cl-lib")
+                                            load-history)))
+            (should (assq 'feature (got "on_after_load")))
+            (with-temp-buffer
+              (rename-buffer "pod-compile" t)
+              (dolist (c '(("finished\n" . "0") ("interrupt\n" . "1")
+                           ("exited abnormally with code 2\n" . "2")))
+                (run-hook-with-args 'compilation-finish-functions
+                                    (current-buffer) (car c))
+                (should (equal (alist-get 'exit_code
+                                          (got "on_compile_finish"))
+                               (cdr c)))))
+            (let ((new (generate-new-buffer "pod-new")))
+              (unwind-protect
+                  (should (equal (got "on_buffer_create")
+                                 `((buffer_name . ,(buffer-name new)))))
+                (kill-buffer new)))
+            (should-not (assoc "on_buffer_create" fired))
+            (setq fired nil)
+            (funcall after-focus-change-function)
+            (should (equal (got "on_window_focus") '((focused . "true"))))
+            (funcall after-focus-change-function)
+            (should-not fired)
+            (setq focus nil)
+            (funcall after-focus-change-function)
+            (should (equal (got "on_window_focus") '((focused . "false"))))
+            (with-temp-buffer
+              (insert "abcdef")
+              (let ((transient-mark-mode t))
+                (push-mark 2 t t)
+                (setq fired nil)
+                (run-hooks 'post-command-hook)
+                (should (equal (cdr (assq 'begin
+                                          (cdr (assoc "on_region_change"
+                                                      fired))))
+                               "2"))
+                (setq fired nil)
+                (run-hooks 'post-command-hook)
+                (should-not (assoc "on_region_change" fired))))
+            (setq fired nil)
+            (timer-event-handler cmacs-podomation--idle-timer)
+            (should (assq 'idle_seconds (got "on_idle")))
+            ;; At startup the pods are loaded after `after-init-hook'.
+            (cl-letf (((symbol-function 'cmacs-podomation-start-with-config)
+                       #'ignore)
+                      (cmacs-podomation-auto-start t))
+              (cmacs-podomation--maybe-auto-start)
+              (should (assoc "on_after_init" fired))))
+        (cmacs-podomation--remove-hooks))
+      (should (eq after-focus-change-function #'ignore))
+      (should-not (or pre-command-hook buffer-list-update-hook
+                      post-command-hook compilation-finish-functions)))))
+
 ;;; cmacs-podomation-tests.el ends here

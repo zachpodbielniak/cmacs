@@ -14,13 +14,9 @@
 ;; did through `cmacs_dispatch_gi_list_functions', and returns its names
 ;; one per line, unprinted, as the C did.
 ;;
-;; `gi_list_namespaces' and `gi_describe' call `gi-loaded-namespaces'
-;; and `gi-describe'.  Those are the functions the C handlers named, and
-;; at the time of writing no file in the tree defines either, so both
-;; tools have been answering "void-function" on every call.  They are
-;; registered anyway, so the names keep resolving and start working the
-;; day the functions exist, and until then they say plainly what is
-;; missing instead of leaking a Lisp error.
+;; `gi_list_namespaces' and `gi_describe' call the primitives
+;; `gi-loaded-namespaces' and `gi-describe' and return what those give
+;; printed, as the C did.
 
 ;;; Code:
 
@@ -63,9 +59,10 @@ arbitrary text out of the typelib lookup."
   (unless (and (stringp symbol) (not (string-empty-p symbol)))
     (error "Missing required arguments: namespace, symbol"))
   (cmacs-core-tools-print
-   (cmacs-gi-tools--call 'gi-describe
-                         (cmacs-gi-tools--namespace namespace)
-                         symbol)))
+   (or (cmacs-gi-tools--call 'gi-describe
+                             (cmacs-gi-tools--namespace namespace)
+                             symbol)
+       (error "No type or function `%s' in %s" symbol namespace))))
 
 (cmacs-brigade-deftool gi-list-functions
   "List all functions in a GI namespace."

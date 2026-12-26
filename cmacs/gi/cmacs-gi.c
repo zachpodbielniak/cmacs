@@ -1741,6 +1741,181 @@ Returns an alist with keys: name, args, return-type. */)
   return result;
 }
 
+DEFUN ("gi-loaded-namespaces", Fgi_loaded_namespaces,
+       Sgi_loaded_namespaces, 0, 0, 0,
+       doc: /* Return the names of the GI namespaces loaded so far.
+Loaded by `gi-require', by a call that named one, or because another
+namespace needs it.  */)
+  (void)
+{
+  gchar **loaded
+    = g_irepository_get_loaded_namespaces (g_irepository_get_default ());
+  Lisp_Object result = Qnil;
+
+  for (gint i = 0; loaded != NULL && loaded[i] != NULL; i++)
+    result = Fcons (build_string (loaded[i]), result);
+  g_strfreev (loaded);
+  return Fsort (1, &result);
+}
+
+/* (KEY NAME...) of the N things GET finds in INFO, in front of ALIST;
+   ALIST as it is when there are none.  */
+static Lisp_Object
+cmacs_gi_describe_names (Lisp_Object alist, const char *key, GIBaseInfo *info,
+                         gint n, GIBaseInfo *(*get) (GIBaseInfo *, gint))
+{
+  Lisp_Object names = Qnil;
+
+  if (n <= 0)
+    return alist;
+  for (gint i = n - 1; i >= 0; i--)
+    {
+      GIBaseInfo *member = get (info, i);
+      names = Fcons (build_string (g_base_info_get_name (member)), names);
+      g_base_info_unref (member);
+    }
+  return Fcons (Fcons (intern (key), names), alist);
+}
+
+/* "Namespace.Name" of INFO.  */
+static Lisp_Object
+cmacs_gi_qualified_name (GIBaseInfo *info)
+{
+  gchar *name = g_strdup_printf ("%s.%s", g_base_info_get_namespace (info),
+                                 g_base_info_get_name (info));
+  Lisp_Object result = build_string (name);
+  g_free (name);
+  return result;
+}
+
+DEFUN ("gi-describe", Fgi_describe, Sgi_describe, 2, 2, 0,
+       doc: /* Describe SYMBOL, a type or a function of the GI NAMESPACE.
+NAMESPACE is loaded if it is not yet.  SYMBOL is a name in it ("File",
+"content_type_guess"), or \"Type.function\", as for `gi-call'.
+Return nil when there is no such thing, else an alist with `kind' ("object",
+"interface", "struct", "union", "boxed", "enum", "flags", "function",
+"callback", "constant", ...) and `name', and what applies to that kind:
+
+  (args (NAME . TYPE)...), (return-type . TYPE)  of a function
+  (members (NAME . VALUE)...)                    of an enum or flags
+  (parent . NAME), (interfaces NAME...)          of an object
+  (properties NAME...), (signals NAME...), (methods NAME...),
+  (fields NAME...)
+
+A key with nothing to list is left out.  */)
+  (Lisp_Object namespace, Lisp_Object symbol)
+{
+  GIRepository *repo;
+  GIBaseInfo *info;
+  GIInfoType type;
+  Lisp_Object result = Qnil;
+
+  CHECK_STRING (namespace);
+  CHECK_STRING (symbol);
+
+  repo = cmacs_gi_repository (SSDATA (namespace));
+  info = strchr (SSDATA (symbol), '.') != NULL ? NULL
+    : g_irepository_find_by_name (repo, SSDATA (namespace), SSDATA (symbol));
+  if (info == NULL || g_base_info_get_type (info) == GI_INFO_TYPE_FUNCTION)
+    {
+      if (info != NULL)
+        g_base_info_unref (info);
+      result = Fgi_function_info (namespace, symbol);
+      return NILP (result) ? Qnil
+        : Fcons (Fcons (intern ("kind"), build_string ("function")), result);
+    }
+
+  /* From the last key to the first. */
+  type = g_base_info_get_type (info);
+  switch (type)
+    {
+    case GI_INFO_TYPE_OBJECT:
+      {
+        GIObjectInfo *parent = g_object_info_get_parent (info);
+
+        result = cmacs_gi_describe_names (result, "fields", info,
+                                          g_object_info_get_n_fields (info),
+                                          g_object_info_get_field);
+        result = cmacs_gi_describe_names (result, "methods", info,
+                                          g_object_info_get_n_methods (info),
+                                          g_object_info_get_method);
+        result = cmacs_gi_describe_names (result, "signals", info,
+                                          g_object_info_get_n_signals (info),
+                                          g_object_info_get_signal);
+        result = cmacs_gi_describe_names (result, "properties", info,
+                                          g_object_info_get_n_properties (info),
+                                          g_object_info_get_property);
+        result = cmacs_gi_describe_names (result, "interfaces", info,
+                                          g_object_info_get_n_interfaces (info),
+                                          g_object_info_get_interface);
+        if (parent != NULL)
+          {
+            result = Fcons (Fcons (intern ("parent"),
+                                   cmacs_gi_qualified_name (parent)), result);
+            g_base_info_unref (parent);
+          }
+      }
+      break;
+    case GI_INFO_TYPE_INTERFACE:
+      result = cmacs_gi_describe_names (result, "methods", info,
+                                        g_interface_info_get_n_methods (info),
+                                        g_interface_info_get_method);
+      result = cmacs_gi_describe_names (result, "signals", info,
+                                        g_interface_info_get_n_signals (info),
+                                        g_interface_info_get_signal);
+      result
+        = cmacs_gi_describe_names (result, "properties", info,
+                                   g_interface_info_get_n_properties (info),
+                                   g_interface_info_get_property);
+      break;
+    case GI_INFO_TYPE_STRUCT:
+    case GI_INFO_TYPE_BOXED:
+      result = cmacs_gi_describe_names (result, "fields", info,
+                                        g_struct_info_get_n_fields (info),
+                                        g_struct_info_get_field);
+      result = cmacs_gi_describe_names (result, "methods", info,
+                                        g_struct_info_get_n_methods (info),
+                                        g_struct_info_get_method);
+      break;
+    case GI_INFO_TYPE_UNION:
+      result = cmacs_gi_describe_names (result, "fields", info,
+                                        g_union_info_get_n_fields (info),
+                                        g_union_info_get_field);
+      result = cmacs_gi_describe_names (result, "methods", info,
+                                        g_union_info_get_n_methods (info),
+                                        g_union_info_get_method);
+      break;
+    case GI_INFO_TYPE_ENUM:
+    case GI_INFO_TYPE_FLAGS:
+      {
+        Lisp_Object members = Qnil;
+
+        for (gint i = g_enum_info_get_n_values (info) - 1; i >= 0; i--)
+          {
+            GIValueInfo *vi = g_enum_info_get_value (info, i);
+            members = Fcons (Fcons (build_string (g_base_info_get_name (vi)),
+                                    make_int (g_value_info_get_value (vi))),
+                             members);
+            g_base_info_unref (vi);
+          }
+        result = cmacs_gi_describe_names (result, "methods", info,
+                                          g_enum_info_get_n_methods (info),
+                                          g_enum_info_get_method);
+        result = Fcons (Fcons (intern ("members"), members), result);
+      }
+      break;
+    default:
+      break;
+    }
+
+  result = Fcons (Fcons (intern ("name"),
+                         build_string (g_base_info_get_name (info))), result);
+  result = Fcons (Fcons (intern ("kind"),
+                         build_string (g_info_type_to_string (type))), result);
+  g_base_info_unref (info);
+  return result;
+}
+
 /* ──────────────────────────────────────────────────────────────────── */
 /* Init                                                                */
 /* ──────────────────────────────────────────────────────────────────── */
@@ -1761,6 +1936,8 @@ syms_of_cmacs_gi (void)
   defsubr (&Sgi_enum);
   defsubr (&Sgi_list_functions);
   defsubr (&Sgi_function_info);
+  defsubr (&Sgi_loaded_namespaces);
+  defsubr (&Sgi_describe);
 }
 
 #endif /* HAVE_CMACS_GI */

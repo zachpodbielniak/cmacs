@@ -910,6 +910,30 @@ Like the real primitive, a token is answered once."
       (should-error (cmacs-dbus-method-clipboard-get-selection
                      '((selection . "x) (shell-command \"id\")")))))))
 
+(ert-deftest cmacs-dbus-forward-test-occur-ends ()
+  "A pattern that matches nothing at the end of the buffer stops there.
+`forward-line' cannot leave the last line, so Search.Occur went round
+for ever, taking memory each time."
+  (cl-letf* ((count 0)
+             (real (symbol-function 're-search-forward))
+             ((symbol-function 're-search-forward)
+              (lambda (&rest args)
+                (when (> (setq count (1+ count)) 50)
+                  (error "Occur does not end"))
+                (apply real args))))
+    (dolist (case '(("abc\ndef" "$" "1:abc\n2:def")
+                    ("abc\ndef\n" "^" "1:abc\n2:def")
+                    ("abc\ndef" "x*" "1:abc\n2:def")
+                    ("abc\ndef" "e" "2:def")
+                    ("" "$" "")))
+      (setq count 0)
+      (with-temp-buffer
+        (insert (car case))
+        (ert-info ((format "%S" case))
+          (should (equal (nth 2 case)
+                         (cmacs-dbus-method-search-occur
+                          `((pattern . ,(cadr case)))))))))))
+
 (provide 'cmacs-dbus-forward-tests)
 
 ;;; cmacs-dbus-forward-tests.el ends here

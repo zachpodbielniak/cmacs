@@ -601,10 +601,61 @@ Otherwise, sends the buffer contents to `crispy-eval-string'."
           (message "(crispy: no output)")
         (message "%s" result)))))
 
+;; The REPL keeps what it is given, and C has no redefinition: a second
+;; foo in one preamble does not compile.  So a new version gets a name of
+;; its own and foo is pointed at it, which leaves session variables and
+;; everything else in the REPL alone.
+(defvar crispy--defun-version 0
+  "Number of functions `crispy-eval-defun' has defined again.")
+
+(defun crispy--rename (code old new)
+  "Return CODE with the identifier OLD called NEW.
+Leaves strings, comments and struct members alone.  Uses the current
+buffer's syntax."
+  (let ((table (syntax-table))
+        (case-fold-search nil))
+    (with-temp-buffer
+      (set-syntax-table table)
+      (insert code)
+      (goto-char (point-min))
+      (while (re-search-forward (concat "\\_<" (regexp-quote old) "\\_>")
+                                nil t)
+        (unless (save-match-data
+                  (or (nth 8 (save-excursion
+                               (syntax-ppss (match-beginning 0))))
+                      (save-excursion
+                        (goto-char (match-beginning 0))
+                        (looking-back "\\(?:\\.\\|->\\)[ \t\n]*" nil))))
+          (replace-match new t t)))
+      (buffer-string))))
+
+(defun crispy--define (code)
+  "Put the function definition CODE in the REPL and return its output."
+  (let* ((case-fold-search nil)
+         (name (and (string-match
+                     "\\([A-Za-z_][A-Za-z_0-9]*\\)[ \t\n]*(" code)
+                    (match-string 1 code))))
+    (if (not (and name
+                  (string-match-p (concat "\\(?:\\`\\|[^A-Za-z_0-9]\\)"
+                                          (regexp-quote name) "[ \t\n]*(")
+                                  (crispy-repl-preamble))))
+        (crispy-repl--eval-c code)
+      (let ((new (format "%s__v%d" name
+                         (setq crispy--defun-version
+                               (1+ crispy--defun-version)))))
+        ;; The definition first: when it does not compile, the one before
+        ;; stays in place.
+        (concat (crispy-repl--eval-c (crispy--rename code name new))
+                (crispy-repl--eval-c (format "#undef %s" name))
+                (crispy-repl--eval-c (format "#define %s %s" name new)))))))
+
 ;;;###autoload
 (defun crispy-eval-defun ()
-  "Evaluate the C function at point.
-Attempts to find the enclosing function definition and evaluate it."
+  "Define the C function at point in the crispy REPL.
+It goes into the REPL's preamble, so call it from there
+\(\\[crispy-repl]).  Evaluating a changed version replaces it for whatever
+is entered from then on; a function defined before that still calls the
+version it was compiled with."
   (interactive)
   (save-excursion
     (let (start end)
@@ -614,7 +665,14 @@ Attempts to find the enclosing function definition and evaluate it."
       (setq start (point))
       (end-of-defun)
       (setq end (point))
-      (crispy-eval-region start end))))
+      ;; Not `crispy-eval-region', which defines it inside a main() that
+      ;; is gone as soon as it has run.
+      (let ((result (crispy--define
+                     (string-trim
+                      (buffer-substring-no-properties start end)))))
+        (message "%s" (if (string-empty-p result)
+                          "(crispy: defined in the REPL)"
+                        result))))))
 
 ;;; Minor mode for C buffers
 

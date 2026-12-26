@@ -95,10 +95,10 @@ gchar *ctl_alias_spec_problem (const CtlAliasSpec *spec);
  * 1.5' sends the number it always sent.  An optional positional that is
  * absent -- or is "", 0 or false, which is how the old wire spelt
  * absent -- is left out, unless SPEC has a default for it.
- * Positionals beyond the argspec are ignored, as they always were.
  *
  * Returns NULL with a CTL_ERROR_USAGE error when a required positional
- * is missing; the message is the old one.  Caller g_frees. */
+ * is missing, one is not of its type, or there are more than the
+ * argspec has.  Caller g_frees. */
 gchar *ctl_alias_build_args (const CtlAliasSpec *spec, gchar **argv,
                              gint argc, GError **error);
 

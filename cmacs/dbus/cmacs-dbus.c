@@ -184,12 +184,35 @@ cmacs_dbus_is_running (void)
 
 /* ── Bus-name owner callbacks ─────────────────────────────────────── */
 
+/* Whether another cmacs has the well-known name on CONN.  When the bus
+   does not say, no.  */
+static gboolean
+well_known_name_taken (GDBusConnection *conn)
+{
+  GVariant *reply;
+  gboolean taken = FALSE;
+
+  reply = g_dbus_connection_call_sync (
+    conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+    "org.freedesktop.DBus", "NameHasOwner",
+    g_variant_new ("(s)", CMACS_DBUS_WELL_KNOWN_NAME),
+    G_VARIANT_TYPE ("(b)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
+  if (reply != NULL)
+    {
+      g_variant_get (reply, "(b)", &taken);
+      g_variant_unref (reply);
+    }
+  return taken;
+}
+
 static void
 on_well_known_acquired (GDBusConnection *conn, const gchar *name,
                         gpointer user_data)
 {
   (void) conn; (void) user_data;
-  /* Already recorded in bus_name_well; no further action needed. */
+  /* Recorded already, unless its last owner left just after we asked. */
+  if (bus_name_well == NULL && conn == dbus_conn)
+    bus_name_well = g_strdup (name);
   g_debug ("cmacs-dbus: acquired well-known name %s", name);
 }
 
@@ -486,6 +509,7 @@ unregister_modules (GDBusConnection *conn)
      they came in on.  Before the interfaces go, so the answers leave
      through a connection that still has them registered.  */
   cmacs_dbus_forward_stop ();
+  cmacs_dbus_mpris_stop_internal (conn);
 
   /* Phase 6 MCP-parity ifaces (reverse registration order). */
 #ifdef HAVE_CMACS_SECONDBRAIN
@@ -745,10 +769,12 @@ cmacs_dbus_start_internal (GError **error)
     on_per_pid_acquired, on_per_pid_lost, NULL, NULL);
 
   /* Try to claim the well-known name.  If another cmacs already owns
-   * it the bus enqueues us with ALLOW_REPLACEMENT off → never acquired,
-   * but we keep running on per-PID.  We optimistically assume success
-   * and clear bus_name_well in the lost callback if we don't get it. */
-  bus_name_well = g_strdup (CMACS_DBUS_WELL_KNOWN_NAME);
+   * it we keep running on per-PID.  The claim is answered later, and the
+   * caller hands the name we return to its children -- so it must not be
+   * the other cmacs's: ask who has it first.  Should another take it in
+   * between, the lost callback clears bus_name_well. */
+  if (!well_known_name_taken (dbus_conn))
+    bus_name_well = g_strdup (CMACS_DBUS_WELL_KNOWN_NAME);
   owner_id_well = g_bus_own_name_on_connection (
     dbus_conn, CMACS_DBUS_WELL_KNOWN_NAME,
     G_BUS_NAME_OWNER_FLAGS_DO_NOT_QUEUE,

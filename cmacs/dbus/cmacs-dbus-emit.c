@@ -189,7 +189,7 @@ plist_to_a_sv (Lisp_Object plist)
       sub = lisp_to_variant (val);
       if (sub == NULL)
         sub = g_variant_new_string ("");
-      g_variant_builder_add (b, "{sv}", kname, g_variant_new_variant (sub));
+      g_variant_builder_add (b, "{sv}", kname, sub);
     }
   v = g_variant_builder_end (b);
   g_variant_builder_unref (b);

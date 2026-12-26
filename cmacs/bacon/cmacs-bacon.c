@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include "cmacs-eval-dispatch.h"
 
 /* Persistent shell instance. */
@@ -114,6 +115,220 @@ cmacs_bacon_register_dispatch (void)
         }
 
       cmacs_bacon_dispatch_registered = TRUE;
+    }
+}
+
+/* ──────────────────────────────────────────────────────────────────── */
+/* A shell inside the editor's own process                             */
+/* ──────────────────────────────────────────────────────────────────── */
+
+/* Builtins that mean "this shell's process" mean the editor here, and
+   under --gowl the editor is the desktop session.  `exec' replaced it,
+   `trap' took over its signal handlers and ran shell code from them, and
+   `kill $$' ended it.  The in-process shell gets these stand-ins, which
+   refuse that and leave the rest to the real builtin.  In a forked
+   child -- a subshell, a background job, a pipeline stage -- the real
+   one runs: that process is the shell's own.  `--bacon' is a shell of
+   its own and keeps the originals.  */
+#define CMACS_TYPE_BACON_HOST_COMMAND (cmacs_bacon_host_command_get_type ())
+G_DECLARE_FINAL_TYPE (CmacsBaconHostCommand, cmacs_bacon_host_command,
+                      CMACS, BACON_HOST_COMMAND, BaconCommand)
+
+struct _CmacsBaconHostCommand
+{
+  BaconCommand parent_instance;
+  BaconCommand *real;
+  pid_t host;
+};
+
+G_DEFINE_FINAL_TYPE (CmacsBaconHostCommand, cmacs_bacon_host_command,
+                     BACON_TYPE_COMMAND)
+
+/* Why running ARGV in the process HOST would harm it, or NULL.  */
+static const gchar *
+cmacs_bacon_host_refusal (const gchar *name, gint argc, gchar **argv,
+                          pid_t host)
+{
+  gint i;
+
+  if (g_str_equal (name, "exec"))
+    return argc >= 2 ? "would replace the editor" : NULL;
+
+  if (g_str_equal (name, "trap"))
+    {
+      if (argc < 3 || g_str_equal (argv[1], "-p")
+          || g_str_equal (argv[1], "-l"))
+        return NULL;
+      /* EXIT is no signal: the shell runs that action itself.  */
+      for (i = 2; i < argc; i++)
+        if (g_ascii_strcasecmp (argv[i], "EXIT") != 0
+            && g_ascii_strcasecmp (argv[i], "SIGEXIT") != 0)
+          return "the signal handlers are the editor's";
+      return NULL;
+    }
+
+  if (g_str_equal (name, "kill"))
+    for (i = 1; i < argc; i++)
+      {
+        gchar *end;
+        gint64 pid;
+
+        /* A first argument with a dash is the signal.  */
+        if (i == 1 && argv[i][0] == '-')
+          continue;
+        pid = g_ascii_strtoll (argv[i], &end, 10);
+        if (end != argv[i] && *end == '\0'
+            && (pid == (gint64) host || pid == -1
+                || pid == - (gint64) getpgrp ()))
+          return "that process is the editor";
+      }
+  return NULL;
+}
+
+static gint
+cmacs_bacon_host_command_run (BaconCommand *cmd, gint argc, gchar **argv,
+                              gpointer shell, GError **error)
+{
+  CmacsBaconHostCommand *self = CMACS_BACON_HOST_COMMAND (cmd);
+  const gchar *name = bacon_command_get_name (self->real);
+  const gchar *why = NULL;
+
+  /* A subshell may `exec' and `trap' as it likes, but $$ is still the
+     editor there.  */
+  if (getpid () == self->host || g_str_equal (name, "kill"))
+    why = cmacs_bacon_host_refusal (name, argc, argv, self->host);
+  if (why == NULL)
+    return bacon_command_run (self->real, argc, argv, shell, error);
+
+  g_set_error (error, BACON_ERROR, BACON_ERROR_EXEC,
+               "%s: refused inside the editor: %s", name, why);
+  /* Nothing after an `exec' is meant to run.  */
+  if (g_str_equal (name, "exec") && shell != NULL)
+    bacon_shell_quit (BACON_SHELL (shell));
+  return 126;
+}
+
+static const gchar *
+cmacs_bacon_host_command_get_name (BaconCommand *cmd)
+{
+  return bacon_command_get_name (CMACS_BACON_HOST_COMMAND (cmd)->real);
+}
+
+static const gchar *
+cmacs_bacon_host_command_get_usage (BaconCommand *cmd)
+{
+  return bacon_command_get_usage (CMACS_BACON_HOST_COMMAND (cmd)->real);
+}
+
+static const gchar *
+cmacs_bacon_host_command_get_help (BaconCommand *cmd)
+{
+  return bacon_command_get_help (CMACS_BACON_HOST_COMMAND (cmd)->real);
+}
+
+static void
+cmacs_bacon_host_command_finalize (GObject *object)
+{
+  g_clear_object (&CMACS_BACON_HOST_COMMAND (object)->real);
+  G_OBJECT_CLASS (cmacs_bacon_host_command_parent_class)->finalize (object);
+}
+
+static void
+cmacs_bacon_host_command_class_init (CmacsBaconHostCommandClass *klass)
+{
+  BaconCommandClass *command_class = BACON_COMMAND_CLASS (klass);
+
+  G_OBJECT_CLASS (klass)->finalize = cmacs_bacon_host_command_finalize;
+  command_class->run = cmacs_bacon_host_command_run;
+  command_class->get_name = cmacs_bacon_host_command_get_name;
+  command_class->get_usage = cmacs_bacon_host_command_get_usage;
+  command_class->get_help = cmacs_bacon_host_command_get_help;
+}
+
+static void
+cmacs_bacon_host_command_init (CmacsBaconHostCommand *self)
+{
+  self->host = getpid ();
+}
+
+/* Put the stand-ins in place of SHELL's own builtins.  */
+static void
+cmacs_bacon_protect_host (BaconShell *shell)
+{
+  static const gchar *const names[] = { "exec", "trap", "kill" };
+  gsize i;
+
+  for (i = 0; i < G_N_ELEMENTS (names); i++)
+    {
+      BaconCommand *real = bacon_shell_get_builtin (shell, names[i]);
+      CmacsBaconHostCommand *command;
+
+      if (real == NULL)
+        continue;
+      command = g_object_new (CMACS_TYPE_BACON_HOST_COMMAND, NULL);
+      command->real = g_object_ref (real);
+      bacon_shell_register_builtin (shell, names[i],
+                                    BACON_COMMAND (command));
+      g_object_unref (command);
+    }
+}
+
+/* The working directory and the umask belong to the process, so `cd' and
+   `umask' in the shell changed the editor's: `umask 0' made every file
+   Emacs saved from then on world-writable.  Each entry into the shell
+   puts the shell's own in place and puts the editor's back after.  */
+static gchar *cmacs_bacon_cwd = NULL;
+static mode_t cmacs_bacon_umask;
+static bool cmacs_bacon_entered = false;
+
+typedef struct
+{
+  int cwd_fd;
+  int saved_in;
+  mode_t mask;
+} CmacsBaconHostState;
+
+static void
+cmacs_bacon_enter (CmacsBaconHostState *host)
+{
+  int devnull;
+
+  host->cwd_fd = open (".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  host->mask = umask (077);
+  umask (cmacs_bacon_entered ? cmacs_bacon_umask : host->mask);
+  if (cmacs_bacon_cwd != NULL && chdir (cmacs_bacon_cwd) != 0)
+    g_clear_pointer (&cmacs_bacon_cwd, g_free);
+
+  /* Redirect stdin away from the tty so bacon's pipeline code
+     sees isatty(STDIN_FILENO)==false and skips tcsetpgrp/setpgid
+     job control, which would steal the terminal from Emacs. */
+  host->saved_in = fcntl (STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+  devnull = open ("/dev/null", O_RDONLY | O_CLOEXEC);
+  if (devnull >= 0)
+    {
+      dup2 (devnull, STDIN_FILENO);
+      if (devnull != STDIN_FILENO)
+        close (devnull);
+    }
+}
+
+static void
+cmacs_bacon_leave (CmacsBaconHostState *host)
+{
+  if (host->saved_in >= 0)
+    {
+      dup2 (host->saved_in, STDIN_FILENO);
+      close (host->saved_in);
+    }
+  g_free (cmacs_bacon_cwd);
+  cmacs_bacon_cwd = g_get_current_dir ();
+  cmacs_bacon_umask = umask (host->mask);
+  cmacs_bacon_entered = true;
+  if (host->cwd_fd >= 0)
+    {
+      if (fchdir (host->cwd_fd) != 0)
+        g_warning ("cmacs-bacon: cannot return to the editor's directory");
+      close (host->cwd_fd);
     }
 }
 
@@ -292,6 +507,7 @@ Returns non-nil on success. */)
 
   /* Register default builtins (cd, echo, exit, etc.). */
   bacon_shell_register_default_builtins (cmacs_bacon_shell);
+  cmacs_bacon_protect_host (cmacs_bacon_shell);
 
   /* Load modules (including cmacsgi) from standard directories,
      mirroring cmacs_bacon_main() for the standalone --bacon case. */
@@ -304,7 +520,13 @@ Returns non-nil on success. */)
   }
 
   /* Source RC files and import bash aliases. */
-  cmacs_bacon_source_interactive_rc (cmacs_bacon_shell);
+  {
+    CmacsBaconHostState host;
+
+    cmacs_bacon_enter (&host);
+    cmacs_bacon_source_interactive_rc (cmacs_bacon_shell);
+    cmacs_bacon_leave (&host);
+  }
   cmacs_bacon_import_bashrc_aliases (cmacs_bacon_shell);
 
   return Qt;
@@ -340,6 +562,8 @@ DEFUN ("bacon-stop", Fbacon_stop, Sbacon_stop, 0, 0, 0,
     {
       bacon_shell_quit (cmacs_bacon_shell);
       g_clear_object (&cmacs_bacon_shell);
+      g_clear_pointer (&cmacs_bacon_cwd, g_free);
+      cmacs_bacon_entered = false;
     }
   return Qnil;
 }
@@ -354,7 +578,8 @@ bacon_eval_capturing (BaconShell *shell, const char *string)
      whose GC moves string data.  */
   g_autofree char *text = NULL;
   FILE *tmp;
-  int tmpfd, saved_out, saved_err, saved_in, devnull;
+  int tmpfd, saved_out, saved_err;
+  CmacsBaconHostState host;
   off_t size;
   char *buf;
   gint rc;
@@ -373,14 +598,7 @@ bacon_eval_capturing (BaconShell *shell, const char *string)
   saved_out = dup (STDOUT_FILENO);
   saved_err = dup (STDERR_FILENO);
 
-  /* Redirect stdin away from the tty so bacon's pipeline code
-     sees isatty(STDIN_FILENO)==false and skips tcsetpgrp/setpgid
-     job control, which would steal the terminal from Emacs. */
-  saved_in = dup (STDIN_FILENO);
-  devnull = open ("/dev/null", O_RDONLY);
-  if (devnull >= 0)
-    dup2 (devnull, STDIN_FILENO);
-
+  cmacs_bacon_enter (&host);
   dup2 (tmpfd, STDOUT_FILENO);
   dup2 (tmpfd, STDERR_FILENO);
 
@@ -394,12 +612,9 @@ bacon_eval_capturing (BaconShell *shell, const char *string)
   /* Restore original fds. */
   dup2 (saved_out, STDOUT_FILENO);
   dup2 (saved_err, STDERR_FILENO);
-  dup2 (saved_in, STDIN_FILENO);
   close (saved_out);
   close (saved_err);
-  close (saved_in);
-  if (devnull >= 0)
-    close (devnull);
+  cmacs_bacon_leave (&host);
 
   /* Read captured output. */
   size = lseek (tmpfd, 0, SEEK_END);
@@ -453,49 +668,86 @@ Returns a cons (EXIT-CODE . OUTPUT). */)
   }
 }
 
+/* A completion in progress: the names found, each once.  */
+typedef struct
+{
+  const gchar *prefix;
+  GHashTable *names;
+} CmacsBaconComplete;
+
+static void
+cmacs_bacon_complete_add (gpointer key, gpointer value, gpointer data)
+{
+  CmacsBaconComplete *found = data;
+
+  (void) value;
+  if (g_str_has_prefix ((const gchar *) key, found->prefix))
+    g_hash_table_add (found->names, g_strdup ((const gchar *) key));
+}
+
 DEFUN ("bacon-complete", Fbacon_complete, Sbacon_complete, 1, 1, 0,
        doc: /* Return completion candidates for PREFIX from the bacon shell.
-Returns a list of strings. */)
+They are the commands whose name starts with PREFIX -- builtins, aliases
+and programs on the shell's PATH -- as a sorted list of strings.  */)
   (Lisp_Object prefix)
 {
-  BaconModuleManager *mgr;
+  CmacsBaconComplete found;
+  GPtrArray *programs;
+  GList *sorted, *l;
   Lisp_Object result = Qnil;
+  guint i;
 
   CHECK_STRING (prefix);
 
   if (cmacs_bacon_shell == NULL)
     return Qnil;
 
-  /* Completions come from bacon's module system.
-   * For now, return command lookup as basic completion. */
-  {
-    BaconExecutable *exec;
-    exec = bacon_shell_lookup_command (cmacs_bacon_shell, SSDATA (prefix));
-    if (exec != NULL)
-      {
-        const gchar *name = bacon_executable_get_name (exec);
-        if (name != NULL)
-          result = Fcons (build_string (name), result);
-      }
-  }
+  found.prefix = SSDATA (prefix);
+  found.names = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  bacon_shell_foreach_builtin (cmacs_bacon_shell, cmacs_bacon_complete_add,
+                               &found);
+  bacon_shell_foreach_alias (cmacs_bacon_shell, cmacs_bacon_complete_add,
+                             &found);
+  programs = bacon_shell_list_path_commands (cmacs_bacon_shell);
+  for (i = 0; programs != NULL && i < programs->len; i++)
+    if (g_ptr_array_index (programs, i) != NULL)
+      cmacs_bacon_complete_add (g_ptr_array_index (programs, i), NULL,
+                                &found);
 
-  (void)mgr;
+  sorted = g_list_sort (g_hash_table_get_keys (found.names),
+                        (GCompareFunc) strcmp);
+  for (l = g_list_last (sorted); l != NULL; l = l->prev)
+    result = Fcons (build_string ((const gchar *) l->data), result);
+  g_list_free (sorted);
+  g_hash_table_unref (found.names);
   return result;
 }
 
 DEFUN ("bacon-environment", Fbacon_environment, Sbacon_environment,
        0, 0, 0,
        doc: /* Return the bacon shell environment as an alist.
-Each element is (NAME . VALUE). */)
+Each element is (NAME . VALUE): the variables the shell exports, and
+"?", the exit status of its last command.  */)
   (void)
 {
-  /* Environment is accessible via the BaconEnvironment object.
-   * Since we cannot iterate it directly from the public API,
-   * return the last exit code as a representative value. */
+  gchar **vars, **iter;
   Lisp_Object result = Qnil;
 
   if (cmacs_bacon_shell == NULL)
     return Qnil;
+
+  vars = bacon_environment_get_environ
+    (bacon_shell_get_environment (cmacs_bacon_shell));
+  for (iter = vars; iter != NULL && *iter != NULL; iter++)
+    {
+      const gchar *eq = strchr (*iter, '=');
+
+      if (eq != NULL)
+        result = Fcons (Fcons (make_string (*iter, eq - *iter),
+                               build_string (eq + 1)),
+                        result);
+    }
+  g_strfreev (vars);
 
   {
     gint last_rc = bacon_shell_get_last_exit_code (cmacs_bacon_shell);
@@ -520,7 +772,15 @@ Returns non-nil on success. */)
   if (cmacs_bacon_shell == NULL)
     Fbacon_start ();
 
-  ok = bacon_shell_source_file (cmacs_bacon_shell, SSDATA (file), &err);
+  {
+    CmacsBaconHostState host;
+    /* The script can run Lisp, whose GC moves string data.  */
+    g_autofree gchar *path = g_strdup (SSDATA (file));
+
+    cmacs_bacon_enter (&host);
+    ok = bacon_shell_source_file (cmacs_bacon_shell, path, &err);
+    cmacs_bacon_leave (&host);
+  }
 
   if (!ok)
     {
@@ -760,6 +1020,7 @@ cmacs_bacon_main (int argc, char **argv, int bacon_idx)
   if (batch_cmd != NULL)
     {
       int status = bacon_shell_execute_line (shell, batch_cmd);
+      bacon_shell_shutdown (shell);
       g_object_unref (shell);
       g_free (new_argv);
       exit (status < 0 ? 1 : status);
@@ -773,6 +1034,7 @@ cmacs_bacon_main (int argc, char **argv, int bacon_idx)
       gchar **lines;
       char buf[4096];
       size_t n;
+      int status;
 
       while ((n = fread (buf, 1, sizeof buf, stdin)) > 0)
         g_string_append_len (all, buf, n);
@@ -781,25 +1043,32 @@ cmacs_bacon_main (int argc, char **argv, int bacon_idx)
       bacon_shell_execute_lines (shell, lines);
       g_strfreev (lines);
       g_string_free (all, TRUE);
+      status = bacon_shell_get_last_exit_code (shell);
+      bacon_shell_shutdown (shell);
       g_object_unref (shell);
       g_free (new_argv);
-      exit (0);
+      exit (status < 0 ? 1 : status);
     }
 
   /* Batch: source a script file, then exit. */
   if (batch_script != NULL)
     {
       GError *err = NULL;
-      gboolean ok = bacon_shell_source_file (shell, batch_script, &err);
-      if (!ok)
+      int status;
+
+      if (bacon_shell_source_file (shell, batch_script, &err))
+        status = bacon_shell_get_last_exit_code (shell);
+      else
         {
+          status = 1;
           fprintf (stderr, "cmacs --bacon: %s\n",
                    err != NULL ? err->message : "failed to source script");
           g_clear_error (&err);
         }
+      bacon_shell_shutdown (shell);
       g_object_unref (shell);
       g_free (new_argv);
-      exit (ok ? 0 : 1);
+      exit (status < 0 ? 1 : status);
     }
 
   /* Run the shell REPL — this blocks until exit. */

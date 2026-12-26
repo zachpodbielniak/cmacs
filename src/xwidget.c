@@ -3828,6 +3828,14 @@ DEFUN ("delete-xwidget-view",
         /* For gtk-embed, just remove from the container — the widget
            is owned by the GObject bridge, not by us.  */
         GtkWidget *parent = gtk_widget_get_parent (xv->widget);
+        /* CMACS: it lives on, so take back the handlers that
+           xwidget_init_view gave this view's frame: they would run with
+           a frame that is gone, and pile up with every new view.  */
+        struct frame *f = XFRAME (XWINDOW (xv->w)->frame);
+        g_signal_handlers_disconnect_by_func
+          (xv->widget, xwidget_gtk_embed_focus_in_cb, f);
+        g_signal_handlers_disconnect_by_func
+          (xv->widget, xwidget_gtk_embed_key_press_cb, f);
         if (parent != NULL)
           gtk_container_remove (GTK_CONTAINER (parent), xv->widget);
       }

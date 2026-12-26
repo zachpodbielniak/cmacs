@@ -43,7 +43,7 @@ chmod 0600 "$OUT"
 EXPR="(cmacs-print-import-pdf \"${OUT}\" \"${SAFE_TITLE}\")"
 
 if gdbus call --session \
-     --dest=org.cmacs.Editor1 \
+     --dest=org.cmacs.Editor \
      --object-path=/org/cmacs/Editor \
      --method=org.cmacs.Editor1.Eval \
      "${EXPR}" >/dev/null 2>&1; then
@@ -52,14 +52,16 @@ fi
 
 # --- Fallback: drop into inbox + notify -------------------------------
 
-INBOX="${HOME}/Documents/notes/03_resources/cmacs-print/inbox"
+# cmacs is not there to ask for `cmacs-print-target-dir'.  Whoever has
+# changed that option sets CMACS_PRINT_TARGET_DIR for the service too.
+INBOX="${CMACS_PRINT_TARGET_DIR:-${HOME}/Documents/notes/03_resources/cmacs-print}/inbox"
 mkdir -p "$INBOX"
 mv "$OUT" "$INBOX/" 2>/dev/null || cp "$OUT" "$INBOX/"
 
 # Best-effort desktop notification.  Ignored if no notification daemon.
 if command -v notify-send >/dev/null 2>&1; then
   notify-send "cmacs not running" \
-    "Print job saved to ~/Documents/notes/03_resources/cmacs-print/inbox/" \
+    "Print job saved to ${INBOX}/" \
     >/dev/null 2>&1 || true
 fi
 

@@ -40,6 +40,17 @@ A bare group (=emacsctl get=) prints the same subcommand listing and
 exits 2; an unknown flag exits 2 with a =--help= hint; a typo'd verb
 gets a did-you-mean suggestion.
 
+An argument has to be what the usage line says it is.  A number that is
+not one and a word that is one too many exit 2, and nothing is sent; a
+boolean is =true=/=false=, =t=/=nil=, =yes=/=no=, =on=/=off= or =1=/=0=.
+A value with spaces in it is quoted: =emacsctl message 'hello world'=.
+Only verbs whose usage ends in an ellipsis (=eval EXPR…=, =ai prompt
+[PROMPT...]=) take several words.
+
+A verb that does something and could not (=buffer kill= of a buffer that
+is not there) prints =false= and exits 1.  For one that asks (=buffer
+exists=, =buffer modified=), =false= is an answer and exits 0.
+
 * Verbs that are aliases of tools
 
 Most of what cmacs can do is a /tool/ in its capability table ([[file:../cmacs-capability.org][cmacs-capability.org]]), and =emacsctl tool GROUP VERB --flag value= reaches every one of them through a single D-Bus method, =org.cmacs.Editor1.Tools.Call=.  The verbs that existed before the table -- =emacsctl calc eval=, =emacsctl gsurf open=, =emacsctl db tables= and about a hundred more -- are now *aliases* of those tools: the spelling, the positional arguments and the output are what they were, and the call goes down the same path as =emacsctl tool=.

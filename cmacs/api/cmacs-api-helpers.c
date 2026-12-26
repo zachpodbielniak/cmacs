@@ -33,29 +33,34 @@ cmacs_api_lisp_escape (const gchar *s)
     return g_string_free (q, FALSE);
 }
 
-/* TRUE for text the Lisp reader would read as a number.  At least one
-   digit is required: the old test accepted any run of the characters a
-   number may contain, so the single words "e", "E" and "." were passed
-   through unquoted and read back as symbols -- a search for the letter
-   e became a void-variable error. */
-static gboolean
-looks_like_number (const gchar *s)
+/* The grammar of the Lisp reader, not a set of characters: a test that
+   accepted any run of digits, dots and "e" passed "127.0.0.1", "1.2.3"
+   and "e" through unquoted, and the reader made a symbol of each. */
+gboolean
+cmacs_api_is_lisp_number (const gchar *s)
 {
-    gboolean digit = FALSE;
+    gboolean digits = FALSE;
 
     if (*s == '-' || *s == '+')
         s++;
-    if (*s == '\0')
+    for (; g_ascii_isdigit (*s); s++)
+        digits = TRUE;
+    if (*s == '.')
+        for (s++; g_ascii_isdigit (*s); s++)
+            digits = TRUE;
+    if (!digits)
         return FALSE;
-    while (*s != '\0')
+    if (*s == 'e' || *s == 'E')
     {
-        if (g_ascii_isdigit (*s))
-            digit = TRUE;
-        else if (*s != '.' && *s != 'e' && *s != 'E')
-            return FALSE;
         s++;
+        if (*s == '-' || *s == '+')
+            s++;
+        if (!g_ascii_isdigit (*s))
+            return FALSE;
+        while (g_ascii_isdigit (*s))
+            s++;
     }
-    return digit;
+    return *s == '\0';
 }
 
 gchar *
@@ -64,7 +69,7 @@ cmacs_api_lisp_quote (const gchar *s)
     GString *q;
 
     /* Already a number, quoted string, or s-expression --- pass through. */
-    if (looks_like_number (s) || *s == '"' || *s == '(' || *s == '\'')
+    if (cmacs_api_is_lisp_number (s) || *s == '"' || *s == '(' || *s == '\'')
         return g_strdup (s);
 
     /* Lisp keywords: t, nil */

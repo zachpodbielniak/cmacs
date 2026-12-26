@@ -73,9 +73,9 @@ on_method (GDBusConnection *c, const gchar *s, const gchar *o,
       /* Delegate the actual watch-state tracking to the Lisp helper. */
       escaped = cmacs_dbus_lisp_escape (expr);
       register_call = g_strdup_printf (
-        "(when (fboundp 'cmacs-dbus-watch--register)"
-        " (cmacs-dbus-watch--register \"%s\" %u \"%s\")"
-        " t)", path, id, escaped);
+        "(progn (require 'cmacs-dbus-watch)"
+        " (cmacs-dbus-watch--register \"%s\" %u \"%s\"))",
+        path, id, escaped);
       r = cmacs_dispatch_eval (register_call, &err);
       g_free (register_call); g_free (escaped);
       if (r == NULL) { g_free (path); cmacs_dbus_return_gerror (iv, err); return; }

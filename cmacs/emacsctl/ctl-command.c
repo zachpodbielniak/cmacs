@@ -8,7 +8,7 @@
 
 #include "ctl-command.h"
 
-#include <stdlib.h>
+#include <math.h>
 #include <string.h>
 
 /* ── CtlCommand (abstract) ─────────────────────────────────────────── */
@@ -167,6 +167,78 @@ ctl_command_get_option_entries (CtlCommand *self)
   return klass->get_option_entries (self);
 }
 
+/* ── Typed words ───────────────────────────────────────────────────── */
+
+gboolean
+ctl_parse_arg (gchar type, const gchar *name, const gchar *value,
+               CtlArgValue *out, GError **error)
+{
+  static const gchar *const yes[] = { "true", "t", "yes", "on", "1", NULL };
+  static const gchar *const no[] = { "false", "nil", "no", "off", "0", NULL };
+  const gchar *what = "an integer";
+  gboolean ok = FALSE;
+
+  switch (type)
+    {
+    case 'i':
+      ok = g_ascii_string_to_signed (value, 10, G_MININT32, G_MAXINT32,
+                                     &out->num, NULL);
+      break;
+    case 'x':
+      ok = g_ascii_string_to_signed (value, 10, G_MININT64, G_MAXINT64,
+                                     &out->num, NULL);
+      break;
+    case 'u':
+    case 't':
+      {
+        guint64 v = 0;
+
+        what = "a non-negative integer";
+        ok = g_ascii_string_to_unsigned (
+          value, 10, 0, type == 'u' ? G_MAXUINT32 : G_MAXUINT64, &v, NULL);
+        out->num = (gint64) v;
+      }
+      break;
+    case 'd':
+      {
+        gchar *end = NULL;
+
+        what = "a number";
+        out->real = g_ascii_strtod (value, &end);
+        ok = end != value && *end == '\0' && isfinite (out->real);
+      }
+      break;
+    case 'b':
+      {
+        gchar *word = g_ascii_strdown (value, -1);
+
+        what = "true or false";
+        out->flag = g_strv_contains (yes, word);
+        ok = out->flag || g_strv_contains (no, word);
+        g_free (word);
+      }
+      break;
+    default:
+      g_return_val_if_reached (FALSE);
+    }
+
+  if (!ok)
+    g_set_error (error, CTL_ERROR, CTL_ERROR_USAGE,
+                 "<%s> must be %s, not '%s'", name, what, value);
+  return ok;
+}
+
+gboolean
+ctl_check_n_args (gchar **argv, gint argc, gint max, GError **error)
+{
+  if (argc <= max)
+    return TRUE;
+  g_set_error (error, CTL_ERROR, CTL_ERROR_USAGE,
+               "unexpected argument '%s' (quote a value that has spaces "
+               "in it)", argv[max]);
+  return FALSE;
+}
+
 /* ── CtlSimpleCommand ──────────────────────────────────────────────── */
 
 struct _CtlSimpleCommand
@@ -179,10 +251,36 @@ struct _CtlSimpleCommand
 G_DEFINE_FINAL_TYPE (CtlSimpleCommand, ctl_simple_command,
                      CTL_TYPE_COMMAND)
 
+/* How many positionals USAGE, a synopsis such as "START END", allows:
+ * its words, or no limit when it has an ellipsis. */
+static gint
+usage_max_args (const gchar *usage)
+{
+  gchar **words;
+  gint n = 0, k;
+
+  if (usage == NULL)
+    return 0;
+  if (strstr (usage, "...") != NULL || strstr (usage, "\xe2\x80\xa6") != NULL)
+    return G_MAXINT;
+  words = g_strsplit (usage, " ", -1);
+  for (k = 0; words[k] != NULL; k++)
+    n += *words[k] != '\0';
+  g_strfreev (words);
+  return n;
+}
+
 static gint
 simple_run (CtlCommand *self, CtlInvocation *inv, GError **error)
 {
   CtlSimpleCommand *simple = CTL_SIMPLE_COMMAND (self);
+  gint argc = 0;
+  gchar **argv = ctl_invocation_get_args (inv, &argc);
+
+  if (!ctl_check_n_args (argv, argc,
+                         usage_max_args (ctl_command_get_usage (self)),
+                         error))
+    return CTL_EXIT_USAGE;
   return simple->func (self, inv, error);
 }
 
@@ -242,6 +340,17 @@ struct _CtlMethodCommand
 G_DEFINE_FINAL_TYPE (CtlMethodCommand, ctl_method_command,
                      CTL_TYPE_COMMAND)
 
+/* How many of SPECS need a word of their own. */
+static gint
+count_required (gchar **specs)
+{
+  gint n = 0;
+
+  for (; *specs != NULL; specs++)
+    n += (*specs)[0] != 'D' && (*specs)[0] != 'A' && (*specs)[1] != '?';
+  return n;
+}
+
 /* Build the params tuple from ARGSPEC + positional argv. */
 static GVariant *
 build_params (const gchar *argspec, CtlInvocation *inv, GError **error)
@@ -252,7 +361,10 @@ build_params (const gchar *argspec, CtlInvocation *inv, GError **error)
   gchar **argv = ctl_invocation_get_args (inv, &argc);
 
   if (argspec == NULL || *argspec == '\0')
-    return NULL;
+    {
+      ctl_check_n_args (argv, argc, 0, error);
+      return NULL;
+    }
 
   g_variant_builder_init (&builder, G_VARIANT_TYPE_TUPLE);
   specs = g_strsplit (argspec, " ", -1);
@@ -264,6 +376,7 @@ build_params (const gchar *argspec, CtlInvocation *inv, GError **error)
       gboolean optional = spec[1] == '?';
       const gchar *argname = strchr (spec, ':');
       const gchar *value = argi < argc ? argv[argi] : NULL;
+      CtlArgValue typed = { 0, 0.0, FALSE };
 
       argname = argname != NULL ? argname + 1 : spec;
 
@@ -305,6 +418,10 @@ build_params (const gchar *argspec, CtlInvocation *inv, GError **error)
           continue;
         }
 
+      /* The words left may be spoken for by what has to come after. */
+      if (optional && argc - argi <= count_required (specs + si + 1))
+        value = NULL;
+
       if (value == NULL && !optional)
         {
           g_set_error (error, CTL_ERROR, CTL_ERROR_USAGE,
@@ -315,6 +432,17 @@ build_params (const gchar *argspec, CtlInvocation *inv, GError **error)
         }
       if (value != NULL)
         argi++;
+
+      /* "" for an optional one is how to skip it. */
+      if (value != NULL && *value == '\0' && optional && type != 'o')
+        value = NULL;
+      if (value != NULL && strchr ("iuxtdb", type) != NULL
+          && !ctl_parse_arg (type, argname, value, &typed, error))
+        {
+          g_variant_builder_clear (&builder);
+          g_strfreev (specs);
+          return NULL;
+        }
 
       switch (type)
         {
@@ -327,34 +455,22 @@ build_params (const gchar *argspec, CtlInvocation *inv, GError **error)
                                  value != NULL ? value : "/");
           break;
         case 'i':
-          g_variant_builder_add (&builder, "i",
-            value != NULL ? (gint) strtol (value, NULL, 10) : 0);
+          g_variant_builder_add (&builder, "i", (gint32) typed.num);
           break;
         case 'u':
-          g_variant_builder_add (&builder, "u",
-            value != NULL ? (guint32) g_ascii_strtoull (value, NULL, 10)
-                          : (guint32) 0);
+          g_variant_builder_add (&builder, "u", (guint32) typed.num);
           break;
         case 'x':
-          g_variant_builder_add (&builder, "x",
-            value != NULL ? (gint64) g_ascii_strtoll (value, NULL, 10)
-                          : (gint64) 0);
+          g_variant_builder_add (&builder, "x", typed.num);
           break;
         case 't':
-          g_variant_builder_add (&builder, "t",
-            value != NULL ? (guint64) g_ascii_strtoull (value, NULL, 10)
-                          : (guint64) 0);
+          g_variant_builder_add (&builder, "t", (guint64) typed.num);
           break;
         case 'd':
-          g_variant_builder_add (&builder, "d",
-            value != NULL ? g_ascii_strtod (value, NULL) : 0.0);
+          g_variant_builder_add (&builder, "d", typed.real);
           break;
         case 'b':
-          g_variant_builder_add (&builder, "b",
-            value != NULL
-            && (g_strcmp0 (value, "true") == 0
-                || g_strcmp0 (value, "t") == 0
-                || g_strcmp0 (value, "1") == 0));
+          g_variant_builder_add (&builder, "b", typed.flag);
           break;
         default:
           g_set_error (error, CTL_ERROR, CTL_ERROR_FAILED,
@@ -366,6 +482,11 @@ build_params (const gchar *argspec, CtlInvocation *inv, GError **error)
     }
 
   g_strfreev (specs);
+  if (!ctl_check_n_args (argv, argc, argi, error))
+    {
+      g_variant_builder_clear (&builder);
+      return NULL;
+    }
   return g_variant_builder_end (&builder);
 }
 
@@ -415,6 +536,7 @@ result_for_reply (GVariant *reply, CtlReplyKind kind)
         return result;
       }
     case CTL_REPLY_BOOL:
+    case CTL_REPLY_DONE:
       {
         gboolean b;
         g_variant_get (reply, "(b)", &b);
@@ -452,15 +574,19 @@ ctl_method_spec_run (const CtlMethodSpec *spec, CtlInvocation *inv,
   GVariant *params, *reply;
   GError *local = NULL;
 
-  transport = ctl_invocation_get_transport (inv, error);
-  if (transport == NULL)
-    return CTL_EXIT_NO_INSTANCE;
-
   params = build_params (spec->argspec, inv, &local);
   if (local != NULL)
     {
       g_propagate_error (error, local);
       return CTL_EXIT_USAGE;
+    }
+
+  transport = ctl_invocation_get_transport (inv, error);
+  if (transport == NULL)
+    {
+      if (params != NULL)
+        g_variant_unref (g_variant_ref_sink (params));
+      return CTL_EXIT_NO_INSTANCE;
     }
 
   reply = ctl_transport_call (transport, spec->iface, spec->method,
@@ -492,6 +618,13 @@ ctl_method_spec_run (const CtlMethodSpec *spec, CtlInvocation *inv,
     CtlResult *result = result_for_reply (reply, spec->reply);
     gboolean ok = ctl_invocation_emit (inv, result, error);
     ctl_result_unref (result);
+    if (spec->reply == CTL_REPLY_DONE)
+      {
+        gboolean done;
+
+        g_variant_get (reply, "(b)", &done);
+        ok = ok && done;
+      }
     g_variant_unref (reply);
     return ok ? CTL_EXIT_OK : CTL_EXIT_ERROR;
   }

@@ -98,9 +98,24 @@ on_method_call (GDBusConnection       *connection,
     }
   else if (g_strcmp0 (method_name, "FindFile") == 0)
     {
+      /* Not cmacs_dispatch_find_file: that one has no way to say that
+         the file could not be opened.  */
       const gchar *path;
+      gchar *escaped, *form, *result;
+      GError *err = NULL;
+
       g_variant_get (parameters, "(&s)", &path);
-      cmacs_dispatch_find_file (path);
+      escaped = cmacs_dbus_lisp_escape (path);
+      form = g_strdup_printf ("(progn (find-file \"%s\") t)", escaped);
+      result = cmacs_dispatch_eval (form, &err);
+      g_free (form);
+      g_free (escaped);
+      if (result == NULL)
+        {
+          cmacs_dbus_return_gerror (invocation, err);
+          return;
+        }
+      g_free (result);
       g_dbus_method_invocation_return_value (invocation, NULL);
     }
   else if (g_strcmp0 (method_name, "Message") == 0)

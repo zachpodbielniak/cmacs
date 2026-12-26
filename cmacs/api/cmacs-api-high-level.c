@@ -52,23 +52,8 @@ cmacs_api_free (CmacsApi *api)
 static gboolean
 value_is_number_or_keyword (const gchar *s)
 {
-    const gchar *p;
-
-    if (strcmp (s, "t") == 0 || strcmp (s, "nil") == 0)
-        return TRUE;
-
-    p = s;
-    if (*p == '-' || *p == '+')
-        p++;
-    if (*p == '\0')
-        return FALSE;
-    while (*p != '\0')
-    {
-        if (!g_ascii_isdigit (*p) && *p != '.' && *p != 'e' && *p != 'E')
-            return FALSE;
-        p++;
-    }
-    return TRUE;
+    return (strcmp (s, "t") == 0 || strcmp (s, "nil") == 0
+            || cmacs_api_is_lisp_number (s));
 }
 
 /* ── High-level operations ────────────────────────────────────────── */
@@ -182,7 +167,7 @@ cmacs_open (CmacsApi *api, const gchar *path)
         api->transport, "FindFile",
         g_variant_new ("(s)", path), &err);
 
-    if (result == NULL)
+    if (err != NULL)
     {
         fprintf (stderr, "cmacs_open: %s\n", err->message);
         g_error_free (err);

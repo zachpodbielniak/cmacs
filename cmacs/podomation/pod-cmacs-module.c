@@ -53,7 +53,6 @@ static const gchar *source_events[] = {
   "on_after_init",
   "on_after_load",
   "on_post_command",
-  "on_process_exit",
   "on_buffer_create",
   "on_window_focus",
   "on_region_change",

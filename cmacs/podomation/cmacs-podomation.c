@@ -13,6 +13,7 @@
 
 #include <podomation.h>
 #include "lisp.h"
+#include "coding.h"
 #include "cmacs-podomation.h"
 #include "cmacs-eval-dispatch.h"
 #include "cmacs-glib-loop.h"
@@ -446,11 +447,13 @@ DEFUN ("cmacs-podomation-start", Fcmacs_podomation_start,
        Scmacs_podomation_start, 0, 0, 0,
        doc: /* Start the podomation automation engine.
 Creates a PodEngine via PodRepl, loads modules from the bundled and
-user-configured directories, registers the built-in cmacs and gowl
-PodModules, and starts the engine in embedded mode on the CMacs
-GMainContext.  */)
+user-configured directories (`cmacs-podomation-module-dirs'), registers
+the built-in cmacs and gowl PodModules, and starts the engine in embedded
+mode on the CMacs GMainContext.  Then puts the hooks in place that feed
+the cmacs module its events, `on_buffer_save' and the rest.  */)
   (void)
 {
+  Lisp_Object dirs = Qnil, tail;
   GError *error = NULL;
   PodModuleManager *mgr;
   const gchar *module_dir;
@@ -458,6 +461,15 @@ GMainContext.  */)
   if (cmacs_pod_engine != NULL)
     xsignal1 (Qcmacs_podomation_error,
 	      build_string ("Podomation engine already running"));
+
+  /* All that can signal comes before there is an engine to leave behind. */
+  tail = find_symbol_value (intern ("cmacs-podomation-module-dirs"));
+  if (!BASE_EQ (tail, Qunbound))
+    FOR_EACH_TAIL_SAFE (tail)
+      if (STRINGP (XCAR (tail)))
+	dirs = Fcons (ENCODE_FILE (Fexpand_file_name (XCAR (tail), Qnil)),
+		      dirs);
+  dirs = Fnreverse (dirs);
 
   /* Create REPL (which owns the engine). */
   cmacs_pod_repl = pod_repl_new ();
@@ -482,6 +494,12 @@ GMainContext.  */)
       g_object_unref (gowl_mod);
   }
 #endif
+
+  /* The user's own modules, before the bundled ones for the same reason.
+     Activated below with the rest. */
+  for (; CONSP (dirs); dirs = XCDR (dirs))
+    if (g_file_test (SSDATA (XCAR (dirs)), G_FILE_TEST_IS_DIR))
+      pod_module_manager_load_from_directory (mgr, SSDATA (XCAR (dirs)));
 
   /* Load .so modules.  Try the in-tree dev path first, then the
      installed system path.  When embedded, the dev path is the build
@@ -518,6 +536,12 @@ GMainContext.  */)
       pod_pump_stop ();
       xsignal1 (Qcmacs_podomation_error, msg);
     }
+
+  /* The events come from Emacs hooks, and whoever starts the engine --
+     the REPL, a tool, libreclaw -- expects them. */
+  safe_calln (Qrequire, intern ("cmacs-podomation"), Qnil, Qt);
+  if (!NILP (Ffboundp (intern ("cmacs-podomation--install-hooks"))))
+    safe_calln (intern ("cmacs-podomation--install-hooks"));
 
   return Qt;
 }

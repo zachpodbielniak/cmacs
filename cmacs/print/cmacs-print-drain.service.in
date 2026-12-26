@@ -16,9 +16,8 @@
 #   - Resource: idle batch process holds nothing; daemon would.
 #   - Isolation: a crashed drain doesn't take down your editor.
 #   - No conflict: works alongside an interactive cmacs running its
-#     own in-process file-notify watcher (whichever wins the race
-#     processes the file; the loser's drain is a no-op once the
-#     original PDF is gone).
+#     own in-process file-notify watcher (each claims a file by
+#     renaming it before it starts; only one of them can).
 #
 # Installed by cmacs/print/install-cmacs-print-watcher.sh (per-user) or
 # cmacs's Containerfile (image-baked), which substitute the placeholders

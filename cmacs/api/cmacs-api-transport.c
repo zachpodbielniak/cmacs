@@ -358,7 +358,8 @@ fd_transport_call (CmacsApiTransport *t, const gchar *method,
         }
         else
         {
-            result = NULL;
+            /* Nothing to give back is not a failure: NULL is. */
+            result = g_variant_new ("()");
         }
 
         json_node_unref (resp_root);
@@ -405,14 +406,14 @@ direct_transport_call (const gchar *method, GVariant *params,
         const gchar *path;
         g_variant_get (params, "(&s)", &path);
         direct_dispatch->find_file (path);
-        return NULL;
+        return g_variant_new ("()");
     }
     else if (g_strcmp0 (method, "Message") == 0)
     {
         const gchar *text;
         g_variant_get (params, "(&s)", &text);
         direct_dispatch->message (text);
-        return NULL;
+        return g_variant_new ("()");
     }
     else if (g_strcmp0 (method, "GiRequire") == 0)
     {
@@ -549,14 +550,25 @@ GVariant *
 cmacs_api_transport_call (CmacsApiTransport *t, const gchar *method,
                           GVariant *params, GError **error)
 {
+    GVariant *result;
+    GError   *err = NULL;
+
     if (t->kind == TRANSPORT_DIRECT)
-        return direct_transport_call (method, params, error);
+        result = direct_transport_call (method, params, &err);
+    else if (t->kind == TRANSPORT_FD)
+        result = fd_transport_call (t, method, params, &err);
+    else
+        result = g_dbus_proxy_call_sync (t->u.proxy, method, params,
+                                         G_DBUS_CALL_FLAGS_NONE, -1,
+                                         NULL, &err);
 
-    if (t->kind == TRANSPORT_FD)
-        return fd_transport_call (t, method, params, error);
-
-    /* D-Bus path */
-    return g_dbus_proxy_call_sync (t->u.proxy, method, params,
-                                   G_DBUS_CALL_FLAGS_NONE, -1,
-                                   NULL, error);
+    /* Every caller reads *ERROR when it gets NULL, so a backend that
+       forgot to set one would crash the process it runs in, which for
+       DIRECT is the editor. */
+    if (result == NULL && err == NULL)
+        g_set_error (&err, CMACS_TRANSPORT_ERROR, 1,
+                     "%s returned no result", method);
+    if (err != NULL)
+        g_propagate_error (error, err);
+    return result;
 }

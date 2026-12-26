@@ -120,6 +120,12 @@ make discovered printers visible to applications.  That is the *only*
 sudo step on any immutable system, and it lives entirely in `/etc/`
 (writable on every OSTree variant).
 
+When no cmacs is running, the handler puts the PDF in the `inbox/` of
+the target directory (`M-x cmacs-print-reprocess-inbox` imports it).  It
+cannot ask Emacs where that is: if you changed `cmacs-print-target-dir`,
+set `CMACS_PRINT_TARGET_DIR` to the same directory in the service
+(`systemctl --user edit cmacs-print.service`, `Environment=`).
+
 Lifecycle:
 
 ```sh
@@ -149,8 +155,9 @@ lp -d cmacs /tmp/test.pdf                      # should land in cmacs
    - sanitises the username and title;
    - atomically writes the PDF to
      `/tmp/cmacs-print-<uid>/<TS>-job<ID>-<title>.pdf`
-     (staging via `.tmp.<...>.pdf` then `mv` so the watcher never sees
-     a partial file);
+     (written in a private root-only directory in `/tmp`, then renamed
+     into place, so the watcher never sees a partial file and root never
+     opens a path the user could have made a symlink);
    - exits 0.
 4. **That's it.**  The backend doesn't talk to cmacs.
 
@@ -187,7 +194,7 @@ make check-cmacs-printer
   CUPS-side problem (jobs paused, daemon not running).
 - `pdftocairo`, `pdfinfo`, `gdbus` must all be on `$PATH`.  Install
   `poppler-utils` (Fedora/Debian/Arch) and `glib2` / `libglib2.0-bin`.
-- `gdbus introspect --session --dest=org.cmacs.Editor1
+- `gdbus introspect --session --dest=org.cmacs.Editor
   --object-path=/org/cmacs/Editor` should list `Eval`, `FindFile`, etc.
   If it doesn't, cmacs isn't running with `--with-cmacs-glib`.
 

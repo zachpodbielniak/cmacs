@@ -229,6 +229,125 @@
                       :type 'bacon-error))
     (bacon-stop)))
 
+(defun cmacs-bacon-tests--in-child (form)
+  "The output of FORM in a new batch Emacs, which must exit 0."
+  (with-temp-buffer
+    (let ((status (call-process
+                   (expand-file-name invocation-name invocation-directory)
+                   nil t nil "--batch" "-Q" "--eval" (prin1-to-string form))))
+      (ert-info ((buffer-string) :prefix "child: ")
+        (should (equal status 0)))
+      (buffer-string))))
+
+(ert-deftest cmacs-bacon-test-shell-cannot-take-the-editor-with-it ()
+  "`exec', `trap' and `kill $$' in the in-process shell are refused.
+There the shell's process is Emacs, under --gowl the desktop session.
+In a child, since each of these used to end or damage it."
+  (skip-unless (cmacs-feature-p 'bacon))
+  (let* ((home (make-temp-file "bacon-home" t))
+         (process-environment (cons (concat "HOME=" home)
+                                    process-environment))
+         (out nil))
+    (unwind-protect
+        (progn
+          ;; The first eval sources this; what follows an exec never ran.
+          (with-temp-file (expand-file-name ".baconrc" home)
+            (insert "exec true\n"))
+          (setq out
+                (cmacs-bacon-tests--in-child
+                 '(progn
+                    (dolist (line '("exec true" "builtin exec true"
+                                    "command exec true" "eval 'exec true'"
+                                    "trap 'echo x' INT" "trap '' TERM"
+                                    "trap - CHLD" "kill $$" "kill -9 $$"
+                                    "exec false; echo after"))
+                      (princ (format "%s => %S\n" line (bacon-eval line))))
+                    ;; Still the shell's own business.
+                    (dolist (line '("trap 'echo bye' EXIT" "trap -p"
+                                    "exec" "(exec echo sub)"
+                                    "sleep 9 & kill %1"))
+                      (princ (format "%s => %S\n" line (bacon-eval line))))
+                    ;; An exit or a refused exec is not for ever.
+                    (bacon-eval "exit 3")
+                    (princ (format "%S\n" (bacon-eval "echo alive"))))))
+          (dolist (line '("exec true" "builtin exec true"
+                          "command exec true" "eval 'exec true'"
+                          "trap 'echo x' INT" "trap '' TERM"
+                          "trap - CHLD" "kill $$" "kill -9 $$"))
+            (should (string-match-p
+                     (concat "^" (regexp-quote line)
+                             " => ([1-9][0-9]* \\. \"[^\"]*refused")
+                     out)))
+          (should-not (string-match-p "after\n" out))
+          (should (string-match-p "^trap 'echo bye' EXIT => (0" out))
+          (should (string-match-p "^exec => (0" out))
+          (should (string-match-p "(exec echo sub) => (0 \\. \"sub" out))
+          (should (string-match-p "%1 => (0" out))
+          (should (string-match-p "(0 \\. \"alive\n\")" out)))
+      (delete-directory home t))))
+
+(ert-deftest cmacs-bacon-test-shell-keeps-its-cwd-and-umask-to-itself ()
+  "`cd' and `umask' last in the shell and do not touch Emacs.
+Both belong to the process: `umask 0' made what Emacs saved afterwards
+world-writable."
+  (skip-unless (cmacs-feature-p 'bacon))
+  (skip-unless (file-exists-p "/proc/self/cwd"))
+  (let ((out (cmacs-bacon-tests--in-child
+              '(let ((cwd (file-truename "/proc/self/cwd"))
+                     (file (make-temp-name
+                            (expand-file-name "bacon-umask"
+                                              temporary-file-directory))))
+                 (set-default-file-modes #o755)
+                 (bacon-eval "cd /; umask 0")
+                 (princ (format "cwd=%s umask=%o shell=%S,%S\n"
+                                (equal cwd (file-truename "/proc/self/cwd"))
+                                (default-file-modes)
+                                (cdr (bacon-eval "pwd"))
+                                (cdr (bacon-eval "umask"))))
+                 (bacon-stop)
+                 (ignore-errors (delete-file file))))))
+    (should (string-match-p
+             "^cwd=t umask=755 shell=\"/\n\",\"0000\n\"$" out))))
+
+(ert-deftest cmacs-bacon-test-complete-and-environment-answer ()
+  "Completion takes a prefix, and the environment is the environment."
+  (skip-unless (cmacs-feature-p 'bacon))
+  (unwind-protect
+      (progn
+        (bacon-start)
+        (bacon-alias "exbaconalias" "true")
+        (let ((all (bacon-complete "ex")))
+          (dolist (name '("exit" "export" "exbaconalias"))
+            (should (= 1 (cl-count name all :test #'equal))))
+          (should-not (cl-remove-if (lambda (s) (string-prefix-p "ex" s))
+                                    all)))
+        (should-not (bacon-complete "no-such-command-anywhere"))
+        (bacon-eval "export BACON_TEST_VAR='a=b'; false")
+        (let ((env (bacon-environment)))
+          (should (equal (cdr (assoc "BACON_TEST_VAR" env)) "a=b"))
+          (should (assoc "PATH" env))
+          (should (equal (cdr (assoc "?" env)) "1"))))
+    (bacon-stop)))
+
+(ert-deftest cmacs-bacon-test-batch-modes-report-the-status ()
+  "`emacs --bacon' exits with the script's status, however it got it."
+  (skip-unless (cmacs-feature-p 'bacon))
+  (let* ((emacs (expand-file-name invocation-name invocation-directory))
+         (script (make-temp-file "bacon-script"))
+         (run (lambda (text &rest args)
+                (with-temp-buffer
+                  (insert text)
+                  (apply #'call-process-region (point-min) (point-max) emacs
+                         nil nil nil "--bacon" args)))))
+    (unwind-protect
+        (dolist (case '(("false" . 1) ("true" . 0) ("exit 3" . 3)
+                        ("exit 3\ntrue" . 3) ("false\ntrue" . 0)))
+          (with-temp-file script (insert (car case) "\n"))
+          (ert-info ((car case))
+            (should (equal (cdr case) (funcall run (concat (car case) "\n"))))
+            (should (equal (cdr case) (funcall run "" script)))))
+      (delete-file script))))
+
 ;; Edge cases
 ;; `bacon-eval' returns (RC . OUTPUT); the exit code is the car.
 (ert-deftest cmacs-bacon-eval-empty-string ()

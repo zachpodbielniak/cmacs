@@ -408,6 +408,7 @@ cmd_text_line (CtlCommand *self, CtlInvocation *inv, GError **error)
   const gchar *buffer =
     text_opt_buffer != NULL ? text_opt_buffer : "";
   const gchar *n = ctl_invocation_get_arg (inv, 0);
+  CtlArgValue line;
 
   (void) self;
 
@@ -418,11 +419,10 @@ cmd_text_line (CtlCommand *self, CtlInvocation *inv, GError **error)
                    "(see 'text line --help')");
       return CTL_EXIT_USAGE;
     }
+  if (!ctl_parse_arg ('x', "line", n, &line, error))
+    return CTL_EXIT_USAGE;
   return text_call (inv, "Line",
-                    g_variant_new ("(xs)",
-                                   g_ascii_strtoll (n, NULL, 10),
-                                   buffer),
-                    error);
+                    g_variant_new ("(xs)", line.num, buffer), error);
 }
 
 static gint
@@ -432,6 +432,7 @@ cmd_text_delete (CtlCommand *self, CtlInvocation *inv, GError **error)
     text_opt_buffer != NULL ? text_opt_buffer : "";
   const gchar *start = ctl_invocation_get_arg (inv, 0);
   const gchar *end = ctl_invocation_get_arg (inv, 1);
+  CtlArgValue from, to;
 
   (void) self;
 
@@ -442,11 +443,11 @@ cmd_text_delete (CtlCommand *self, CtlInvocation *inv, GError **error)
                    "(see 'text delete --help')");
       return CTL_EXIT_USAGE;
     }
+  if (!ctl_parse_arg ('x', "start", start, &from, error)
+      || !ctl_parse_arg ('x', "end", end, &to, error))
+    return CTL_EXIT_USAGE;
   return text_call (inv, "Delete",
-                    g_variant_new ("(xxs)",
-                                   g_ascii_strtoll (start, NULL, 10),
-                                   g_ascii_strtoll (end, NULL, 10),
-                                   buffer),
+                    g_variant_new ("(xxs)", from.num, to.num, buffer),
                     error);
 }
 
@@ -482,13 +483,13 @@ static const CtlMethodSpec editor_specs[] = {
   { "buffer modified", "Is a buffer modified?",
     CTL_IFACE_BUFMGR, "ModifiedP", "s:name", CTL_REPLY_BOOL },
   { "buffer create", "Create a buffer",
-    CTL_IFACE_BUFMGR, "Create", "s:name", CTL_REPLY_BOOL },
+    CTL_IFACE_BUFMGR, "Create", "s:name", CTL_REPLY_DONE },
   { "buffer switch", "Switch to a buffer",
-    CTL_IFACE_BUFMGR, "Switch", "s:name", CTL_REPLY_BOOL },
+    CTL_IFACE_BUFMGR, "Switch", "s:name", CTL_REPLY_DONE },
   { "buffer save", "Save a buffer",
-    CTL_IFACE_BUFMGR, "Save", "s:name", CTL_REPLY_BOOL },
+    CTL_IFACE_BUFMGR, "Save", "s:name", CTL_REPLY_DONE },
   { "buffer kill", "Kill a buffer",
-    CTL_IFACE_BUFMGR, "Kill", "s:name", CTL_REPLY_BOOL },
+    CTL_IFACE_BUFMGR, "Kill", "s:name", CTL_REPLY_DONE },
   CTL_ALIAS_ROW ("buffer show"),
   { "buffer set", "Replace a buffer's contents",
     CTL_IFACE_EDIT, "SetContent", "s:buffer s:content",
@@ -556,7 +557,7 @@ static const CtlMethodSpec editor_specs[] = {
     CTL_IFACE_PROJECT, "ReadFile", "s:path", CTL_REPLY_STRING },
   { "project write", "Write a project file",
     CTL_IFACE_PROJECT, "WriteFile", "s:path s:content",
-    CTL_REPLY_BOOL },
+    CTL_REPLY_DONE },
   { "project compile", "Start a compilation",
     CTL_IFACE_PROJECT, "Compile", "s:command", CTL_REPLY_STRING },
 
@@ -604,21 +605,21 @@ static const CtlMethodSpec editor_specs[] = {
 
   /* input */
   { "input keys", "Send a key sequence (kbd syntax)",
-    CTL_IFACE_INPUT, "SendKeys", "s:keys", CTL_REPLY_BOOL },
+    CTL_IFACE_INPUT, "SendKeys", "s:keys", CTL_REPLY_DONE },
   { "input command", "Run an interactive command (M-x)",
     CTL_IFACE_INPUT, "ExecuteCommand", "s:command", CTL_REPLY_STRING },
 
   /* window */
   { "window split", "Split the selected window below",
-    CTL_IFACE_WINMGR, "SplitBelow", NULL, CTL_REPLY_BOOL },
+    CTL_IFACE_WINMGR, "SplitBelow", NULL, CTL_REPLY_DONE },
   { "window vsplit", "Split the selected window right",
-    CTL_IFACE_WINMGR, "SplitRight", NULL, CTL_REPLY_BOOL },
+    CTL_IFACE_WINMGR, "SplitRight", NULL, CTL_REPLY_DONE },
   { "window other", "Select the other window",
     CTL_IFACE_WINMGR, "Other", NULL, CTL_REPLY_STRING },
   { "window delete", "Delete the selected window",
-    CTL_IFACE_WINMGR, "Delete", NULL, CTL_REPLY_BOOL },
+    CTL_IFACE_WINMGR, "Delete", NULL, CTL_REPLY_DONE },
   { "window select", "Select the window showing a buffer",
-    CTL_IFACE_WINMGR, "SelectByBuffer", "s:buffer", CTL_REPLY_BOOL },
+    CTL_IFACE_WINMGR, "SelectByBuffer", "s:buffer", CTL_REPLY_DONE },
 
   /* process */
   { "process status", "Subprocess status",
@@ -626,9 +627,9 @@ static const CtlMethodSpec editor_specs[] = {
   { "process pid", "Subprocess PID",
     CTL_IFACE_PROCMGR, "Pid", "s:name", CTL_REPLY_INT },
   { "process kill", "Kill a subprocess",
-    CTL_IFACE_PROCMGR, "Kill", "s:name", CTL_REPLY_BOOL },
+    CTL_IFACE_PROCMGR, "Kill", "s:name", CTL_REPLY_DONE },
   { "process send", "Send input to a subprocess",
-    CTL_IFACE_PROCMGR, "SendTo", "s:name s:input", CTL_REPLY_BOOL },
+    CTL_IFACE_PROCMGR, "SendTo", "s:name s:input", CTL_REPLY_DONE },
 
   /* debug */
   CTL_ALIAS_ROW ("debug backtrace"),
@@ -674,7 +675,7 @@ static const CtlMethodSpec editor_specs[] = {
   { "watch add", "Add a live expression watcher",
     CTL_IFACE_WATCH, "Add", "s:expression", CTL_REPLY_STRING },
   { "watch rm", "Remove a watcher by handle",
-    CTL_IFACE_WATCH, "Remove", "o:handle", CTL_REPLY_BOOL },
+    CTL_IFACE_WATCH, "Remove", "o:handle", CTL_REPLY_DONE },
   { "watch list", "List watcher handles",
     CTL_IFACE_WATCH, "List", NULL, CTL_REPLY_STRING },
 

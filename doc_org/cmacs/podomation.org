@@ -67,7 +67,8 @@ it pdumper-safe.
 |-------------------------------------+----------------+---------+-----------------------------------------|
 | =cmacs-podomation-auto-start=       | boolean        | =nil=   | Start engine during init                |
 | =cmacs-podomation-pod-files=        | list of files  | =nil=   | =.pod= files to load on start          |
-| =cmacs-podomation-module-dirs=      | list of dirs   | =nil=   | Extra directories for module =.so= files |
+| =cmacs-podomation-module-dirs=      | list of dirs   | =nil=   | Extra directories for module =.so= files, read at start |
+| =cmacs-podomation-idle-delay=       | number         | =30=    | Seconds without input before =on_idle=  |
 
 Start manually:
 
@@ -236,8 +237,8 @@ and REPL commands.
 * Hook Bridge
 
 The Elisp layer bridges Emacs hooks to podomation events in =snake_case=.
-Hooks are installed by =cmacs-podomation--install-hooks= (called
-automatically by =cmacs-podomation-start-with-config=).
+=cmacs-podomation-start= installs them, whoever calls it: the REPL,
+=M-x cmacs-podomation-load=, a tool.
 
 ** Default Hook Mappings
 
@@ -246,7 +247,16 @@ automatically by =cmacs-podomation-start-with-config=).
 | =after-save-hook=   | =on_buffer_save=   | =buffer_name=, =file_name=, =major_mode= |
 | =kill-buffer-hook=  | =on_buffer_kill=   | =buffer_name=                        |
 | =after-init-hook=   | =on_after_init=    | (none)                              |
+| =after-load-functions= | =on_after_load= | =file_name=, =feature=              |
+| =pre-command-hook=  | =on_command=       | =command_name=, =prefix_arg=        |
 | =post-command-hook= | =on_post_command=  | =command_name=                       |
+| =compilation-finish-functions= | =on_compile_finish= | =buffer_name=, =exit_code= |
+
+=on_idle=, =on_buffer_create=, =on_window_focus= and =on_region_change=
+have no hook of their own; the same call sets up what watches for them.
+Emacs has no hook for the end of an arbitrary subprocess, so there is no
+such event: use =on_compile_finish=, or =cmacs-podomation-emit-event= in
+the process sentinel.
 
 ** Dynamic Hook Registration
 
@@ -280,16 +290,15 @@ Module name: ="cmacs"=.  DUAL module (source + handler).
 |--------------------+-----------------------------------------------+---------------------------|
 | =on_buffer_save=   | =buffer_name=, =file_name=, =major_mode=       | =after-save-hook=         |
 | =on_buffer_kill=   | =buffer_name=                                   | =kill-buffer-hook=        |
-| =on_idle=          | =idle_seconds=                                  | Idle timer                |
-| =on_command=       | =command_name=, =prefix_arg=                    | Command execution         |
+| =on_idle=          | =idle_seconds=                                  | No input for =cmacs-podomation-idle-delay= seconds |
+| =on_command=       | =command_name=, =prefix_arg=                    | =pre-command-hook=        |
 | =on_after_init=    | (none)                                          | =after-init-hook=         |
-| =on_after_load=    | =file_name=, =feature=                          | Feature loaded            |
+| =on_after_load=    | =file_name=, =feature=                          | =after-load-functions=    |
 | =on_post_command=  | =command_name=                                  | =post-command-hook=       |
-| =on_process_exit=  | =process_name=, =exit_code=                     | Subprocess exit           |
 | =on_buffer_create= | =buffer_name=                                   | Buffer creation           |
-| =on_window_focus=  | =focused= (="true"= / ="false"=)                | Window focus change       |
-| =on_region_change= | =buffer_name=, =begin=, =end=                   | Region change             |
-| =on_compile_finish= | =buffer_name=, =exit_code=                     | Compilation finished      |
+| =on_window_focus=  | =focused= (="true"= / ="false"=)                | Emacs gets or loses the keyboard focus |
+| =on_region_change= | =buffer_name=, =begin=, =end=                   | Another active region after a command |
+| =on_compile_finish= | =buffer_name=, =exit_code=                     | =compilation-finish-functions= |
 | =on_hook=          | =hook_name= + hook-specific fields               | Dynamic hook wrapper      |
 
 All event data is passed as =a{sv}= GVariant dictionaries with string

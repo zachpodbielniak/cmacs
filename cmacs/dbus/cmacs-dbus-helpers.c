@@ -48,21 +48,28 @@ cmacs_dbus_lisp_escape (const gchar *s)
 static gboolean
 looks_like_number (const gchar *s)
 {
-  gboolean digit = FALSE;
+  gboolean digits = FALSE;
 
   if (*s == '-' || *s == '+')
     s++;
-  if (*s == '\0')
+  for (; g_ascii_isdigit (*s); s++)
+    digits = TRUE;
+  if (*s == '.')
+    for (s++; g_ascii_isdigit (*s); s++)
+      digits = TRUE;
+  if (!digits)
     return FALSE;
-  while (*s != '\0')
+  if (*s == 'e' || *s == 'E')
     {
-      if (g_ascii_isdigit (*s))
-        digit = TRUE;
-      else if (*s != '.' && *s != 'e' && *s != 'E')
-        return FALSE;
       s++;
+      if (*s == '-' || *s == '+')
+        s++;
+      if (!g_ascii_isdigit (*s))
+        return FALSE;
+      while (g_ascii_isdigit (*s))
+        s++;
     }
-  return digit;
+  return *s == '\0';
 }
 
 gchar *

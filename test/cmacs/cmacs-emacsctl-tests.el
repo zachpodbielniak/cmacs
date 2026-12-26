@@ -170,7 +170,56 @@ D-Bus service can dispatch the inbound calls."
           (should (= 4 (process-exit-status proc))))
       (kill-buffer buf))))
 
+(ert-deftest cmacs-emacsctl-refuses-what-it-does-not-understand ()
+  "A value that is not one, and a word too many, exit 2 and do nothing.
+`monitor enable DP-1 on' switched the monitor OFF, `compositor tags foo'
+viewed no tag at all, and `message hello world' showed \"hello\"."
+  (skip-unless (cmacs-emacsctl-tests--available-p))
+  (dolist (case '((("monitor" "enable" "DP-1" "maybe") "true or false")
+                  (("compositor" "tags" "foo") "integer")
+                  (("compositor" "mfact" "wide") "a number")
+                  (("compositor" "screensaver-fps" "fast") "an integer")
+                  (("text" "line" "12x") "an integer")
+                  (("text" "delete" "1" "end") "an integer")
+                  (("events" "recent" "many") "an integer")
+                  (("message" "hello" "world") "unexpected argument 'world'")
+                  (("instances" "all") "unexpected argument 'all'")
+                  (("calc" "eval" "2" "+" "2") "unexpected argument '\\+'")
+                  (("compositor" "screenshot") "<file>")))
+    (let ((result (apply #'cmacs-emacsctl-tests--run (car case))))
+      (ert-info ((format "%S: %s" (car case) (cdr result)))
+        (should (= 2 (car result)))
+        (should (string-match-p (cadr case) (cdr result)))))))
+
 ;;; Round-trips against this emacs
+
+(ert-deftest cmacs-emacsctl-a-failure-is-a-failure ()
+  "A verb that did nothing prints false and exits 1; a question may be no."
+  (skip-unless (cmacs-emacsctl-tests--available-p))
+  (cmacs-emacsctl-tests--with-service
+    (dolist (case '(("buffer" "kill" "no such buffer")
+                    ("buffer" "switch" "no such buffer")
+                    ("window" "select" "no such buffer")
+                    ("watch" "rm" "/org/cmacs/Editor/Watch/999999")))
+      (ert-info ((format "%S" case))
+        (should (equal '(1 . "false\n")
+                       (apply #'cmacs-emacsctl-tests--run case)))))
+    (should (equal '(0 . "false\n")
+                   (cmacs-emacsctl-tests--run "buffer" "exists" "no such")))
+    (should (equal '(0 . "true\n")
+                   (cmacs-emacsctl-tests--run "buffer" "create"
+                                              " *ctl-made*")))
+    (should (equal '(0 . "true\n")
+                   (cmacs-emacsctl-tests--run "buffer" "kill"
+                                              " *ctl-made*")))))
+
+(ert-deftest cmacs-emacsctl-instances-raw ()
+  "The first column of `instances' is a number; -o raw said (null)."
+  (skip-unless (cmacs-emacsctl-tests--available-p))
+  (cmacs-emacsctl-tests--with-service
+    (should (string-match-p
+             (format "^%d$" (emacs-pid))
+             (cdr (cmacs-emacsctl-tests--run "instances" "-o" "raw"))))))
 
 (ert-deftest cmacs-emacsctl-eval-elisp ()
   "eval returns the printed elisp result."

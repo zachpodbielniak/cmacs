@@ -476,7 +476,7 @@ drain again and again.  A PDF anywhere else stays where it is."
   (when (and (stringp pdf) (file-exists-p pdf) (cmacs-print--spooled-p pdf))
     (condition-case err
         (let* ((inbox (cmacs-print--inbox-dir))
-               (base (file-name-base pdf))
+               (base (file-name-base (cmacs-print--unclaimed-name pdf)))
                (dest (file-name-concat inbox (concat base ".pdf")))
                (n 1))
           (make-directory inbox t)
@@ -524,8 +524,8 @@ inbox when its own import has succeeded, and stays there otherwise."
 ;; transition to the user via su either — so the backend just drops the
 ;; file and we pull from here.
 ;;
-;; The backend writes atomically (cat to .tmp.<...>.pdf, then mv to
-;; <...>.pdf), so file-notify's `renamed' event fires only after the
+;; The backend writes elsewhere and renames the finished file into the
+;; spool, so file-notify's `renamed' event fires only after the
 ;; file is fully on disk.  We additionally tolerate `created' events
 ;; (different file-notify backends report differently) and recover from
 ;; missed events with `cmacs-print-drain-spool' on load.
@@ -594,6 +594,55 @@ basename when the prefix doesn't match."
         (match-string 1 base)
       base)))
 
+(defconst cmacs-print--claim-regexp "\\`\\.import-\\([0-9]+\\)-\\(.+\\)\\'"
+  "Matches the name of a spool file that process \\1 is importing.")
+
+(defun cmacs-print--unclaimed-name (path)
+  "PATH without the mark `cmacs-print--claim' put on its name."
+  (let ((name (file-name-nondirectory path)))
+    (if (string-match cmacs-print--claim-regexp name)
+        (concat (file-name-directory path) (match-string 2 name))
+      path)))
+
+(defun cmacs-print--claim (pdf)
+  "Take PDF, a finished file in the spool, for this process.
+Return its new name, or nil when it is gone.  Every running cmacs
+watches the spool and so does the systemd drain; the file itself stays
+until its pages are rendered, so without this each of them would import
+it.  A rename succeeds for one process only."
+  (let ((mine (file-name-concat
+               (file-name-directory pdf)
+               (format ".import-%d-%s" (emacs-pid)
+                       (file-name-nondirectory pdf)))))
+    (condition-case nil
+        (progn (rename-file pdf mine) mine)
+      (file-error nil))))
+
+(defun cmacs-print--release-stale-claims (dir)
+  "Give back the files in DIR whose importing process has ended.
+It was killed before the import was done."
+  (dolist (file (directory-files dir t "\\`\\.import-[0-9]+-.+\\.pdf\\'"))
+    (let* ((name (file-name-nondirectory file))
+           (pid (and (string-match cmacs-print--claim-regexp name)
+                     (string-to-number (match-string 1 name))))
+           (back (cmacs-print--unclaimed-name file)))
+      (unless (or (null pid) (process-attributes pid))
+        (ignore-errors
+          (rename-file file back)
+          (remhash back cmacs-print--processed-files))))))
+
+(defun cmacs-print--import-claimed (pdf)
+  "Claim the spool file PDF and import it, unless another process has it."
+  (let ((title (cmacs-print--title-from-spool-name pdf))
+        (mine (cmacs-print--claim pdf)))
+    (if (null mine)
+        (cmacs-print--log "%s was taken by another process" pdf)
+      (condition-case err
+          (cmacs-print-import-pdf mine title)
+        (error
+         (cmacs-print--log "import failed: %s -- %S" pdf err)
+         (cmacs-print--set-aside mine))))))
+
 (defun cmacs-print--handle-spool-event (event)
   "file-notify callback: import PDFs that appear in the spool dir."
   ;; EVENT shape: (descriptor action file [target-file]).
@@ -612,15 +661,7 @@ basename when the prefix doesn't match."
       ;; Import asynchronously via run-at-time so the file-notify
       ;; callback returns quickly and any subsequent events for the
       ;; same path don't pile up behind a long-running rasterise.
-      (let ((title (cmacs-print--title-from-spool-name path)))
-        (run-at-time 0 nil
-                     (lambda ()
-                       (condition-case err
-                           (cmacs-print-import-pdf path title)
-                         (error
-                          (cmacs-print--log
-                           "import failed: %s -- %S" path err)
-                          (cmacs-print--set-aside path)))))))))
+      (run-at-time 0 nil #'cmacs-print--import-claimed path))))
 
 ;;;###autoload
 (defun cmacs-print-drain-spool ()
@@ -629,6 +670,7 @@ Runs once at load time to catch prints that arrived before cmacs
 started.  Safe to call any time."
   (interactive)
   (let* ((dir (cmacs-print--ensure-spool-dir))
+         (_ (cmacs-print--release-stale-claims dir))
          (pdfs (cl-remove-if-not
                 #'cmacs-print--spool-pdf-p
                 (directory-files dir t "\\.pdf\\'"))))
@@ -636,12 +678,7 @@ started.  Safe to call any time."
       (unless (gethash pdf cmacs-print--processed-files)
         (puthash pdf t cmacs-print--processed-files)
         (cmacs-print--log "drain: %s" pdf)
-        (condition-case err
-            (cmacs-print-import-pdf
-             pdf (cmacs-print--title-from-spool-name pdf))
-          (error
-           (cmacs-print--log "drain failed: %s -- %S" pdf err)
-           (cmacs-print--set-aside pdf)))))
+        (cmacs-print--import-claimed pdf)))
     (when (called-interactively-p 'interactive)
       (message "cmacs-print: drained %d spool PDF(s)" (length pdfs)))))
 

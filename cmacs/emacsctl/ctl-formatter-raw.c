@@ -27,6 +27,22 @@ G_DEFINE_TYPE_WITH_CODE (CtlRawFormatter, ctl_raw_formatter,
                          G_IMPLEMENT_INTERFACE (CTL_TYPE_FORMATTER,
                            ctl_raw_formatter_formatter_init))
 
+/* One line for NODE: a string bare, anything else as compact JSON. */
+static void
+raw_emit_value (JsonNode *node, FILE *out)
+{
+  if (JSON_NODE_HOLDS_VALUE (node)
+      && json_node_get_value_type (node) == G_TYPE_STRING)
+    fprintf (out, "%s\n", json_node_get_string (node));
+  else
+    {
+      gchar *text = json_to_string (node, FALSE);
+
+      fprintf (out, "%s\n", text);
+      g_free (text);
+    }
+}
+
 static gboolean
 raw_emit (CtlFormatter *self, CtlResult *result, FILE *out,
           GError **error)
@@ -53,13 +69,12 @@ raw_emit (CtlFormatter *self, CtlResult *result, FILE *out,
                 JsonObject *obj = json_node_get_object (row);
                 if (json_object_has_member (obj, key))
                   {
-                    fprintf (out, "%s\n",
-                             json_object_get_string_member (obj, key));
+                    raw_emit_value (json_object_get_member (obj, key), out);
                     continue;
                   }
               }
             if (JSON_NODE_HOLDS_VALUE (row))
-              fprintf (out, "%s\n", json_node_get_string (row));
+              raw_emit_value (row, out);
           }
         return TRUE;
       }

@@ -103,14 +103,13 @@ mpris_method (GDBusConnection *c, const gchar *s, const gchar *o,
   else if (g_strcmp0 (m, "Seek") == 0)
     {
       gint64 offset;
-      gchar buf[24];
-      const gchar *args[1];
+      gchar *form;
+
       g_variant_get (p, "(x)", &offset);
-      g_snprintf (buf, sizeof buf, "%" G_GINT64_FORMAT, offset / 1000000);
-      args[0] = buf;
-      cmacs_dbus_eval_to_reply (iv,
-        "(progn (forward-line %s) \"ok\")", args, 1);
-      return;
+      form = g_strdup_printf ("(progn (forward-line %" G_GINT64_FORMAT ") t)",
+                              offset / 1000000);
+      r = cmacs_dispatch_eval (form, &err);
+      g_free (form);
     }
   else
     {
@@ -258,30 +257,36 @@ Opt-in.  Returns t if registered, nil if already active or no D-Bus.  */)
   return Qt;
 }
 
+/* Take the MPRIS surface down.  Also when the service stops: its
+   connection is what the objects are registered on.  Returns FALSE if
+   there was none.  */
+gboolean
+cmacs_dbus_mpris_stop_internal (GDBusConnection *conn)
+{
+  if (!is_active)
+    return FALSE;
+  if (owner_id) { g_bus_unown_name (owner_id); owner_id = 0; }
+  if (conn != NULL)
+    {
+      if (reg_root_id)
+        g_dbus_connection_unregister_object (conn, reg_root_id);
+      if (reg_player_id)
+        g_dbus_connection_unregister_object (conn, reg_player_id);
+    }
+  reg_root_id = 0;
+  reg_player_id = 0;
+  is_active = FALSE;
+  return TRUE;
+}
+
 DEFUN ("cmacs-dbus-mpris-stop", Fcmacs_dbus_mpris_stop,
        Scmacs_dbus_mpris_stop, 0, 0, 0,
        doc: /* Unregister the MPRIS surface.  Returns t if was active,
 nil otherwise.  */)
   (void)
 {
-  GDBusConnection *conn = cmacs_dbus_get_connection ();
-
-  if (!is_active)
-    return Qnil;
-  if (owner_id) { g_bus_unown_name (owner_id); owner_id = 0; }
-  if (conn != NULL)
-    {
-      if (reg_root_id) {
-        g_dbus_connection_unregister_object (conn, reg_root_id);
-        reg_root_id = 0;
-      }
-      if (reg_player_id) {
-        g_dbus_connection_unregister_object (conn, reg_player_id);
-        reg_player_id = 0;
-      }
-    }
-  is_active = FALSE;
-  return Qt;
+  return (cmacs_dbus_mpris_stop_internal (cmacs_dbus_get_connection ())
+          ? Qt : Qnil);
 }
 
 void

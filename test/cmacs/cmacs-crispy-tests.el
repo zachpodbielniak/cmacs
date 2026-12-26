@@ -12,6 +12,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'cmacs)
 (require 'cmacs-crispy)
 
@@ -495,6 +496,40 @@ continuation mode with no way to flush the input."
         (when (get-buffer buf-name)
           (let ((kill-buffer-query-functions nil))
             (kill-buffer buf-name)))))))
+
+(ert-deftest cmacs-crispy-eval-defun-defines-it-in-the-repl ()
+  "`crispy-eval-defun' leaves the function where it can be called.
+It used to define it inside a main() of its own that ran and was gone."
+  (skip-unless (fboundp 'crispy-repl-eval-string))
+  (crispy-repl-reset)
+  (unwind-protect
+      (cl-flet ((define (code)
+                  (with-temp-buffer
+                    (insert code)
+                    (c-mode)
+                    (goto-char (point-min))
+                    (search-forward "return")
+                    (crispy-eval-defun))))
+        (define "static int\ncmacs_t (int x)\n{\n  return x + 1;\n}\n")
+        (should (string-search "42" (crispy-repl-eval-string "cmacs_t (41)")))
+        ;; Edited and evaluated again, twice: C cannot redefine it.
+        (define "static int\ncmacs_t (int x)\n{\n  return x + 2;\n}\n")
+        (should (string-search "43" (crispy-repl-eval-string "cmacs_t (41)")))
+        (define "static int\ncmacs_t (int x)\n{\n  return x + 3;\n}\n")
+        (should (string-search "44" (crispy-repl-eval-string "cmacs_t (41)")))
+        ;; It calls itself, not the version before; a string keeps the name.
+        (define (concat "static int\ncmacs_t (int x)\n{\n"
+                        "  if (x == 0) g_print (\"cmacs_t\\n\");\n"
+                        "  return x == 0 ? 7 : cmacs_t (x - 1);\n}\n"))
+        (should (string-match-p "\\`cmacs_t\n=> 7"
+                                (crispy-repl-eval-string "cmacs_t (3)")))
+        ;; One that does not compile leaves the last good one in place.
+        (should-error
+         (define "static int\ncmacs_t (int x)\n{\n  return nope;\n}\n")
+         :type 'crispy-error)
+        (should (string-search "=> 7"
+                               (crispy-repl-eval-string "cmacs_t (3)"))))
+    (crispy-repl-reset)))
 
 (provide 'cmacs-crispy-tests)
 ;;; cmacs-crispy-tests.el ends here

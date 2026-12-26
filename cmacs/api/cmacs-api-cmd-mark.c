@@ -45,6 +45,7 @@ mark_list(CmacsApiTransport *transport, gint argc, gchar **argv)
     return cmacs_api_eval_print(transport,
         "(progn"
         " (require 'bookmark)"
+        " (bookmark-maybe-load-default-file)"
         " (mapconcat"
         "  (lambda (bm)"
         "    (let ((name (car bm))"

@@ -181,7 +181,7 @@ cmd_find_file(CmacsApiTransport *transport, gint argc, gchar **argv)
         transport, "FindFile",
         g_variant_new("(s)", argv[2]), &err);
 
-    if (result == NULL)
+    if (err != NULL)
     {
         fprintf(stderr, "cmacsgi find-file: %s\n", err->message);
         g_error_free(err);

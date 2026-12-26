@@ -96,6 +96,8 @@ typedef enum
   CTL_REPLY_STRING,        /* (s)  -> scalar */
   CTL_REPLY_JSON,          /* (s) holding JSON -> document */
   CTL_REPLY_BOOL,          /* (b)  -> scalar "true"/"false" */
+  CTL_REPLY_DONE,          /* (b)  -> the same, for a verb that DOES
+                              something: false is a failure, exit 1 */
   CTL_REPLY_INT,           /* (i)  -> scalar number */
   CTL_REPLY_STRLIST,       /* (as) -> list */
   CTL_REPLY_EXIT_OUTPUT,   /* (is) -> print output; exit with code */
@@ -112,10 +114,16 @@ typedef enum
  *   u:name      uint32       t:name    uint64
  *   x:name      int64        x?:name   optional (default 0)
  *   d:name      double       d?:name   optional (default 0)
- *   b:name      bool ("true"/"false"/"t"/"1")   b?:name (default false)
+ *   b:name      bool (true/false, t/nil, yes/no, on/off, 1/0)
+ *               b?:name (default false)
  *   D:name      a{ss} dict consuming remaining KEY=VALUE args
  *   A:name      as array consuming the remaining args (possibly none)
- * NULL or "" means the method takes no arguments. */
+ * NULL or "" means the method takes no arguments.
+ *
+ * A value that is not one of its type, and a word no parameter is left
+ * for, are usage errors.  When optional parameters come before a
+ * required one, they get only the words it can spare:
+ * "s?:mode s:file" takes FILE or MODE FILE. */
 typedef struct
 {
   const gchar *name;        /* "crispy eval" (group + verb, or verb) */
@@ -139,6 +147,25 @@ CtlCommand *ctl_method_command_new (const CtlMethodSpec *spec);
  * the target cmacs has no tool registry to ask. */
 gint ctl_method_spec_run (const CtlMethodSpec *spec, CtlInvocation *inv,
                           GError **error);
+
+/* VALUE, typed for the argument NAME by the argspec letter TYPE
+ * (i u x t d b).  Sets the matching member of *OUT -- num for the four
+ * integers -- or returns FALSE with a CTL_ERROR_USAGE error: "foo" is
+ * not 0, and "on" is not false. */
+typedef struct
+{
+  gint64 num;
+  gdouble real;
+  gboolean flag;
+} CtlArgValue;
+
+gboolean ctl_parse_arg (gchar type, const gchar *name, const gchar *value,
+                        CtlArgValue *out, GError **error);
+
+/* FALSE, with a CTL_ERROR_USAGE error naming the first word too many,
+ * when ARGC is more than MAX. */
+gboolean ctl_check_n_args (gchar **argv, gint argc, gint max,
+                           GError **error);
 
 /* The usage synopsis derived from an argspec: "<code> [buffer]".
  * Caller g_frees. */

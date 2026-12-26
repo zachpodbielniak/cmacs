@@ -46,7 +46,7 @@ TITLE="${3:-untitled}"
 # print job, and we're about to use it in `id` and `chown`.  Allow only
 # POSIX-portable usernames.  CWE-78 mitigation.
 case "$USER_ARG" in
-  *[!A-Za-z0-9._-]*|"")
+  *[!A-Za-z0-9._-]*|-*|"")
     echo "ERROR: cmacs-print: invalid username: $USER_ARG" >&2
     exit 1
     ;;
@@ -65,48 +65,67 @@ fi
 # + mode 0700 + owner=user keeps prints private from other accounts on
 # multi-user systems.
 SPOOL="/tmp/cmacs-print-${TARGET_UID}"
-# The spool is under a world-writable directory, so whoever created the
-# path first owns it.  A symlink here would make `install -d' (running
-# as root) chown whatever it points at, and a directory belonging to
-# another user would receive this user's documents.  Refuse both; only
-# create when absent, and re-check ownership afterwards.
-if [ -L "$SPOOL" ]; then
-  echo "ERROR: cmacs-print: $SPOOL is a symlink; refusing" >&2
+TARGET_GID="$(id -g "$USER_ARG")"
+
+# This script is root and the spool belongs to the user, who can put a
+# symlink at any name in it.  Nothing here may therefore open, chown or
+# chmod a file by a name inside the spool: the document is written and
+# given to the user in a directory only root can enter, and reaches the
+# spool by rename(2), which replaces a symlink instead of following it.
+# (Writing as the user with su or runuser is not possible: SELinux
+# denies cupsd_t that transition.)
+#
+# The spool directory is under world-writable /tmp, so whoever created
+# the path first owns it.  mkdir fails on anything that is there, a
+# dangling symlink included; the directory is then entered, and checked
+# from inside, so that swapping the path later changes nothing.
+if mkdir -m 0700 -- "$SPOOL" 2>/dev/null; then
+  NEW_SPOOL=yes
+else
+  NEW_SPOOL=no
+fi
+if ! cd -P -- "$SPOOL" 2>/dev/null || \
+   [ "$(pwd -P)" != "$(cd -P /tmp && pwd -P)/${SPOOL##*/}" ]; then
+  echo "ERROR: cmacs-print: $SPOOL is not a real directory; refusing" >&2
   exit 1
 fi
-if [ -e "$SPOOL" ]; then
-  if [ ! -d "$SPOOL" ]; then
-    echo "ERROR: cmacs-print: $SPOOL exists and is not a directory" >&2
-    exit 1
-  fi
-  SPOOL_OWNER="$(stat -c %u "$SPOOL" 2>/dev/null || echo -1)"
-  if [ "$SPOOL_OWNER" != "$TARGET_UID" ]; then
-    echo "ERROR: cmacs-print: $SPOOL is owned by uid $SPOOL_OWNER, not $TARGET_UID; refusing" >&2
-    exit 1
-  fi
-  chmod 0700 "$SPOOL"
-else
-  install -d -m 0700 -o "$USER_ARG" -g "$USER_ARG" "$SPOOL"
+if [ "$NEW_SPOOL" = yes ]; then
+  chown "$TARGET_UID:$TARGET_GID" .
 fi
+SPOOL_OWNER="$(stat -c %u . 2>/dev/null || echo -1)"
+if [ "$SPOOL_OWNER" != "$TARGET_UID" ]; then
+  echo "ERROR: cmacs-print: $SPOOL is owned by uid $SPOOL_OWNER, not $TARGET_UID; refusing" >&2
+  exit 1
+fi
+chmod 0700 .
 
 TS="$(date +%Y%m%d-%H%M%S)"
 SAFE_TITLE="$(printf '%s' "$TITLE" | tr -c '[:alnum:]._-' '_' | cut -c1-80)"
 [ -n "$SAFE_TITLE" ] || SAFE_TITLE=untitled
+FINAL="${TS}-job${JOB_ID}-${SAFE_TITLE}.pdf"
 
-# Atomic write: cat to .tmp.<TS>.pdf, then rename to <TS>.pdf.  Cmacs's
-# file-notify watcher fires on the rename and never sees a partial file.
-FINAL="${SPOOL}/${TS}-job${JOB_ID}-${SAFE_TITLE}.pdf"
-STAGE="${SPOOL}/.tmp.${TS}-job${JOB_ID}-${SAFE_TITLE}.pdf"
+umask 077
+STAGE_DIR="$(mktemp -d /tmp/cmacs-print-stage.XXXXXXXXXX)"
+trap 'rm -rf -- "$STAGE_DIR"' EXIT
+STAGE="${STAGE_DIR}/document.pdf"
 
 if [ $# -ge 6 ] && [ -n "$6" ] && [ -r "$6" ]; then
   cp -f -- "$6" "$STAGE"
 else
   cat > "$STAGE"
 fi
-
-chown "$USER_ARG":"$USER_ARG" "$STAGE"
+chown "$TARGET_UID:$TARGET_GID" "$STAGE"
 chmod 0600 "$STAGE"
-mv -f -- "$STAGE" "$FINAL"
+
+# The move must be a rename: across filesystems mv would copy, and that
+# is a write inside the spool.  -T: never into a directory of that name.
+# The rename is also what the watcher waits for -- it never sees a
+# partial file.
+if [ "$(stat -c %d .)" != "$(stat -c %d "$STAGE_DIR")" ]; then
+  echo "ERROR: cmacs-print: $SPOOL is on another filesystem than /tmp" >&2
+  exit 1
+fi
+mv -f -T -- "$STAGE" "./$FINAL"
 
 # Always exit 0 from CUPS's perspective — the PDF has been delivered to
 # the spool dir.  Returning non-zero would mark the printer as stopped

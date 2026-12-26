@@ -13,9 +13,13 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'cmacs)
+(require 'cmacs-gi)               ; `cmacs-gi-defenum' is a macro
 
 (declare-function cmacs-feature-p "cmacs-glib-tests")
+(declare-function cmacs-brigade-call-tool "cmacs-brigade-tools"
+                  (wire-name json-args &optional agent allowlist task))
 
 ;;; Namespace loading tests
 
@@ -534,6 +538,79 @@ The game helpers called functions that never existed, inside an
             (ert-info ((format "%s: %s.%s" file ns name))
               (should (gi-function-info ns name)))))))
     (should (> seen 5))))
+
+;;; Describing things
+
+(ert-deftest cmacs-gi-test-loaded-namespaces ()
+  "`gi-loaded-namespaces' names what has been loaded."
+  (skip-unless (fboundp 'gi-require))
+  (gi-require "Gio" "2.0")
+  (let ((names (gi-loaded-namespaces)))
+    (should (member "Gio" names))
+    ;; Gio needs it.
+    (should (member "GLib" names))
+    (should-not (member "NonExistentNamespace12345" names))))
+
+(ert-deftest cmacs-gi-test-describe ()
+  "`gi-describe' says what a name in a namespace is."
+  (skip-unless (fboundp 'gi-require))
+  (cl-flet ((get (key info) (cdr (assq key info))))
+    (let ((enum (gi-describe "GLib" "ChecksumType")))
+      (should (equal (get 'kind enum) "enum"))
+      (should (equal (get 'name enum) "ChecksumType"))
+      (should (equal (assoc "sha256" (get 'members enum)) '("sha256" . 2))))
+    (let ((object (gi-describe "Gio" "SimpleAction")))
+      (should (equal (get 'kind object) "object"))
+      (should (equal (get 'parent object) "GObject.Object"))
+      (should (member "Action" (get 'interfaces object)))
+      (should (member "enabled" (get 'properties object)))
+      (should (member "activate" (get 'signals object)))
+      (should (member "set_enabled" (get 'methods object))))
+    (let ((interface (gi-describe "Gio" "File")))
+      (should (equal (get 'kind interface) "interface"))
+      (should (member "new_for_path" (get 'methods interface))))
+    (should (equal (get 'kind (gi-describe "GLib" "DateTime")) "struct"))
+    (dolist (name '("get_user_name" "DateTime.new_now_utc"))
+      (let ((function (gi-describe "GLib" name)))
+        (should (equal (get 'kind function) "function"))
+        (should (assq 'return-type function))))
+    (should-not (gi-describe "GLib" "NoSuchThing"))
+    (should-not (gi-describe "GLib" "DateTime.no_such_thing"))
+    (should-error (gi-describe "NonExistentNamespace12345" "X")
+                  :type 'gi-error)
+    (should-error (gi-describe "GLib" nil) :type 'wrong-type-argument)))
+
+(ert-deftest cmacs-gi-test-describe-tools ()
+  "The MCP tools answer with the real primitives behind them."
+  (skip-unless (and (fboundp 'gi-require)
+                    (require 'cmacs-brigade-tools nil t)))
+  (require 'cmacs-gi-tools)
+  (gi-require "Gio" "2.0")
+  (should (string-match-p "^\"?Gio$" (cmacs-brigade-call-tool
+                                     "gi_list_namespaces" "{}")))
+  (should (string-search "sha256"
+                         (cmacs-brigade-call-tool
+                          "gi_describe"
+                          "{\"namespace\":\"GLib\",\"symbol\":\"ChecksumType\"}")))
+  (should (string-match-p
+           "No type or function .NoSuchThing. in GLib"
+           (cmacs-brigade-call-tool
+            "gi_describe"
+            "{\"namespace\":\"GLib\",\"symbol\":\"NoSuchThing\"}"))))
+
+(defvar cmacs-gi-tests-bus-session)
+(defvar cmacs-gi-tests-flag-is-service)
+
+(ert-deftest cmacs-gi-test-defenum-defines-the-members ()
+  "`cmacs-gi-defenum' defines the constants its docstring promises."
+  (skip-unless (fboundp 'gi-require))
+  (cmacs-gi-defenum cmacs-gi-tests-bus "Gio" "BusType")
+  (should (= cmacs-gi-tests-bus-session (gi-enum "Gio" "BusType" "session")))
+  ;; Underscores become hyphens; a set of flags works too.
+  (cmacs-gi-defenum cmacs-gi-tests-flag "Gio" "ApplicationFlags")
+  (should (= cmacs-gi-tests-flag-is-service
+             (gi-enum "Gio" "ApplicationFlags" "is_service")))
+  (should-error (cmacs-gi-defenum cmacs-gi-tests-no "Gio" "SimpleAction")))
 
 (provide 'cmacs-gi-tests)
 ;;; cmacs-gi-tests.el ends here

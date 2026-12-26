@@ -344,8 +344,13 @@ cmacs_gclosure_connect (GObject *obj, const gchar *signal,
   GClosure *closure;
   gulong handler_id;
 
-  closure = cmacs_gclosure_new (func);
+  /* A reference of our own: a connection that is refused (no such signal)
+     leaves the floating one behind, and with it the closure and FUNC's
+     entry on the protection list, for ever.  */
+  closure = g_closure_ref (cmacs_gclosure_new (func));
+  g_closure_sink (closure);
   handler_id = g_signal_connect_closure (obj, signal, closure, FALSE);
+  g_closure_unref (closure);
 
   return handler_id;
 }

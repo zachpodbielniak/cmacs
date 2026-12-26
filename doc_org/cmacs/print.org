@@ -29,6 +29,15 @@ AVC entry:
 and the per-uid subdirectory + mode 0700 keeps prints private on
 multi-user systems.
 
+The backend is root and the spool is the user's, so it opens nothing by
+a name in there: it writes the document in a directory only root can
+enter and renames the finished file into the spool.
+
+Every running cmacs watches the spool, and so does the systemd drain.
+Each claims a PDF by renaming it to =.import-<pid>-<name>= before
+importing it, so a job is imported once; a claim whose process has died
+is given back at the next drain.
+
 The watcher is paired with a periodic
 =cmacs-print-poll-interval= drain (default 30 s) as a redundancy
 net for daemon-without-frame setups where =file-notify= events
@@ -462,7 +471,7 @@ re-queue the job indefinitely.
 
 #+begin_example
 Bus:        session
-Destination: org.cmacs.Editor1
+Destination: org.cmacs.Editor
 Object path: /org/cmacs/Editor
 Method:      org.cmacs.Editor1.Eval
 Argument:    (cmacs-print-import-pdf "<spool-path>" "<title>")

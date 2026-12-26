@@ -14,8 +14,7 @@
 #
 # When you DO have an interactive cmacs running (with cmacs-print.el
 # loaded), its in-process file-notify watcher races this service.
-# Whichever wins processes the file; the loser is a no-op since the
-# original PDF was already cleaned up by the winner.
+# Whichever renames the file first imports it; the other leaves it alone.
 
 set -eu
 

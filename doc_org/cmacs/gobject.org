@@ -22,6 +22,9 @@ finalizes a user-ptr, =g_object_unref()= is called automatically.
 | =(gobject-list-properties OBJECT-OR-TYPE)=            | List all property names                        |
 | =(gobject-list-signals OBJECT-OR-TYPE)=               | List all signal names                          |
 
+- =gobject-new= creates the object with its properties, so construct-only ones (=GUnixSocketAddress='s =path=, =GtkWindow='s =type=) are given there.
+- =gobject-connect= signals an error when the object has no such signal.
+
 ** Examples
 
 #+begin_src emacs-lisp

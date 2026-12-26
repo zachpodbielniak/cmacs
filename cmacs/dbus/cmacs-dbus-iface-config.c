@@ -56,8 +56,11 @@ on_method (GDBusConnection *c, const gchar *s, const gchar *o,
       const gchar *name; const gchar *args[1];
       g_variant_get (p, "(&s)", &name); args[0] = name;
       cmacs_dbus_eval_to_reply (iv,
-        "(progn (mapc #'disable-theme custom-enabled-themes)"
-        " (load-theme (intern \"%s\") t) \"ok\")", args, 1);
+        /* The new one first: a name that is no theme signals, and must
+           leave the ones that are there.  */
+        "(let ((new (intern \"%s\")) (old custom-enabled-themes))"
+        " (load-theme new t)"
+        " (mapc #'disable-theme (remq new old)) \"ok\")", args, 1);
     }
   else if (g_strcmp0 (m, "Font") == 0)
     {

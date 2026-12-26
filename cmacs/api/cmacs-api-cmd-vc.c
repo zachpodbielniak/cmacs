@@ -131,13 +131,15 @@ vc_blame(CmacsApiTransport *transport, gint argc, gchar **argv)
         file = NULL;
     }
 
+    /* No --no-color, unlike diff and log: blame has no such option and
+       only colours when asked. */
     if (file != NULL)
     {
         escaped = cmacs_api_lisp_escape(file);
         elisp = g_strdup_printf(
             "(with-temp-buffer"
             " (call-process \"git\" nil t nil"
-            "   \"blame\" \"--no-color\" \"%s\")"
+            "   \"blame\" \"--\" \"%s\")"
             " (buffer-string))",
             escaped);
         g_free(escaped);
@@ -149,7 +151,7 @@ vc_blame(CmacsApiTransport *transport, gint argc, gchar **argv)
             " (if f"
             "   (with-temp-buffer"
             "    (call-process \"git\" nil t nil"
-            "      \"blame\" \"--no-color\" f)"
+            "      \"blame\" \"--\" f)"
             "    (buffer-string))"
             "   \"no file associated with current buffer\"))");
     }

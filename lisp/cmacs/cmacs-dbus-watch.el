@@ -13,13 +13,18 @@
 
 ;;; Code:
 
+(require 'cl-lib)
+
+(declare-function cmacs-dbus-emit-signal "cmacs-dbus-emit.c"
+                  (path iface name &optional params))
+
 (defvar cmacs-dbus-watch--state (make-hash-table :test 'equal)
   "Hash table: object-path -> (expr . last-printed-value).")
 
 (defvar cmacs-dbus-watch--paths nil
   "List of currently-active watch object paths (sorted by id).")
 
-(defun cmacs-dbus-watch--register (path id expr)
+(defun cmacs-dbus-watch--register (path _id expr)
   "Register a new watch.  Called from C side on Watch.Add."
   (puthash path (cons expr nil) cmacs-dbus-watch--state)
   (cl-pushnew path cmacs-dbus-watch--paths :test #'equal)
@@ -28,13 +33,14 @@
   t)
 
 (defun cmacs-dbus-watch--unregister (path)
-  "Drop a watch.  Called from C side on Watch.Remove."
-  (remhash path cmacs-dbus-watch--state)
-  (setq cmacs-dbus-watch--paths
-        (delete path cmacs-dbus-watch--paths))
-  (when (zerop (hash-table-count cmacs-dbus-watch--state))
-    (remove-hook 'post-command-hook #'cmacs-dbus-watch--poll))
-  t)
+  "Drop a watch.  Called from C side on Watch.Remove.
+Return non-nil if there was one."
+  (prog1 (and (gethash path cmacs-dbus-watch--state) t)
+    (remhash path cmacs-dbus-watch--state)
+    (setq cmacs-dbus-watch--paths
+          (delete path cmacs-dbus-watch--paths))
+    (when (zerop (hash-table-count cmacs-dbus-watch--state))
+      (remove-hook 'post-command-hook #'cmacs-dbus-watch--poll))))
 
 (defun cmacs-dbus-watch--poll ()
   "Re-evaluate every watch; emit Changed if value differs."

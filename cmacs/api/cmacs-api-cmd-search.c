@@ -102,16 +102,16 @@ cmd_search(CmacsApiTransport *transport, gint argc, gchar **argv)
     }
     else
     {
+        /* LINE:COLUMN:MATCH of the first one, the column counted from 0
+         * as `cmacsgi point' counts it.  */
         body = g_strdup_printf(
             "(save-excursion"
             " (goto-char (point-min))"
             " (if (%s \"%s\" nil t)"
-            "   (format \"%%d:%%d:%%s\""
-            "     (line-number-at-pos (match-beginning 0))"
-            "     (- (match-beginning 0)"
-            "        (line-beginning-position"
-            "          (line-number-at-pos (match-beginning 0))))"
-            "     (match-string 0))"
+            "   (let ((match (match-string-no-properties 0)))"
+            "    (goto-char (match-beginning 0))"
+            "    (format \"%%d:%%d:%%s\""
+            "      (line-number-at-pos) (current-column) match))"
             "   \"no match\"))",
             search_fn, esc_pat);
     }
@@ -176,13 +176,15 @@ cmd_replace(CmacsApiTransport *transport, gint argc, gchar **argv)
 
     /* Steps past an empty match as cmd_search does; without it this one
      * also grows the buffer until memory runs out.  */
+    /* FIXEDCASE always, so that what goes in is what was typed; LITERAL
+     * unless -r, or a backslash would be read as a group reference.  */
     body = g_strdup_printf(
         "(let ((n 0) (pos (point-min)) empty)"
         " (save-excursion"
         "  (while (and (<= pos (point-max)) (goto-char pos)"
         "              (%s \"%s\" nil t))"
         "   (setq empty (= (match-beginning 0) (match-end 0)))"
-        "   (replace-match \"%s\" %s)"
+        "   (replace-match \"%s\" t %s)"
         "   (setq n (1+ n) pos (if empty (1+ (point)) (point)))))"
         " (number-to-string n))",
         search_fn, esc_pat, esc_repl,

@@ -18,7 +18,8 @@ table — =ctl-cmd-editor.c=, =ctl-cmd-subsys.c=, or =ctl-cmd-gowl.c=:
 Argspec tokens: =s= string, =o= object path, =i=/=u= int32/uint32,
 =x=/=t= int64/uint64, =d= double, =b= bool, =?= marks optional,
 =D:name= consumes trailing =KEY=VALUE= pairs as =a{ss}=.  Reply
-kinds: =STRING=, =JSON= (string holding JSON → document), =BOOL=,
+kinds: =STRING=, =JSON= (string holding JSON → document), =BOOL= (an
+answer), =DONE= (a boolean that says whether it worked: false exits 1),
 =INT=, =STRLIST=, =EXIT_OUTPUT= (=(is)= → print output, exit with
 code), =NONE=.
 

@@ -64,7 +64,7 @@ Nearly every subsystem verb is *one table row*:
 =x:id=, =u:tags=, =b?:flag=, =D:payload= for trailing =KEY=VALUE=
 dicts), builds the GVariant tuple, calls the interface through
 whatever transport the invocation resolved, and maps the reply kind
-(=STRING=, =JSON=, =BOOL=, =INT=, =STRLIST=, =EXIT_OUTPUT=, =NONE=)
+(=STRING=, =JSON=, =BOOL=, =DONE=, =INT=, =STRLIST=, =EXIT_OUTPUT=, =NONE=)
 into a =CtlResult= for the formatter.  Adding a server method to the
 CLI is one row; usage strings and completion fall out for free.
 

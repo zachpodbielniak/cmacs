@@ -143,7 +143,7 @@ gint cmacs_set (CmacsApi *api, const gchar *var, const gchar *value);
 #+end_src
 
 Set an Emacs variable.  Values are auto-quoted:
-- Numbers (=42=, =3.14=) pass through as Lisp numbers
+- Numbers (=42=, =3.14=) pass through as Lisp numbers; =1.2.3= and =127.0.0.1= are strings
 - =t= and =nil= pass through as Lisp symbols
 - Everything else becomes a quoted string
 
@@ -326,7 +326,9 @@ GVariant *cmacs_api_transport_call (CmacsApiTransport *t,
 #+end_src
 
 Call a method with GVariant parameters.  Returns the result GVariant
-(caller must =g_variant_unref=), or =NULL= on error.
+(caller must =g_variant_unref=), or =NULL= on error.  =NULL= and =*error= go
+together on every transport: a method that returns nothing (=FindFile=,
+=Message=) gives the empty tuple =()=.
 
 Supported methods and their GVariant parameter types:
 

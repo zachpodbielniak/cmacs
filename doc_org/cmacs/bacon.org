@@ -32,12 +32,26 @@ shell with:
 | =(bacon-stop)=                                 | Stop the bacon shell process                   |
 | =(bacon-eval STRING)=                          | Evaluate a shell expression, return output     |
 | =(bacon-eval-c STRING)=                        | Evaluate and capture output as string           |
-| =(bacon-complete PREFIX)=                      | Get completions for PREFIX                     |
-| =(bacon-environment)=                          | Return shell environment as alist              |
+| =(bacon-complete PREFIX)=                      | Builtins, aliases and programs that start with PREFIX |
+| =(bacon-environment)=                          | Exported variables as an alist, and ="?"=, the last status |
 | =(bacon-source FILE)=                          | Source a shell script file                     |
 | =(bacon-alias NAME EXPANSION)=                 | Define a shell alias                           |
 | =(bacon-running-p)=                            | Return =t= if shell is running                |
 | =(bacon-get-prompt)=                           | Return the current prompt string               |
+
+** The shell inside the editor
+
+The shell behind these functions is not a child process: it runs in
+Emacs, and under =--gowl= Emacs is the desktop session.  So it may not do
+to its process what a shell normally may:
+
+- =exec CMD=, =trap ACTION SIGNAL= and =kill= of the editor itself
+  (=kill $$=) are refused with status 126, in =~/.baconrc= too; what
+  follows an =exec= does not run.  =trap ... EXIT= works.  In a subshell,
+  =(exec CMD)=, the real =exec= runs, and in =M-x bacon= and =emacs
+  --bacon=, which are processes of their own, everything does.
+- =cd= and =umask= last in the shell from one call to the next, and the
+  editor's own directory and umask are not touched.
 
 ** Examples
 
@@ -97,6 +111,8 @@ emacs --bacon                 # tty: interactive shell (REPL);
 emacs --bacon -c CMD          # execute one command, exit with status
 emacs --bacon SCRIPT          # source a script file, then exit
 #+end_example
+
+The exit status is that of the last command, or the =exit= that ended it.
 
 #+begin_src sh
 $ emacs --bacon -c 'echo hello'; echo $?

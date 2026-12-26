@@ -563,7 +563,13 @@ cmd_events_recent (CtlCommand *self, CtlInvocation *inv, GError **error)
 
   arg = ctl_invocation_get_arg (inv, 0);
   if (arg != NULL)
-    count = (gint) g_ascii_strtoll (arg, NULL, 10);
+    {
+      CtlArgValue n;
+
+      if (!ctl_parse_arg ('i', "n", arg, &n, error))
+        return CTL_EXIT_USAGE;
+      count = (gint) n.num;
+    }
   if (count <= 0)
     count = 50;
 

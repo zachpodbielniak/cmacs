@@ -485,11 +485,14 @@ VALUE is marshaled from elisp to the appropriate GLib type. */)
 DEFUN ("gobject-connect", Fgobject_connect, Sgobject_connect, 3, 3, 0,
        doc: /* Connect CALLBACK to SIGNAL on GObject OBJECT.
 CALLBACK is an elisp function called when the signal is emitted.
-Returns a handler ID (integer) for disconnecting. */)
+Returns a handler ID (integer) for disconnecting.  Signals an error when
+OBJECT has no such signal. */)
   (Lisp_Object object, Lisp_Object signal, Lisp_Object callback)
 {
   GObject *obj;
   gulong handler_id;
+  guint signal_id;
+  GQuark detail;
 
   obj = cmacs_gobject_unwrap (object);
   if (obj == NULL)
@@ -498,7 +501,15 @@ Returns a handler ID (integer) for disconnecting. */)
   CHECK_STRING (signal);
   CHECK_TYPE (FUNCTIONP (callback), Qfunctionp, callback);
 
+  /* The 0 that GLib answers with reads like a handler, and the callback
+     then never runs.  */
+  if (!g_signal_parse_name (SSDATA (signal), G_OBJECT_TYPE (obj),
+                            &signal_id, &detail, TRUE))
+    error ("GObject has no signal '%s'", SSDATA (signal));
+
   handler_id = cmacs_gclosure_connect (obj, SSDATA (signal), callback);
+  if (handler_id == 0)
+    error ("Cannot connect to signal '%s'", SSDATA (signal));
 
   return make_fixnum ((EMACS_INT)handler_id);
 }
@@ -527,6 +538,29 @@ none (already disconnected, or never valid).  */)
   return Qt;
 }
 
+/* The properties `gobject-new' creates an object with.  Freed from the
+   specpdl, because converting one can signal.  */
+typedef struct
+{
+  GObjectClass *klass;
+  guint         n;
+  const char  **names;
+  GValue       *values;
+} CmacsNewProperties;
+
+static void
+cmacs_new_properties_free (void *data)
+{
+  CmacsNewProperties *props = data;
+
+  for (guint i = 0; i < props->n; i++)
+    g_value_unset (&props->values[i]);
+  g_free (props->names);
+  g_free (props->values);
+  g_type_class_unref (props->klass);
+  g_free (props);
+}
+
 DEFUN ("gobject-new", Fgobject_new, Sgobject_new, 1, MANY, 0,
        doc: /* Create a new GObject of TYPE with optional PROPERTIES.
 TYPE is a string naming a registered GType.
@@ -537,6 +571,8 @@ usage: (gobject-new TYPE &rest PROPERTIES) */)
   GType type;
   GObject *obj;
   ptrdiff_t i;
+  CmacsNewProperties *props;
+  specpdl_ref count = SPECPDL_INDEX ();
 
   CHECK_STRING (args[0]);
 
@@ -675,38 +711,38 @@ usage: (gobject-new TYPE &rest PROPERTIES) */)
     error ("GType '%s' is abstract and cannot be instantiated",
            SSDATA (args[0]));
 
-  obj = g_object_new (type, NULL);
-  if (obj == NULL)
-    error ("Failed to create GObject of type '%s'", SSDATA (args[0]));
+  /* Convert the pairs first and create the object with them: a
+     construct-only property (GUnixSocketAddress's path, GtkWindow's type)
+     cannot be set on one that exists.  */
+  props = g_new0 (CmacsNewProperties, 1);
+  props->klass = g_type_class_ref (type);
+  props->names = g_new0 (const char *, (gsize)nargs / 2 + 1);
+  props->values = g_new0 (GValue, (gsize)nargs / 2 + 1);
+  record_unwind_protect_ptr (cmacs_new_properties_free, props);
 
-  /* Apply property pairs. */
   for (i = 1; i + 1 < nargs; i += 2)
     {
       GParamSpec *pspec;
-      GValue val = G_VALUE_INIT;
 
       CHECK_STRING (args[i]);
 
-      pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (obj),
-                                            SSDATA (args[i]));
+      pspec = g_object_class_find_property (props->klass, SSDATA (args[i]));
       if (pspec == NULL)
-        {
-          g_object_unref (obj);
-          error ("GObject has no property '%s'", SSDATA (args[i]));
-        }
+        error ("GObject has no property '%s'", SSDATA (args[i]));
 
-      g_value_init (&val, pspec->value_type);
-      if (!cmacs_lisp_to_gvalue (args[i + 1], &val))
-        {
-          g_value_unset (&val);
-          g_object_unref (obj);
-          error ("Cannot convert elisp value for property '%s'",
-                 SSDATA (args[i]));
-        }
-
-      g_object_set_property (obj, SSDATA (args[i]), &val);
-      g_value_unset (&val);
+      g_value_init (&props->values[props->n], pspec->value_type);
+      props->names[props->n] = pspec->name;
+      props->n++;
+      if (!cmacs_lisp_to_gvalue (args[i + 1], &props->values[props->n - 1]))
+        error ("Cannot convert elisp value for property '%s'",
+               SSDATA (args[i]));
     }
+
+  obj = g_object_new_with_properties (type, props->n, props->names,
+                                      props->values);
+  unbind_to (count, Qnil);
+  if (obj == NULL)
+    error ("Failed to create GObject of type '%s'", SSDATA (args[0]));
 
   /* Sink floating ref if this is a GInitiallyUnowned (e.g. GtkWidget).
      g_object_new returns a floating ref for these types — we must sink

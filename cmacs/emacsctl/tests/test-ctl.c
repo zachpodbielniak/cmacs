@@ -20,10 +20,13 @@
 #include "ctl-completion.h"
 #include "ctl-ifaces.h"
 #include "ctl-application.h"
+#include "ctl-formatter.h"
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ── CtlResult ─────────────────────────────────────────────────────── */
 
@@ -277,6 +280,108 @@ test_config_use_context_preserves_comments (void)
 }
 
 /* ── REPL balancers ────────────────────────────────────────────────── */
+
+/* Switching the context writes through a symlink: the config is often a
+ * dotfile, linked into place. */
+static void
+test_config_use_context_keeps_symlink (void)
+{
+  gchar *dir = g_dir_make_tmp ("ctl-test-XXXXXX", NULL);
+  gchar *file = g_build_filename (dir, "dotfile.yaml", NULL);
+  gchar *link = g_build_filename (dir, "emacsctl.yaml", NULL);
+  gchar *contents = NULL;
+  GError *error = NULL;
+  CtlConfig *config;
+
+  g_assert_true (g_file_set_contents (
+    file, "current-context: a\ncontexts:\n  - name: a\n  - name: b\n",
+    -1, NULL));
+  g_assert_cmpint (symlink ("dotfile.yaml", link), ==, 0);
+
+  config = ctl_config_load (link, &error);
+  g_assert_no_error (error);
+  g_assert_true (ctl_config_use_context (config, "b", &error));
+  g_assert_no_error (error);
+  g_object_unref (config);
+
+  g_assert_true (g_file_test (link, G_FILE_TEST_IS_SYMLINK));
+  g_assert_true (g_file_get_contents (file, &contents, NULL, NULL));
+  g_assert_nonnull (strstr (contents, "current-context: b"));
+
+  g_free (contents);
+  unlink (link);
+  unlink (file);
+  rmdir (dir);
+  g_free (link);
+  g_free (file);
+  g_free (dir);
+}
+
+/* -o raw prints the first column whatever its type; an integer came out
+ * as "(null)". */
+static void
+test_raw_formatter (void)
+{
+  JsonArray *rows = json_array_new ();
+  JsonObject *row = json_object_new ();
+  CtlFormatter *formatter;
+  CtlResult *result;
+  gchar *text = NULL;
+  size_t len = 0;
+  FILE *out = open_memstream (&text, &len);
+
+  json_object_set_int_member (row, "pid", 1234);
+  json_array_add_object_element (rows, row);
+  json_array_add_string_element (rows, "plain");
+  json_array_add_int_element (rows, 7);
+  result = ctl_result_new_list (rows);
+  ctl_result_add_column (result, "Pid", "pid");
+
+  formatter = ctl_formatter_for_name ("raw");
+  g_assert_true (ctl_formatter_emit (formatter, result, out, NULL));
+  fclose (out);
+  g_assert_cmpstr (text, ==, "1234\nplain\n7\n");
+
+  free (text);
+  g_object_unref (formatter);
+  ctl_result_unref (result);
+}
+
+/* What a word may be, by argspec letter. */
+static void
+test_parse_arg (void)
+{
+  CtlArgValue v = { 0, 0.0, FALSE };
+  static const struct { gchar type; const gchar *word; } bad[] = {
+    { 'i', "foo" }, { 'i', "" }, { 'i', "12x" }, { 'i', "4294967296" },
+    { 'u', "-1" }, { 'u', "4294967296" }, { 'x', "1.5" }, { 't', "-1" },
+    { 'd', "" }, { 'd', "1.5x" }, { 'd', "nan" }, { 'd', "inf" },
+    { 'b', "" }, { 'b', "maybe" }, { 'b', "2" }
+  };
+  guint k;
+
+  for (k = 0; k < G_N_ELEMENTS (bad); k++)
+    {
+      GError *error = NULL;
+
+      g_assert_false (ctl_parse_arg (bad[k].type, "n", bad[k].word, &v,
+                                     &error));
+      g_assert_error (error, CTL_ERROR, CTL_ERROR_USAGE);
+      g_clear_error (&error);
+    }
+  g_assert_true (ctl_parse_arg ('i', "n", "-42", &v, NULL));
+  g_assert_cmpint (v.num, ==, -42);
+  g_assert_true (ctl_parse_arg ('u', "n", "4294967295", &v, NULL));
+  g_assert_cmpint (v.num, ==, G_MAXUINT32);
+  g_assert_true (ctl_parse_arg ('d', "n", "1.25", &v, NULL));
+  g_assert_cmpfloat (v.real, ==, 1.25);
+  g_assert_true (ctl_parse_arg ('b', "n", "on", &v, NULL));
+  g_assert_true (v.flag);
+  g_assert_true (ctl_parse_arg ('b', "n", "True", &v, NULL));
+  g_assert_true (v.flag);
+  g_assert_true (ctl_parse_arg ('b', "n", "off", &v, NULL));
+  g_assert_false (v.flag);
+}
 
 static void
 test_repl_is_complete (void)
@@ -777,6 +882,17 @@ test_alias_table (void)
   }
 }
 
+/* ARGS ("|"-separated) are a usage error for VERB. */
+static void
+assert_alias_refused (const gchar *verb, const gchar *args)
+{
+  GError *error = NULL;
+
+  g_assert_null (alias_args_for (verb, args, &error));
+  g_assert_error (error, CTL_ERROR, CTL_ERROR_USAGE);
+  g_clear_error (&error);
+}
+
 /* Positionals to parameters, for verbs from every group and of every
  * argument type. */
 static void
@@ -803,7 +919,7 @@ test_alias_build_args (void)
   assert_alias_args ("gsurf url", "*gsurf*", "{\"buffer\":\"*gsurf*\"}");
   assert_alias_args ("sb node", "n42", "{\"id\":\"n42\"}");
 
-  /* numbers: doubles, integers, and the lenient conversion kept */
+  /* numbers: doubles and integers */
   assert_alias_args ("gsurf zoom", "1.5", "{\"level\":1.5}");
   assert_alias_args ("lrg move", "7|1|2.5|-3",
                      "{\"id\":7,\"x\":1.0,\"y\":2.5,\"z\":-3.0}");
@@ -813,7 +929,9 @@ test_alias_build_args (void)
                      "{\"x\":10.0,\"y\":20.0,\"button\":3,"
                      "\"buffer\":\"web\"}");
   assert_alias_args ("compositor screensaver-fps", "30", "{\"fps\":30}");
-  assert_alias_args ("compositor screensaver-fps", "fast", "{\"fps\":0}");
+  assert_alias_refused ("compositor screensaver-fps", "fast");
+  assert_alias_refused ("compositor screensaver-fps", "30fps");
+  assert_alias_refused ("gsurf zoom", "big");
 
   /* an optional 0 was how the wire said "left out" */
   assert_alias_args ("db query", "main|select 1|0",
@@ -831,6 +949,11 @@ test_alias_build_args (void)
                      "{\"name\":\"adblock\",\"enabled\":false}");
   assert_alias_args ("sb open", "true", "{\"three_d\":true}");
   assert_alias_args ("sb open", "", "{}");
+  assert_alias_args ("gsurf module", "adblock|on",
+                     "{\"name\":\"adblock\",\"enabled\":true}");
+  assert_alias_args ("gsurf module", "adblock|No",
+                     "{\"name\":\"adblock\",\"enabled\":false}");
+  assert_alias_refused ("gsurf module", "adblock|maybe");
   assert_alias_args ("sb expand", "|true", "{\"collapse\":true}");
 
   /* defaults: what the old method supplied and the tool does not */
@@ -839,9 +962,10 @@ test_alias_build_args (void)
   assert_alias_args ("logs show", "", "{\"lines\":50}");
   assert_alias_args ("logs show", "5", "{\"lines\":5}");
 
-  /* no arguments at all, and extra words ignored as they always were */
+  /* no arguments at all; a word nothing takes is refused */
   assert_alias_args ("compositor clients", "", "{}");
-  assert_alias_args ("compositor clients", "stray", "{}");
+  assert_alias_refused ("compositor clients", "stray");
+  assert_alias_refused ("calc eval", "2|+|2");
   assert_alias_args ("brigade log", "t1|3",
                      "{\"id\":\"t1\",\"from_turn\":\"3\"}");
 
@@ -1246,6 +1370,10 @@ main (int argc, char **argv)
   g_test_add_func ("/config/boilerplate", test_config_boilerplate_parses);
   g_test_add_func ("/config/use-context",
                    test_config_use_context_preserves_comments);
+  g_test_add_func ("/config/use-context-symlink",
+                   test_config_use_context_keeps_symlink);
+  g_test_add_func ("/formatter/raw", test_raw_formatter);
+  g_test_add_func ("/command/parse-arg", test_parse_arg);
   g_test_add_func ("/repl/is-complete", test_repl_is_complete);
   g_test_add_func ("/tool/lookup", test_tool_lookup);
   g_test_add_func ("/tool/build-args", test_tool_build_args);

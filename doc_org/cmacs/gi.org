@@ -18,6 +18,8 @@ functions with =gi-call=.
 | =(gi-method OBJECT METHOD &rest ARGS)=           | Call a method of an object or boxed value           |
 | =(gi-list-functions NAMESPACE)=                  | List all functions in a loaded namespace             |
 | =(gi-function-info NAMESPACE FUNCTION)=          | Return parameter/return type info for a function    |
+| =(gi-loaded-namespaces)=                         | Names of the namespaces loaded so far               |
+| =(gi-describe NAMESPACE SYMBOL)=                 | What a type or function is: kind, members, methods, properties, signals, ... |
 
 ** Examples
 
@@ -43,6 +45,12 @@ functions with =gi-call=.
 (let ((ctx (gi-call "GLib" "main_context_default")))
   (gi-method ctx "pending"))
 ;; => nil
+#+end_src
+
+#+begin_src emacs-lisp
+;; What is in a type: an alist, nil when there is no such name
+(gi-describe "GLib" "ChecksumType")
+;; => ((kind . "enum") (name . "ChecksumType") (members ("md5" . 0) ...))
 #+end_src
 
 ** Names
@@ -100,6 +108,8 @@ call GI functions as =(gio-get-default)= etc.
 ;; Now call Gio functions directly
 (gio-app-info-get-all)
 #+end_src
+
+=(cmacs-gi-defenum PREFIX NAMESPACE ENUM)= defines a constant =PREFIX-MEMBER= for each member of an enumeration or a set of flags, with hyphens for underscores: after =(cmacs-gi-defenum gio-bus "Gio" "BusType")=, =gio-bus-session= is 2.
 
 * Files
 

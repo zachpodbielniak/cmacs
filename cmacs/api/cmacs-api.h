@@ -114,7 +114,10 @@ CmacsApiTransport *cmacs_api_transport_new (GError **error);
 void cmacs_api_transport_free (CmacsApiTransport *t);
 
 /* Call a method with GVariant params.  Returns the result GVariant
-   (caller unrefs), or NULL on error (sets *error). */
+   (caller unrefs), or NULL on error.  NULL and *ERROR go together on
+   every transport: a method that returns nothing ("FindFile",
+   "Message") gives the empty tuple, "()", never a NULL without an
+   error. */
 GVariant *cmacs_api_transport_call (CmacsApiTransport *t,
                                     const gchar       *method,
                                     GVariant          *params,
@@ -142,6 +145,11 @@ gchar *cmacs_api_lisp_escape (const gchar *s);
    and s-expressions pass through; bare words become string literals.
    Caller must g_free(). */
 gchar *cmacs_api_lisp_quote (const gchar *s);
+
+/* TRUE when the Lisp reader would read S as a number ("80", "-1.5",
+   "1e3"); FALSE for what only looks like one ("1.2.3", "127.0.0.1",
+   "e").  Does not count t and nil. */
+gboolean cmacs_api_is_lisp_number (const gchar *s);
 
 /* ── Dispatch table types (for cmacsgi command groups) ────────────── */
 

@@ -350,5 +350,155 @@ for; `target' and `spool' are the directories."
       (insert-file-contents unit)
       (should (search-forward "cmacs-print-drain-and-wait" nil t)))))
 
+;;; ---------------------------------------------------------------------
+;;; One job, one import
+;;; ---------------------------------------------------------------------
+
+(ert-deftest cmacs-print-a-job-is-imported-by-one-process-only ()
+  "The original stays until it is rendered, so it is claimed first."
+  (let (jobs)
+    (cmacs-print-tests--with-target jobs
+      (set-file-modes spool #o700)
+      (let ((pdf (cmacs-print-tests--pdf spool "20260101-000000-job7-Bill.pdf")))
+        (cmacs-print-drain-spool)
+        (should (= 1 (length jobs)))
+        (should (file-exists-p (caar jobs)))
+        ;; The systemd drain: another process, with a table of its own.
+        (let ((cmacs-print--processed-files (make-hash-table :test 'equal)))
+          (cmacs-print-drain-spool)
+          (cmacs-print--import-claimed pdf))
+        (should (= 1 (length jobs)))
+        ;; A failure sets it aside under its own name.
+        (funcall (nth 3 (car jobs)) "broken")
+        (should (file-exists-p
+                 (expand-file-name "inbox/20260101-000000-job7-Bill.pdf"
+                                   target)))))))
+
+(ert-deftest cmacs-print-a-dead-process-gives-its-job-back ()
+  (let ((dead (let ((p (make-process :name "x" :command '("true"))))
+                (prog1 (process-id p)
+                  (while (process-live-p p) (accept-process-output p 0.1)))))
+        jobs)
+    (cmacs-print-tests--with-target jobs
+      (set-file-modes spool #o700)
+      (cmacs-print-tests--pdf spool (format ".import-%d-a.pdf" dead))
+      (cmacs-print-tests--pdf spool ".import-1-b.pdf")
+      (cmacs-print-drain-spool)
+      (should (= 1 (length jobs)))
+      (should (string-suffix-p "-a.pdf" (caar jobs)))
+      (should (file-exists-p (expand-file-name ".import-1-b.pdf" spool))))))
+
+;;; ---------------------------------------------------------------------
+;;; The shell halves
+;;; ---------------------------------------------------------------------
+
+(defun cmacs-print-tests--script (name)
+  "The path of the script NAME, or skip."
+  (let ((file (expand-file-name (concat "cmacs/print/" name)
+                                source-directory)))
+    (unless (file-exists-p file)
+      (ert-skip (format "no %s" file)))
+    file))
+
+(ert-deftest cmacs-print-backend-does-not-follow-the-users-symlinks ()
+  "The CUPS backend is root; the user owns the spool it delivers to.
+It wrote and chowned a predictable name in there, which the user could
+have made a symlink to any file.  A copy of it runs here, as us, with
+`/tmp' and the clock replaced."
+  (let* ((source (cmacs-print-tests--script "cmacs-print"))
+         (tmp (make-temp-file "cmacs-print-root" t))
+         (spool (expand-file-name (format "cmacs-print-%d" (user-uid)) tmp))
+         (victim (expand-file-name "victim" tmp))
+         (elsewhere (expand-file-name "elsewhere" tmp))
+         (backend (expand-file-name "backend" tmp))
+         (process-environment
+          (cons (format "PATH=%s:%s" tmp (getenv "PATH"))
+                process-environment))
+         (name "20260101-000000-job3-Title.pdf")
+         (run (lambda ()
+                (with-temp-buffer
+                  (insert "%PDF new")
+                  (call-process-region (point-min) (point-max) "sh" nil nil
+                                       nil backend "3" (user-login-name)
+                                       "Title" "1" "")))))
+    (unwind-protect
+        (progn
+          (with-temp-file backend
+            (insert-file-contents source)
+            (while (search-forward "/tmp" nil t)
+              (replace-match tmp t t)))
+          (with-temp-file (expand-file-name "date" tmp)
+            (insert "#!/bin/sh\necho 20260101-000000\n"))
+          (set-file-modes (expand-file-name "date" tmp) #o755)
+          (with-temp-file victim (insert "precious"))
+          (make-directory elsewhere)
+          (make-directory spool)
+          ;; Every name in the spool the backend has ever used.
+          (make-symbolic-link victim (expand-file-name (concat ".tmp." name)
+                                                       spool))
+          (make-symbolic-link elsewhere (expand-file-name name spool))
+          (should (equal 0 (funcall run)))
+          (should (equal "precious" (with-temp-buffer
+                                      (insert-file-contents victim)
+                                      (buffer-string))))
+          (should (directory-empty-p elsewhere))
+          (let ((file (expand-file-name name spool)))
+            (should-not (file-symlink-p file))
+            (should (= #o600 (file-modes file)))
+            (should (equal "%PDF new" (with-temp-buffer
+                                        (insert-file-contents file)
+                                        (buffer-string)))))
+          (should-not (directory-files tmp nil "stage"))
+          ;; The spool itself a symlink.
+          (delete-directory spool t)
+          (make-symbolic-link elsewhere spool)
+          (should-not (equal 0 (funcall run)))
+          (should (directory-empty-p elsewhere))
+          ;; And no spool yet.
+          (delete-file spool)
+          (should (equal 0 (funcall run)))
+          (should (= #o700 (file-modes spool)))
+          (should (file-exists-p (expand-file-name name spool))))
+      (delete-directory tmp t))))
+
+(ert-deftest cmacs-print-handler-calls-the-name-cmacs-owns ()
+  "The per-user handler asked `org.cmacs.Editor1', which is an interface."
+  (let* ((handler (cmacs-print-tests--script "cmacs-print-handler"))
+         (tmp (make-temp-file "cmacs-print-handler" t))
+         (inbox (expand-file-name "mine/inbox" tmp))
+         (process-environment
+          (append (list (format "PATH=%s:%s" tmp (getenv "PATH"))
+                        (concat "XDG_RUNTIME_DIR=" tmp)
+                        (concat "HOME=" tmp)
+                        (concat "CMACS_PRINT_TARGET_DIR=" tmp "/mine")
+                        "IPP_JOB_ID=4" "IPP_JOB_NAME=Bill")
+                  process-environment))
+         (stub (lambda (name body)
+                 (let ((file (expand-file-name name tmp)))
+                   (with-temp-file file (insert "#!/bin/sh\n" body "\n"))
+                   (set-file-modes file #o755))))
+         (run (lambda ()
+                (with-temp-buffer
+                  (insert "%PDF x")
+                  (should (equal 0 (call-process-region
+                                    (point-min) (point-max) "sh" nil nil nil
+                                    handler)))))))
+    (unwind-protect
+        (progn
+          (funcall stub "notify-send" "exit 0")
+          (funcall stub "gdbus"
+                   "for a; do echo \"$a\"; done > \"$XDG_RUNTIME_DIR/asked\"")
+          (funcall run)
+          (with-temp-buffer
+            (insert-file-contents (expand-file-name "asked" tmp))
+            (should (re-search-forward "^--dest=org\\.cmacs\\.Editor$" nil t))
+            (should (re-search-forward "^(cmacs-print-import-pdf " nil t)))
+          (should-not (file-exists-p inbox))
+          ;; Nobody home.
+          (funcall stub "gdbus" "exit 1")
+          (funcall run)
+          (should (= 1 (length (directory-files inbox nil "\\.pdf\\'")))))
+      (delete-directory tmp t))))
+
 (provide 'cmacs-print-tests)
 ;;; cmacs-print-tests.el ends here

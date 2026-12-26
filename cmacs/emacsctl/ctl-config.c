@@ -8,6 +8,7 @@
 #include "ctl-config.h"
 
 #include <yaml-glib.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ── CtlContext ────────────────────────────────────────────────────── */
@@ -376,7 +377,13 @@ ctl_config_use_context (CtlConfig *self, const gchar *name,
     }
 
   {
-    gboolean ok = g_file_set_contents (self->path, out->str, -1, error);
+    /* g_file_set_contents renames a new file into place, which would
+     * turn a symlink (a stow-managed dotfile) into a plain file and
+     * leave the real one as it was. */
+    gchar *target = realpath (self->path, NULL);
+    gboolean ok = g_file_set_contents (
+      target != NULL ? target : self->path, out->str, -1, error);
+    free (target);
     g_string_free (out, TRUE);
     if (ok)
       {

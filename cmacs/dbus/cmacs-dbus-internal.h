@@ -306,6 +306,7 @@ void cmacs_dbus_emit_properties_changed (const gchar  *path,
 
 void syms_of_cmacs_dbus_emit  (void);
 void syms_of_cmacs_dbus_mpris (void);
+gboolean cmacs_dbus_mpris_stop_internal (GDBusConnection *conn);
 void syms_of_cmacs_dbus_forward (void);
 #ifdef HAVE_CMACS_DBUS_TOOLS
 void syms_of_cmacs_dbus_tools (void);

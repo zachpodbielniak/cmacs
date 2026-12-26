@@ -14,6 +14,8 @@
 ;;   `gi-enum'          -- resolve an enum value
 ;;   `gi-list-functions' -- list functions in a namespace
 ;;   `gi-function-info' -- get signature info for a function
+;;   `gi-loaded-namespaces' -- list the namespaces loaded so far
+;;   `gi-describe'      -- describe a type or a function
 ;;
 ;; This file wraps them with convenience macros and namespace-prefixed
 ;; function generation so you can write:
@@ -29,6 +31,8 @@
 ;;; Code:
 
 (require 'cl-lib)
+
+(declare-function gi-describe "cmacs-gi.c" (namespace symbol))
 
 (defvar cmacs-gi--loaded-namespaces nil
   "Alist of loaded GI namespaces.
@@ -81,6 +85,20 @@ Like `gi-method' but with a more natural calling convention."
 All arguments are strings."
   (gi-enum namespace enum member))
 
+(defun cmacs-gi--define-enum (prefix namespace enum)
+  "Define a constant PREFIX-MEMBER for each member of ENUM in NAMESPACE."
+  (let ((info (gi-describe namespace enum)))
+    (unless (member (cdr (assq 'kind info)) '("enum" "flags"))
+      (error "`%s.%s' is not an enum" namespace enum))
+    (dolist (member (cdr (assq 'members info)))
+      (eval `(defconst ,(intern (format "%s-%s" prefix
+                                        (cmacs-gi--normalize-name
+                                         (car member))))
+               ,(cdr member)
+               ,(format "%s.%s.%s.\nDefined by `cmacs-gi-defenum'."
+                        namespace enum (car member)))
+            t))))
+
 (defmacro cmacs-gi-defenum (name namespace enum)
   "Define constants for all members of ENUM in NAMESPACE.
 Creates constants named NAME-MEMBER for each enum value.
@@ -91,10 +109,12 @@ Example:
   (declare (indent 1))
   `(progn
      ,@(let ((prefix (symbol-name name)))
-         ;; At macro expansion time we can't call gi-enum,
-         ;; so we generate runtime code.
+         ;; The members are looked up when the form runs: the typelib
+         ;; need not be there when it is compiled.
          `((defvar ,(intern (format "%s--namespace" prefix)) ,namespace)
-           (defvar ,(intern (format "%s--enum" prefix)) ,enum)))))
+           (defvar ,(intern (format "%s--enum" prefix)) ,enum)
+           (cmacs-gi--define-enum ,prefix ,namespace ,enum)
+           ',name))))
 
 ;;; Namespace-prefixed function generation
 

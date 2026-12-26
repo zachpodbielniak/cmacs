@@ -563,7 +563,9 @@ that a path the rules exclude is dropped from the answer."
     (save-excursion
       (goto-char (point-min))
       (let (out)
-        (while (re-search-forward pattern nil t)
+        ;; At the end of the buffer `forward-line' goes nowhere, and a
+        ;; pattern that matches nothing (`$') would match there for ever.
+        (while (and (not (eobp)) (re-search-forward pattern nil t))
           (push (format "%d:%s" (line-number-at-pos)
                         (buffer-substring-no-properties
                          (line-beginning-position)

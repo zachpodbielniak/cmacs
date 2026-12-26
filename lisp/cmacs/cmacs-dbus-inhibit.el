@@ -22,6 +22,8 @@
 (require 'dbus)
 (require 'cl-lib)
 
+(declare-function dbus--fd-close "dbusbind.c")
+
 (defcustom cmacs-dbus-inhibit-suspend-when-modified nil
   "Non-nil to block system suspend while any buffer is modified."
   :type 'boolean :group 'cmacs-dbus)
@@ -48,6 +50,8 @@ keyed by WHAT for later release."
              "/org/freedesktop/login1"
              "org.freedesktop.login1.Manager"
              "Inhibit"
+             ;; Without this Emacs would hand us a number and drop the fd.
+             :keep-fd
              what who why mode)))
     (push (cons what fd) cmacs-dbus-inhibit--active-fds)
     fd))
@@ -56,9 +60,22 @@ keyed by WHAT for later release."
   "Release the inhibitor previously taken for WHAT.
 Closes the held fd; logind drops the lock."
   (when-let* ((entry (assoc what cmacs-dbus-inhibit--active-fds)))
-    (ignore-errors (delete-process (cdr entry)))
+    (when (integerp (cdr entry))
+      (dbus--fd-close (cdr entry)))
     (setq cmacs-dbus-inhibit--active-fds
           (delq entry cmacs-dbus-inhibit--active-fds))))
+
+(defun cmacs-dbus-inhibit--compile-start (_process)
+  "Hold the idle lock while a compilation runs."
+  (cmacs-dbus-inhibit "idle" "cmacs" "compilation in progress" "block"))
+
+(defun cmacs-dbus-inhibit--compile-finish (_buffer _message)
+  "Drop the idle lock of the compilation that has ended."
+  (cmacs-dbus-inhibit-release "idle"))
+
+(defun cmacs-dbus-inhibit--after-change (&rest _)
+  "Look at the suspend lock after a change to a buffer."
+  (cmacs-dbus-inhibit--update-suspend))
 
 (defun cmacs-dbus-inhibit--update-suspend ()
   "Take or release the suspend inhibitor based on buffer modification."
@@ -85,18 +102,18 @@ and take logind inhibitor locks accordingly.  See
   :global t :group 'cmacs-dbus
   (if cmacs-dbus-inhibit-mode
       (progn
-        (add-hook 'after-change-functions
-                  (lambda (&rest _) (cmacs-dbus-inhibit--update-suspend)))
+        (add-hook 'after-change-functions #'cmacs-dbus-inhibit--after-change)
         (add-hook 'after-save-hook #'cmacs-dbus-inhibit--update-suspend)
         (when cmacs-dbus-inhibit-idle-during-compile
           (add-hook 'compilation-start-hook
-                    (lambda (_p)
-                      (cmacs-dbus-inhibit "idle" "cmacs"
-                                          "compilation in progress"
-                                          "block")))
+                    #'cmacs-dbus-inhibit--compile-start)
           (add-hook 'compilation-finish-functions
-                    (lambda (_b _msg)
-                      (cmacs-dbus-inhibit-release "idle")))))
+                    #'cmacs-dbus-inhibit--compile-finish)))
+    (remove-hook 'after-change-functions #'cmacs-dbus-inhibit--after-change)
+    (remove-hook 'after-save-hook #'cmacs-dbus-inhibit--update-suspend)
+    (remove-hook 'compilation-start-hook #'cmacs-dbus-inhibit--compile-start)
+    (remove-hook 'compilation-finish-functions
+                 #'cmacs-dbus-inhibit--compile-finish)
     (mapc #'cmacs-dbus-inhibit-release
           (mapcar #'car cmacs-dbus-inhibit--active-fds))))
 

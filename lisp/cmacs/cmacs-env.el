@@ -61,6 +61,7 @@
     "/usr/local/bin"          ; usually inherited, kept defensively
     "/usr/local/sbin")
   "Directories to prepend to `exec-path' and PATH at cmacs startup.
+The first one wins: they end up on the path in this order.
 Each entry is expanded with `expand-file-name' and added only if
 it actually exists on disk.  Default covers the common Linux
 developer layouts (pip --user, cargo, linuxbrew, go, etc.).  Add
@@ -144,8 +145,14 @@ after editing `cmacs-env-extra-path-dirs' to pick up the new
 entries without restarting."
   (interactive)
   (when (or (called-interactively-p 'any) cmacs-env-auto-bootstrap)
+    ;; The list is in order of precedence.  Each dir is put in front of
+    ;; the ones before it, so prepending goes from the last to the first.
     (let ((added (delq nil (mapcar #'cmacs-env--ensure-on-path
-                                   cmacs-env-extra-path-dirs))))
+                                   (if cmacs-env-prepend
+                                       (reverse cmacs-env-extra-path-dirs)
+                                     cmacs-env-extra-path-dirs)))))
+      (when cmacs-env-prepend
+        (setq added (nreverse added)))
       (when (and added (not noninteractive))
         (message "cmacs-env: %sed %d path dir%s (%s)"
                  (if cmacs-env-prepend "prepend" "append")

@@ -15,6 +15,10 @@
 ;; a password out of the history is exactly the case this exists for,
 ;; so it should be reflexive rather than special.
 ;;
+;; What is killed here stays in the kill ring, and only there: a kill
+;; normally goes to the clipboard too, and the clipboard module would
+;; store the password again, as a new entry, on its way out.
+;;
 ;; The buffer is generated, and saving compares it against what the
 ;; store holds: ids present before and absent now are deleted.  Editing
 ;; a line's text has no effect -- the preview is a rendering of the
@@ -87,11 +91,20 @@ Saving deletes whatever is in here and no longer in the buffer.")
 
 (defun cmacs-clipboard--command (fmt &rest args)
   "Run a clipboard command in the compositor.
-Returns the reply, or nil when gowl is not running -- every caller
-treats that as \"nothing happened\" rather than an error, because the
-buffer is still readable without a compositor."
+Returns the reply, or nil when gowl is not running.  The command did its
+work only when `cmacs-clipboard--ok-p' says so of the reply."
   (when (fboundp 'gowl-run-command)
     (ignore-errors (gowl-run-command (apply #'format fmt args)))))
+
+(defun cmacs-clipboard--ok-p (reply)
+  "Non-nil when REPLY, of `cmacs-clipboard--command', reports success."
+  (and (stringp reply) (string-prefix-p "OK" reply)))
+
+(defun cmacs-clipboard--why (reply)
+  "What to tell the user about REPLY, which is not a success."
+  (if (stringp reply)
+      (string-trim (string-remove-prefix "ERROR" reply))
+    "the compositor did not answer; is gowl running?"))
 
 (defun cmacs-clipboard--render (entries)
   "Insert one line per entry in ENTRIES."
@@ -101,15 +114,21 @@ buffer is still readable without a compositor."
    ";; Editing the text of a line does nothing: it is a preview of the\n"
    ";; content, not the content.\n\n")
   (dolist (e entries)
-    (insert (format "%-8s %-14s %s\n"
-                    (plist-get e :id)
-                    (if (string-prefix-p "image/" (or (plist-get e :mime) ""))
-                        (format "image %dk"
-                                (/ (plist-get e :bytes) 1024))
-                      (format "%d bytes" (plist-get e :bytes)))
-                    (truncate-string-to-width
-                     (plist-get e :preview)
-                     cmacs-clipboard-preview-width nil nil t)))))
+    ;; The mark keeps a kill of the line transient for every path that
+    ;; sends the kill ring to the clipboard later, from another buffer
+    ;; (`yank-pop-change-selection', `cmacs-gowl-kill-ring-sync').
+    (insert (propertize
+             (format "%-8s %-14s %s\n"
+                     (plist-get e :id)
+                     (if (string-prefix-p "image/"
+                                          (or (plist-get e :mime) ""))
+                         (format "image %dk"
+                                 (/ (plist-get e :bytes) 1024))
+                       (format "%d bytes" (plist-get e :bytes)))
+                     (truncate-string-to-width
+                      (plist-get e :preview)
+                      cmacs-clipboard-preview-width nil nil t))
+             'cmacs-gowl-transient t))))
 
 (defun cmacs-clipboard--id-at-point ()
   "The entry id on the current line, or nil."
@@ -136,13 +155,25 @@ this instead of writing a file: the buffer is a view, and writing it
 back over the index would be writing a rendering over the data."
   (let* ((remaining (cmacs-clipboard--buffer-ids))
          (gone (cl-remove-if (lambda (id) (member id remaining))
-                             cmacs-clipboard--ids)))
+                             cmacs-clipboard--ids))
+         (deleted 0)
+         kept why)
     (dolist (id gone)
-      (cmacs-clipboard--command "clipboard-delete %s" id))
-    (setq cmacs-clipboard--ids remaining)
+      (let ((reply (cmacs-clipboard--command "clipboard-delete %s" id)))
+        (cond
+         ((cmacs-clipboard--ok-p reply) (setq deleted (1+ deleted)))
+         ;; Trimmed from the history since the buffer was made: it is
+         ;; gone, which is what was asked for.
+         ((and (stringp reply) (string-search "no such entry" reply)))
+         (t (push id kept)
+            (setq why (cmacs-clipboard--why reply))))))
+    ;; What is still in the store stays on the list, so that saving again
+    ;; tries it again.
+    (setq cmacs-clipboard--ids (append kept remaining))
+    (when kept
+      (user-error "%d of %d not deleted: %s" (length kept) (length gone) why))
     (set-buffer-modified-p nil)
-    (message "%d entr%s deleted" (length gone)
-             (if (= (length gone) 1) "y" "ies")))
+    (message "%d entr%s deleted" deleted (if (= deleted 1) "y" "ies")))
   t)
 
 ;;;###autoload
@@ -150,8 +181,11 @@ back over the index would be writing a rendering over the data."
   "Put the entry on the current line back on the clipboard."
   (interactive)
   (if-let* ((id (cmacs-clipboard--id-at-point)))
-      (progn (cmacs-clipboard--command "clipboard-copy %s" id)
-             (message "Copied entry %s" id))
+      (let ((reply (cmacs-clipboard--command "clipboard-copy %s" id)))
+        (unless (cmacs-clipboard--ok-p reply)
+          (user-error "Entry %s not copied: %s" id
+                      (cmacs-clipboard--why reply)))
+        (message "Copied entry %s" id))
     (message "No entry on this line")))
 
 ;;;###autoload
@@ -193,6 +227,9 @@ keys for deleting and saving everywhere else.")
 (define-derived-mode cmacs-clipboard-mode fundamental-mode "Clipboard"
   "Major mode for the clipboard history buffer."
   (setq-local truncate-lines t)
+  ;; A line killed here is most likely a secret on its way out of the
+  ;; history.  Sent to the clipboard, it would come straight back in.
+  (setq-local interprogram-cut-function nil)
   ;; Saving deletes; it never writes a file.  Without this, C-x C-s
   ;; would prompt for a filename and then write a rendering of the
   ;; store over whatever was named.
@@ -222,7 +259,10 @@ Kill a line and save to delete that entry."
   "Forget the whole clipboard history."
   (interactive)
   (when (yes-or-no-p "Forget every clipboard entry? ")
-    (cmacs-clipboard--command "clipboard-clear")
+    (let ((reply (cmacs-clipboard--command "clipboard-clear")))
+      (unless (cmacs-clipboard--ok-p reply)
+        (user-error "Clipboard history not cleared: %s"
+                    (cmacs-clipboard--why reply))))
     (when (get-buffer cmacs-clipboard-buffer)
       (with-current-buffer cmacs-clipboard-buffer
         (cmacs-clipboard)))

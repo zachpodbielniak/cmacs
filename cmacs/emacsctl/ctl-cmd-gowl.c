@@ -40,7 +40,8 @@ static const CtlMethodSpec gowl_specs[] = {
     CTL_IFACE_COMPOSITOR, "WorkspaceSwitch", "i:id",
     CTL_REPLY_STRING },
   { "compositor screenshot", "Screenshot to a PNG file "
-    "(mode: desktop|window|all; client pattern optional)",
+    "(mode: desktop|window|all; client pattern optional; FILE alone, "
+    "or after what precedes it)",
     CTL_IFACE_COMPOSITOR, "Screenshot",
     "s?:mode s?:client s?:by s:file", CTL_REPLY_STRING },
   CTL_ALIAS_ROW ("compositor keybinds"),
