@@ -168,7 +168,14 @@ Nil keeps them in memory only."
       (when (memq conn (cmacs-clawtilla-lql--connections))
         (cmacs-clawtilla-lql--fetch conn frame)))))
 
+(defun cmacs-clawtilla-lql--on-state (conn state)
+  "Have all of CONN's tables fetched again when STATE says events are missing."
+  (when (eq state 'resync)
+    (dolist (entry cmacs-clawtilla-lql--events)
+      (cmacs-clawtilla-lql--on-event conn (car entry) nil))))
+
 (add-hook 'cmacs-clawtilla-event-hook #'cmacs-clawtilla-lql--on-event)
+(add-hook 'cmacs-clawtilla-state-hook #'cmacs-clawtilla-lql--on-state)
 
 ;;;; Rows
 

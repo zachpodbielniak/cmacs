@@ -107,12 +107,17 @@
                    (cmacs-gnuseye--decimate ring 1))))
 
 (defun cmacs-gnuseye-nws--centroid (ring)
-  "Mean (LAT . LON) of GeoJSON RING (list of (LON LAT))."
-  (let ((slat 0.0) (slon 0.0) (n 0))
+  "Mean (LAT . LON) of GeoJSON RING (list of (LON LAT)).
+Longitudes count from the first point, so a zone across the 180th
+meridian does not average to the far side of the world."
+  (let ((slat 0.0) (slon 0.0) (n 0) (lon0 (or (nth 0 (car ring)) 0.0)))
     (dolist (p ring)
       (setq slat (+ slat (or (nth 1 p) 0.0))
-            slon (+ slon (or (nth 0 p) 0.0)) n (1+ n)))
-    (and (> n 0) (cons (/ slat n) (/ slon n)))))
+            slon (+ slon (- (mod (+ (- (or (nth 0 p) 0.0) lon0) 540.0) 360.0)
+                            180.0))
+            n (1+ n)))
+    (and (> n 0) (cons (/ slat n)
+                       (- (mod (+ lon0 (/ slon n) 540.0) 360.0) 180.0)))))
 
 (defun cmacs-gnuseye-nws--parse (data)
   "Parse an NWS active-alerts FeatureCollection DATA into alert-zone entities.

@@ -1876,7 +1876,8 @@ Reads the conditions to test; nothing is delivered."
    (list (cmacs-clawtilla-current)
          (completing-read "Section: "
                           (cmacs-clawtilla-enum-nicks "section") nil t)))
-  (let* ((buffer (get-buffer-create (format "*clawtilla %s*" nick)))
+  (let* ((buffer (cmacs-clawtilla-buffer
+                  conn (format "*clawtilla %s*" nick)))
          (pages (cmacs-clawtilla-section--library-pages nick)))
     (with-current-buffer buffer
       (unless (derived-mode-p 'cmacs-clawtilla-section-mode)
@@ -1898,7 +1899,8 @@ Reads the conditions to test; nothing is delivered."
   "Open section NICK on CONN, at its page PAGE."
   (let ((buffer (cmacs-clawtilla-section conn nick)))
     (with-current-buffer (if (bufferp buffer) buffer
-                           (format "*clawtilla %s*" nick))
+                           (cmacs-clawtilla-buffer
+                            conn (format "*clawtilla %s*" nick)))
       (setq cmacs-clawtilla-section--page page
             cmacs-clawtilla-section--rows nil
             cmacs-clawtilla-section--reply nil)

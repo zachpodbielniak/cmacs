@@ -55,6 +55,8 @@
 (declare-function cmacs-office-cells "cmacs-office-defuns.c" (handle))
 (declare-function cmacs-office-supported-p "cmacs-office-defuns.c" ())
 (declare-function cmacs-office--sheet-rows "cmacs-office" (cells sheet))
+(declare-function mm-charset-to-coding-system "mm-util"
+                  (charset &optional lbt allow-override silent))
 (declare-function mm-dissect-buffer "mm-decode" (&optional no-strict-mime loose-mime from))
 (declare-function mm-destroy-parts "mm-decode" (handles))
 (declare-function mm-handle-media-type "mm-decode" (handle))
@@ -842,12 +844,28 @@ metadata keywords, or signals when pandoc is missing or fails."
         ;; pandoc emits a metadata block of #+keyword lines for docx and
         ;; epub; the note writer has its own.
         (setq org (replace-regexp-in-string "\\`\\(?:#\\+[A-Za-z_]+:.*\n\\|[ \t]*\n\\)+" "" org))
-        ;; HTML ids become <<targets>>; a page has hundreds and nothing
-        ;; links to them.
-        (setq org (replace-regexp-in-string
-                   "^[ \t]*<<[^>\n]+>>[ \t]*\n\(?:[ \t]*\n\)?" "" org))
-        (setq org (replace-regexp-in-string "\n\{3,\}" "\n\n" org))
-        (string-trim org)))))
+        (string-trim (cmacs-secondbrain-ingest--tidy-org org))))))
+
+(defun cmacs-secondbrain-ingest--tidy-org (org)
+  "Return ORG, pandoc's output, without its targets and runs of blank lines.
+HTML ids become <<targets>>; a page has hundreds and nothing links to
+them.  What is in a source or example block is not touched."
+  (let ((case-fold-search t) (start 0) (parts nil))
+    (while (and start (< start (length org)))
+      (let* ((open (string-match
+                    "^[ \t]*#\\+begin_\\(src\\|example\\|export\\)\\_>.*$" org start))
+             (kind (and open (match-string 1 org)))
+             (close (and open
+                         (string-match (concat "^[ \t]*#\\+end_" kind "[ \t]*$")
+                                       org open)
+                         (match-end 0)))
+             (text (substring org start open)))
+        (setq text (replace-regexp-in-string
+                    "^[ \t]*<<[^>\n]+>>[ \t]*\n\\(?:[ \t]*\n\\)?" "" text))
+        (push (replace-regexp-in-string "\n\\{3,\\}" "\n\n" text) parts)
+        (when open (push (substring org open close) parts))
+        (setq start (and open close))))
+    (apply #'concat (nreverse parts))))
 
 ;;;; HTML ----------------------------------------------------------------
 
@@ -1404,7 +1422,34 @@ STAMPS defaults to `cmacs-secondbrain-ingest-transcript-timestamps'."
   "RFC 2047-decode header S."
   (when s
     (require 'rfc2047)
-    (string-trim (rfc2047-decode-string s))))
+    (let ((s (rfc2047-decode-string s)))
+      ;; A header may also hold UTF-8 as it is.
+      (string-trim (if (multibyte-string-p s) s
+                     (cmacs-secondbrain-ingest--decode-bytes s nil))))))
+
+(defun cmacs-secondbrain-ingest--decode-bytes (bytes charset)
+  "Decode BYTES, a mail part, by CHARSET, the name its header gives or nil.
+Without one that Emacs knows: UTF-8 if it is that, else Windows-1252."
+  (require 'mm-util)
+  (let ((coding (and charset
+                     (ignore-errors
+                       (mm-charset-to-coding-system
+                        (downcase (format "%s" charset)))))))
+    ;; `ascii' is what a header says that says nothing.
+    (when (memq coding '(nil ascii us-ascii undecided))
+      (setq coding (if (memq 'utf-8 (find-coding-systems-string
+                                     (decode-coding-string bytes 'utf-8)))
+                       'utf-8
+                     'windows-1252)))
+    (decode-coding-string bytes coding)))
+
+(defun cmacs-secondbrain-ingest--mail-part (handle)
+  "Return the text of the MIME part HANDLE."
+  (cmacs-secondbrain-ingest--decode-bytes
+   (let ((bytes (mm-get-part handle)))
+     (if (multibyte-string-p bytes) (encode-coding-string bytes 'utf-8) bytes))
+   ;; `mm-handle-type', a macro of a library that is only loaded later.
+   (cdr (assq 'charset (cdr (nth 1 handle))))))
 
 (defun cmacs-secondbrain-ingest-eml->doc (file &optional text)
   "Read the RFC 822 message in FILE (or TEXT) into a document plist.
@@ -1418,7 +1463,11 @@ HTML reader.  Attachments are listed, never inlined."
   (require 'mm-decode)
   (require 'mail-utils)
   (with-temp-buffer
-    (if text (insert text) (insert-file-contents file))
+    ;; As bytes: each part says for itself what characters they are.
+    (set-buffer-multibyte nil)
+    (cond ((null text) (insert-file-contents-literally file))
+          ((multibyte-string-p text) (insert (encode-coding-string text 'utf-8)))
+          (t (insert text)))
     (let* ((from (save-restriction (mail-narrow-to-head)
                                    (cmacs-secondbrain-ingest--decode-header (mail-fetch-field "from"))))
            (to (save-restriction (mail-narrow-to-head)
@@ -1439,9 +1488,11 @@ HTML reader.  Attachments are listed, never inlined."
                             (name (mm-handle-filename h)))
                         (cond
                          ((and (equal type "text/plain") (not plain) (not name))
-                          (setq plain (ignore-errors (mm-get-part h))))
+                          (setq plain (ignore-errors
+                                        (cmacs-secondbrain-ingest--mail-part h))))
                          ((and (equal type "text/html") (not html) (not name))
-                          (setq html (ignore-errors (mm-get-part h))))
+                          (setq html (ignore-errors
+                                       (cmacs-secondbrain-ingest--mail-part h))))
                          (t (push (format "%s (%s)" (or name "unnamed part") type)
                                   attachments)))))
                      ((listp h) (dolist (c (cdr h)) (walk c))))))
@@ -1478,7 +1529,10 @@ HTML reader.  Attachments are listed, never inlined."
   "Read every message in mbox FILE into one document with a section per message."
   (let* ((msgs (cmacs-secondbrain-ingest--memo (list 'mbox file)
                  (cmacs-secondbrain-ingest-mbox-split
-                  (with-temp-buffer (insert-file-contents file) (buffer-string)))))
+                  (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert-file-contents-literally file)
+                    (buffer-string)))))
          (docs (mapcar (lambda (m) (cmacs-secondbrain-ingest-eml->doc nil m)) msgs)))
     (list :kind 'email :source file
           :title (format "%s (%d messages)" (file-name-base file) (length docs))

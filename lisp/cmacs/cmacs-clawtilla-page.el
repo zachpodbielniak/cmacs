@@ -474,7 +474,8 @@ its `:fetch' payloads and its verbs to read with `cmacs-clawtilla-page-arg'."
          (agent (or agent
                     (and (plist-get spec :needs-agent)
                          (cmacs-clawtilla-read-agent "Which agent? " conn))))
-         (buffer (get-buffer-create
+         (buffer (cmacs-clawtilla-buffer
+                  conn
                   (format "*clawtilla %s%s*" name
                           (cond (arg (format ": %s" arg))
                                 (agent (format ": %s" agent))

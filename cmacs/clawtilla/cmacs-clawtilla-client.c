@@ -42,9 +42,28 @@ SPDX-License-Identifier: AGPL-3.0-or-later  */
 
 typedef struct
 {
-  uint64_t     handle;
-  ClawtClient *client;
+  uint64_t      handle;
+  ClawtClient  *client;
+
+  /* Getting a lost link back.  The library can do that itself, but its
+     retry connects, says hello and subscribes with the blocking calls,
+     from a timer on the editor's own loop: a daemon behind a route that
+     went away froze Emacs -- the desktop, under `--gowl' -- for minutes
+     at a time.  So the library's stays off and this one uses the async
+     connect.  */
+  gboolean      auto_reconnect;
+  guint         retry_delay;    /* seconds until the next try */
+  GSource      *retry;          /* the wait for it, or NULL */
+  GCancellable *attempt;        /* a connect that is out, or NULL */
+  GSource      *attempt_limit;  /* gives up on a retry, or NULL */
 } CmacsClawtConn;
+
+/* What the library's own retry waits, doubling, in seconds.  */
+#define CMACS_CLAWT_RETRY_FIRST 1
+#define CMACS_CLAWT_RETRY_MOST  60
+/* How long one retry may take.  A lost SYN is otherwise given up by the
+   kernel after two minutes, long after the route may be back.  */
+#define CMACS_CLAWT_RETRY_LIMIT 30
 
 static GHashTable *cmacs_clawt_conns;   /* uint64_t -> CmacsClawtConn * */
 static uint64_t    cmacs_clawt_next_handle = 1;
@@ -57,9 +76,38 @@ typedef struct
 } CmacsClawtCall;
 
 static void
+cmacs_clawt_clear_source (GSource **source)
+{
+  if (*source != NULL)
+    {
+      g_source_destroy (*source);
+      g_clear_pointer (source, g_source_unref);
+    }
+}
+
+/* Stop trying to connect: the wait, and a connect that is out.  */
+static void
+cmacs_clawt_stop_trying (CmacsClawtConn *conn)
+{
+  cmacs_clawt_clear_source (&conn->retry);
+  cmacs_clawt_clear_source (&conn->attempt_limit);
+
+  if (conn->attempt != NULL)
+    {
+      GCancellable *attempt = g_steal_pointer (&conn->attempt);
+
+      g_cancellable_cancel (attempt);
+      g_object_unref (attempt);
+    }
+}
+
+static void
 cmacs_clawt_conn_free (gpointer data)
 {
   CmacsClawtConn *conn = data;
+
+  conn->auto_reconnect = FALSE;
+  cmacs_clawt_stop_trying (conn);
 
   if (conn->client != NULL)
     {
@@ -200,12 +248,115 @@ cmacs_clawt_on_event (ClawtClient *client, ClawtEvent *event, gpointer data)
   cmacs_clawt_deliver_event (conn->handle, kind != NULL ? kind : "", json);
 }
 
+typedef struct
+{
+  uint64_t      handle;
+  GCancellable *attempt;        /* a ref, to know this attempt by */
+} CmacsClawtRetry;
+
+static void cmacs_clawt_retry_later (CmacsClawtConn *conn);
+
+static void
+cmacs_clawt_on_retry_done (GObject *source, GAsyncResult *result,
+                           gpointer data)
+{
+  CmacsClawtRetry *retry = data;
+  CmacsClawtConn *conn = cmacs_clawt_lookup (retry->handle);
+  g_autoptr (GError) error = NULL;
+  gboolean connected = clawt_client_connect_finish (CLAWT_CLIENT (source),
+                                                    result, &error);
+
+  /* Closed, or told to stop, meanwhile: then it is nobody's.  */
+  if (conn != NULL && conn->attempt == retry->attempt)
+    {
+      cmacs_clawt_clear_source (&conn->attempt_limit);
+      g_clear_object (&conn->attempt);
+
+      if (!connected && conn->auto_reconnect)
+        {
+          conn->retry_delay = MIN (conn->retry_delay * 2,
+                                   CMACS_CLAWT_RETRY_MOST);
+          cmacs_clawt_retry_later (conn);
+        }
+    }
+
+  g_object_unref (retry->attempt);
+  g_free (retry);
+}
+
+static gboolean
+cmacs_clawt_retry_too_long (gpointer data)
+{
+  CmacsClawtConn *conn = data;
+
+  g_clear_pointer (&conn->attempt_limit, g_source_unref);
+
+  /* The attempt still ends in `cmacs_clawt_on_retry_done', which is
+     where the next one is arranged.  */
+  if (conn->attempt != NULL)
+    g_cancellable_cancel (conn->attempt);
+
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+cmacs_clawt_retry_now (gpointer data)
+{
+  CmacsClawtConn *conn = data;
+  CmacsClawtRetry *retry;
+
+  g_clear_pointer (&conn->retry, g_source_unref);
+
+  if (!conn->auto_reconnect || conn->attempt != NULL
+      || clawt_client_is_connected (conn->client))
+    return G_SOURCE_REMOVE;
+
+  conn->attempt = g_cancellable_new ();
+  conn->attempt_limit = g_timeout_source_new_seconds (CMACS_CLAWT_RETRY_LIMIT);
+  g_source_set_callback (conn->attempt_limit, cmacs_clawt_retry_too_long,
+                         conn, NULL);
+  g_source_attach (conn->attempt_limit,
+                   clawt_client_get_context (conn->client));
+
+  retry = g_new0 (CmacsClawtRetry, 1);
+  retry->handle = conn->handle;
+  retry->attempt = g_object_ref (conn->attempt);
+
+  /* This subscribes again too, from the last cursor, and says `resync'
+     when the daemon cannot resume from it.  On the client's context: a
+     source's callback has no thread default of its own.  */
+  g_main_context_push_thread_default (clawt_client_get_context (conn->client));
+  clawt_client_connect_async (conn->client, conn->attempt,
+                              cmacs_clawt_on_retry_done, retry);
+  g_main_context_pop_thread_default (clawt_client_get_context (conn->client));
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+cmacs_clawt_retry_later (CmacsClawtConn *conn)
+{
+  if (conn->retry != NULL)
+    return;
+
+  conn->retry = g_timeout_source_new_seconds (conn->retry_delay);
+  g_source_set_callback (conn->retry, cmacs_clawt_retry_now, conn, NULL);
+  g_source_attach (conn->retry, clawt_client_get_context (conn->client));
+}
+
 static void
 cmacs_clawt_on_connected (ClawtClient *client, gpointer data)
 {
   CmacsClawtConn *conn = data;
 
   (void) client;
+  conn->retry_delay = CMACS_CLAWT_RETRY_FIRST;
+
+  /* The attempt is over here, not where its callback runs: the link may
+     be lost again in between, and that has to arrange a retry.  */
+  cmacs_clawt_clear_source (&conn->attempt_limit);
+  g_clear_object (&conn->attempt);
+
   cmacs_clawt_deliver_state (conn->handle, "connected");
 }
 
@@ -215,6 +366,12 @@ cmacs_clawt_on_disconnected (ClawtClient *client, gpointer data)
   CmacsClawtConn *conn = data;
 
   (void) client;
+
+  /* Before the news of it, so whoever draws the state finds it being
+     retried.  An attempt that is out arranges the next one itself.  */
+  if (conn->auto_reconnect && conn->attempt == NULL)
+    cmacs_clawt_retry_later (conn);
+
   cmacs_clawt_deliver_state (conn->handle, "disconnected");
 }
 
@@ -242,7 +399,11 @@ cmacs_clawt_on_connect_done (GObject *source, GAsyncResult *result,
                              gpointer data)
 {
   CmacsClawtCall *call = data;
+  CmacsClawtConn *conn = cmacs_clawt_lookup (call->handle);
   g_autoptr (GError) error = NULL;
+
+  if (conn != NULL)
+    g_clear_object (&conn->attempt);
 
   if (clawt_client_connect_finish (CLAWT_CLIENT (source), result, &error))
     cmacs_clawt_deliver_reply (call->cookie, "{}", NULL);
@@ -266,6 +427,9 @@ cmacs_clawt_adopt (ClawtClient *client, uint64_t cookie)
   conn = g_new0 (CmacsClawtConn, 1);
   conn->handle = cmacs_clawt_next_handle++;
   conn->client = client;
+  conn->retry_delay = CMACS_CLAWT_RETRY_FIRST;
+  /* See CmacsClawtConn: its retry blocks.  */
+  clawt_client_set_auto_reconnect (client, FALSE);
 
   g_signal_connect (client, "event", G_CALLBACK (cmacs_clawt_on_event), conn);
   g_signal_connect (client, "connected",
@@ -283,8 +447,9 @@ cmacs_clawt_adopt (ClawtClient *client, uint64_t cookie)
   call->handle = conn->handle;
   call->cookie = cookie;
 
-  clawt_client_connect_async (client, NULL, cmacs_clawt_on_connect_done,
-                              call);
+  conn->attempt = g_cancellable_new ();
+  clawt_client_connect_async (client, conn->attempt,
+                              cmacs_clawt_on_connect_done, call);
 
   return conn->handle;
 }
@@ -600,12 +765,13 @@ cmacs_clawt_subscribe (uint64_t handle, uint64_t cursor, uint64_t cookie)
 bool
 cmacs_clawt_disconnect (uint64_t handle)
 {
-  ClawtClient *client = cmacs_clawt_client (handle);
+  CmacsClawtConn *conn = cmacs_clawt_lookup (handle);
 
-  if (client == NULL)
+  if (conn == NULL)
     return false;
 
-  clawt_client_disconnect (client);
+  cmacs_clawt_stop_trying (conn);
+  clawt_client_disconnect (conn->client);
   return true;
 }
 
@@ -621,28 +787,37 @@ cmacs_clawt_close (uint64_t handle)
 bool
 cmacs_clawt_is_connected (uint64_t handle)
 {
-  ClawtClient *client = cmacs_clawt_client (handle);
+  CmacsClawtConn *conn = cmacs_clawt_lookup (handle);
 
-  return client != NULL && clawt_client_is_connected (client);
+  /* The library says so from the moment there is a socket, before the
+     daemon has said hello.  */
+  return conn != NULL && conn->attempt == NULL
+         && clawt_client_is_connected (conn->client);
 }
 
 bool
 cmacs_clawt_is_reconnecting (uint64_t handle)
 {
-  ClawtClient *client = cmacs_clawt_client (handle);
+  CmacsClawtConn *conn = cmacs_clawt_lookup (handle);
 
-  return client != NULL && clawt_client_is_reconnecting (client);
+  return conn != NULL && (conn->retry != NULL || conn->attempt_limit != NULL);
 }
 
 bool
 cmacs_clawt_set_auto_reconnect (uint64_t handle, bool enabled)
 {
-  ClawtClient *client = cmacs_clawt_client (handle);
+  CmacsClawtConn *conn = cmacs_clawt_lookup (handle);
 
-  if (client == NULL)
+  if (conn == NULL)
     return false;
 
-  clawt_client_set_auto_reconnect (client, enabled ? TRUE : FALSE);
+  conn->auto_reconnect = enabled ? TRUE : FALSE;
+
+  /* Turning it off ends a retry that is under way, and only that: the
+     first connect is not one.  */
+  if (!enabled && (conn->retry != NULL || conn->attempt_limit != NULL))
+    cmacs_clawt_stop_trying (conn);
+
   return true;
 }
 
@@ -689,10 +864,10 @@ cmacs_clawt_handle_list_json (void)
           json_builder_add_int_value (builder, (gint64) conn->handle);
           json_builder_set_member_name (builder, "connected");
           json_builder_add_boolean_value (
-            builder, clawt_client_is_connected (conn->client));
+            builder, cmacs_clawt_is_connected (conn->handle));
           json_builder_set_member_name (builder, "reconnecting");
           json_builder_add_boolean_value (
-            builder, clawt_client_is_reconnecting (conn->client));
+            builder, cmacs_clawt_is_reconnecting (conn->handle));
           json_builder_set_member_name (builder, "cursor");
           json_builder_add_int_value (
             builder, (gint64) clawt_client_get_cursor (conn->client));

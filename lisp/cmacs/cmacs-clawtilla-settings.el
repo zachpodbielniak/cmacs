@@ -373,22 +373,23 @@ secret is shown here and none is accepted."
        (lambda (data err)
          (if err
              (message "clawtilla: %s" err)
-           (let* ((entries (cmacs-clawtilla-get data 'connectors))
-                  (service (completing-read
-                            "Connect which service: "
-                            (mapcar (lambda (e) (alist-get 'id e)) entries)
-                            nil t))
-                  (name (read-string "Call it: " service)))
-             ;; An account is an integration of type `connector'; the
-             ;; authorization is of that, by name.
-             (cmacs-clawtilla-request
-              conn "integration.add"
-              (list (cons 'name name) (cons 'type "connector")
-                    (cons 'provider service))
-              (lambda (_data add-err)
-                (if add-err
-                    (message "clawtilla: %s" add-err)
-                  (cmacs-clawtilla-settings--begin conn name buffer)))))))))))
+           (cmacs-clawtilla-ask-later
+            (let* ((entries (cmacs-clawtilla-get data 'connectors))
+                   (service (completing-read
+                             "Connect which service: "
+                             (mapcar (lambda (e) (alist-get 'id e)) entries)
+                             nil t))
+                   (name (read-string "Call it: " service)))
+              ;; An account is an integration of type `connector'; the
+              ;; authorization is of that, by name.
+              (cmacs-clawtilla-request
+               conn "integration.add"
+               (list (cons 'name name) (cons 'type "connector")
+                     (cons 'provider service))
+               (lambda (_data add-err)
+                 (if add-err
+                     (message "clawtilla: %s" add-err)
+                   (cmacs-clawtilla-settings--begin conn name buffer))))))))))))
 
 (defun cmacs-clawtilla-settings-revoke ()
   "Revoke the connected account at point."
@@ -472,24 +473,26 @@ a client holding its own copy is one that disagrees after an upgrade."
      (lambda (data err)
        (if err
            (message "clawtilla: %s" err)
-         (let* ((types (cmacs-clawtilla-get data 'types))
-                (names (mapcar (lambda (entry)
-                                 (if (stringp entry) entry
-                                   (or (alist-get 'id entry)
-                                       (alist-get 'type entry))))
-                               types))
-                (type (completing-read "Type: " names nil t))
-                (id (read-string "Call it: "))
-                (agent (read-string "For which agent (blank for all): ")))
-           (cmacs-clawtilla-request
-            conn "integration.add"
-            (append (list (cons 'name id) (cons 'type type))
-                    (unless (string-empty-p agent)
-                      (list (cons 'scope "selected")
-                            (cons 'agents (vector agent))))
-                    (cmacs-clawtilla-settings--integration-form type))
-            (with-current-buffer buffer
-              (cmacs-clawtilla-settings--reload)))))))))
+         (cmacs-clawtilla-ask-later
+          (let* ((types (cmacs-clawtilla-get data 'types))
+                 (names (mapcar (lambda (entry)
+                                  (if (stringp entry) entry
+                                    (or (alist-get 'id entry)
+                                        (alist-get 'type entry))))
+                                types))
+                 (type (completing-read "Type: " names nil t))
+                 (id (read-string "Call it: "))
+                 (agent (read-string "For which agent (blank for all): ")))
+            (cmacs-clawtilla-request
+             conn "integration.add"
+             (append (list (cons 'name id) (cons 'type type))
+                     (unless (string-empty-p agent)
+                       (list (cons 'scope "selected")
+                             (cons 'agents (vector agent))))
+                     (cmacs-clawtilla-settings--integration-form type))
+             (with-current-buffer (if (buffer-live-p buffer) buffer
+                                    (current-buffer))
+               (cmacs-clawtilla-settings--reload))))))))))
 
 (defun cmacs-clawtilla-settings--field-label (field)
   "Return what the integration FIELD is asked as."
@@ -1300,7 +1303,7 @@ between trying again and not."
   "Show the fleet's settings on CONN."
   (interactive)
   (let* ((conn (or conn (cmacs-clawtilla-current)))
-         (buffer (get-buffer-create "*clawtilla settings*")))
+         (buffer (cmacs-clawtilla-buffer conn "*clawtilla settings*")))
     (with-current-buffer buffer
       (unless (derived-mode-p 'cmacs-clawtilla-settings-mode)
         (cmacs-clawtilla-settings-mode))

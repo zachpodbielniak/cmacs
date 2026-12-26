@@ -1788,7 +1788,8 @@ collects (KIND . PAYLOAD), copied: a secret is wiped once it is sent."
 (defun cmacs-clawtilla-tests--daemon (path answer)
   "Listen on the socket PATH as a daemon would.
 ANSWER is called with (KIND PAYLOAD) and returns the reply's payload, an
-alist, or a string to refuse with; a nil payload is an empty one."
+alist, or a string to refuse with; a nil payload is an empty one, and
+`none' is no reply at all."
   (make-network-process
    :name "clawtilla-test-daemon" :server t :service path :family 'local
    :noquery t :coding 'utf-8-unix
@@ -1801,16 +1802,17 @@ alist, or a string to refuse with; a nil payload is an empty one."
                 (said (funcall answer (alist-get 'kind frame)
                                (alist-get 'payload frame))))
            (setq text (substring text (1+ end)))
-           (process-send-string
-            process
-            (concat (json-serialize
+           (unless (eq said 'none)
+             (process-send-string
+              process
+              (concat (json-serialize
                      `((v . 1) (kind . ,(alist-get 'kind frame))
                        (id . ,(alist-get 'id frame))
                        ,@(if (stringp said)
                              `((ok . :false) (code . 1) (error . ,said))
                            `((ok . t)
                              (payload . ,(or said (make-hash-table)))))))
-                    "\n"))))
+                    "\n")))))
        (process-put process 'rest text)))))
 
 (defun cmacs-clawtilla-tests--say (server subject kind detail)
@@ -2356,6 +2358,273 @@ Batch Lisp is the program the user started; a timer's is anybody's."
           (when (getenv "CMACS_SHOW") (princ (concat "\n" text)))
           (should (eq (and trend t)
                       (and (string-match-p "Day by day" text) t))))))))
+
+;;;; A link that is lost, and what a reply may do.
+
+(defun cmacs-clawtilla-tests--hang-up (server)
+  "Close every connection the daemon SERVER has."
+  (dolist (process (process-list))
+    (when (and (eq (process-type process) 'network)
+               (not (eq process server))
+               (string-prefix-p (process-name server) (process-name process)))
+      (delete-process process))))
+
+(ert-deftest cmacs-clawtilla-retry-never-holds-emacs-up ()
+  "A daemon that takes the connection and says nothing costs no time here.
+The library's own retry waits for it with the editor's loop."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let* ((phase 'up) (hellos 0) (states nil)
+         (cmacs-clawtilla-state-functions
+          (list (lambda (_handle state) (push state states)))))
+    (cmacs-clawtilla-tests--with-daemon
+        (handle server _dir
+                (lambda (kind _payload)
+                  (when (string-suffix-p ".hello" kind) (cl-incf hellos))
+                  (cond ((eq phase 'silent) 'none)
+                        ((string-suffix-p "subscribe" kind)
+                         `((resumed . ,(if (eq phase 'again) :false t))
+                           (cursor . 1))))))
+      (let ((subscribed nil))
+        (cmacs-clawtilla--subscribe handle 0 (lambda (&rest _) (setq subscribed t)))
+        (should (cmacs-clawtilla-tests--until (lambda () subscribed))))
+      (should-not (cmacs-clawtilla--reconnecting-p handle))
+      (cmacs-clawtilla--set-auto-reconnect handle t)
+      (setq phase 'silent hellos 0 states nil)
+      (cmacs-clawtilla-tests--hang-up server)
+      (should (cmacs-clawtilla-tests--until
+               (lambda () (member "disconnected" states))))
+      (should (cmacs-clawtilla--reconnecting-p handle))
+      ;; The retry connects and gets no answer; time goes on here.
+      (let ((longest 0) (end (+ (float-time) 3)) before)
+        (while (< (setq before (float-time)) end)
+          (accept-process-output nil 0.02)
+          (setq longest (max longest (- (float-time) before))))
+        (should (< longest 1)))
+      (should (= 1 hellos))
+      (should (cmacs-clawtilla--reconnecting-p handle))
+      (should-not (cmacs-clawtilla--connected-p handle))
+      ;; That attempt fails, and the next one is answered: the
+      ;; subscription goes out again and says there is a gap.
+      (setq phase 'again states nil)
+      (cmacs-clawtilla-tests--hang-up server)
+      (should (cmacs-clawtilla-tests--until (lambda () (member "resync" states))))
+      (should (member "connected" states))
+      (should (cmacs-clawtilla--connected-p handle))
+      (should-not (cmacs-clawtilla--reconnecting-p handle))
+      ;; Disconnecting ends the trying.
+      (cmacs-clawtilla-tests--hang-up server)
+      (should (cmacs-clawtilla-tests--until
+               (lambda () (cmacs-clawtilla--reconnecting-p handle))))
+      (cmacs-clawtilla--disconnect handle)
+      (should-not (cmacs-clawtilla--reconnecting-p handle))
+      (setq hellos 0)
+      (cmacs-clawtilla-tests--until #'ignore 1.5)
+      (should (= 0 hellos)))))
+
+(defconst cmacs-clawtilla-tests--prompts
+  '(read-string completing-read read-passwd y-or-n-p yes-or-no-p read-number
+    read-file-name read-directory-name read-char read-char-choice
+    read-from-minibuffer completing-read-multiple read-multiple-choice
+    cmacs-clawtilla-read-agent cmacs-clawtilla-read-connection)
+  "What asks the person something.")
+
+(defun cmacs-clawtilla-tests--prompts-in-replies (form in-reply)
+  "Return the prompts FORM makes while a reply is delivered.
+IN-REPLY non-nil says that FORM itself runs then."
+  (when (consp form)
+    (cond
+     ((memq (car form) '(quote interactive run-at-time run-with-timer
+                         cmacs-clawtilla-ask-later))
+      nil)
+     ((and in-reply (memq (car form) cmacs-clawtilla-tests--prompts))
+      (list (car form)))
+     (t
+      (let* ((asks (and (symbolp (car form))
+                        (string-match-p
+                         "request\\|with-reply\\|page-send\\|--sessions\\|-frame\\'"
+                         (symbol-name (car form)))))
+             (with-reply (eq (car form) 'cmacs-clawtilla-with-reply))
+             (rest form) found)
+        (while (consp rest)
+          (setq found
+                (append found
+                        (cmacs-clawtilla-tests--prompts-in-replies
+                         (car rest)
+                         (or in-reply with-reply
+                             (and asks (memq (car-safe (car rest))
+                                             '(lambda function)))))))
+          (setq rest (cdr rest)))
+        found)))))
+
+(ert-deftest cmacs-clawtilla-no-reply-asks-anything ()
+  "No reply callback prompts: a prompt there is an error, and nothing else.
+Source guard over every file of the client."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (let ((dir (file-name-directory
+              (locate-library "cmacs-clawtilla.el" t))) bad)
+    (dolist (file (directory-files dir t "\\`cmacs-clawtilla.*\\.el\\'"))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (condition-case nil
+            (while t
+              (let* ((form (read (current-buffer)))
+                     (found (cmacs-clawtilla-tests--prompts-in-replies form nil)))
+                (when found (push (cons (nth 1 form) found) bad))))
+          (end-of-file nil))))
+    (should-not bad)))
+
+(ert-deftest cmacs-clawtilla-asks-after-the-reply ()
+  "A command that fetches first can ask, although a reply cannot prompt."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-agent)
+  (let ((asked nil) (put nil))
+    (cl-letf (((symbol-function 'cmacs-clawtilla-current) (lambda () 'conn))
+              ((symbol-function 'cmacs-clawtilla-request)
+               (lambda (_conn _kind &optional _payload callback)
+                 (let ((inhibit-interaction t))
+                   (funcall callback '((computers . (((id . "box"))))) nil))))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt choices &rest _)
+                 (setq asked (if inhibit-interaction 'inhibited 'asked))
+                 (caadr choices)))
+              ((symbol-function 'cmacs-clawtilla-agent--put)
+               (lambda (key value) (setq put (list key value)))))
+      (with-temp-buffer
+        (cmacs-clawtilla-agent-use-computer)
+        (should (cmacs-clawtilla-tests--until (lambda () put)))))
+    (should (eq asked 'asked))
+    (should (equal put '("computer.use" "box")))))
+
+(defmacro cmacs-clawtilla-tests--fleets (names &rest body)
+  "Run BODY with a connection bound to each of NAMES, talking to nobody."
+  (declare (indent 1))
+  (let ((n 0))
+    `(let* (,@(mapcar (lambda (name)
+                        `(,name (cmacs-clawtilla--connection-create
+                                 :handle ,(+ 900000 (cl-incf n))
+                                 :name ,(symbol-name name)
+                                 :state 'connected)))
+                      names)
+            (cmacs-clawtilla-connections (list ,@names))
+            (before (buffer-list)))
+       (cl-letf (((symbol-function 'cmacs-clawtilla-request) #'ignore)
+                 ((symbol-function 'cmacs-clawtilla-request-raw) #'ignore)
+                 ((symbol-function 'cmacs-clawtilla-request-both) #'ignore)
+                 ((symbol-function 'cmacs-clawtilla-notices-refresh) #'ignore)
+                 ((symbol-function 'cmacs-clawtilla-display) #'identity))
+         (unwind-protect (progn ,@body)
+           (dolist (buffer (buffer-list))
+             (unless (memq buffer before)
+               (with-current-buffer buffer (setq kill-buffer-hook nil))
+               (kill-buffer buffer))))))))
+
+(ert-deftest cmacs-clawtilla-resync-ends-in-connected ()
+  "After a gap everything shown is asked for again, and the link is up."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-lql)
+  (cmacs-clawtilla-tests--fleets (one two)
+    (let* ((heard nil) (asked nil) (cmacs-clawtilla-lql--late nil)
+           (cmacs-clawtilla-state-hook
+            (list (lambda (_c state) (push state heard))
+                  #'cmacs-clawtilla-lql--on-state)))
+      (dolist (conn (list one two))
+        (with-current-buffer (generate-new-buffer " *claw-gap*")
+          (setq-local cmacs-clawtilla-connection conn)
+          (setq-local cmacs-clawtilla-refresh-function
+                      (lambda () (push conn asked)))))
+      (puthash "agent.list" (float-time) cmacs-clawtilla-lql--used)
+      (cl-letf (((symbol-function 'run-with-timer) #'ignore))
+        (cmacs-clawtilla--on-state (cmacs-clawtilla-connection-handle one)
+                                   "resync"))
+      (should (equal heard '(resync)))
+      (should (eq 'connected (cmacs-clawtilla-connection-state one)))
+      (should (equal asked (list one)))
+      (should (equal cmacs-clawtilla-lql--late
+                     (list (cons one "agent.list"))))
+      (should (memq one (cmacs-clawtilla-lql--connections))))))
+
+(ert-deftest cmacs-clawtilla-two-fleets-share-no-buffer ()
+  "The same agent in two fleets is two transcripts, two pages, two agents."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-agent)
+  (cmacs-clawtilla-tests--fleets (one two)
+    (dolist (open (list #'cmacs-clawtilla-chat #'cmacs-clawtilla-agent))
+      (let ((a (funcall open one "scout"))
+            (b (funcall open two "scout")))
+        (should-not (eq a b))
+        (should (eq a (funcall open one "scout")))
+        (should (eq b (funcall open two "scout")))
+        (should (eq one (buffer-local-value 'cmacs-clawtilla-connection a)))
+        (should (eq two (buffer-local-value 'cmacs-clawtilla-connection b)))))
+    ;; The same fleet, connected again, goes on in the buffer it had.
+    (let ((a (cmacs-clawtilla-chat one "scout"))
+          (again (cmacs-clawtilla--connection-create
+                  :handle 900009 :name "one" :state 'connected)))
+      (setq cmacs-clawtilla-connections (list again two))
+      (should (eq a (cmacs-clawtilla-chat again "scout"))))))
+
+(ert-deftest cmacs-clawtilla-compose-goes-on-with-what-is-written ()
+  "Asking for the compose buffer again does not empty it."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (cmacs-clawtilla-tests--fleets (one two)
+    (cl-letf (((symbol-function 'cmacs-clawtilla-chat--draft)
+               (lambda (&rest _) "old draft"))
+              ((symbol-function 'display-buffer-below-selected) #'ignore))
+      (let* ((chat (cmacs-clawtilla-chat one "scout"))
+             (other (cmacs-clawtilla-chat two "scout"))
+             (compose (with-current-buffer chat (cmacs-clawtilla-chat-compose))))
+        (with-current-buffer compose
+          (should (equal "old draft" (buffer-string)))
+          (erase-buffer)
+          (insert "not sent yet"))
+        (should (eq compose (with-current-buffer chat
+                              (cmacs-clawtilla-chat-compose))))
+        (with-current-buffer compose
+          (should (equal "not sent yet" (buffer-string))))
+        ;; The other fleet's conversation writes somewhere else.
+        (should-not (eq compose (with-current-buffer other
+                                  (cmacs-clawtilla-chat-compose))))
+        (with-current-buffer compose
+          (should (equal "not sent yet" (buffer-string))))))))
+
+(ert-deftest cmacs-clawtilla-chat-command-asks-which-agent ()
+  "\\[cmacs-clawtilla-chat] asks, and does not open a chat with nobody."
+  (skip-unless (cmacs-clawtilla-tests--available-p))
+  (require 'cmacs-clawtilla-agent)
+  (cmacs-clawtilla-tests--fleets (one)
+    (cl-letf (((symbol-function 'cmacs-clawtilla-read-agent)
+               (lambda (&rest _) "scout")))
+      (should (equal "*clawtilla: scout*"
+                     (buffer-name (call-interactively #'cmacs-clawtilla-chat))))
+      (should (equal "*clawtilla agent: scout*"
+                     (buffer-name (call-interactively
+                                   #'cmacs-clawtilla-agent)))))))
+
+(ert-deftest cmacs-clawtilla-office-follows-the-link ()
+  "An office opened again over a new link is attached to that one."
+  (skip-unless (and (cmacs-clawtilla-tests--available-p)
+                    (fboundp 'cmacs-clawtilla-office--attach)))
+  (require 'cmacs-clawtilla-office-view)
+  (cmacs-clawtilla-tests--fleets (one)
+    (let ((attached nil))
+      (cl-letf (((symbol-function 'cmacs-clawtilla-office-attached-p)
+                 (lambda (&rest _) (and attached t)))
+                ((symbol-function 'cmacs-clawtilla-office--attach)
+                 (lambda (_buffer handle &rest _) (push handle attached)))
+                ((symbol-function 'cmacs-clawtilla-office-view-mode) #'ignore)
+                ((symbol-function 'cmacs-clawtilla-office--set-adapter-directory)
+                 #'ignore)
+                ((symbol-function 'cmacs-clawtilla-office--set) #'ignore)
+                ((symbol-function 'cmacs-libregnum-set-animated) #'ignore)
+                ((symbol-function 'run-at-time) #'ignore))
+        (cmacs-clawtilla-office-view--open one)
+        (cmacs-clawtilla-office-view--open one)
+        (should (= 1 (length attached)))
+        (let ((again (cmacs-clawtilla--connection-create
+                      :handle 900008 :name "one" :state 'connected)))
+          (setq cmacs-clawtilla-connections (list again))
+          (cmacs-clawtilla-office-view--open again))
+        (should (equal attached '(900008 900001)))))))
 
 (provide 'cmacs-clawtilla-tests)
 

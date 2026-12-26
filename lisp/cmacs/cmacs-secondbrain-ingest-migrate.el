@@ -322,9 +322,10 @@ the path re-pointed to `.org'; `[[path.md]]' and `[text](path.md)' become
       (setq text (replace-regexp-in-string
                   "!\\[\\[\\([^]|\n]+\\.md\\)\\(|[^]]*\\)?\\]\\]"
                   (lambda (m)
-                    (let ((target (match-string 1 m)))
+                    (let ((target (match-string 1 m))
+                          (label (or (match-string 2 m) "")))
                       (if (resolve target)
-                          (format "![[%s.org]]" (file-name-sans-extension target))
+                          (format "![[%s.org%s]]" (file-name-sans-extension target) label)
                         m)))
                   text t t))
       ;; [[path.md]] and [[path.md|label]] wikilinks.
@@ -395,8 +396,8 @@ skipped when the plan is applied; its :id is the one it has, or nil."
                  planned)))
     ;; Pass two: the entries, with links resolved against both maps.
     (dolist (f files)
-      (let* ((split (cmacs-secondbrain-ingest-migrate--split
-                     (cmacs-secondbrain-ingest--read-file f)))
+      (let* ((read (cmacs-secondbrain-ingest--read-file f))
+             (split (cmacs-secondbrain-ingest-migrate--split read))
              (header (cmacs-secondbrain-ingest-migrate--header (car split)))
              (section (cmacs-secondbrain-ingest-migrate--front-section
                        (plist-get header :rest)))
@@ -408,6 +409,7 @@ skipped when the plan is applied; its :id is the one it has, or nil."
              (idt (gethash f planned)))
         (setq all-unresolved (append all-unresolved (cdr rewritten)))
         (push (list :source f :target (nth 2 idt)
+                    :digest (secure-hash 'sha256 read)
                     :title (nth 1 idt) :id (car idt)
                     :tags (plist-get header :tags)
                     :description (plist-get header :description)
@@ -442,7 +444,7 @@ skipped when the plan is applied; its :id is the one it has, or nil."
                                      :tags (vconcat (plist-get e :tags))
                                      :created (plist-get e :created)
                                      :unresolved (vconcat (plist-get e :unresolved))
-                                     :exists (and (plist-get e :exists) t)))
+                                     :exists (if (plist-get e :exists) t :false)))
                              (plist-get plan :entries)))))))
 
 ;;;; Applying -----------------------------------------------------------------
@@ -493,6 +495,57 @@ come out as a bullet."
                       (fence (if (string-match-p "^[ \t]*```" text) "~~~" "```")))
                  (concat fence "yaml\n" text "\n" fence "\n"))))))
 
+(defun cmacs-secondbrain-ingest-migrate--words (text)
+  "Return a table of the words of TEXT, in lower case, and how often each is.
+What numbers a list is left out, and an HTML entity counts as the
+character it is: both are written anew."
+  (let ((words (make-hash-table :test 'equal))
+        (text (replace-regexp-in-string
+               "&\\(?:[a-zA-Z]+\\|#[0-9]+\\|#[xX][0-9a-fA-F]+\\);" " "
+               (replace-regexp-in-string "^[ \t]*[0-9]+[.)][ \t]" "" text)))
+        (at 0))
+    (while (string-match "[[:alnum:]]+" text at)
+      (setq at (match-end 0))
+      (cl-incf (gethash (downcase (match-string 0 text)) words 0)))
+    words))
+
+(defun cmacs-secondbrain-ingest-migrate--content (note)
+  "Return the title and the content section of the Org file NOTE.
+Not its description or summary: those say again what the content says,
+and would hide that it is not there."
+  (with-temp-buffer
+    (insert (cmacs-secondbrain-ingest--read-file note))
+    (goto-char (point-min))
+    (let ((title (and (re-search-forward "^#\\+title: \\(.*\\)$" nil t)
+                      (match-string 1)))
+          (start (and (re-search-forward "^\\* Content$" nil t) (point))))
+      (concat title "\n"
+              (and start
+                   (buffer-substring
+                    start (if (re-search-forward "^\\* See also$" nil t)
+                              (match-beginning 0)
+                            (point-max))))))))
+
+(defun cmacs-secondbrain-ingest-migrate--not-whole (entry note)
+  "Return why the source of the plan ENTRY must stay, or nil.
+NOTE is the Org file made of it.  The source goes only when it still says
+what the plan read, and every word of that is in the content of NOTE as often."
+  (let ((source (plist-get entry :source)) (missing nil))
+    (cond
+     ((not (equal (plist-get entry :digest)
+                  (secure-hash 'sha256 (cmacs-secondbrain-ingest--read-file source))))
+      "it has changed since it was read")
+     ((not (and note (file-readable-p note))) "its note cannot be read")
+     (t
+      (let ((have (cmacs-secondbrain-ingest-migrate--words
+                   (cmacs-secondbrain-ingest-migrate--content note))))
+        (maphash (lambda (word n)
+                   (when (< (gethash word have 0) n) (push word missing)))
+                 (cmacs-secondbrain-ingest-migrate--words (plist-get entry :body))))
+      (and missing
+           (format "not in the note as it was: %s"
+                   (string-join (seq-take (sort missing #'string<) 8) ", ")))))))
+
 ;;;###autoload
 (defun cmacs-secondbrain-ingest-migrate (&optional dir &rest opts)
   "Migrate the Markdown notes under DIR (default: the whole tree) to Org.
@@ -507,7 +560,8 @@ fails and both files stay.  Other OPTS:
   :include-archives  also migrate 04_archives
   :ai                let the model summarise and tag (default: no model)
   :remove            what to do with the original: nil keeps it,
-                     `trash' moves it to the system trash
+                     `trash' moves it to the system trash, once the
+                     note is found to hold every word of it
   :callback          function of the list of jobs when all are done
   :root              notes root
 
@@ -546,6 +600,9 @@ Returns the plan, with :jobs added when applied."
                   :tags (append (plist-get e :tags) '("migrated"))
                   :file-name (file-name-nondirectory (plist-get e :target))
                   :directory (file-relative-name (file-name-directory source) root)
+                  :in-place t
+                  ;; The note is to be the note, not a copy with holes.
+                  :sanitize nil
                   :root root
                   :no-ai (not (plist-get opts :ai))
                   :link (and (plist-get opts :ai) t)
@@ -554,7 +611,14 @@ Returns the plan, with :jobs added when applied."
                     (when (and (eq (cmacs-secondbrain-ingest-job-stage job) 'done)
                                (eq (plist-get opts :remove) 'trash)
                                (file-exists-p source))
-                      (ignore-errors (move-file-to-trash source)))
+                      (let ((why (cmacs-secondbrain-ingest-migrate--not-whole
+                                  e (cmacs-secondbrain-ingest-job-note-file job))))
+                        (if (null why)
+                            (ignore-errors (move-file-to-trash source))
+                          (cmacs-secondbrain-ingest--warn
+                           job "%s was kept: %s" source why)
+                          (message "sb migrate: %s was kept: %s"
+                                   (abbreviate-file-name source) why))))
                     (cl-decf remaining)
                     (funcall done)
                     (when (<= remaining 0) (finish)))))))

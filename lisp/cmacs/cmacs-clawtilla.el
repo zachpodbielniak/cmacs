@@ -214,6 +214,34 @@ without anybody remembering to make it."
 (defvar-local cmacs-clawtilla-connection nil
   "The connection this buffer belongs to.")
 
+(defun cmacs-clawtilla-buffer (conn name)
+  "Return the buffer called NAME for what CONN shows, made if need be.
+
+Two fleets may both have an agent, a room or a page of that name.  The
+second one's buffer has the fleet in its name as well, so the two never
+share one.  A buffer that a closed link to the same fleet left behind is
+taken over."
+  (cl-flet ((label (c) (if (cmacs-clawtilla-connection-p c)
+                           (or (cmacs-clawtilla-connection-name c) "daemon")
+                         (format "%s" c))))
+    (let* ((other (concat (string-remove-suffix "*" name)
+                          " @ " (label conn) "*"))
+           (free (lambda (name)
+                   (let* ((buffer (get-buffer name))
+                          (owner (and buffer
+                                      (buffer-local-value
+                                       'cmacs-clawtilla-connection buffer))))
+                     (or (null owner) (eq owner conn)
+                         (and (not (memq owner cmacs-clawtilla-connections))
+                              (equal (label owner) (label conn))))))))
+      (with-current-buffer
+          (get-buffer-create
+           (cond ((funcall free name) name)
+                 ((funcall free other) other)
+                 (t (generate-new-buffer-name other))))
+        (setq-local cmacs-clawtilla-connection conn)
+        (current-buffer)))))
+
 (defun cmacs-clawtilla--connection-by-handle (handle)
   "Return the connection whose handle is HANDLE, or nil."
   (seq-find (lambda (conn)
@@ -418,6 +446,24 @@ one of them ends up ignoring the error argument."
           ,@body)))))
 
 
+(defmacro cmacs-clawtilla-ask-later (&rest body)
+  "Run BODY, which asks the person something, once this reply is dealt with.
+
+A reply is delivered inside a GLib callback, where a prompt is an error
+\(`inhibit-interaction'): it would hold up whatever else the daemon has
+to say until it was answered.  So a command that must fetch before it
+can ask, asks from here."
+  (declare (indent 0) (debug (body)))
+  `(run-at-time 0 nil #'cmacs-clawtilla--ask-now (lambda () ,@body)))
+
+(defun cmacs-clawtilla--ask-now (function)
+  "Call FUNCTION from a timer as a command would be: \\[keyboard-quit] quits it."
+  (condition-case err
+      (funcall function)
+    (quit (message "Quit"))
+    (user-error (message "%s" (error-message-string err)))))
+
+
 ;;;; Replies as the daemon sent them.
 
 (defun cmacs-clawtilla-payload-text (json)
@@ -568,20 +614,23 @@ Cached: the answer cannot change inside one process."
 
 (defun cmacs-clawtilla--after-connect (conn error)
   "Finish opening CONN, or report ERROR."
-  (if error
-      (progn
-        (setf (cmacs-clawtilla-connection-state conn) 'disconnected)
-        ;; A daemon reached from memory that never answered gets the
-        ;; library's own sentence, which says it is the one this client
-        ;; was last on -- and the way out, since nobody chose it today.
-        (if (and (cmacs-clawtilla-connection-remembered conn)
-                 (fboundp 'cmacs-clawtilla--offer-local)
-                 (cmacs-clawtilla--offer-local
-                  (cmacs-clawtilla-connection-handle conn)
-                  (cmacs-clawtilla-connection-name conn) nil t))
-            (message "clawtilla: %s  (M-x cmacs-clawtilla-use-local)"
-                     (or (cmacs-clawtilla-link-notice conn) error))
-          (message "clawtilla: %s" error)))
+  (cond
+   ;; Closed before it answered: nobody is waiting for it.
+   ((and conn (not (memq conn cmacs-clawtilla-connections))) nil)
+   (error
+    (setf (cmacs-clawtilla-connection-state conn) 'disconnected)
+    ;; A daemon reached from memory that never answered gets the
+    ;; library's own sentence, which says it is the one this client
+    ;; was last on -- and the way out, since nobody chose it today.
+    (if (and (cmacs-clawtilla-connection-remembered conn)
+             (fboundp 'cmacs-clawtilla--offer-local)
+             (cmacs-clawtilla--offer-local
+              (cmacs-clawtilla-connection-handle conn)
+              (cmacs-clawtilla-connection-name conn) nil t))
+        (message "clawtilla: %s  (M-x cmacs-clawtilla-use-local)"
+                 (or (cmacs-clawtilla-link-notice conn) error))
+      (message "clawtilla: %s" error)))
+   (t
     (setf (cmacs-clawtilla-connection-state conn) 'connected)
     (setf (cmacs-clawtilla-connection-ever-connected conn) t)
     (setf (cmacs-clawtilla-connection-connected-at conn)
@@ -596,10 +645,11 @@ Cached: the answer cannot change inside one process."
        (unless err
          (let ((data (cmacs-clawtilla--parse json)))
            (unless (cmacs-clawtilla-get data 'resumed)
-             (setf (cmacs-clawtilla-connection-state conn) 'resync))))))
+             (cmacs-clawtilla--on-state
+              (cmacs-clawtilla-connection-handle conn) "resync"))))))
     (run-hook-with-args 'cmacs-clawtilla-connect-hook conn)
     (message "clawtilla: connected to %s"
-             (or (cmacs-clawtilla-connection-name conn) "the daemon"))))
+             (or (cmacs-clawtilla-connection-name conn) "the daemon")))))
 
 ;;;###autoload
 (defun cmacs-clawtilla-connect (&optional profile)
@@ -854,7 +904,27 @@ of thing the event concerns."
       (setf (cmacs-clawtilla-connection-state conn) sym)
       (when (eq sym 'connected)
         (setf (cmacs-clawtilla-connection-ever-connected conn) t))
-      (run-hook-with-args 'cmacs-clawtilla-state-hook conn sym))))
+      (run-hook-with-args 'cmacs-clawtilla-state-hook conn sym)
+      ;; The link is up; what is missing is the events of the gap.  Once
+      ;; everything drawn from them has been asked for again, the state
+      ;; is connected -- nothing else would ever say so.
+      (when (and (eq sym 'resync)
+                 (eq (cmacs-clawtilla-connection-state conn) 'resync))
+        (setf (cmacs-clawtilla-connection-state conn) 'connected)
+        (cmacs-clawtilla--refetch conn)))))
+
+(defun cmacs-clawtilla--refetch (conn)
+  "Have every buffer of CONN ask the daemon again for what it shows."
+  (when (fboundp 'cmacs-clawtilla-notices-refresh)
+    (cmacs-clawtilla-notices-refresh conn))
+  (dolist (buffer (buffer-list))
+    (when (and (buffer-live-p buffer)
+               (eq conn (buffer-local-value 'cmacs-clawtilla-connection
+                                            buffer)))
+      (with-current-buffer buffer
+        (when (bound-and-true-p cmacs-clawtilla-refresh-function)
+          (with-demoted-errors "clawtilla: %S"
+            (funcall cmacs-clawtilla-refresh-function)))))))
 
 (add-hook 'cmacs-clawtilla-event-functions #'cmacs-clawtilla--on-event)
 (add-hook 'cmacs-clawtilla-state-functions #'cmacs-clawtilla--on-state)

@@ -152,6 +152,10 @@
       (cmacs-gnuseye-replay--show)
       (message "GNU's Eye: replay — < > step, SPC play, = live"))))
 
+;; A globe that was closed during a replay must not open frozen.
+(cmacs-gnuseye-when-open
+ (lambda () (when cmacs-gnuseye-replay--active (cmacs-gnuseye-replay-live))))
+
 ;;; History-backed replay + backtesting --------------------------------------
 
 (defun cmacs-gnuseye-replay--history-ring (since until)

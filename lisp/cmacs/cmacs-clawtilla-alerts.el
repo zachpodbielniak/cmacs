@@ -776,7 +776,7 @@ Opening it reads the alerts: whatever was unread is marked read for
 every client, as the GTK client's panel does on opening."
   (interactive)
   (let* ((conn (or conn (cmacs-clawtilla-current)))
-         (buffer (get-buffer-create "*clawtilla alerts*")))
+         (buffer (cmacs-clawtilla-buffer conn "*clawtilla alerts*")))
     (with-current-buffer buffer
       (unless (derived-mode-p 'cmacs-clawtilla-alerts-mode)
         (cmacs-clawtilla-alerts-mode))

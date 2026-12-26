@@ -810,7 +810,8 @@ libclawt writes and removes -- never its command line
   "Show AGENT's computer on CONN."
   (interactive (list (cmacs-clawtilla-current) (read-string "Agent: ")))
   (let* ((id (if (stringp agent) agent (alist-get 'id agent)))
-         (buffer (get-buffer-create (format "*clawtilla computer: %s*" id))))
+         (buffer (cmacs-clawtilla-buffer
+                  conn (format "*clawtilla computer: %s*" id))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'cmacs-clawtilla-computer-mode)
         (cmacs-clawtilla-computer-mode))

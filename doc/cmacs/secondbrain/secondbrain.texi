@@ -1184,16 +1184,18 @@ Wayland compositor.  Hooks: @code{cmacs-secondbrain-ingest-after-note-functions}
 about.  Two watchers feed it: @kbd{M-x cmacs-secondbrain-ingest-watch-mode}
 (Emacs's own @code{file-notify}; @command{emacsctl sb watch true} from a
 shell) and @kbd{M-x cmacs-secondbrain-ingest-podomation-install}, which
-loads an @code{inotify_event} rule into the running podomation engine
-whose events call @code{cmacs-secondbrain-ingest-drop} in this instance
-over D-Bus.  @code{cmacs-secondbrain-ingest-podomation-rule} returns the
+loads an @code{inotify} rule into the running podomation engine whose
+events call @code{cmacs-secondbrain-ingest-drop-event} in this instance.
+The rule says which folder, never which file: a file may be named
+anything, and its name must not get into a form that is evaluated.  @code{cmacs-secondbrain-ingest-podomation-rule} returns the
 DSL for your own pod files.
 
 Both end in @code{cmacs-secondbrain-ingest-drop}, the only place that
 decides what a dropped file means: hidden, backup and partial-download
 names are ignored; a file that has just appeared waits until its size
-stops changing; a file already picked up is not picked up twice; a small
-text file holding one URL ingests the URL.  Afterwards
+stops changing; a file already picked up is not picked up again until it
+changes, with @code{cmacs-secondbrain-ingest-drop-after} @code{keep} not in
+a later session either; a small text file holding one URL ingests the URL.  Afterwards
 @code{cmacs-secondbrain-ingest-drop-after} moves the original into
 @file{.ingested/} so the folder stays a queue.
 
@@ -1225,7 +1227,10 @@ nothing is left alone and reported.
 It plans by default and writes nothing until @code{:apply t}
 (@option{--apply}).  The archive is skipped unless asked, the model is
 not used unless asked, and the originals are kept unless @code{:remove
-'trash}.
+'trash}.  Even then an original goes only once every word of it has been
+found in the content of its note; one that converts with a loss stays,
+and its job says what is missing.  A migrated note holds the whole text
+whatever the settings for new notes say.
 
 @subsection The memory index keeps up
 

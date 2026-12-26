@@ -129,6 +129,10 @@ Loaded via ~cmacs-gnuseye-feature-files~.  Each is self-contained:
 - ~cmacs-gnuseye-history~ — the disk time-series store:
   ~cmacs-gnuseye-history-load~ ~(SINCE UNTIL &optional LAYER)~, ~-history-span~,
   capture auto-enabled off the reindex hook (~cmacs-gnuseye-history-enabled~).
+  A capture only appends.  The log keeps ~cmacs-gnuseye-history-max-lines~
+  lines (60000; at most some 32 KB each); a child process counts it once a
+  session and drops the oldest when it is a tenth over.  A replay reads only
+  the part of the log that covers its window.
 - ~cmacs-gnuseye-viz~ — ~cmacs-gnuseye-heatmap-layer~ (~H~) / ~-heatmap-clear~,
   ~-set-layer-opacity~, ~-sat-footprints~.
 - ~cmacs-gnuseye-measure~ — ~cmacs-gnuseye-measure~ (~M~): two-click

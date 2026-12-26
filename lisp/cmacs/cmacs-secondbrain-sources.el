@@ -217,7 +217,8 @@ confuse."
                 nodes))))
     (when (fboundp 'cmacs-podomation-list-pods)
       (dolist (p (ignore-errors (cmacs-podomation-list-pods)))
-        (let ((name (format "%s" p)))
+        ;; Each is (NAME . HEALTH).
+        (let ((name (format "%s" (if (consp p) (car p) p))))
           (push (list :id (concat "routine:pod:" name)
                       :title name
                       :kind 'routine

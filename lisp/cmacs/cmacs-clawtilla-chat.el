@@ -1272,25 +1272,52 @@ rather than sent, so `/help' does not have to be typed somewhere else."
   (interactive)
   (cmacs-clawtilla-chat-compose))
 
+(defun cmacs-clawtilla-chat--compose-buffer (parent)
+  "Return the compose buffer of the conversation PARENT, made if need be."
+  (or (seq-find (lambda (buffer)
+                  (eq parent (buffer-local-value
+                              'cmacs-clawtilla-chat--parent buffer)))
+                (buffer-list))
+      (let* ((name (with-current-buffer parent
+                     (format "*clawtilla compose: %s*"
+                             (or cmacs-clawtilla-chat--agent
+                                 cmacs-clawtilla-chat--room "message"))))
+             (buffer (cmacs-clawtilla-buffer
+                      (buffer-local-value 'cmacs-clawtilla-connection parent)
+                      name)))
+        ;; A session of the same agent may be writing in that one.
+        (if (buffer-live-p (buffer-local-value 'cmacs-clawtilla-chat--parent
+                                               buffer))
+            (generate-new-buffer name)
+          buffer))))
+
 (defun cmacs-clawtilla-chat-compose (&optional initial)
-  "Compose a message, starting from INITIAL."
+  "Compose a message, starting from INITIAL.
+A message that is being written already is gone on with, INITIAL after
+it."
   (interactive)
   (let* ((parent (current-buffer))
-         (buffer (get-buffer-create
-                  (format "*clawtilla compose: %s*"
-                          (or cmacs-clawtilla-chat--agent
-                              cmacs-clawtilla-chat--room "message"))))
+         (buffer (cmacs-clawtilla-chat--compose-buffer parent))
          (window (display-buffer-below-selected
                   buffer
                   `((window-height . ,cmacs-clawtilla-chat-compose-height)))))
     (with-current-buffer buffer
-      (unless (derived-mode-p 'cmacs-clawtilla-chat-compose-mode)
-        (cmacs-clawtilla-chat-compose-mode))
-      (erase-buffer)
-      (setq-local cmacs-clawtilla-chat--parent parent)
-      (setq cmacs-clawtilla-chat--sent nil)
-      (let ((draft (unless initial (cmacs-clawtilla-chat--draft))))
-        (when (or initial draft) (insert (or initial draft)))))
+      (let ((writing (and (derived-mode-p 'cmacs-clawtilla-chat-compose-mode)
+                          (not cmacs-clawtilla-chat--sent)
+                          (> (buffer-size) 0))))
+        (unless (derived-mode-p 'cmacs-clawtilla-chat-compose-mode)
+          (cmacs-clawtilla-chat-compose-mode))
+        (setq-local cmacs-clawtilla-connection
+                    (buffer-local-value 'cmacs-clawtilla-connection parent))
+        (setq-local cmacs-clawtilla-chat--parent parent)
+        (setq cmacs-clawtilla-chat--sent nil)
+        (cond
+         ((not writing)
+          (erase-buffer)
+          (insert (or initial (cmacs-clawtilla-chat--draft) "")))
+         (initial
+          (goto-char (point-max))
+          (insert (if (bolp) "" "\n") initial)))))
     (when window (select-window window))
     buffer))
 
@@ -1396,7 +1423,8 @@ reply: all carry `sid', `room' and `name'.  JSON is the row as the
 daemon sent it, for the lineage line."
   (let* ((name (or (alist-get 'name row) (alist-get 'sid row)))
          (room (alist-get 'room row))
-         (buffer (get-buffer-create (format "*clawtilla: %s · %s*" agent name))))
+         (buffer (cmacs-clawtilla-buffer
+                  conn (format "*clawtilla: %s · %s*" agent name))))
     (unless room (user-error "That session names no room"))
     (with-current-buffer buffer
       (unless (derived-mode-p 'cmacs-clawtilla-chat-mode)
@@ -1423,26 +1451,27 @@ it was touched and, for a fork, where it came from."
     (cmacs-clawtilla-chat--sessions
      conn agent
      (lambda (rows)
-       (let* ((main (format "The main conversation with %s" agent))
-              (choices
-               (cons (cons main nil)
-                     (mapcar (lambda (entry)
-                               (let ((lineage (cmacs-clawtilla-chat--session-lineage
-                                               (cdr entry))))
-                                 (cons (concat
-                                        (if (equal (alist-get 'sid (car entry))
-                                                   (alist-get 'sid here))
-                                            "* " "")
-                                        (cmacs-clawtilla-chat--session-activity
-                                         (car entry))
-                                        (if lineage (format "  (%s)" lineage) ""))
-                                       entry)))
-                             rows)))
-              (pick (completing-read "Session: " choices nil t))
-              (entry (cdr (assoc pick choices))))
-         (if entry
-             (cmacs-clawtilla-chat-session-open conn agent (car entry) (cdr entry))
-           (cmacs-clawtilla-chat conn agent)))))))
+       (cmacs-clawtilla-ask-later
+        (let* ((main (format "The main conversation with %s" agent))
+               (choices
+                (cons (cons main nil)
+                      (mapcar (lambda (entry)
+                                (let ((lineage (cmacs-clawtilla-chat--session-lineage
+                                                (cdr entry))))
+                                  (cons (concat
+                                         (if (equal (alist-get 'sid (car entry))
+                                                    (alist-get 'sid here))
+                                             "* " "")
+                                         (cmacs-clawtilla-chat--session-activity
+                                          (car entry))
+                                         (if lineage (format "  (%s)" lineage) ""))
+                                        entry)))
+                              rows)))
+               (pick (completing-read "Session: " choices nil t))
+               (entry (cdr (assoc pick choices))))
+          (if entry
+              (cmacs-clawtilla-chat-session-open conn agent (car entry) (cdr entry))
+            (cmacs-clawtilla-chat conn agent))))))))
 
 (defun cmacs-clawtilla-chat-session-new (name)
   "Open a new named session called NAME with this agent.
@@ -1527,21 +1556,22 @@ about what would be lost is what is asked here."
      conn "session.delete"
      (list (cons 'agent agent) (cons 'sid (alist-get 'sid session)))
      (lambda (_data question)
-       (when (yes-or-no-p
-              (format "%s "
-                      (string-trim
-                       (replace-regexp-in-string
-                        "Send again with confirm\\.?" ""
-                        (or question "Delete this session for good?")))))
-           (cmacs-clawtilla-request
-            conn "session.delete"
-            (list (cons 'agent agent) (cons 'sid (alist-get 'sid session))
-                  (cons 'confirm t))
-            (lambda (_data err)
-              (if err
-                  (message "clawtilla: %s" err)
-                (message "clawtilla: session deleted")
-                (cmacs-clawtilla-chat conn agent)))))))))
+       (cmacs-clawtilla-ask-later
+        (when (yes-or-no-p
+               (format "%s "
+                       (string-trim
+                        (replace-regexp-in-string
+                         "Send again with confirm\\.?" ""
+                         (or question "Delete this session for good?")))))
+          (cmacs-clawtilla-request
+           conn "session.delete"
+           (list (cons 'agent agent) (cons 'sid (alist-get 'sid session))
+                 (cons 'confirm t))
+           (lambda (_data err)
+             (if err
+                 (message "clawtilla: %s" err)
+               (message "clawtilla: session deleted")
+               (cmacs-clawtilla-chat conn agent))))))))))
 
 (defun cmacs-clawtilla-chat-session-reset ()
   "Drop this named session's CLI context; the main conversation is untouched."
@@ -2247,14 +2277,15 @@ doing."
 ;;;###autoload
 (defun cmacs-clawtilla-chat (conn &optional agent room)
   "Open the conversation with AGENT, or ROOM, on CONN."
-  (interactive (list (cmacs-clawtilla-current) nil nil))
+  (interactive (let ((conn (cmacs-clawtilla-current)))
+                 (list conn (cmacs-clawtilla-read-agent "Talk to: " conn))))
   (let* ((agent-id (cond ((stringp agent) agent)
                          ((consp agent) (alist-get 'id agent))))
          (room-id (cond ((stringp room) room)
                         ((consp room) (alist-get 'id room))
                         (t agent-id)))
-         (buffer (get-buffer-create
-                  (format "*clawtilla: %s*" (or agent-id room-id)))))
+         (buffer (cmacs-clawtilla-buffer
+                  conn (format "*clawtilla: %s*" (or agent-id room-id)))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'cmacs-clawtilla-chat-mode)
         (cmacs-clawtilla-chat-mode))

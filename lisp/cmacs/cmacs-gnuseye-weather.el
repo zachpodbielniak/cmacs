@@ -60,8 +60,10 @@
 ;;;; Rocket launches (Launch Library 2) --------------------------------------
 
 (defcustom cmacs-gnuseye-launches-url
-  "https://ll.thespacedevs.com/2.2.0/launch/upcoming/?limit=20&mode=list"
-  "Launch Library 2 upcoming-launches endpoint (no key; rate-limited)."
+  "https://ll.thespacedevs.com/2.2.0/launch/upcoming/?limit=20&mode=normal"
+  "Launch Library 2 upcoming-launches endpoint (no key; rate-limited).
+The feed's `mode=list' leaves out where the pads are, and nothing can be
+drawn from it."
   :type 'string
   :group 'cmacs-gnuseye)
 
@@ -72,9 +74,12 @@
   (let (out)
     (dolist (r (alist-get 'results data))
       (let* ((pad (alist-get 'pad r))
+             ;; The list mode of the feed names the pad and no more.
+             (pad (if (consp pad) pad `((name . ,pad))))
              (lat (cmacs-gnuseye-launches--num (alist-get 'latitude pad)))
              (lon (cmacs-gnuseye-launches--num (alist-get 'longitude pad)))
-             (prov (alist-get 'launch_service_provider r)))
+             (prov (alist-get 'launch_service_provider r))
+             (prov (if (consp prov) prov (and prov `((name . ,prov))))))
         (when (and (numberp lat) (numberp lon))
           (push (list :id (format "launch:%s" (alist-get 'id r))
                       :kind 'launch

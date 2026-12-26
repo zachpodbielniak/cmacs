@@ -3217,6 +3217,16 @@ and it survives a rebuild through refresh's re-application."
         (cmacs-secondbrain-visit)
         (should (equal "/tmp/anchor.org" opened))))))
 
+(ert-deftest cmacs-secondbrain-test-pods-by-their-names ()
+  "A pod is listed under its name, not under the pair it comes in."
+  (require 'cmacs-secondbrain-sources)
+  (cl-letf (((symbol-function 'cmacs-podomation-list-pods)
+             (lambda () '(("sb_drop" . healthy))))
+            ((symbol-function 'cmacs-brigade-schedule-list) #'ignore))
+    (let ((node (car (cmacs-secondbrain--enumerate-cmacs-routines))))
+      (should (equal "sb_drop" (plist-get node :title)))
+      (should (equal "routine:pod:sb_drop" (plist-get node :id))))))
+
 (provide 'cmacs-secondbrain-tests)
 
 ;;; cmacs-secondbrain-tests.el ends here

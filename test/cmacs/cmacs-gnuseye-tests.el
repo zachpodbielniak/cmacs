@@ -1770,6 +1770,343 @@ patch the picture is red, and looking anywhere else it is green."
             (should (> (nth 1 right) 5.0))))
       (cmacs-gnuseye-set-projection buf nil))))
 
+;;;; Failures and big files --------------------------------------------------
+
+(defmacro cmacs-gnuseye-tests--with-layer (var fetch &rest body)
+  "Run BODY with VAR bound to an enabled scratch layer using FETCH.
+There is a \"globe\" to push to; what is drawn goes nowhere."
+  (declare (indent 2))
+  `(let ((,var (cmacs-gnuseye--make-layer :name 'ge-scratch :title "s"
+                                          :group 'test :kind 'quake
+                                          :fetch ,fetch :enabled t))
+         (cmacs-gnuseye--layers (make-hash-table :test 'eq))
+         (cmacs-gnuseye--layer-entities (make-hash-table :test 'eq))
+         (cmacs-gnuseye-buffer (generate-new-buffer " *ge-scratch*")))
+     (puthash 'ge-scratch ,var cmacs-gnuseye--layers)
+     (unwind-protect
+         (cl-letf (((symbol-function 'cmacs-gnuseye-attached-p) (lambda (&rest _) t))
+                   ((symbol-function 'cmacs-gnuseye-view-center)
+                    (lambda (&rest _) (list 0.0 0.0 12.97)))
+                   ((symbol-function 'cmacs-gnuseye-set-entities) #'ignore)
+                   ((symbol-function 'cmacs-gnuseye--schedule-index-refresh)
+                    #'ignore))
+           ,@body)
+       (kill-buffer cmacs-gnuseye-buffer))))
+
+(defun cmacs-gnuseye-tests--one (id)
+  "An entity called ID."
+  (list :id id :kind 'quake :lat 1.0 :lon 2.0))
+
+(ert-deftest cmacs-gnuseye--failed-fetch-keeps-entities ()
+  "No answer is not \"nothing there\": the layer keeps what it had."
+  (cmacs-gnuseye-tests--skip)
+  (let ((body "[1]"))
+    (cl-letf (((symbol-function 'cmacs-gnuseye--fetch-text-1)
+               (lambda (_url cb _h) (funcall cb body))))
+      (cmacs-gnuseye-tests--with-layer layer
+          (lambda (cb)
+            (cmacs-gnuseye-fetch-json
+             "x" (lambda (d)
+                   (funcall cb (and d (list (cmacs-gnuseye-tests--one "a")))))))
+        (cmacs-gnuseye--refresh-layer layer)
+        (should (= 1 (length (gethash 'ge-scratch cmacs-gnuseye--layer-entities))))
+        (let ((when (cmacs-gnuseye-layer-last-fetch layer)))
+          (should when)
+          (dolist (bad '(nil "<html>"))
+            (setq body bad)
+            (cmacs-gnuseye--refresh-layer layer)
+            (should (= 1 (length (gethash 'ge-scratch
+                                          cmacs-gnuseye--layer-entities))))
+            (should (stringp (cmacs-gnuseye-layer-last-error layer)))
+            (should (equal when (cmacs-gnuseye-layer-last-fetch layer)))
+            (should-not (cmacs-gnuseye-layer-in-flight layer))))
+        ;; An answer that says there is nothing does empty it.
+        (setq body "[]")
+        (cmacs-gnuseye--refresh-layer layer)
+        (should-not (gethash 'ge-scratch cmacs-gnuseye--layer-entities))
+        (should-not (cmacs-gnuseye-layer-last-error layer))))))
+
+(ert-deftest cmacs-gnuseye--parser-error-does-not-stop-layer ()
+  "An error in a reply is shown, and the layer fetches again."
+  (cmacs-gnuseye-tests--skip)
+  (let ((asked 0))
+    (cl-letf (((symbol-function 'cmacs-gnuseye--fetch-text-1)
+               (lambda (_url cb _h) (cl-incf asked) (funcall cb "{\"a\":1}"))))
+      (cmacs-gnuseye-tests--with-layer layer
+          (lambda (_cb)
+            (cmacs-gnuseye-fetch-json "x" (lambda (d) (car (alist-get 'a d)))))
+        (cmacs-gnuseye--refresh-layer layer)
+        (should-not (cmacs-gnuseye-layer-in-flight layer))
+        (should (stringp (cmacs-gnuseye-layer-last-error layer)))
+        (cmacs-gnuseye--refresh-layer layer)
+        (should (= asked 2))))))
+
+(ert-deftest cmacs-gnuseye--opensky-without-cap ()
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-air)
+  (let ((cmacs-gnuseye-air-max nil)
+        (data '((states ("abc" "X1 " "US" 0 0 10.0 20.0 1000 nil 200 90
+                         0 nil 1100 "1200")))))
+    (should (= 1 (length (cmacs-gnuseye-air--parse-opensky data))))))
+
+(ert-deftest cmacs-gnuseye--air-sweep-keeps-world ()
+  "While the slow queries are out, the last sweep's aircraft stay."
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-air)
+  (let ((cmacs-gnuseye-air--seen (make-hash-table :test 'equal))
+        (cmacs-gnuseye-air-global-tiles '((0 . 0) (0 . 90)))
+        (waiting nil) (got nil))
+    (cl-letf (((symbol-function 'cmacs-gnuseye-air--view) #'ignore)
+              ((symbol-function 'cmacs-gnuseye-fetch-json)
+               (lambda (_url cb &rest _) (setq waiting (append waiting (list cb)))))
+              ((symbol-function 'float-time)
+               (let ((n 1000.0)) (lambda (&rest _) (setq n (1+ n))))))
+      (let ((plane (lambda (hex) `((ac ((hex . ,hex) (lat . 1.0) (lon . 1.0)))))))
+        (cmacs-gnuseye-air--fetch-global (lambda (e) (setq got e)))
+        (funcall (nth 0 waiting) (funcall plane "one"))
+        (funcall (nth 1 waiting) (funcall plane "two"))
+        (should (= 2 (length got)))
+        (setq waiting nil)
+        (cmacs-gnuseye-air--fetch-global (lambda (e) (setq got e)))
+        (funcall (nth 0 waiting) (funcall plane "one"))
+        (should (= 2 (length got)))
+        ;; A query that failed does not take its aircraft away yet ...
+        (funcall (nth 1 waiting) nil)
+        (should (= 2 (length got)))
+        ;; ... and a complete sweep without "two" does.
+        (setq waiting nil)
+        (cmacs-gnuseye-air--fetch-global (lambda (e) (setq got e)))
+        (funcall (nth 0 waiting) (funcall plane "one"))
+        (funcall (nth 1 waiting) (funcall plane "three"))
+        (should (equal '("ac:one" "ac:three")
+                       (sort (mapcar (lambda (e) (plist-get e :id)) got)
+                             #'string<)))))))
+
+(ert-deftest cmacs-gnuseye--launches-with-pad-names-only ()
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-weather)
+  (should-not (cmacs-gnuseye-launches--parse
+               '((results ((id . "1") (name . "R") (pad . "LC-39A")
+                           (launch_service_provider . "S"))))))
+  (should (= 1 (length (cmacs-gnuseye-launches--parse
+                        '((results ((id . "1") (name . "R")
+                                    (pad (latitude . "28.6") (longitude . "-80.6")
+                                         (name . "LC-39A")))))))))
+  (should-not (string-search "mode=list" cmacs-gnuseye-launches-url)))
+
+(ert-deftest cmacs-gnuseye--failed-wind-is-not-calm ()
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-meteo)
+  (let ((cmacs-gnuseye-meteo--wind-field nil)
+        (cmacs-gnuseye-meteo--wind-meta nil)
+        (saved nil) (ok 'unset) (n 0))
+    (cl-letf (((symbol-function 'cmacs-gnuseye-meteo--wind-save)
+               (lambda () (setq saved t)))
+              ((symbol-function 'cmacs-gnuseye-fetch-json)
+               (lambda (_url cb &rest _)
+                 ;; One chunk is refused, the others answer.
+                 (funcall cb (if (= 1 (cl-incf n))
+                                 '((error . t) (reason . "limit"))
+                               (make-list 60 '((latitude . 1)
+                                               (current (wind_speed_10m . 5)
+                                                        (wind_direction_10m . 90)))))))))
+      (cmacs-gnuseye-meteo--wind-refetch (lambda (r) (setq ok r)))
+      (should-not ok)
+      (should-not saved)
+      (should-not cmacs-gnuseye-meteo--wind-field)
+      ;; `n' is past the refusal now.
+      (cmacs-gnuseye-meteo--wind-refetch (lambda (r) (setq ok r)))
+      (should ok)
+      (should saved))))
+
+(ert-deftest cmacs-gnuseye--celestrak-backs-off ()
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-astro)
+  (let ((cmacs-gnuseye-astro--elsets nil)
+        (cmacs-gnuseye-astro--tle-time 0)
+        (cmacs-gnuseye-astro--retry-at 0)
+        (cmacs-gnuseye-astro--retry-wait nil)
+        (asked 0) (now 1000.0) (reply nil))
+    (cl-letf (((symbol-function 'float-time) (lambda (&rest _) now))
+              ((symbol-function 'cmacs-gnuseye-fetch-text)
+               (lambda (_url cb &rest _) (cl-incf asked) (funcall cb reply))))
+      (cmacs-gnuseye-astro--fetch #'ignore)
+      (dotimes (_ 5)
+        (setq now (+ now 5))
+        (should-error (cmacs-gnuseye-astro--fetch #'ignore)))
+      (should (= asked 1))
+      (setq now (+ now 60) reply "Invalid query: this is not a list of elements")
+      (cmacs-gnuseye-astro--fetch #'ignore)
+      (should (= asked 2))
+      (setq now (+ now 65))
+      (should-error (cmacs-gnuseye-astro--fetch #'ignore))
+      (should (= asked 2)))))
+
+(ert-deftest cmacs-gnuseye--cluster-click-comes-closer ()
+  (cmacs-gnuseye-tests--skip)
+  (let ((range nil))
+    (cl-letf (((symbol-function 'cmacs-gnuseye-view-center)
+               (lambda (&rest _) (list 0.0 0.0 12.97)))
+              ((symbol-function 'cmacs-gnuseye-fly-to)
+               (lambda (_b _lat _lon r &rest _) (setq range r)))
+              ((symbol-function 'cmacs-gnuseye--resolve-pick)
+               (lambda (&rest _) (list :id "cluster:x" :lat 1.0 :lon 1.0
+                                       :data '((:cluster . t) (:count . 3))))))
+      (cmacs-gnuseye--on-pick-1 nil 1 "cluster:x")
+      (should (< (+ 6.371 range) 12.97))
+      (should (< (abs (- (+ 6.371 range) 7.4)) 0.01)))))
+
+(ert-deftest cmacs-gnuseye--bookmark-comes-back-to-its-height ()
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-bookmarks)
+  (let ((cmacs-gnuseye--bookmarks nil) (cmacs-gnuseye--bookmarks-loaded t)
+        (range nil))
+    (cmacs-gnuseye-tests--with-layer _layer #'ignore
+      (cl-letf (((symbol-function 'cmacs-gnuseye--bm-save) #'ignore)
+                ((symbol-function 'run-with-timer) #'ignore)
+                ((symbol-function 'cmacs-gnuseye-fly-to)
+                 (lambda (_b _lat _lon r &rest _) (setq range r))))
+        (cmacs-gnuseye-bookmark-set "here")
+        (cmacs-gnuseye-bookmark-jump "here")
+        (should (< (abs (- (+ 6.371 range) 12.97)) 1e-6))))))
+
+(ert-deftest cmacs-gnuseye--replay-is-not-drawn-over ()
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-replay)
+  (cmacs-gnuseye-tests--with-layer _layer #'ignore
+    (let ((drawn 0))
+      (cl-letf (((symbol-function 'cmacs-gnuseye-set-entities)
+                 (lambda (&rest _) (cl-incf drawn))))
+        (let ((cmacs-gnuseye-replay--active t))
+          (cmacs-gnuseye--render-layer cmacs-gnuseye-buffer 'ge-scratch)
+          (should (= drawn 0)))
+        (cmacs-gnuseye--render-layer cmacs-gnuseye-buffer 'ge-scratch)
+        (should (= drawn 1)))))
+  (should (string-search "cmacs-gnuseye-replay-live"
+                         (format "%S" cmacs-gnuseye-open-hook))))
+
+(ert-deftest cmacs-gnuseye--iso-of-france ()
+  (cmacs-gnuseye-tests--skip)
+  (should (equal "FRA" (cmacs-gnuseye--choropleth-iso
+                        '((ISO_A3 . "-99") (ADM0_A3 . "FRA")))))
+  (should (equal "DEU" (cmacs-gnuseye--choropleth-iso
+                        '((ISO_A3 . "DEU") (ADM0_A3 . "XXX")))))
+  (should-not (cmacs-gnuseye--choropleth-iso '((ISO_A3 . "-99")))))
+
+(ert-deftest cmacs-gnuseye--metar-box-across-the-date-line ()
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-meteo)
+  (let ((cmacs-gnuseye-meteo--metar-center nil) (lon 175.0))
+    (cl-letf (((symbol-function 'cmacs-gnuseye-meteo--globe-buffer)
+               (lambda () (current-buffer)))
+              ((symbol-function 'cmacs-gnuseye-view-center)
+               (lambda (&rest _) (list 0.0 lon 6.5))))
+      (let ((b (cmacs-gnuseye-meteo--metar-bboxes)))
+        (should (= 2 (length b)))
+        (should (string-suffix-p ",180.0" (car b)))
+        (should (string-match-p "\\`[^,]*,-180.0,[^,]*,-1[67]" (cadr b))))
+      (setq lon -175.0)
+      (should (= 2 (length (cmacs-gnuseye-meteo--metar-bboxes))))
+      (setq lon 0.0)
+      (should (= 1 (length (cmacs-gnuseye-meteo--metar-bboxes)))))))
+
+(ert-deftest cmacs-gnuseye--nws-centroid-across-the-date-line ()
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-natural)
+  (let ((c (cmacs-gnuseye-nws--centroid '((179.0 50.0) (-179.0 52.0)))))
+    (should (= 51.0 (car c)))
+    (should (> (abs (cdr c)) 179.9)))
+  (let ((c (cmacs-gnuseye-nws--centroid '((-90.0 30.0) (-92.0 32.0)))))
+    (should (< (abs (- (cdr c) -91.0)) 1e-9))))
+
+(ert-deftest cmacs-gnuseye--history-is-trimmed-by-a-child ()
+  "The log is never read at a capture; its tail and new lines are kept."
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-history)
+  (let* ((dir (make-temp-file "ge-hist" t))
+         (file (expand-file-name "history.eld" dir))
+         (cmacs-gnuseye-history-max-lines 3000)
+         (cmacs-gnuseye-history--lines nil)
+         (cmacs-gnuseye-history--trimming nil)
+         (cmacs-gnuseye-history-interval 0.0)
+         (cmacs-gnuseye-history--last 0.0)
+         (cmacs-gnuseye--layer-entities (make-hash-table :test 'eq))
+         (now 10000.0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'cmacs-gnuseye-history-file) (lambda () file))
+                  ((symbol-function 'float-time)
+                   (let ((real (symbol-function 'float-time)))
+                     (lambda (&rest args)
+                       (if args (apply real args) (setq now (1+ now)))))))
+          (with-temp-file file
+            (dotimes (i 9000)
+              (insert (format "(%d.5 quakes [[\"q\" 1 2 quake \"M%d\"]])\n"
+                              i i))))
+          (puthash 'quakes (list (list :id "é\nx" :lat 1 :lon 2 :kind 'quake
+                                       :label "two\nlines"))
+                   cmacs-gnuseye--layer-entities)
+          (cl-letf (((symbol-function 'insert-file-contents)
+                     (lambda (&rest _) (error "Read the log"))))
+            (cmacs-gnuseye-history--capture)
+            (should (process-live-p cmacs-gnuseye-history--trimming))
+            ;; Appended while the child works: must survive.
+            (cmacs-gnuseye-history--capture))
+          (let ((end 600))
+            (while (and (> (cl-decf end) 0)
+                        (null cmacs-gnuseye-history--lines))
+              (accept-process-output nil 0.05)))
+          (should (= 3001 cmacs-gnuseye-history--lines))
+          (should (= 3001 (with-temp-buffer
+                            (insert-file-contents file)
+                            (count-lines (point-min) (point-max)))))
+          (should-not (file-exists-p (concat file ".trim")))
+          (let ((recs (cmacs-gnuseye-history-load 0 1e9)))
+            (should (= 3001 (length recs)))
+            ;; 9000 old ones and two new: the oldest kept is 6001.
+            (should (= 6001.5 (car (car recs))))
+            (should (equal "two\nlines"
+                           (aref (aref (nth 2 (car (last recs))) 0) 4))))
+          ;; The next captures neither count nor trim.
+          (cmacs-gnuseye-history--capture)
+          (should-not (process-live-p cmacs-gnuseye-history--trimming))
+          (should (= 3002 cmacs-gnuseye-history--lines)))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-gnuseye--history-loads-a-window-only ()
+  "A window is found by position, and read without the rest of the log."
+  (cmacs-gnuseye-tests--skip)
+  (require 'cmacs-gnuseye-history)
+  (let* ((file (make-temp-file "ge-hist" nil ".eld"))
+         (pad (make-string 3000 ?x)) (read 0)
+         (real (symbol-function 'insert-file-contents)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'cmacs-gnuseye-history-file) (lambda () file)))
+          (with-temp-file file
+            (dotimes (i 6000)
+              (insert (format "(%d.0 quakes [[\"q\" 1 2 quake \"é%s\"]])\n"
+                              (* 60 i) pad))
+              ;; What the old code wrote for a label with a newline.
+              (when (= i 3001)
+                (insert "(180060.5 ships [[\"s\" 1 2 ship \"a\nb\"]])\n"))))
+          (cl-letf (((symbol-function 'insert-file-contents)
+                     (lambda (f &optional v b e r)
+                       (cl-incf read (- (or e (file-attribute-size
+                                               (file-attributes f)))
+                                        (or b 0)))
+                       (funcall real f v b e r))))
+            (should (equal '(0.0 . 359940.0) (cmacs-gnuseye-history-span)))
+            (let ((recs (cmacs-gnuseye-history-load 180000 180120)))
+              (should (equal '(180000.0 180060.0 180060.5 180120.0)
+                             (mapcar #'car recs)))
+              (should (equal "a\nb" (aref (aref (nth 2 (nth 2 recs)) 0) 4))))
+            (should (= 1 (length (cmacs-gnuseye-history-load
+                                  180000 180120 'ships))))
+            (should-not (cmacs-gnuseye-history-load 1e9 2e9)))
+          ;; Whole log, across the chunks it is read in.
+          (should (= 6001 (length (cmacs-gnuseye-history-load 0 1e9))))
+          (should (< read (* 40 1024 1024))))
+      (delete-file file))))
+
 (provide 'cmacs-gnuseye-tests)
 
 ;;; cmacs-gnuseye-tests.el ends here

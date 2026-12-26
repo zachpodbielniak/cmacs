@@ -50,7 +50,7 @@
         (user-error "No globe view to bookmark")
       (setq cmacs-gnuseye--bookmarks
             (cons (list :name name :lat (nth 0 vc) :lon (nth 1 vc)
-                        :range (nth 2 vc))
+                        :range (cmacs-gnuseye--range (nth 2 vc)))
                   (cl-remove name cmacs-gnuseye--bookmarks
                              :key (lambda (b) (plist-get b :name))
                              :test #'equal)))

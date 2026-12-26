@@ -836,7 +836,8 @@ state, and the label read back is the thing now offered to undo."
                    (if cmacs-clawtilla-connections
                        (cmacs-clawtilla-current)
                      (call-interactively #'cmacs-clawtilla-connect))))
-         (buffer (get-buffer-create
+         (buffer (cmacs-clawtilla-buffer
+                  conn
                   (format "*clawtilla: %s*"
                           (or (cmacs-clawtilla-connection-name conn)
                               "fleet")))))

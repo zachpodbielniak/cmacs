@@ -349,10 +349,37 @@ stored payload drives the detail view."
 
 ;;;; Fetch helpers -----------------------------------------------------------
 
+(defvar cmacs-gnuseye--fetching nil
+  "The layer fetch being served, a plist (:failed N :on-error FUNCTION), or nil.
+Bound by `cmacs-gnuseye--refresh-layer' around a layer's :fetch, and again
+around every reply to a request made there.  It is what lets the layer
+tell \"nothing out there\" from \"no answer\", which a :fetch passes on
+as nil both, and hear of an error in a reply.")
+
+(defun cmacs-gnuseye--fetch-failed (fetching)
+  "Count one failed request against FETCHING (see `cmacs-gnuseye--fetching')."
+  (when fetching
+    (plist-put fetching :failed (1+ (plist-get fetching :failed)))))
+
 (defun cmacs-gnuseye-fetch-text (url callback &optional headers)
   "GET URL asynchronously; call (CALLBACK BODY-STRING) or (CALLBACK nil).
 HEADERS is an alist of (NAME . VALUE).  Prefers the native libsoup client
 when built, else falls back to `url-retrieve' so a layer needs no C."
+  (let ((fetching cmacs-gnuseye--fetching))
+    (cmacs-gnuseye--fetch-text-1
+     url
+     (if (null fetching)
+         callback
+       (lambda (body)
+         (unless body (cmacs-gnuseye--fetch-failed fetching))
+         (condition-case err
+             (let ((cmacs-gnuseye--fetching fetching))
+               (funcall callback body))
+           (error (funcall (plist-get fetching :on-error) err)))))
+     headers)))
+
+(defun cmacs-gnuseye--fetch-text-1 (url callback headers)
+  "Do the request of `cmacs-gnuseye-fetch-text' for URL, CALLBACK, HEADERS."
   (if (fboundp 'cmacs-gnuseye-http-get-async)
       (cmacs-gnuseye-http-get-async
        url (lambda (status body) (funcall callback (and status body))) headers)
@@ -382,7 +409,10 @@ HEADERS is an alist of (NAME . VALUE).  ARRAY-TYPE is passed to
                        (json-parse-string body :object-type 'alist
                                           :array-type (or array-type 'list)
                                           :null-object nil :false-object nil)
-                     (error nil)))))
+                     (error
+                      ;; Not JSON is no answer.
+                      (cmacs-gnuseye--fetch-failed cmacs-gnuseye--fetching)
+                      nil)))))
    headers))
 
 ;;;; Secrets -----------------------------------------------------------------
@@ -583,7 +613,8 @@ PROPS is a plist with:
   :title      human-readable string
   :group      grouping symbol (astronomical/air/marine/weather/...)
   :kind       default marker kind symbol for this layer
-  :fetch      (lambda (CALLBACK) ...) that calls (CALLBACK ENTITIES) async
+  :fetch      (lambda (CALLBACK) ...) that calls (CALLBACK ENTITIES) async;
+              no ENTITIES after a failed request keeps what the layer had
   :interval   refresh seconds (nil = fetch once)
   :default-on non-nil to allow auto-enable
   :detail     (lambda (ENTITY) ...) to render a clicked entity (optional)
@@ -797,7 +828,10 @@ All entities stay in the index; only up to `cmacs-gnuseye-render-max'
 nearest the view are drawn.  Layers declared :cluster collapse to count
 badges when zoomed out (`cmacs-gnuseye-cluster')."
   (setq cmacs-gnuseye--zoom-scale (cmacs-gnuseye--zoom-scale-for buf))
-  (when (and buf (buffer-live-p buf) (cmacs-gnuseye-attached-p buf))
+  (when (and buf (buffer-live-p buf) (cmacs-gnuseye-attached-p buf)
+             ;; A replay owns the markers it has snapshots of.
+             (or (not (bound-and-true-p cmacs-gnuseye-replay--active))
+                 (cmacs-gnuseye--layer-transient-p lname)))
     (let* ((layer (gethash lname cmacs-gnuseye--layers))
            (cmacs-gnuseye--render-opacity
             (or (and layer (cmacs-gnuseye-layer-opacity layer)) 1.0))
@@ -933,9 +967,19 @@ direction tracks the actual subsolar point and is refreshed periodically."
 The fetch callback is guarded by the layer's generation token: if the layer
 is disabled (or toggled) while the fetch is in flight, the late response is
 dropped silently, so a disabled layer can never be re-drawn by a stale async
-reply."
-  (let ((buf cmacs-gnuseye-buffer)
-        (gen (cmacs-gnuseye-layer-generation layer)))
+reply.  When requests failed and nothing came back, or a reply could not be
+handled, the layer keeps its entities and says so in its last-error."
+  (let* ((buf cmacs-gnuseye-buffer)
+         (gen (cmacs-gnuseye-layer-generation layer))
+         (cmacs-gnuseye--fetching
+          (list :failed 0
+                :on-error
+                (lambda (err)
+                  (when (= gen (cmacs-gnuseye-layer-generation layer))
+                    (setf (cmacs-gnuseye-layer-in-flight layer) nil
+                          (cmacs-gnuseye-layer-last-error layer)
+                          (error-message-string err))))))
+         (fetching cmacs-gnuseye--fetching))
     (when (and buf (buffer-live-p buf)
                (cmacs-gnuseye-attached-p buf)
                (cmacs-gnuseye-layer-enabled layer)
@@ -948,11 +992,18 @@ reply."
              ;; Drop the response if the layer was toggled since dispatch.
              (when (and (cmacs-gnuseye-layer-enabled layer)
                         (= gen (cmacs-gnuseye-layer-generation layer)))
-               (setf (cmacs-gnuseye-layer-in-flight layer) nil
-                     (cmacs-gnuseye-layer-last-fetch layer) (float-time)
-                     (cmacs-gnuseye-layer-last-error layer) nil)
+               (let ((failed (plist-get fetching :failed)))
+                 (setf (cmacs-gnuseye-layer-in-flight layer) nil
+                       (cmacs-gnuseye-layer-last-error layer)
+                       (and (> failed 0)
+                            (if (= failed 1) "fetch failed"
+                              (format "%d fetches failed" failed))))
+                 (when (or entities (= failed 0))
+                   (setf (cmacs-gnuseye-layer-last-fetch layer)
+                         (float-time))))
                (condition-case e2
-                   (let ((buf cmacs-gnuseye-buffer))
+                   (when (or entities (= 0 (plist-get fetching :failed)))
+                     (setq buf cmacs-gnuseye-buffer)
                      (puthash (cmacs-gnuseye-layer-name layer) (or entities nil)
                               cmacs-gnuseye--layer-entities)
                      ;; Markers now (render-layer reads layer-entities, not the
@@ -1142,6 +1193,12 @@ NODE-ID).  Features on `cmacs-gnuseye--click-functions' may intercept first
       ;; Empty-globe click: deselect + recentre the orbit on Earth.
       (cmacs-gnuseye-deselect))))
 
+(defun cmacs-gnuseye--range (distance)
+  "Convert DISTANCE from the globe's centre into a range for the camera.
+`cmacs-gnuseye-view-center' answers the first, `cmacs-gnuseye-fly-to'
+takes the second, which is above the surface."
+  (max 0.5 (- distance 6.371)))
+
 (defun cmacs-gnuseye--resolve-pick (buffer node-id path)
   "Resolve a click to its entity, surviving marker-rebuild id churn.
 The smooth tick rebuilds markers every ~0.4 s, renumbering node ids; the
@@ -1179,13 +1236,15 @@ resolve says so (and why) instead of failing silently."
               ;; Cluster: fly in closer; the next render shows individuals.
               (let* ((vc (ignore-errors (cmacs-gnuseye-view-center buffer)))
                      (dist (if (and (consp vc) (numberp (nth 2 vc)))
-                               (nth 2 vc) 12.0)))
+                               (nth 2 vc) 12.0))
+                     ;; Both are from the globe's centre.
+                     (to (min dist (max 7.4 (* 0.55 dist)))))
                 (message "GNU's Eye: cluster of %s — zooming in"
                          (or (cdr (assq :count data)) "?"))
                 (ignore-errors
                   (cmacs-gnuseye-fly-to buffer (float (plist-get e :lat))
                                         (float (plist-get e :lon))
-                                        (max 7.4 (* 0.55 dist)) t)))
+                                        (cmacs-gnuseye--range to) t)))
             (unless (cmacs-gnuseye--select-entity (plist-get e :id))
               ;; Index miss (mid-rebuild debounce): still show what was
               ;; clicked -- the resolved entity is fully displayable.
@@ -2109,9 +2168,13 @@ ALPHA (0-255) is the wash opacity (default 90 -- see-through)."
     (logior (ash r 24) (ash g 16) (ash 40 8) a)))
 
 (defun cmacs-gnuseye--choropleth-iso (props)
-  "ISO-A3 code from a Natural Earth admin-0 feature's PROPS, or nil."
-  (or (alist-get 'ISO_A3 props) (alist-get 'adm0_a3 props)
-      (alist-get 'ADM0_A3 props) (alist-get 'iso_a3 props)))
+  "ISO-A3 code from a Natural Earth admin-0 feature's PROPS, or nil.
+ISO_A3 is \"-99\" where Natural Earth and ISO do not agree on the
+territory, France and Norway among them; ADM0_A3 has their code."
+  (seq-find (lambda (code)
+              (and (stringp code) (not (member code '("" "-99")))))
+            (mapcar (lambda (key) (alist-get key props))
+                    '(ISO_A3 ADM0_A3 adm0_a3 iso_a3))))
 
 (defun cmacs-gnuseye--choropleth-ring (buffer ring rgba step)
   "Fill one outer RING (list of (LON LAT)) as a persistent polygon on BUFFER."

@@ -350,6 +350,8 @@ distance + bearing (camera-ray globe pick), with the arc drawn.
 ReliefWeb disasters; @strong{more panels}: crypto treemap, Hacker News, FRED.
 @item @strong{History + backtest}: a disk time-series feeds long replay
 (@code{cmacs-gnuseye-replay-from-history}) and @code{cmacs-gnuseye-backtest}.
+It keeps @code{cmacs-gnuseye-history-max-lines} snapshots; a child process
+drops the oldest when there are a tenth more.
 @item @strong{Analytics engines} (cmacs-ai): situation deduction,
 market-implication, resilience simulation, country SITREPs.
 @end itemize

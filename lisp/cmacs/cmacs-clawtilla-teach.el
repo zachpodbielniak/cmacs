@@ -212,7 +212,7 @@ be read first."
   "Show the recorded demonstrations on CONN."
   (interactive)
   (let* ((conn (or conn (cmacs-clawtilla-current)))
-         (buffer (get-buffer-create "*clawtilla teach*")))
+         (buffer (cmacs-clawtilla-buffer conn "*clawtilla teach*")))
     (with-current-buffer buffer
       (unless (derived-mode-p 'cmacs-clawtilla-teach-mode)
         (cmacs-clawtilla-teach-mode))

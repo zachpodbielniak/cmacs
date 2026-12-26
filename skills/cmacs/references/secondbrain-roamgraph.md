@@ -93,7 +93,7 @@ Anything (file, dir, URL, YouTube, audio/video via whisper, PDF/EPUB, office doc
 | CLI | `emacsctl sb ingest [-p PARA] [--category SUB] [-T TYPE] [-N] [--dry-run] [-w] URL\|FILE\|-`; `sb jobs`, `sb status ID`, `sb cancel ID`, `sb tree`, `sb find`, `sb doctor`, `sb migrate`, `sb watch true` (aliases `second-brain`, `secondbrain`) |
 | D-Bus | `org.cmacs.Editor1.SecondBrain` |
 | Chat | `/ingest URL`, `/ingest -p resources -c technical/linux URL`, `/ingest -- text`, `/ingest` or `C-c C-b` files the chat into `cmacs-ai-ingest-chat-directory` |
-| Drop folder | `cmacs-secondbrain-ingest-drop-directory` (`~/Documents/inbox`) watched by `cmacs-secondbrain-ingest-watch-mode` or `cmacs-secondbrain-ingest-podomation-install`; both end in `cmacs-secondbrain-ingest-drop`; options `cmacs-secondbrain-ingest-drop-options` |
+| Drop folder | `cmacs-secondbrain-ingest-drop-directory` (`~/Documents/inbox`) watched by `cmacs-secondbrain-ingest-watch-mode` or `cmacs-secondbrain-ingest-podomation-install`; both end in `cmacs-secondbrain-ingest-drop` (the rule passes the folder, never a file name); with `cmacs-secondbrain-ingest-drop-after` `keep` a file is read again only when it changes; options `cmacs-secondbrain-ingest-drop-options` |
 
 `--sanitize` redacts before the model sees material (`cmacs-secondbrain-ingest-redaction-rules`; number-shaped rules off by default).
 

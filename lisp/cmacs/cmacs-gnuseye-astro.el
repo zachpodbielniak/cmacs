@@ -38,6 +38,12 @@
 (defvar cmacs-gnuseye-astro--elsets nil
   "Cached list of (NAME . ELSET) from the last TLE fetch.")
 (defvar cmacs-gnuseye-astro--tle-time 0)
+(defvar cmacs-gnuseye-astro--retry-at 0
+  "Time before which CelesTrak is not asked again after a failure.")
+(defvar cmacs-gnuseye-astro--retry-wait nil
+  "Seconds waited after the last failure, or nil when the last fetch worked.")
+(defconst cmacs-gnuseye-astro--retry-max 3600
+  "The longest wait, in seconds, between tries while CelesTrak fails.")
 
 (defun cmacs-gnuseye-astro--url ()
   (format "https://celestrak.org/NORAD/elements/gp.php?GROUP=%s&FORMAT=tle"
@@ -90,18 +96,37 @@
                     cmacs-gnuseye-astro--elsets)))
 
 (defun cmacs-gnuseye-astro--fetch (cb)
-  "Layer fetch: refetch TLEs when stale, else re-propagate cached elsets."
+  "Layer fetch: refetch TLEs when stale, else re-propagate cached elsets.
+The layer refreshes every few seconds, so a failure is not tried again at
+the next refresh but after a minute, then two, up to an hour."
   (let ((now (float-time)))
-    (if (and cmacs-gnuseye-astro--elsets
-             (< (- now cmacs-gnuseye-astro--tle-time) cmacs-gnuseye-astro-tle-ttl))
-        (funcall cb (cmacs-gnuseye-astro--entities now))
+    (cond
+     ((and cmacs-gnuseye-astro--elsets
+           (or (< (- now cmacs-gnuseye-astro--tle-time)
+                  cmacs-gnuseye-astro-tle-ttl)
+               (< now cmacs-gnuseye-astro--retry-at)))
+      (funcall cb (cmacs-gnuseye-astro--entities now)))
+     ((< now cmacs-gnuseye-astro--retry-at)
+      ;; An error, not an empty sky: the layer shows it.
+      (error "No answer from CelesTrak; next try in %ds"
+             (ceiling (- cmacs-gnuseye-astro--retry-at now))))
+     (t
       (cmacs-gnuseye-fetch-text
        (cmacs-gnuseye-astro--url)
        (lambda (body)
-         (when (and body (> (length body) 10))
-           (setq cmacs-gnuseye-astro--elsets (cmacs-gnuseye-astro--parse-tles body)
-                 cmacs-gnuseye-astro--tle-time now))
-         (funcall cb (cmacs-gnuseye-astro--entities now)))))))
+         ;; A refusal comes as a page of text, with no elements in it.
+         (let ((elsets (and body (cmacs-gnuseye-astro--parse-tles body))))
+           (if elsets
+               (setq cmacs-gnuseye-astro--elsets elsets
+                     cmacs-gnuseye-astro--tle-time now
+                     cmacs-gnuseye-astro--retry-wait nil
+                     cmacs-gnuseye-astro--retry-at 0)
+             (setq cmacs-gnuseye-astro--retry-wait
+                   (min cmacs-gnuseye-astro--retry-max
+                        (* 2 (or cmacs-gnuseye-astro--retry-wait 30)))
+                   cmacs-gnuseye-astro--retry-at
+                   (+ (float-time) cmacs-gnuseye-astro--retry-wait))))
+         (funcall cb (cmacs-gnuseye-astro--entities now))))))))
 
 (defun cmacs-gnuseye-astro--advance (entities _dt now)
   "Re-propagate each satellite to NOW so it glides along its orbit.

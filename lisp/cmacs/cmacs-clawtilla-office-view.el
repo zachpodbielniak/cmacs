@@ -282,11 +282,16 @@ Called from C, from the main loop, once the frame is over."
                   (if (= people 1) "1 person here"
                     (format "%d people here" people)))))))
 
+(defvar-local cmacs-clawtilla-office-view--handle nil
+  "The handle of the link the office drawn here belongs to.")
+
 (defun cmacs-clawtilla-office-view--open (conn &optional agent)
   "Draw the office of CONN, turned to AGENT if given, and return its buffer."
-  (let ((buffer (get-buffer-create
+  (let ((buffer (cmacs-clawtilla-buffer
+                 conn
                  (format "*clawtilla office: %s*"
-                         (or (cmacs-clawtilla-connection-name conn) "fleet")))))
+                         (or (cmacs-clawtilla-connection-name conn)
+                             "fleet")))))
     ;; In its window before it is given a view: the view is the window's
     ;; size, and one made for no window is resized at once.
     (cmacs-clawtilla-display buffer)
@@ -296,9 +301,13 @@ Called from C, from the main loop, once the frame is over."
       (setq-local cmacs-clawtilla-connection conn)
       (cmacs-clawtilla-office--set-adapter-directory
        cmacs-clawtilla-office-adapter-directory)
-      (unless (cmacs-clawtilla-office-attached-p buffer)
-        (cmacs-clawtilla-office--attach
-         buffer (cmacs-clawtilla-connection-handle conn)))
+      ;; An office belongs to the link it was attached with: after a
+      ;; disconnect and a connect the one here shows a dead daemon.
+      (let ((handle (cmacs-clawtilla-connection-handle conn)))
+        (unless (and (cmacs-clawtilla-office-attached-p buffer)
+                     (eql handle cmacs-clawtilla-office-view--handle))
+          (cmacs-clawtilla-office--attach buffer handle)
+          (setq cmacs-clawtilla-office-view--handle handle)))
       (dolist (pair (list (cons 'mode cmacs-clawtilla-office-mode)
                           (cons 'zoom cmacs-clawtilla-office-zoom)
                           (cons 'usage cmacs-clawtilla-office-usage)))

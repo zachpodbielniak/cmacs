@@ -465,8 +465,10 @@ Understood keys: :para :category :directory :scope :root :branch :tags
 :name :title :description :format :text :crawl :depth :max-pages :include
 :exclude :wait :recursive :append :review :dry-run :keep-source :link
 :web-backend :whisper-model :language :callback, and, for a note that
-already has an identity, :id :created :aliases and :file-name, the exact
-name of the file to write (an error when it exists)."
+already has an identity, :id :created :aliases, :file-name, the exact
+name of the file to write (an error when it exists), and :in-place, for a
+note that replaces a file of :directory: that directory is used whatever
+it is, and the note holds the whole content."
   (let ((out (copy-sequence opts)))
     (when (plist-member out :para)
       (setq out (plist-put out :para (cmacs-secondbrain-ingest--para-symbol (plist-get out :para)))))
@@ -658,6 +660,13 @@ Signals when an explicit option names somewhere unacceptable."
          (category (cmacs-secondbrain-ingest--opt job :category))
          (allow-new cmacs-secondbrain-ingest-create-directories))
     (cond
+     ;; The note takes the place of a file that is there already; what is
+     ;; no place for a new note is no reason not to.
+     ((and directory (cmacs-secondbrain-ingest--opt job :in-place))
+      (let ((dir (file-name-as-directory (expand-file-name directory root))))
+        (unless (and (file-directory-p dir) (file-in-directory-p dir root))
+          (error "directory %s is not in %s" directory root))
+        dir))
      (directory
       (let ((rel (if (file-name-absolute-p directory)
                      (cmacs-secondbrain-ingest--rel root directory)
@@ -760,6 +769,15 @@ Signals when an explicit option names somewhere unacceptable."
 
 ;;;; Rendering the note -------------------------------------------------
 
+(defun cmacs-secondbrain-ingest--line (text)
+  "Return TEXT, or \"\" for nil, as one line."
+  (string-trim (replace-regexp-in-string "[ \t\n\r\f\v]+" " "
+                                         (format "%s" (or text "")))))
+
+(defun cmacs-secondbrain-ingest--link-label (text)
+  "Return TEXT as the label of an Org link: one line, without brackets."
+  (replace-regexp-in-string "[][]" "" (cmacs-secondbrain-ingest--line text)))
+
 (defun cmacs-secondbrain-ingest--timestamp ()
   (format-time-string "%FT%T%z"))
 
@@ -787,8 +805,12 @@ Signals when an explicit option names somewhere unacceptable."
 
 (defun cmacs-secondbrain-ingest--org-link (target &optional label)
   "Return an Org link to TARGET (a URL or file) with LABEL."
-  (let ((dest (if (cmacs-secondbrain-ingest-url-p target) target (concat "file:" target))))
-    (if label (format "[[%s][%s]]" dest label) (format "[[%s]]" dest))))
+  (let ((dest (org-link-escape
+               (if (cmacs-secondbrain-ingest-url-p target) target
+                 (concat "file:" target)))))
+    (if label
+        (format "[[%s][%s]]" dest (cmacs-secondbrain-ingest--link-label label))
+      (format "[[%s]]" dest))))
 
 (defun cmacs-secondbrain-ingest--metadata-lines (job)
   "Return the `* Metadata' list lines for JOB."
@@ -798,7 +820,9 @@ Signals when an explicit option names somewhere unacceptable."
          (lines nil))
     (cl-flet ((add (label value)
                 (when (and value (not (equal value "")))
-                  (push (format "- %s :: %s" label value) lines))))
+                  (push (format "- %s :: %s" (cmacs-secondbrain-ingest--line label)
+                                (cmacs-secondbrain-ingest--line value))
+                        lines))))
       (add "Source" (cond ((cmacs-secondbrain-ingest-url-p source) source)
                           ((and (stringp source) (file-name-absolute-p source))
                            (cmacs-secondbrain-ingest--org-link source (abbreviate-file-name source)))
@@ -845,11 +869,18 @@ Signals when an explicit option names somewhere unacceptable."
   "Return the content body for JOB's note, demoted under its heading and capped."
   (let* ((doc (cmacs-secondbrain-ingest-job-doc job))
          (body (or (plist-get doc :body) "")))
-    (when (> (length body) cmacs-secondbrain-ingest-max-content-chars)
+    ;; The note that takes the place of its source has all of it.
+    (when (and (not (cmacs-secondbrain-ingest--opt job :in-place))
+               (> (length body) cmacs-secondbrain-ingest-max-content-chars))
       (setq body (concat (substring body 0 cmacs-secondbrain-ingest-max-content-chars)
                          (format "\n\n[content cut at %d characters]"
                                  cmacs-secondbrain-ingest-max-content-chars))))
     (cmacs-secondbrain-ingest-demote body 1)))
+
+(defun cmacs-secondbrain-ingest--content-wanted-p (job)
+  "Non-nil when JOB's note holds the content itself."
+  (or cmacs-secondbrain-ingest-include-content
+      (cmacs-secondbrain-ingest--opt job :in-place)))
 
 (defun cmacs-secondbrain-ingest--extra-sections (job)
   "Return kind-specific sections (description, chapters) as one string, or nil."
@@ -859,14 +890,19 @@ Signals when an explicit option names somewhere unacceptable."
          (chapters (cdr (assoc "chapters" meta)))
          (parts nil))
     (when (and (stringp desc) (not (string-blank-p desc)))
-      (push (concat "* Description\n#+begin_quote\n" (string-trim desc) "\n#+end_quote") parts))
+      (push (concat "* Description\n#+begin_quote\n"
+                    ;; A star or #+ at the start of a line ends the quote.
+                    (replace-regexp-in-string
+                     "^\\(\\*\\|[ \t]*#\\+\\)" ",\\1" (string-trim desc))
+                    "\n#+end_quote")
+            parts))
     (when (and (listp chapters) chapters)
       (push (concat "* Chapters\n"
                     (mapconcat (lambda (c)
                                  (format "- [%s] %s"
                                          (cmacs-secondbrain-ingest-ms->clock
                                           (round (* 1000 (or (car c) 0))))
-                                         (or (cdr c) "")))
+                                         (cmacs-secondbrain-ingest--line (cdr c))))
                                chapters "\n"))
             parts))
     (and parts (string-join (nreverse parts) "\n\n"))))
@@ -877,7 +913,12 @@ Signals when an explicit option names somewhere unacceptable."
 CREATED, when given, is the ISO 8601 timestamp for `#+created:' -- a
 migrated note keeps the date it was really written.  ALIASES are other
 titles for the node, as org-roam reads them."
-  (let ((now (cmacs-secondbrain-ingest--timestamp)))
+  (let ((now (cmacs-secondbrain-ingest--timestamp))
+        ;; A keyword is one line, and what follows a break in one would
+        ;; be read as whatever it looks like: a heading, a keyword.
+        (title (cmacs-secondbrain-ingest--line title))
+        (description (cmacs-secondbrain-ingest--line description))
+        (categories (cmacs-secondbrain-ingest--line categories)))
     (concat
      ":PROPERTIES:\n:ID:       " id "\n"
      (if aliases
@@ -886,9 +927,9 @@ titles for the node, as org-roam reads them."
        "")
      ":END:\n"
      "#+title: " title "\n"
-     "#+description: " (or description "") "\n"
+     "#+description: " description "\n"
      "#+authors: " cmacs-secondbrain-ingest-author "\n"
-     "#+categories: " (or categories "") "\n"
+     "#+categories: " categories "\n"
      (if tags (concat "#+filetags: :" (string-join tags ":") ":\n") "")
      "#+created: " (or created now) "\n"
      "#+updated: " now "\n"
@@ -899,7 +940,8 @@ titles for the node, as org-roam reads them."
   (when related
     (concat "* See also\n"
             (mapconcat (lambda (r)
-                         (format "- [[id:%s][%s]]" (nth 0 r) (nth 1 r)))
+                         (format "- [[id:%s][%s]]" (nth 0 r)
+                                 (cmacs-secondbrain-ingest--link-label (nth 1 r))))
                        related "\n"))))
 
 (defun cmacs-secondbrain-ingest-render-note (job)
@@ -914,7 +956,7 @@ titles for the node, as org-roam reads them."
                       (concat "* Metadata\n"
                               (string-join (cmacs-secondbrain-ingest--metadata-lines job) "\n"))
                       (cmacs-secondbrain-ingest--extra-sections job)
-                      (and cmacs-secondbrain-ingest-include-content
+                      (and (cmacs-secondbrain-ingest--content-wanted-p job)
                            (not (string-blank-p (or (plist-get (cmacs-secondbrain-ingest-job-doc job) :body) "")))
                            (concat "* " (cmacs-secondbrain-ingest--content-heading job) "\n"
                                    (cmacs-secondbrain-ingest--body job)))
@@ -940,7 +982,7 @@ titles for the node, as org-roam reads them."
                     (list (and summary (concat "* Summary\n" (string-trim summary)))
                           (concat "* Metadata\n"
                                   (string-join (cmacs-secondbrain-ingest--metadata-lines job) "\n"))
-                          (and cmacs-secondbrain-ingest-include-content
+                          (and (cmacs-secondbrain-ingest--content-wanted-p job)
                                (concat "* " (cmacs-secondbrain-ingest--content-heading job) "\n"
                                        (cmacs-secondbrain-ingest--body job)))
                           (cmacs-secondbrain-ingest--see-also (cmacs-secondbrain-ingest-job-related job))))
@@ -1002,7 +1044,9 @@ heading when there is one, else after the last such bullet in the file,
 else at the end.  A link to ID already present is left alone.  Returns
 the index path, or nil when DIR has no index and one could not be made."
   (let ((index (cmacs-secondbrain-ingest-ensure-index dir root))
-        (bullet (format "- [[id:%s][%s]]" id (replace-regexp-in-string "[][]" "" title))))
+        (bullet (format "- [[id:%s][%s]]" id
+                        (cmacs-secondbrain-ingest--link-label title)))
+        (coding-system-for-write 'utf-8-unix))
     (with-temp-buffer
       (insert-file-contents index)
       (goto-char (point-min))
@@ -1188,24 +1232,37 @@ graph.  EXCLUDE is a list of paths to leave out (the note itself, indices)."
 
 (defun cmacs-secondbrain-ingest--run-process (job name argv callback)
   "Run ARGV for JOB; CALLBACK gets (EXIT-CODE OUTPUT-STRING) when it ends."
-  (let ((buf (generate-new-buffer (format " *sbi %s %s*" (cmacs-secondbrain-ingest-job-id job) name))))
+  (let ((buf (generate-new-buffer (format " *sbi %s %s*" (cmacs-secondbrain-ingest-job-id job) name)))
+        ;; What it says on stderr is no part of its answer.
+        (err (generate-new-buffer " *sbi stderr*" t)))
     (cmacs-secondbrain-ingest--log job "$ %s" (mapconcat #'shell-quote-argument argv " "))
     (let ((proc (make-process
                  :name (format "sbi-%s-%s" (cmacs-secondbrain-ingest-job-id job) name)
                  :buffer buf :command argv :noquery t
-                 :stderr buf
+                 :stderr err
                  :sentinel
                  (lambda (p _event)
                    (unless (process-live-p p)
                      (let ((code (process-exit-status p))
+                           (perr (and (buffer-live-p err) (get-buffer-process err)))
                            (out (and (buffer-live-p buf)
                                      (with-current-buffer buf (buffer-string)))))
+                       (unless (eq code 0)
+                         ;; What it said last may still be in the pipe.
+                         (when perr (accept-process-output perr 0.1 nil t))
+                         (when (buffer-live-p err)
+                           (setq out (concat out (with-current-buffer err
+                                                   (buffer-string))))))
+                       (when perr (delete-process perr))
+                       (when (buffer-live-p err) (kill-buffer err))
                        (when (buffer-live-p buf) (kill-buffer buf))
                        (when (eq (cmacs-secondbrain-ingest-job-process job) p)
                          (setf (cmacs-secondbrain-ingest-job-process job) nil))
                        (unless (cmacs-secondbrain-ingest-job-cancelled job)
                          (cmacs-secondbrain-ingest--guard job
                            (funcall callback code (or out ""))))))))))
+      (when-let* ((perr (get-buffer-process err)))
+        (set-process-sentinel perr #'ignore))
       (setf (cmacs-secondbrain-ingest-job-process job) proc)
       proc)))
 
@@ -1864,7 +1921,8 @@ Strips stray fences and makes every heading level two or deeper."
                                              (error-message-string err))))
     (cmacs-secondbrain-ingest--log job "%d related notes" (length (cmacs-secondbrain-ingest-job-related job))))
   ;; Everything the writer needs is now known; fix the title, tags and target.
-  (setf (cmacs-secondbrain-ingest-job-title job) (cmacs-secondbrain-ingest--title job)
+  (setf (cmacs-secondbrain-ingest-job-title job)
+        (cmacs-secondbrain-ingest--line (cmacs-secondbrain-ingest--title job))
         (cmacs-secondbrain-ingest-job-tags job) (cmacs-secondbrain-ingest--tags job)
         (cmacs-secondbrain-ingest-job-description job)
         (or (cmacs-secondbrain-ingest--opt job :description)
@@ -1942,11 +2000,12 @@ description of anything."
 (defun cmacs-secondbrain-ingest--stage-review (job)
   (let ((buf (generate-new-buffer (format "*second brain: draft %s*" (cmacs-secondbrain-ingest-job-title job)))))
     (with-current-buffer buf
-      (insert (cmacs-secondbrain-ingest-render-note job))
+      (insert (cmacs-secondbrain-ingest--render-draft job))
       (goto-char (point-min))
       (org-mode)
       (cmacs-secondbrain-ingest-review-mode 1)
       (setq cmacs-secondbrain-ingest--review-job job)
+      (add-hook 'kill-buffer-hook #'cmacs-secondbrain-ingest--review-killed nil t)
       (setq header-line-format
             (format " Draft -> %s   C-c C-c write   C-c C-k discard"
                     (abbreviate-file-name (cmacs-secondbrain-ingest-job-target-dir job)))))
@@ -1954,14 +2013,47 @@ description of anything."
     (cmacs-secondbrain-ingest--render)
     (pop-to-buffer buf)))
 
+(defconst cmacs-secondbrain-ingest--pages-placeholder
+  "# The pages are listed here when this is written."
+  "The line of a site index draft that the links to its pages replace.")
+
+(defun cmacs-secondbrain-ingest--render-draft (job)
+  "Return what JOB is going to write, for review."
+  (cond
+   ((cmacs-secondbrain-ingest-job-pages job)
+    (cmacs-secondbrain-ingest--render-site-index
+     job (list cmacs-secondbrain-ingest--pages-placeholder)))
+   ((progn
+      ;; Whether this adds to a note is only known by looking for one.
+      (cmacs-secondbrain-ingest--filename
+       job (cmacs-secondbrain-ingest-job-target-dir job)
+       (cmacs-secondbrain-ingest-job-title job))
+      (cmacs-secondbrain-ingest-job-appended job))
+    (cmacs-secondbrain-ingest--set-opt job :final-append t)
+    (string-trim-left (cmacs-secondbrain-ingest-render-append job) "\n"))
+   (t (cmacs-secondbrain-ingest-render-note job))))
+
+(defun cmacs-secondbrain-ingest--set-opt (job key value)
+  "Set option KEY of JOB to VALUE."
+  (setf (cmacs-secondbrain-ingest-job-options job)
+        (plist-put (cmacs-secondbrain-ingest-job-options job) key value)))
+
+(defun cmacs-secondbrain-ingest--review-killed ()
+  "Cancel the job of a draft whose buffer is killed: nobody can accept it.
+A job under review counts as running, so the queue would wait for it."
+  (when-let* ((job cmacs-secondbrain-ingest--review-job))
+    (setq cmacs-secondbrain-ingest--review-job nil)
+    (when (eq (cmacs-secondbrain-ingest-job-stage job) 'reviewing)
+      (cmacs-secondbrain-ingest-cancel job))))
+
 (defun cmacs-secondbrain-ingest-review-accept ()
   "Write the reviewed draft as the note."
   (interactive)
   (let ((job cmacs-secondbrain-ingest--review-job)
         (text (buffer-substring-no-properties (point-min) (point-max))))
     (unless job (user-error "not a second-brain draft"))
-    (setf (cmacs-secondbrain-ingest-job-options job)
-          (plist-put (cmacs-secondbrain-ingest-job-options job) :final-text text))
+    (cmacs-secondbrain-ingest--set-opt job :final-text text)
+    (setq cmacs-secondbrain-ingest--review-job nil)
     (kill-buffer)
     (cmacs-secondbrain-ingest--advance job 'writing)))
 
@@ -1970,6 +2062,7 @@ description of anything."
   (interactive)
   (let ((job cmacs-secondbrain-ingest--review-job))
     (unless job (user-error "not a second-brain draft"))
+    (setq cmacs-secondbrain-ingest--review-job nil)
     (kill-buffer)
     (cmacs-secondbrain-ingest-cancel job)))
 
@@ -1999,7 +2092,9 @@ Returns the copy's path, or nil when nothing was copied."
 
 (defun cmacs-secondbrain-ingest--stage-write (job)
   (let* ((root (cmacs-secondbrain-ingest-root job))
-         (dir (cmacs-secondbrain-ingest-job-target-dir job)))
+         (dir (cmacs-secondbrain-ingest-job-target-dir job))
+         ;; Never a question about a character: there may be nobody to ask.
+         (coding-system-for-write 'utf-8-unix))
     (make-directory dir t)
     (run-hook-with-args 'cmacs-secondbrain-ingest-before-write-functions job)
     (if (cmacs-secondbrain-ingest-job-pages job)
@@ -2009,7 +2104,27 @@ Returns the copy's path, or nil when nothing was copied."
 
 (defun cmacs-secondbrain-ingest--write-note (job root dir)
   (let* ((title (cmacs-secondbrain-ingest-job-title job))
-         (file (cmacs-secondbrain-ingest--filename job dir title)))
+         (file (cmacs-secondbrain-ingest--filename job dir title))
+         (final (cmacs-secondbrain-ingest--opt job :final-text))
+         (final-append (cmacs-secondbrain-ingest--opt job :final-append)))
+    ;; A draft that was a whole note stays one, if a note of that name
+    ;; has appeared since; and what was to be added to a note that is
+    ;; gone becomes one.
+    (when (and final (cmacs-secondbrain-ingest-job-appended job)
+               (not final-append))
+      (setf (cmacs-secondbrain-ingest-job-appended job) nil)
+      (setq file (let ((base (file-name-sans-extension file)) (n 2))
+                   (while (file-exists-p (format "%s_%d.org" base n))
+                     (cl-incf n))
+                   (format "%s_%d.org" base n))))
+    (when (and final final-append (not (file-exists-p file)))
+      (setf (cmacs-secondbrain-ingest-job-appended job) nil)
+      (setq final (concat (cmacs-secondbrain-ingest--header
+                           (cmacs-secondbrain-ingest-job-note-id job) title
+                           (cmacs-secondbrain-ingest-job-description job)
+                           (cmacs-secondbrain-ingest--categories job dir)
+                           (cmacs-secondbrain-ingest-job-tags job))
+                          "\n" final)))
     (setf (cmacs-secondbrain-ingest-job-target-file job) file)
     (cmacs-secondbrain-ingest--copy-source job dir)
     (cond
@@ -2024,19 +2139,26 @@ Returns the copy's path, or nil when nothing was copied."
           (replace-match (concat "#+updated: " (cmacs-secondbrain-ingest--timestamp))))
         (goto-char (point-max))
         (unless (bolp) (insert "\n"))
-        (insert (cmacs-secondbrain-ingest-render-append job))
+        (insert (if final
+                    (concat "\n" (string-trim final) "\n")
+                  (cmacs-secondbrain-ingest-render-append job)))
         (write-region (point-min) (point-max) file nil 'silent)))
      (t
       (with-temp-file file
-        (insert (or (cmacs-secondbrain-ingest--opt job :final-text)
-                    (cmacs-secondbrain-ingest-render-note job))))))
+        (insert (or final (cmacs-secondbrain-ingest-render-note job))))))
     (setf (cmacs-secondbrain-ingest-job-note-file job) file)
     (when (and cmacs-secondbrain-ingest-register-index
                (not (cmacs-secondbrain-ingest-job-appended job)))
-      (cmacs-secondbrain-ingest-register-in-index
-       dir (cmacs-secondbrain-ingest-job-note-id job) title root)
-      (cmacs-secondbrain-ingest--note-written job (expand-file-name "00_index.org" dir))
-      (cmacs-secondbrain-ingest--roam-update (expand-file-name "00_index.org" dir)))
+      ;; An index is listed in the index above it, not in itself.
+      (let ((dir (cond ((not (equal (file-name-nondirectory file) "00_index.org"))
+                        dir)
+                       ((not (file-equal-p dir root))
+                        (file-name-directory (directory-file-name dir))))))
+        (when dir
+          (cmacs-secondbrain-ingest-register-in-index
+           dir (cmacs-secondbrain-ingest-job-note-id job) title root)
+          (cmacs-secondbrain-ingest--note-written job (expand-file-name "00_index.org" dir))
+          (cmacs-secondbrain-ingest--roam-update (expand-file-name "00_index.org" dir)))))
     (cmacs-secondbrain-ingest--roam-update file)
     (cmacs-secondbrain-ingest--after-note job file)))
 
@@ -2058,6 +2180,34 @@ a _2, _3 ... suffix, or is an error when
       (setq n (1+ n)
             site-dir (expand-file-name (format "%s_%d" slug n) dir)))
     (file-name-as-directory site-dir)))
+
+(defun cmacs-secondbrain-ingest--render-site-index (job page-lines)
+  "Return the index note of the site JOB read, its Contents being PAGE-LINES."
+  (concat (cmacs-secondbrain-ingest--header
+           (cmacs-secondbrain-ingest-job-note-id job)
+           (cmacs-secondbrain-ingest-job-title job)
+           (cmacs-secondbrain-ingest-job-description job)
+           (cmacs-secondbrain-ingest--categories
+            job (cmacs-secondbrain-ingest-job-target-dir job))
+           (cmacs-secondbrain-ingest-job-tags job))
+          "\n"
+          (if (cmacs-secondbrain-ingest-job-summary job)
+              (concat "* Summary\n" (string-trim (cmacs-secondbrain-ingest-job-summary job)) "\n\n")
+            "")
+          "* Metadata\n" (string-join (cmacs-secondbrain-ingest--metadata-lines job) "\n") "\n\n"
+          "* Contents\n" (string-join page-lines "\n") "\n"
+          (or (and (cmacs-secondbrain-ingest-job-related job)
+                   (concat "\n" (cmacs-secondbrain-ingest--see-also (cmacs-secondbrain-ingest-job-related job)) "\n"))
+              "")))
+
+(defun cmacs-secondbrain-ingest--finish-site-draft (text page-lines)
+  "Return TEXT, a reviewed site index, with PAGE-LINES in their place."
+  (let ((lines (string-join page-lines "\n"))
+        (at (string-search cmacs-secondbrain-ingest--pages-placeholder text)))
+    (if at
+        (concat (substring text 0 at) lines
+                (substring text (+ at (length cmacs-secondbrain-ingest--pages-placeholder))))
+      (concat (string-trim-right text) "\n\n* Contents\n" lines "\n"))))
 
 (defun cmacs-secondbrain-ingest--write-site (job root dir)
   "Write a crawl or export: a subdirectory with an index and one note per page."
@@ -2083,7 +2233,10 @@ a _2, _3 ... suffix, or is an error when
                    (cmacs-secondbrain-ingest--categories job dir)
                    (cmacs-secondbrain-ingest-job-tags job))
                   "\n* Metadata\n"
-                  (mapconcat (lambda (kv) (format "- %s :: %s" (car kv) (cdr kv)))
+                  (mapconcat (lambda (kv)
+                               (format "- %s :: %s"
+                                       (cmacs-secondbrain-ingest--line (car kv))
+                                       (cmacs-secondbrain-ingest--line (cdr kv))))
                              (plist-get p :meta) "\n")
                   "\n\n* Content\n"
                   (cmacs-secondbrain-ingest-demote (or (plist-get p :body) "") 1)
@@ -2093,24 +2246,15 @@ a _2, _3 ... suffix, or is an error when
         (cmacs-secondbrain-ingest--roam-update pfile)))
     ;; The site index carries the summary and lists the pages.
     (setf (cmacs-secondbrain-ingest-job-target-file job) index)
-    (with-temp-file index
-      (insert (cmacs-secondbrain-ingest--header
-               (cmacs-secondbrain-ingest-job-note-id job) title
-               (cmacs-secondbrain-ingest-job-description job)
-               (cmacs-secondbrain-ingest--categories job dir)
-               (cmacs-secondbrain-ingest-job-tags job))
-              "\n"
-              (if (cmacs-secondbrain-ingest-job-summary job)
-                  (concat "* Summary\n" (string-trim (cmacs-secondbrain-ingest-job-summary job)) "\n\n")
-                "")
-              "* Metadata\n" (string-join (cmacs-secondbrain-ingest--metadata-lines job) "\n") "\n\n"
-              "* Contents\n"
-              (mapconcat (lambda (l) (format "- [[id:%s][%s]]" (car l) (cdr l)))
-                         (nreverse page-links) "\n")
-              "\n"
-              (or (and (cmacs-secondbrain-ingest-job-related job)
-                       (concat "\n" (cmacs-secondbrain-ingest--see-also (cmacs-secondbrain-ingest-job-related job)) "\n"))
-                  "")))
+    (let ((lines (mapcar (lambda (l)
+                           (format "- [[id:%s][%s]]" (car l)
+                                   (cmacs-secondbrain-ingest--link-label (cdr l))))
+                         (nreverse page-links)))
+          (final (cmacs-secondbrain-ingest--opt job :final-text)))
+      (with-temp-file index
+        (insert (if final
+                    (cmacs-secondbrain-ingest--finish-site-draft final lines)
+                  (cmacs-secondbrain-ingest--render-site-index job lines)))))
     (setf (cmacs-secondbrain-ingest-job-note-file job) index)
     (when cmacs-secondbrain-ingest-register-index
       (cmacs-secondbrain-ingest-register-in-index dir (cmacs-secondbrain-ingest-job-note-id job) title root)
@@ -2617,6 +2761,65 @@ Hidden files, editor backups and the partial-download names browsers use."
 (defvar cmacs-secondbrain-ingest--drop-pending (make-hash-table :test 'equal)
   "PATH -> plist (:size :since :started) for files waiting to settle.")
 
+(defvar cmacs-secondbrain-ingest--drop-running (make-hash-table :test 'equal)
+  "PATH -> t for dropped files whose job has not ended.")
+
+(defvar cmacs-secondbrain-ingest--drop-seen 'unread
+  "PATH -> (MTIME . SIZE) of dropped files that were dealt with.
+A hash table, or `unread' until the file of
+`cmacs-secondbrain-ingest--drop-seen-file' has been.")
+
+(defun cmacs-secondbrain-ingest--drop-seen-file ()
+  "Where the files that stay in the drop folder are remembered."
+  (expand-file-name "cmacs/secondbrain-drop-seen.eld"
+                    (or (getenv "XDG_STATE_HOME") "~/.local/state")))
+
+(defun cmacs-secondbrain-ingest--drop-stamp (path)
+  "Return what tells whether PATH has changed, or nil when it is gone."
+  (when-let* ((attrs (file-attributes path)))
+    (cons (float-time (file-attribute-modification-time attrs))
+          (file-attribute-size attrs))))
+
+(defun cmacs-secondbrain-ingest--drop-seen ()
+  "Return the table `cmacs-secondbrain-ingest--drop-seen', read if need be."
+  (unless (hash-table-p cmacs-secondbrain-ingest--drop-seen)
+    (setq cmacs-secondbrain-ingest--drop-seen (make-hash-table :test 'equal))
+    (let ((file (cmacs-secondbrain-ingest--drop-seen-file)))
+      (when (file-readable-p file)
+        (pcase-dolist (`(,path . ,stamp)
+                       (ignore-errors
+                         (with-temp-buffer
+                           (insert-file-contents file)
+                           (read (current-buffer)))))
+          (puthash path stamp cmacs-secondbrain-ingest--drop-seen)))))
+  cmacs-secondbrain-ingest--drop-seen)
+
+(defun cmacs-secondbrain-ingest--drop-remember (path stamp keep)
+  "Remember that PATH, as STAMP describes it, was dealt with.
+With KEEP, in the next session too."
+  (puthash path stamp (cmacs-secondbrain-ingest--drop-seen))
+  (when (and keep stamp)
+    (let ((file (cmacs-secondbrain-ingest--drop-seen-file)) (all nil)
+          (coding-system-for-write 'utf-8-unix)
+          (print-length nil) (print-level nil))
+      (puthash path (append (list 'kept) stamp)
+               (cmacs-secondbrain-ingest--drop-seen))
+      ;; Only the files kept, and only those that are still there.
+      (maphash (lambda (path stamp)
+                 (when (and (eq (car-safe stamp) 'kept) (file-exists-p path))
+                   (push (cons path stamp) all)))
+               (cmacs-secondbrain-ingest--drop-seen))
+      (with-demoted-errors "sb ingest: %S"
+        (make-directory (file-name-directory file) t)
+        (with-temp-file file (prin1 all (current-buffer)))))))
+
+(defun cmacs-secondbrain-ingest--drop-seen-p (path)
+  "Non-nil when PATH was dealt with and has not changed since."
+  (let ((stamp (gethash path (cmacs-secondbrain-ingest--drop-seen))))
+    (and stamp
+         (equal (if (eq (car stamp) 'kept) (cdr stamp) stamp)
+                (cmacs-secondbrain-ingest--drop-stamp path)))))
+
 (defun cmacs-secondbrain-ingest--drop-dir ()
   (file-name-as-directory (expand-file-name cmacs-secondbrain-ingest-drop-directory)))
 
@@ -2633,6 +2836,9 @@ file was accepted for ingestion."
      ((cmacs-secondbrain-ingest--drop-ignored-p path) nil)
      ((not (file-regular-p path)) nil)
      ((gethash path cmacs-secondbrain-ingest--drop-pending) t)
+     ;; Being read, or read already and still the same.
+     ((gethash path cmacs-secondbrain-ingest--drop-running) nil)
+     ((cmacs-secondbrain-ingest--drop-seen-p path) nil)
      (t
       (puthash path (list :size -1 :since (float-time) :started (float-time))
                cmacs-secondbrain-ingest--drop-pending)
@@ -2678,17 +2884,31 @@ file was accepted for ingestion."
 (defun cmacs-secondbrain-ingest--drop-ingest (path)
   "Queue PATH (or the URL it names) with the drop options; tidy it afterwards."
   (let* ((url (ignore-errors (cmacs-secondbrain-ingest--drop-url-file path)))
+         (stamp (cmacs-secondbrain-ingest--drop-stamp path))
          (opts (append cmacs-secondbrain-ingest-drop-options
-                       (list :callback (lambda (job) (cmacs-secondbrain-ingest--drop-finished job path))))))
+                       (list :callback
+                             (lambda (job)
+                               (cmacs-secondbrain-ingest--drop-finished
+                                job path stamp))))))
+    (puthash path t cmacs-secondbrain-ingest--drop-running)
     (condition-case err
         (progn
           (cmacs-secondbrain-ingest--log nil "drop: ingesting %s%s" (abbreviate-file-name path)
                                          (if url (format " (URL %s)" url) ""))
           (apply #'cmacs-secondbrain-ingest-run (or url path) opts))
-      (error (cmacs-secondbrain-ingest--log nil "drop: %s: %s" path (error-message-string err))))))
+      (error
+       (remhash path cmacs-secondbrain-ingest--drop-running)
+       (cmacs-secondbrain-ingest--drop-remember path stamp nil)
+       (cmacs-secondbrain-ingest--log nil "drop: %s: %s" path (error-message-string err))))))
 
-(defun cmacs-secondbrain-ingest--drop-finished (job path)
-  "After JOB for dropped PATH ends, move, trash or keep the original."
+(defun cmacs-secondbrain-ingest--drop-finished (job path &optional stamp)
+  "After JOB for dropped PATH ends, move, trash or keep the original.
+STAMP is what PATH was when it was read.  It is not read again while it
+is still that: a file that failed would fail again at every event."
+  (remhash path cmacs-secondbrain-ingest--drop-running)
+  (cmacs-secondbrain-ingest--drop-remember
+   path stamp (and (eq cmacs-secondbrain-ingest-drop-after 'keep)
+                   (eq (cmacs-secondbrain-ingest-job-stage job) 'done)))
   (when (and (eq (cmacs-secondbrain-ingest-job-stage job) 'done)
              (file-exists-p path))
     (pcase cmacs-secondbrain-ingest-drop-after
@@ -2720,17 +2940,32 @@ file was accepted for ingestion."
            (cmacs-secondbrain-ingest-drop new))))
       (_ nil))))
 
-(defun cmacs-secondbrain-ingest-drop-sweep ()
-  "Ingest whatever is already sitting in the drop folder."
+(defun cmacs-secondbrain-ingest-drop-sweep (&optional dir quiet)
+  "Ingest whatever is already sitting in the drop folder.
+DIR is another folder than the one configured.  With QUIET, say nothing
+when there is nothing.  A file that is being read, or was and has not
+changed, is passed over."
   (interactive)
-  (let ((dir (cmacs-secondbrain-ingest--drop-dir)) (n 0))
+  (let ((dir (if dir (file-name-as-directory (expand-file-name dir))
+               (cmacs-secondbrain-ingest--drop-dir)))
+        (n 0))
     (when (file-directory-p dir)
       (dolist (f (directory-files dir t "\\`[^.]" t))
         (when (and (file-regular-p f) (cmacs-secondbrain-ingest-drop f))
           (cl-incf n))))
-    (message "sb ingest: %d file%s picked up from %s" n (if (= n 1) "" "s")
-             (abbreviate-file-name dir))
+    (unless (and quiet (= n 0))
+      (message "sb ingest: %d file%s picked up from %s" n (if (= n 1) "" "s")
+               (abbreviate-file-name dir)))
     n))
+
+(defun cmacs-secondbrain-ingest-drop-event (encoded)
+  "Something appeared in the drop folder ENCODED names; look what.
+ENCODED is the folder in base64.  This is what the podomation rule
+calls.  It is not told the name of the file: a rule puts what it knows
+into the text of a Lisp form, and a file may be called anything, a piece
+of Lisp among others."
+  (cmacs-secondbrain-ingest-drop-sweep
+   (decode-coding-string (base64-decode-string encoded) 'utf-8) t))
 
 ;;;###autoload
 (define-minor-mode cmacs-secondbrain-ingest-watch-mode
@@ -2766,24 +3001,32 @@ the well-known name, which is right for a standalone podomation daemon."
 (defun cmacs-secondbrain-ingest-podomation-rule (&optional dir instance)
   "Return the podomation DSL for a drop-folder rule watching DIR.
 
-The rule fires `cmacs-secondbrain-ingest-drop' in INSTANCE (a D-Bus
+The rule fires `cmacs-secondbrain-ingest-drop-event' in INSTANCE (a D-Bus
 name; default per `cmacs-secondbrain-ingest-podomation-instance') for
-every file created in or moved into DIR.  The Elisp side does the
-filtering and the settle wait, so the rule itself stays one line per
-event and needs no DSL string matching."
+every file created in or moved into DIR.  It says which folder, never
+which file: the name of a file is for whoever made it to choose, and the
+form a rule evaluates is no place for it.  The Elisp side looks for what
+is new, does the filtering and the settle wait."
   (let* ((dir (directory-file-name (expand-file-name (or dir cmacs-secondbrain-ingest-drop-directory))))
          (instance (or instance cmacs-secondbrain-ingest-podomation-instance
                        (format "org.cmacs.Editor.Pid%d" (emacs-pid))))
-         (q (lambda (s) (replace-regexp-in-string "\"" "\\\\\"" s))))
+         (form (format "(cmacs-secondbrain-ingest-drop-event \\\"%s\\\")"
+                       (base64-encode-string (encode-coding-string dir 'utf-8) t))))
+    ;; Neither is a string the rule language would fill something into.
+    (when (string-match-p "[{}$`\n]" dir)
+      (error "podomation cannot be given a folder called %s" dir))
+    (unless (string-match-p "\\`[A-Za-z0-9_.-]+\\'" instance)
+      (error "%s is not a D-Bus name" instance))
     (concat
      "# Second-brain drop folder: anything saved here becomes an Org note.\n"
      "# Generated by cmacs-secondbrain-ingest-podomation-rule; the filtering,\n"
      "# settle wait and tidy-up live in Elisp (cmacs-secondbrain-ingest-drop).\n"
-     (format "pod sb_drop = inotify_event->new(\"%s\");\n" (funcall q dir))
-     (format "pod sb_editor = cmacs->new(\"%s\");\n" (funcall q instance))
-     "sb_drop->on_create => sb_editor->eval(\"(cmacs-secondbrain-ingest-drop \\\"{event->path}\\\")\");\n"
-     "sb_drop->on_move   => sb_editor->eval(\"(cmacs-secondbrain-ingest-drop \\\"{event->other_path}\\\")\");\n"
-     "sb_drop->on_modify => sb_editor->eval(\"(cmacs-secondbrain-ingest-drop \\\"{event->path}\\\")\");\n")))
+     (format "pod sb_drop = inotify->new(\"%s\");\n"
+             (replace-regexp-in-string "[\"\\]" "\\\\\\&" dir))
+     (format "pod sb_editor = cmacs->new(\"%s\");\n" instance)
+     (mapconcat (lambda (event)
+                  (format "sb_drop->%s => sb_editor->eval(\"%s\");\n" event form))
+                '("on_create" "on_move" "on_modify") ""))))
 
 (declare-function cmacs-podomation-running-p "cmacs-podomation.c" ())
 (declare-function cmacs-podomation-start "cmacs-podomation.c" ())
@@ -2802,11 +3045,11 @@ Interactively, with a prefix argument, only shows the rule."
           (erase-buffer) (insert dsl) (pop-to-buffer (current-buffer)))
       (unless (fboundp 'cmacs-podomation-eval-dsl)
         (user-error "cmacs was built without --with-cmacs-podomation"))
-      (make-directory (cmacs-secondbrain-ingest--drop-dir) t)
+      (make-directory (or dir (cmacs-secondbrain-ingest--drop-dir)) t)
       (unless (cmacs-podomation-running-p) (cmacs-podomation-start))
       (cmacs-podomation-eval-dsl dsl)
       (message "sb ingest: podomation is watching %s"
-               (abbreviate-file-name (cmacs-secondbrain-ingest--drop-dir))))
+               (abbreviate-file-name (or dir (cmacs-secondbrain-ingest--drop-dir)))))
     dsl))
 
 ;;;; The queue buffer -------------------------------------------------------

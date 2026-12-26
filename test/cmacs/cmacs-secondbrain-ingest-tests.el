@@ -850,14 +850,291 @@ interface -- and a test must never drive that session anyway."
 
 (ert-deftest cmacs-secondbrain-ingest-test-podomation-rule ()
   (let ((dsl (cmacs-secondbrain-ingest-podomation-rule "/tmp/drop\"quoted" "org.cmacs.Editor")))
-    (should (string-match-p "inotify_event->new(\"/tmp/drop\\\\\"quoted\")" dsl))
+    (should (string-match-p "= inotify->new(\"/tmp/drop\\\\\"quoted\")" dsl))
     (should (string-match-p "cmacs->new(\"org.cmacs.Editor\")" dsl))
     (should (string-match-p "on_create => sb_editor->eval(\"(cmacs-secondbrain-ingest-drop" dsl))
-    (should (string-match-p "{event->path}" dsl))
-    (should (string-match-p "on_move.*{event->other_path}" dsl)))
+    (should (string-match-p "on_move => sb_editor->eval(\"(cmacs-secondbrain-ingest-drop" dsl))
+    ;; Nothing about the file goes into the form: its name is anybody's.
+    (should-not (string-search "event->" dsl))
+    (should-not (string-search "{" dsl)))
+  (should-error (cmacs-secondbrain-ingest-podomation-rule "/tmp/a{event->path}"))
+  (should-error (cmacs-secondbrain-ingest-podomation-rule "/tmp/a" "x\"); evil"))
   (let ((cmacs-secondbrain-ingest-podomation-instance nil))
     (should (string-match-p (format "Pid%d" (emacs-pid))
                             (cmacs-secondbrain-ingest-podomation-rule "/tmp/x")))))
+
+(defun cmacs-secondbrain-ingest-tests--until (predicate &optional seconds)
+  "Wait until PREDICATE holds, at most SECONDS (15); return what it did."
+  (let ((deadline (+ (float-time) (or seconds 15))) value)
+    (while (and (not (setq value (funcall predicate)))
+                (< (float-time) deadline))
+      (accept-process-output nil 0.05))
+    value))
+
+(defvar cmacs-secondbrain-ingest-tests--pwned nil)
+
+(ert-deftest cmacs-secondbrain-ingest-test-podomation-rule-loads-and-is-safe ()
+  "The engine takes the rule, and a file name is never read as Lisp."
+  (skip-unless (fboundp 'cmacs-podomation-eval-dsl))
+  (cmacs-secondbrain-ingest-tests--with-root root
+    (let* ((dir (expand-file-name "drop é" root)) (dropped nil)
+           (cmacs-secondbrain-ingest-tests--pwned nil)
+           (bad "a\" (setq cmacs-secondbrain-ingest-tests--pwned t) \"b.txt")
+           (was (cmacs-podomation-running-p)))
+      (cl-letf (((symbol-function 'cmacs-secondbrain-ingest-drop)
+                 (lambda (path) (cl-pushnew path dropped :test #'equal) t)))
+        (unwind-protect
+            (progn
+              (cmacs-secondbrain-ingest-podomation-install dir)
+              (cmacs-secondbrain-ingest-tests--until #'ignore 0.3)
+              (with-temp-file (expand-file-name bad dir) (insert "x"))
+              (should (cmacs-secondbrain-ingest-tests--until (lambda () dropped)))
+              (should (equal (list (expand-file-name bad dir)) dropped))
+              (should-not cmacs-secondbrain-ingest-tests--pwned))
+          (unless was (ignore-errors (cmacs-podomation-stop))))))))
+
+(defmacro cmacs-secondbrain-ingest-tests--with-drop (spec &rest body)
+  "Run BODY with a drop folder of its own.
+SPEC is (ROOT DIR AFTER): the notes, the folder, and what is done with a
+file once it is read."
+  (declare (indent 1))
+  (pcase-let ((`(,root ,dir ,after) spec))
+    `(cmacs-secondbrain-ingest-tests--with-root ,root
+       (let* ((cmacs-secondbrain-ingest-drop-directory (expand-file-name "drop" ,root))
+              (process-environment
+               (cons (concat "XDG_STATE_HOME=" (expand-file-name "state" ,root))
+                     process-environment))
+              (cmacs-secondbrain-ingest-drop-settle 0.05)
+              (cmacs-secondbrain-ingest-drop-options '(:para inbox :no-ai t))
+              (cmacs-secondbrain-ingest-drop-after ,after)
+              (cmacs-secondbrain-ingest--drop-pending (make-hash-table :test 'equal))
+              (cmacs-secondbrain-ingest--drop-running (make-hash-table :test 'equal))
+              (cmacs-secondbrain-ingest--drop-seen 'unread)
+              (,dir (cmacs-secondbrain-ingest--drop-dir)))
+         (make-directory ,dir t)
+         ,@body))))
+
+(defun cmacs-secondbrain-ingest-tests--sweep ()
+  "Sweep the drop folder, wait for what it starts, return how many it took."
+  (prog1 (cmacs-secondbrain-ingest-drop-sweep)
+    (should (cmacs-secondbrain-ingest-tests--until
+             (lambda ()
+               (and (zerop (hash-table-count cmacs-secondbrain-ingest--drop-pending))
+                    (zerop (hash-table-count cmacs-secondbrain-ingest--drop-running))))))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-drop-keep-reads-a-file-once ()
+  "A file that stays is read again only when it changes, in a new session too."
+  (cmacs-secondbrain-ingest-tests--with-drop (root dir 'keep)
+    (let ((file (expand-file-name "keepme.md" dir)))
+      (with-temp-file file (insert "# Keep Me\n\nBody.\n"))
+      (should (= 1 (cmacs-secondbrain-ingest-tests--sweep)))
+      (should (= 0 (cmacs-secondbrain-ingest-tests--sweep)))
+      ;; Another session knows it from the disk.
+      (setq cmacs-secondbrain-ingest--drop-seen 'unread)
+      (should (= 0 (cmacs-secondbrain-ingest-tests--sweep)))
+      (should (= 1 (length (directory-files (expand-file-name "00_inbox" root)
+                                            nil "\\`keep_me"))))
+      (with-temp-file file (insert "# Keep Me\n\nBody, and more of it.\n"))
+      (should (= 1 (cmacs-secondbrain-ingest-tests--sweep))))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-drop-in-flight-is-not-taken-twice ()
+  (cmacs-secondbrain-ingest-tests--with-drop (_root dir 'keep)
+    (let ((file (expand-file-name "one.md" dir)) (callback nil) (runs 0))
+      (with-temp-file file (insert "# One\n"))
+      (cl-letf (((symbol-function 'cmacs-secondbrain-ingest-run)
+                 (lambda (_in &rest opts)
+                   (cl-incf runs)
+                   (setq callback (plist-get opts :callback)))))
+        (should (= 1 (cmacs-secondbrain-ingest-drop-sweep)))
+        (should (cmacs-secondbrain-ingest-tests--until (lambda () callback)))
+        (should (= 0 (cmacs-secondbrain-ingest-drop-sweep)))
+        (should-not (cmacs-secondbrain-ingest-drop file))
+        ;; It failed: not again until it changes, or the next session.
+        (funcall callback (cmacs-secondbrain-ingest-job--create :stage 'failed))
+        (should (= 0 (cmacs-secondbrain-ingest-drop-sweep)))
+        (setq cmacs-secondbrain-ingest--drop-seen 'unread)
+        (should (= 1 (cmacs-secondbrain-ingest-drop-sweep)))
+        (should (= 1 runs))))))
+
+;;;; What a program, a mail or a page may do to a note ----------------------------------
+
+(ert-deftest cmacs-secondbrain-ingest-test-program-output-is-its-stdout ()
+  "What a program says on stderr, or Emacs about its pipe, is no answer."
+  (cmacs-secondbrain-ingest-tests--with-root _root
+    (let ((job (cmacs-secondbrain-ingest-job--create :id "t" :stage 'acquiring)))
+      (dotimes (_ 12)
+        (let ((got nil))
+          (cmacs-secondbrain-ingest--run-process
+           job "p" '("sh" "-c" "echo warned >&2; echo '{\"a\": 1}'")
+           (lambda (code out) (setq got (list code out))))
+          (should (cmacs-secondbrain-ingest-tests--until (lambda () got)))
+          (should (equal '(0 "{\"a\": 1}\n") got))))
+      ;; A failure says why.
+      (let ((got nil))
+        (cmacs-secondbrain-ingest--run-process
+         job "p" '("sh" "-c" "echo broken >&2; exit 3")
+         (lambda (code out) (setq got (list code out))))
+        (should (cmacs-secondbrain-ingest-tests--until (lambda () got)))
+        (should (= 3 (car got)))
+        (should (string-search "broken" (cadr got)))))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-mail-in-any-charset ()
+  "Mail that is not ASCII becomes a note, with nothing asked."
+  (cmacs-secondbrain-ingest-tests--with-root root
+    (let ((n 0))
+      (pcase-dolist
+          (`(,type ,cte ,bytes)
+           '(("text/plain; charset=utf-8" "quoted-printable" "Gr=C3=BC=C3=9Fe")
+             ("text/plain; charset=iso-8859-1" "quoted-printable" "Gr=FC=DFe")
+             ("text/plain; charset=\"ISO-8859-1\"" "8bit" "Gr\374\337e")
+             ("text/plain; charset=utf-8" "base64" "R3LDvMOfZQ==")
+             ("text/plain" "8bit" "Gr\303\274\303\237e")
+             ("text/html; charset=utf-8" "quoted-printable"
+              "<html><body><p>Gr=C3=BC=C3=9Fe</p></body></html>")))
+        (let ((file (expand-file-name (format "m%d.eml" (cl-incf n)) root))
+              (coding-system-for-write 'no-conversion))
+          (with-temp-file file
+            (set-buffer-multibyte nil)
+            (insert (format "From: =?utf-8?Q?J=C3=B6rg?= <j@example.org>\nSubject: M%d\nMIME-Version: 1.0\nContent-Type: %s\nContent-Transfer-Encoding: %s\n\n%s\n"
+                            n type cte (string-to-unibyte bytes))))
+          (let* ((inhibit-interaction t)
+                 (coding-system-for-write nil)
+                 (job (cmacs-secondbrain-ingest-tests--run file :para 'inbox)))
+            (should (equal '(done nil)
+                           (list (cmacs-secondbrain-ingest-job-stage job)
+                                 (cmacs-secondbrain-ingest-job-error job))))
+            (let ((text (cmacs-secondbrain-ingest-tests--read
+                         (cmacs-secondbrain-ingest-job-note-file job))))
+              (should (string-search "Grüße" text))
+              (should (string-search "Jörg" text)))))))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-page-text-stays-in-its-line ()
+  "A page's title and description cannot add lines to a note or an index."
+  (cmacs-secondbrain-ingest-tests--with-root root
+    (let ((job (cmacs-secondbrain-ingest-enqueue
+                nil :text "Body text." :format 'text :no-ai t
+                :para 'inbox :title "Bad [title]\n* not a heading"
+                :description "one\n* line two\n#+title: other")))
+      (cmacs-secondbrain-ingest-start (list job))
+      (should (cmacs-secondbrain-ingest-wait job 20))
+      (let ((text (cmacs-secondbrain-ingest-tests--read
+                   (cmacs-secondbrain-ingest-job-note-file job)))
+            (index (cmacs-secondbrain-ingest-tests--read
+                    (expand-file-name "00_inbox/00_index.org" root))))
+        (should (string-match-p "^#\\+title: Bad \\[title\\] \\* not a heading$" text))
+        (should (string-match-p "^#\\+description: one \\* line two #\\+title: other$" text))
+        (should-not (string-match-p "^\\* \\(not\\|line\\)" text))
+        (should (string-match-p "\\]\\[Bad title \\* not a heading\\]\\]$" index))
+        (should-not (string-match-p "^\\* not" index))))
+    (let ((link (cmacs-secondbrain-ingest--org-link "/a/b[1].pdf" "x\n[y]")))
+      (should (string-suffix-p "][x y]]" link))
+      (should (equal "file:/a/b[1].pdf"
+                     (with-temp-buffer
+                       (org-mode)
+                       (insert link)
+                       (goto-char 3)
+                       (org-element-property :raw-link (org-element-context))))))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-site-page-metadata-is-one-line ()
+  (cmacs-secondbrain-ingest-tests--with-root _root
+    (let ((job (cmacs-secondbrain-ingest-enqueue
+                nil :text "x" :format 'text :no-ai t :para 'inbox :title "Site")))
+      (setf (cmacs-secondbrain-ingest-job-doc job)
+            (list :kind 'crawl :source "https://example.org" :body "" :text "")
+            (cmacs-secondbrain-ingest-job-pages job)
+            (list (list :title "Page [1]\nmore" :body "Hello."
+                        :meta '(("Description" . "a\n* line two")))))
+      (cmacs-secondbrain-ingest--stage-link job)
+      (should (eq 'done (cmacs-secondbrain-ingest-job-stage job)))
+      (let* ((index (cmacs-secondbrain-ingest-job-note-file job))
+             (page (car (directory-files (file-name-directory index) t "\\`page"))))
+        (should-not (string-match-p "^\\* line two"
+                                    (cmacs-secondbrain-ingest-tests--read page)))
+        (should (string-match-p "\\]\\[Page 1 more\\]\\]$"
+                                (cmacs-secondbrain-ingest-tests--read index)))))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-pandoc-output-is-tidied ()
+  (should (equal "Para one.\n\nPara two.\n"
+                 (cmacs-secondbrain-ingest--tidy-org
+                  "<<anchor-1>>\n\nPara one.\n\n\n\n<<x>>\nPara two.\n")))
+  ;; Code keeps its blank lines.
+  (let ((code "#+begin_src python\na\n\n\n\nb\n<<ref>>\n#+end_src"))
+    (should (equal (concat "x\n\n" code "\n\ny")
+                   (cmacs-secondbrain-ingest--tidy-org
+                    (concat "x\n\n\n\n" code "\n\n\n\ny"))))))
+
+;;;; Review -----------------------------------------------------------------------------
+
+(defun cmacs-secondbrain-ingest-tests--draft (&rest opts)
+  "Queue some text for review with OPTS; return (JOB . DRAFT-BUFFER)."
+  (let ((job (apply #'cmacs-secondbrain-ingest-enqueue nil :format 'text
+                    :no-ai t :para 'inbox :review t :start t opts)))
+    (should (cmacs-secondbrain-ingest-tests--until
+             (lambda () (memq (cmacs-secondbrain-ingest-job-stage job)
+                              '(reviewing queued failed)))))
+    (cons job
+          (cl-find-if (lambda (b)
+                        (eq job (buffer-local-value
+                                 'cmacs-secondbrain-ingest--review-job b)))
+                      (buffer-list)))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-killed-draft-frees-the-queue ()
+  (cmacs-secondbrain-ingest-tests--with-root _root
+    (let ((cmacs-secondbrain-ingest-parallel-jobs 1))
+      (let ((one (cmacs-secondbrain-ingest-tests--draft :text "one" :title "One")))
+        (should (eq 'reviewing (cmacs-secondbrain-ingest-job-stage (car one))))
+        (kill-buffer (cdr one))
+        (should (eq 'cancelled (cmacs-secondbrain-ingest-job-stage (car one)))))
+      (let ((two (cmacs-secondbrain-ingest-tests--draft :text "two" :title "Two")))
+        (should (eq 'reviewing (cmacs-secondbrain-ingest-job-stage (car two))))
+        (with-current-buffer (cdr two)
+          (goto-char (point-max)) (insert "\nMine.\n")
+          (cmacs-secondbrain-ingest-review-accept))
+        (should (eq 'done (cmacs-secondbrain-ingest-job-stage (car two))))
+        (should (string-search "Mine." (cmacs-secondbrain-ingest-tests--read
+                                        (cmacs-secondbrain-ingest-job-note-file
+                                         (car two)))))))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-reviewed-append-is-what-is-added ()
+  (cmacs-secondbrain-ingest-tests--with-root root
+    (let ((file (expand-file-name "00_inbox/log.org" root)))
+      (with-temp-file file (insert "#+title: Log\n\nOld text.\n"))
+      (let ((draft (cmacs-secondbrain-ingest-tests--draft
+                    :text "New text." :title "Log" :append t)))
+        (with-current-buffer (cdr draft)
+          ;; It shows what is added, not a note that is not written.
+          (should-not (string-search "#+title:" (buffer-string)))
+          (goto-char (point-max)) (insert "\nMy remark.\n")
+          (cmacs-secondbrain-ingest-review-accept))
+        (should (eq 'done (cmacs-secondbrain-ingest-job-stage (car draft)))))
+      (let ((text (cmacs-secondbrain-ingest-tests--read file)))
+        (should (string-search "Old text." text))
+        (should (string-search "New text." text))
+        (should (string-search "My remark." text))))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-reviewed-site-keeps-the-edits ()
+  (cmacs-secondbrain-ingest-tests--with-root _root
+    (let ((job (cmacs-secondbrain-ingest-enqueue
+                nil :text "x" :format 'text :no-ai t :para 'inbox :title "Site"
+                :review t))
+          draft)
+      (setf (cmacs-secondbrain-ingest-job-doc job)
+            (list :kind 'crawl :source "https://example.org" :body "" :text "")
+            (cmacs-secondbrain-ingest-job-pages job)
+            (list (list :title "Page A" :body "Hello." :meta nil)))
+      (cmacs-secondbrain-ingest--stage-link job)
+      (setq draft (cl-find-if (lambda (b)
+                                (eq job (buffer-local-value
+                                         'cmacs-secondbrain-ingest--review-job b)))
+                              (buffer-list)))
+      (with-current-buffer draft
+        (goto-char (point-max)) (insert "\nMy remark.\n")
+        (cmacs-secondbrain-ingest-review-accept))
+      (let ((text (cmacs-secondbrain-ingest-tests--read
+                   (cmacs-secondbrain-ingest-job-note-file job))))
+        (should (string-search "My remark." text))
+        (should (string-match-p "^\\* Contents\n- \\[\\[id:[^]]+\\]\\[Page A\\]\\]$" text))
+        (should-not (string-search "The pages are listed here" text))))))
 
 ;;;; Migration -------------------------------------------------------------------------
 
@@ -1114,6 +1391,88 @@ anchor: &here value
       (should (file-exists-p late))
       (should (equal "mine\n" (cmacs-secondbrain-ingest-tests--read
                                (expand-file-name "03_resources/late.org" root)))))))
+
+;;;; A migrated note takes the place of its source ---------------------------------------
+
+(ert-deftest cmacs-secondbrain-ingest-test-migrate-holds-the-content-always ()
+  "Settings for new notes cannot make a migrated one an empty shell."
+  (cmacs-secondbrain-ingest-tests--with-root root
+    (let ((source (cmacs-secondbrain-ingest-tests--write
+                   root "03_resources/whole.md"
+                   "# Whole\n\nWrite to someone@example.org, password: hunter2secret.\n\nThe end of it.\n"))
+          (trashed nil)
+          (cmacs-secondbrain-ingest-include-content nil)
+          (cmacs-secondbrain-ingest-sanitize t)
+          (cmacs-secondbrain-ingest-max-content-chars 10))
+      (cl-letf (((symbol-function 'move-file-to-trash)
+                 (lambda (f &rest _) (push f trashed))))
+        (cmacs-secondbrain-ingest-tests--migrate root :remove 'trash))
+      (let ((text (cmacs-secondbrain-ingest-tests--read
+                   (expand-file-name "03_resources/whole.org" root))))
+        (should (string-search "someone@example.org" text))
+        (should (string-search "hunter2secret" text))
+        (should (string-search "The end of it." text)))
+      (should (equal (list source) trashed)))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-migrate-keeps-what-its-note-lacks ()
+  "A source is removed only when the note holds every word of it."
+  (cmacs-secondbrain-ingest-tests--with-root root
+    (cmacs-secondbrain-ingest-tests--write root "03_resources/lossy.md" "# Lossy\n\nalpha beta gamma\n")
+    (let* ((trashed nil)
+           (convert (symbol-function 'cmacs-secondbrain-ingest-text->doc)))
+      (cl-letf (((symbol-function 'move-file-to-trash)
+                 (lambda (f &rest _) (push f trashed)))
+                ;; A converter that drops something.
+                ((symbol-function 'cmacs-secondbrain-ingest-text->doc)
+                 (lambda (&rest args)
+                   (let ((doc (apply convert args)))
+                     (plist-put doc :body
+                                (string-replace "beta " "" (plist-get doc :body)))))))
+        (cmacs-secondbrain-ingest-tests--migrate root :remove 'trash))
+      (should (file-exists-p (expand-file-name "03_resources/lossy.org" root)))
+      (should-not trashed)
+      (should (cl-some (lambda (job)
+                         (cl-some (lambda (w) (string-search "beta" w))
+                                  (cmacs-secondbrain-ingest-job-warnings job)))
+                       cmacs-secondbrain-ingest--jobs))))
+  ;; Nor when it was written to since the plan was made.
+  (let ((f (make-temp-file "sbi-changed" nil ".md" "words")))
+    (unwind-protect
+        (should (string-search
+                 "changed" (cmacs-secondbrain-ingest-migrate--not-whole
+                            (list :source f :body "words" :digest "0") f)))
+      (delete-file f))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-migrate-reaches-every-place ()
+  "Dailies, the root and indices are migrated where they are."
+  (cmacs-secondbrain-ingest-tests--with-root root
+    (cmacs-secondbrain-ingest-tests--write root "02_areas/dailies/2025-01-01.md" "# A day\n\nIt was.\n")
+    (cmacs-secondbrain-ingest-tests--write root "top.md" "# Top\n\nAt the root.\n")
+    (cmacs-secondbrain-ingest-tests--write root "03_resources/personal/00_index.md" "# Personal\n\nA list.\n")
+    (cmacs-secondbrain-ingest-tests--write root "03_resources/personal/n.md" "# N\n\nNote.\n")
+    (let* ((plan (cmacs-secondbrain-ingest-tests--migrate root))
+           (id (plist-get (cmacs-secondbrain-ingest-tests--entry plan "00_index.md") :id))
+           (read (lambda (f) (cmacs-secondbrain-ingest-tests--read
+                              (expand-file-name f root)))))
+      (dolist (job (plist-get plan :jobs))
+        (should (equal '(done nil)
+                       (list (cmacs-secondbrain-ingest-job-stage job)
+                             (cmacs-secondbrain-ingest-job-error job)))))
+      (should (string-search "It was." (funcall read "02_areas/dailies/2025-01-01.org")))
+      (should (string-search "At the root." (funcall read "top.org")))
+      (let ((index (funcall read "03_resources/personal/00_index.org")))
+        ;; It lists the note, and not itself.
+        (should-not (string-search (format "[[id:%s]" id) index))
+        (should (string-search "][N]]" index)))
+      ;; The index above lists it.
+      (should (string-search (format "[[id:%s]" id)
+                             (funcall read "03_resources/00_index.org"))))))
+
+(ert-deftest cmacs-secondbrain-ingest-test-migrate-json-says-false ()
+  (cmacs-secondbrain-ingest-tests--with-root root
+    (cmacs-secondbrain-ingest-tests--write root "03_resources/a.md" "# A\n")
+    (let ((json (cmacs-secondbrain-ingest-migrate-plan-json nil root)))
+      (should (string-match-p "\"exists\":false" json)))))
 
 ;;;; The pipeline does not block, stall or overwrite -----------------------------------------
 

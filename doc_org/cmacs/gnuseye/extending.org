@@ -31,7 +31,9 @@ layer on in the type pane.  Re-evaluating redefines it.
 
 The fetch is async: it must call ~cb~ with the entity list when the data is
 ready (here, inside the JSON callback).  It may call ~cb~ more than once
-(incremental sources) — each call replaces the layer's set.
+(incremental sources) — each call replaces the layer's set.  Calling it
+with nil after a request failed is not "nothing there": the layer keeps
+what it had, and the layer list shows the failure.
 
 * Recipe: a filled region (alert zone / AOI)
 

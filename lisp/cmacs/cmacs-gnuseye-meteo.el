@@ -858,7 +858,9 @@ faintly -- tune `cmacs-gnuseye-clouds-luma' or pick an IR layer."
          (< (- (float-time) ts) 10800))))
 
 (defun cmacs-gnuseye-meteo--wind-refetch (cb)
-  "Rebuild the wind grid from Open-Meteo; call (CB OK)."
+  "Rebuild the wind grid from Open-Meteo; call (CB OK).
+A grid point without an answer is not calm air: when any is missing the
+grid in use stays, and nothing is cached."
   (let* ((pts (cmacs-gnuseye-meteo--wind-points))
          (n (length pts))
          (vals (make-vector n nil))
@@ -892,38 +894,38 @@ faintly -- tune `cmacs-gnuseye-clouds-luma' or pick an IR layer."
                ;; Multi-location responses are arrays; a lone point is a
                ;; bare object.
                (let ((objs (cond ((null data) nil)
-                                 ((and (listp data)
-                                       (listp (car-safe data))
-                                       (alist-get 'latitude (car data)))
+                                 ((consp (car-safe (car-safe data)))
                                   data)
                                  (t (list data))))
                      (i 0))
                  (dolist (obj objs)
-                   (when (< (+ off i) n)
+                   ;; An error comes as an object too, without a place.
+                   (when (and (< (+ off i) n) (alist-get 'latitude obj))
                      (aset vals (+ off i)
                            (cmacs-gnuseye-meteo--wind-parse-one obj)))
                    (setq i (1+ i))))
                (when (zerop (setq pending (1- pending)))
-                 ;; Assemble rows.
-                 (let* ((step cmacs-gnuseye-wind-grid-step)
-                        (cols (/ 360 step))
-                        (rows (/ n cols))
-                        (field (make-vector rows nil)))
-                   (dotimes (r rows)
-                     (let ((row (make-vector cols (cons 0.0 0.0))))
-                       (dotimes (c cols)
-                         (aset row c (or (aref vals (+ (* r cols) c))
-                                         (cons 0.0 0.0))))
-                       (aset field r row)))
-                   (setq cmacs-gnuseye-meteo--wind-field field
-                         cmacs-gnuseye-meteo--wind-meta
-                         (list :lat0 (car cmacs-gnuseye-wind-lat-range)
-                               :lon0 -180
-                               :step step :rows rows :cols cols
-                               :ts (float-time)
-                               :level cmacs-gnuseye-wind-level))
-                   (cmacs-gnuseye-meteo--wind-save)
-                   (funcall cb t)))))))))))
+                 (if (seq-some #'null vals)
+                     (funcall cb nil)
+                   ;; Assemble rows.
+                   (let* ((step cmacs-gnuseye-wind-grid-step)
+                          (cols (/ 360 step))
+                          (rows (/ n cols))
+                          (field (make-vector rows nil)))
+                     (dotimes (r rows)
+                       (let ((row (make-vector cols (cons 0.0 0.0))))
+                         (dotimes (c cols)
+                           (aset row c (aref vals (+ (* r cols) c))))
+                         (aset field r row)))
+                     (setq cmacs-gnuseye-meteo--wind-field field
+                           cmacs-gnuseye-meteo--wind-meta
+                           (list :lat0 (car cmacs-gnuseye-wind-lat-range)
+                                 :lon0 -180
+                                 :step step :rows rows :cols cols
+                                 :ts (float-time)
+                                 :level cmacs-gnuseye-wind-level))
+                     (cmacs-gnuseye-meteo--wind-save)
+                     (funcall cb t))))))))))))
 
 (defun cmacs-gnuseye-meteo-wind-at (lat lon)
   "Bilinearly interpolated (U . V) at LAT LON from the wind grid."
@@ -1081,7 +1083,8 @@ faintly -- tune `cmacs-gnuseye-clouds-luma' or pick an IR layer."
     ("IFR" . "#ff5a5a") ("LIFR" . "#ff2ad0")))
 
 (defun cmacs-gnuseye-meteo--metar-bboxes ()
-  "View-scoped bbox strings (minLat,minLon,maxLat,maxLon)."
+  "View-scoped bbox strings (minLat,minLon,maxLat,maxLon).
+A view across the 180th meridian is two boxes."
   (let* ((buf (cmacs-gnuseye-meteo--globe-buffer))
          (vc (and buf (ignore-errors (cmacs-gnuseye-view-center buf)))))
     (if (not (and (consp vc) (numberp (nth 0 vc))))
@@ -1093,10 +1096,16 @@ faintly -- tune `cmacs-gnuseye-clouds-luma' or pick an IR layer."
                                     (acos (min 1.0 (/ 6.371 dist)))))))
              (la0 (max -85.0 (- lat half)))
              (la1 (min 85.0 (+ lat half)))
-             (lo0 (max -180.0 (- lon (* half 1.4))))
-             (lo1 (min 180.0 (+ lon (* half 1.4)))))
+             (lo0 (- lon (* half 1.4)))
+             (lo1 (+ lon (* half 1.4))))
         (setq cmacs-gnuseye-meteo--metar-center (cons lat lon))
-        (list (format "%.1f,%.1f,%.1f,%.1f" la0 lo0 la1 lo1))))))
+        (mapcar (lambda (span)
+                  (format "%.1f,%.1f,%.1f,%.1f" la0 (car span) la1 (cdr span)))
+                (cond ((< lo0 -180.0) (list (cons -180.0 lo1)
+                                            (cons (+ lo0 360.0) 180.0)))
+                      ((> lo1 180.0) (list (cons lo0 180.0)
+                                           (cons -180.0 (- lo1 360.0))))
+                      (t (list (cons lo0 lo1)))))))))
 
 (defun cmacs-gnuseye-meteo--metar-parse (data)
   "Entities from an aviationweather METAR array DATA."

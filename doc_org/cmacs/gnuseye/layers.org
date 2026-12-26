@@ -88,7 +88,8 @@ Refresh 6 h.
 
 ** launches — ~cmacs-gnuseye-weather.el~
 - Source: Launch Library 2 upcoming launches, no key (rate-limited).
-  ~cmacs-gnuseye-launches-url~.  Refresh 1800 s.  Geometry: rocket on the pad.
+  ~cmacs-gnuseye-launches-url~ (the feed's ~mode=list~ has no pad positions).
+  Refresh 1800 s.  Geometry: rocket on the pad.
 
 ** fires — ~cmacs-gnuseye-weather.el~
 - Source: NASA FIRMS active fires (CSV); needs ~FIRMS_MAP_KEY~.  Refresh 900 s.

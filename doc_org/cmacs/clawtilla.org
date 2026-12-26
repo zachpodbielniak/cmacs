@@ -73,6 +73,15 @@ address*, and is never the default.
 | =*clawtilla alerts*= | what is worth interrupting you for |
 | =*clawtilla teach*= | recorded demonstrations |
 
+With two fleets connected, a second buffer of the same name has its fleet
+in it: =*clawtilla: scout @ NAME*=.
+
+A lost link is retried after 1, 2, 4 ... 60 seconds
+(=cmacs-clawtilla-auto-reconnect=), never by waiting for the daemon: an
+attempt runs in the background and is given up after 30 seconds. When the
+daemon cannot tell what happened meanwhile, every buffer of that fleet asks
+for its contents again.
+
 Every one of them takes =?= for a transient of what it can do, =gr= to
 refresh, =TAB= to fold a section or move to the next page, and =C-j= /
 =C-k= (or =gj= / =gk=) to move between sections.

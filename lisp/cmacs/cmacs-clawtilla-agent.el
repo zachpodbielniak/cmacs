@@ -685,19 +685,20 @@ the others with the reason rather than hiding them."
      (lambda (data err)
        (if err
            (message "clawtilla: %s" err)
-         (let* ((choices (cmacs-clawtilla-agent--account-choices
-                          (cmacs-clawtilla-get data 'accounts)))
-                (label (completing-read "Account: " choices nil t))
-                (entry (cdr (assoc label choices)))
-                (id (car entry))
-                (reason (cadr entry)))
-           ;; Shown so the reason is visible, refused so saving cannot
-           ;; turn the agent into a shadow at the next reload.
-           (when reason
-             (user-error "%s cannot log in as %s: %s" agent id reason))
-           (when (buffer-live-p buffer)
-             (with-current-buffer buffer
-               (cmacs-clawtilla-agent--put "model.account" (or id ""))))))))))
+         (cmacs-clawtilla-ask-later
+          (let* ((choices (cmacs-clawtilla-agent--account-choices
+                           (cmacs-clawtilla-get data 'accounts)))
+                 (label (completing-read "Account: " choices nil t))
+                 (entry (cdr (assoc label choices)))
+                 (id (car entry))
+                 (reason (cadr entry)))
+            ;; Shown so the reason is visible, refused so saving cannot
+            ;; turn the agent into a shadow at the next reload.
+            (when reason
+              (user-error "%s cannot log in as %s: %s" agent id reason))
+            (when (buffer-live-p buffer)
+              (with-current-buffer buffer
+                (cmacs-clawtilla-agent--put "model.account" (or id "")))))))))))
 
 (defun cmacs-clawtilla-agent--shared-choices (computers)
   "Return completion entries for COMPUTERS from `computer.shared'.
@@ -729,13 +730,14 @@ one."
      (lambda (data err)
        (if err
            (message "clawtilla: %s" err)
-         (let* ((choices (cmacs-clawtilla-agent--shared-choices
-                          (cmacs-clawtilla-get data 'computers)))
-                (label (completing-read "Use computer: " choices nil t)))
-           (when (buffer-live-p buffer)
-             (with-current-buffer buffer
-               (cmacs-clawtilla-agent--put
-                "computer.use" (or (cdr (assoc label choices)) ""))))))))))
+         (cmacs-clawtilla-ask-later
+          (let* ((choices (cmacs-clawtilla-agent--shared-choices
+                           (cmacs-clawtilla-get data 'computers)))
+                 (label (completing-read "Use computer: " choices nil t)))
+            (when (buffer-live-p buffer)
+              (with-current-buffer buffer
+                (cmacs-clawtilla-agent--put
+                 "computer.use" (or (cdr (assoc label choices)) "")))))))))))
 
 (defun cmacs-clawtilla-agent-browser-mode (mode)
   "Set whether this agent drives a browser, and whose, to MODE.
@@ -757,24 +759,25 @@ The modes are libclawt's `ClawtBrowserMode', walked off its GType."
            (message "clawtilla: %s" err)
          (unless (eq t (cmacs-clawtilla-get data 'available))
            (message "clawtilla: this daemon was built without GSURF=1"))
-         (let* ((shared (seq-filter
-                         (lambda (session)
-                           (equal (alist-get 'kind session) "shared"))
-                         (cmacs-clawtilla-get data 'sessions)))
-                (choices (cons (cons "none" "")
-                               (mapcar (lambda (session)
-                                         (cons (format "%s  %s"
-                                                       (alist-get 'id session)
-                                                       (string-join
-                                                        (alist-get 'agents session)
-                                                        ", "))
-                                               (alist-get 'id session)))
-                                       shared)))
-                (label (completing-read "Shared session: " choices nil t)))
-           (when (buffer-live-p buffer)
-             (with-current-buffer buffer
-               (cmacs-clawtilla-agent--put
-                "browser.use" (cdr (assoc label choices)))))))))))
+         (cmacs-clawtilla-ask-later
+          (let* ((shared (seq-filter
+                          (lambda (session)
+                            (equal (alist-get 'kind session) "shared"))
+                          (cmacs-clawtilla-get data 'sessions)))
+                 (choices (cons (cons "none" "")
+                                (mapcar (lambda (session)
+                                          (cons (format "%s  %s"
+                                                        (alist-get 'id session)
+                                                        (string-join
+                                                         (alist-get 'agents session)
+                                                         ", "))
+                                                (alist-get 'id session)))
+                                        shared)))
+                 (label (completing-read "Shared session: " choices nil t)))
+            (when (buffer-live-p buffer)
+              (with-current-buffer buffer
+                (cmacs-clawtilla-agent--put
+                 "browser.use" (cdr (assoc label choices))))))))))))
 
 
 ;;;; Action rules.
@@ -989,40 +992,42 @@ right fails at the first turn, by which time the agent exists and the
 error mentions the provider rather than the typo."
   (interactive)
   (let ((buffer (current-buffer))
+        (conn (cmacs-clawtilla-current))
         (agent cmacs-clawtilla-agent--id))
     (cmacs-clawtilla-request
-     (cmacs-clawtilla-current) "model.list" nil
+     conn "model.list" nil
      (lambda (data err)
        (if err
            (message "clawtilla: %s" err)
          ;; The daemon answers `providers', each carrying its own
          ;; models -- not a flat list.  Which provider a model belongs
          ;; to is worth showing: two providers can offer the same name.
-         (let* ((providers (cmacs-clawtilla-get data 'providers))
-                (names
-                 (apply #'append
-                        (mapcar
-                         (lambda (provider)
-                           (let ((id (or (alist-get 'id provider)
-                                         (alist-get 'name provider) "")))
-                             (mapcar
-                              (lambda (m)
-                                (let ((model (if (stringp m)
-                                                 m
-                                               (or (alist-get 'id m)
-                                                   (alist-get 'name m) ""))))
-                                  (format "%s  (%s)" model id)))
-                              (alist-get 'models provider))))
-                         providers)))
-                (picked (completing-read "Model: " names nil t))
-                (choice (car (split-string picked "  " t))))
-           (cmacs-clawtilla-request
-            (cmacs-clawtilla-current) "agent.set"
-            (cmacs-clawtilla-agent--set-payload agent "model.model" choice)
-            (lambda (_d e)
-              (if e (message "clawtilla: %s" e)
-                (when (buffer-live-p buffer)
-                  (cmacs-clawtilla-agent--load buffer)))))))))))
+         (cmacs-clawtilla-ask-later
+          (let* ((providers (cmacs-clawtilla-get data 'providers))
+                 (names
+                  (apply #'append
+                         (mapcar
+                          (lambda (provider)
+                            (let ((id (or (alist-get 'id provider)
+                                          (alist-get 'name provider) "")))
+                              (mapcar
+                               (lambda (m)
+                                 (let ((model (if (stringp m)
+                                                  m
+                                                (or (alist-get 'id m)
+                                                    (alist-get 'name m) ""))))
+                                   (format "%s  (%s)" model id)))
+                               (alist-get 'models provider))))
+                          providers)))
+                 (picked (completing-read "Model: " names nil t))
+                 (choice (car (split-string picked "  " t))))
+            (cmacs-clawtilla-request
+             conn "agent.set"
+             (cmacs-clawtilla-agent--set-payload agent "model.model" choice)
+             (lambda (_d e)
+               (if e (message "clawtilla: %s" e)
+                 (when (buffer-live-p buffer)
+                   (cmacs-clawtilla-agent--load buffer))))))))))))
 
 (defun cmacs-clawtilla-agent-discover ()
   "Find agents the daemon can see but does not manage."
@@ -1316,9 +1321,11 @@ take a URL rather than a path is the library's answer too."
 ;;;###autoload
 (defun cmacs-clawtilla-agent (conn agent)
   "Show AGENT on CONN."
-  (interactive (list (cmacs-clawtilla-current) nil))
+  (interactive (let ((conn (cmacs-clawtilla-current)))
+                 (list conn (cmacs-clawtilla-read-agent "Agent: " conn))))
   (let* ((id (if (stringp agent) agent (alist-get 'id agent)))
-         (buffer (get-buffer-create (format "*clawtilla agent: %s*" id))))
+         (buffer (cmacs-clawtilla-buffer
+                  conn (format "*clawtilla agent: %s*" id))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'cmacs-clawtilla-agent-mode)
         (cmacs-clawtilla-agent-mode))

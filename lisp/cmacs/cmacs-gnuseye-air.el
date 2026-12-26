@@ -161,12 +161,32 @@ Its planes show almost immediately while the larger global tiles download
 in parallel."
   :type 'integer :group 'cmacs-gnuseye)
 
+(defcustom cmacs-gnuseye-air-keep 60
+  "Seconds an aircraft is kept that the worldwide sweep did not see again.
+It bridges the time until the slower queries of a sweep are in, and a
+query that fails."
+  :type 'integer :group 'cmacs-gnuseye)
+
+(defvar cmacs-gnuseye-air--seen (make-hash-table :test 'equal)
+  "Aircraft :id -> (TIME . ENTITY), as the worldwide sweeps saw them.")
+
+(defun cmacs-gnuseye-air--seen-since (time)
+  "Return the aircraft seen since TIME, forgetting the others."
+  (let (out)
+    (maphash (lambda (id cell)
+               (if (>= (car cell) time) (push (cdr cell) out)
+                 (remhash id cmacs-gnuseye-air--seen)))
+             cmacs-gnuseye-air--seen)
+    out))
+
 (defun cmacs-gnuseye-air--fetch-global (cb)
   "Sweep the globe with several queries in parallel; call (CB MERGED).
 All run on their own C worker threads at once.  A small query around the
 current view fires first so local planes appear right away, and CB is
 invoked after EACH query completes (with the cumulative set merged by id),
-so the map fills in progressively instead of waiting for the slowest tile."
+so the map fills in progressively instead of waiting for the slowest tile.
+What the sweep before this one saw stays in the set until every query is in,
+and for `cmacs-gnuseye-air-keep' seconds when one failed."
   (let* ((radius cmacs-gnuseye-air-global-radius-nm)
          (view (cmacs-gnuseye-air--view))
          (queries
@@ -179,17 +199,25 @@ so the map fills in progressively instead of waiting for the slowest tile."
            (mapcar (lambda (tc)
                      (list (float (car tc)) (float (cdr tc)) radius))
                    cmacs-gnuseye-air-global-tiles)))
-         (acc (make-hash-table :test 'equal)))
+         (start (float-time))
+         (pending (length queries))
+         (failed nil))
     (if (null queries)
         (funcall cb nil)
       (dolist (q queries)
         (cmacs-gnuseye-fetch-json
          (cmacs-gnuseye-air--adsblol-url (nth 0 q) (nth 1 q) (nth 2 q))
          (lambda (data)
-           (when data
+           (setq pending (1- pending))
+           (if (null data)
+               (setq failed t)
              (dolist (e (cmacs-gnuseye-air--parse-adsblol data))
-               (puthash (plist-get e :id) e acc)))
-           (funcall cb (hash-table-values acc))))))))
+               (puthash (plist-get e :id) (cons (float-time) e)
+                        cmacs-gnuseye-air--seen)))
+           (funcall cb (cmacs-gnuseye-air--seen-since
+                        (if (or failed (> pending 0))
+                            (- (float-time) cmacs-gnuseye-air-keep)
+                          start)))))))))
 
 ;; ── OpenSky (optional, needs creds) ─────────────────────────────────────
 
@@ -234,7 +262,8 @@ so the map fills in progressively instead of waiting for the slowest tile."
                                 (velocity-ms . ,vel)))
                   out)
             (setq n (1+ n))
-            (when (>= n cmacs-gnuseye-air-max) (throw 'done nil))))))
+            (when (and cmacs-gnuseye-air-max (>= n cmacs-gnuseye-air-max))
+              (throw 'done nil))))))
     (nreverse out)))
 
 ;; ── Dispatch ────────────────────────────────────────────────────────────
