@@ -12,6 +12,7 @@
 #ifdef HAVE_CMACS_IMGEDIT
 
 #include "cmacs-imgedit-doc.h"
+#include "cmacs-media-save.h"
 #include <libregnum.h>
 #include <math.h>
 
@@ -90,12 +91,40 @@ ie_onion_lay (CmacsImgeditDoc *d)
   lrg_image_document_mark_dirty (d->doc);
 }
 
+/* Take onion skin off for the work of a reader that wants the picture and
+   not what the screen shows; TRUE when it was on and must be laid again. */
+static gboolean
+ie_onion_suspend (CmacsImgeditDoc *d)
+{
+  gboolean on = d->onion != NULL;
+
+  ie_onion_lift (d);
+  return on;
+}
+
+static void
+ie_onion_resume (CmacsImgeditDoc *d, gboolean on)
+{
+  if (on)
+    ie_onion_lay (d);
+}
+
+/* raylib does not check its allocations, so a canvas that cannot be had is
+   a crash and not an error: refuse it first. */
+gboolean
+cmacs_imgedit_size_ok (gint64 w, gint64 h)
+{
+  return w > 0 && h > 0
+         && w <= CMACS_IMGEDIT_MAX_PIXELS && h <= CMACS_IMGEDIT_MAX_PIXELS
+         && w * h <= CMACS_IMGEDIT_MAX_PIXELS;
+}
+
 CmacsImgeditDoc *
 cmacs_imgedit_doc_new (int w, int h)
 {
   CmacsImgeditDoc *d;
 
-  if (w <= 0 || h <= 0)
+  if (!cmacs_imgedit_size_ok (w, h))
     return NULL;
   d = g_new0 (CmacsImgeditDoc, 1);
   d->doc = lrg_image_document_new (w, h);
@@ -731,25 +760,42 @@ cmacs_imgedit_doc_flood_fill (CmacsImgeditDoc *d, int x, int y,
 /* ── Whole-document transforms (all layers) ────────────────────────────
  * Flip is a document-level, dimension-preserving transform, so it applies to
  * every layer (including locked ones); adjustments/filters below apply only to
- * the active layer, matching how raster editors scope "apply filter". */
+ * the active layer, matching how raster editors scope "apply filter".
+ *
+ * A layer need not have the size of the canvas: a pasted picture is as big
+ * as it is and sits at an offset.  Every transform here moves the layer's
+ * rectangle as well as its pixels. */
 void
 cmacs_imgedit_doc_flip (CmacsImgeditDoc *d, gboolean horizontal)
 {
+  int w, h;
   guint i, n;
 
   if (d == NULL)
     return;
+  w = lrg_image_document_get_width (d->doc);
+  h = lrg_image_document_get_height (d->doc);
   n = lrg_image_document_get_n_layers (d->doc);
   for (i = 0; i < n; i++)
     {
       LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
       GrlImage *img = l ? lrg_image_layer_get_image (l) : NULL;
+      int ox = 0, oy = 0;
+
       if (img == NULL)
         continue;
+      lrg_image_layer_get_offset (l, &ox, &oy);
       if (horizontal)
-        grl_image_flip_horizontal (img);
+        {
+          grl_image_flip_horizontal (img);
+          ox = w - ox - grl_image_get_width (img);
+        }
       else
-        grl_image_flip_vertical (img);
+        {
+          grl_image_flip_vertical (img);
+          oy = h - oy - grl_image_get_height (img);
+        }
+      lrg_image_layer_set_offset (l, ox, oy);
     }
   lrg_image_document_mark_dirty (d->doc);
 }
@@ -817,23 +863,268 @@ cmacs_imgedit_doc_color_replace (CmacsImgeditDoc *d,
   lrg_image_document_mark_dirty (d->doc);
 }
 
-/* ── Whole-document geometric transforms (delegate to the document) ─────── */
-void
-cmacs_imgedit_doc_resize (CmacsImgeditDoc *d, int w, int h, gboolean nearest)
+/* ── Whole-document geometric transforms ─────────────────────────────────
+ * The document's own resize, crop and rotate treat every layer as a full
+ * canvas.  They are still what changes the canvas size; the layers get
+ * pictures and offsets of their own. */
+
+/* One layer after a transform; a NULL image is a layer without one. */
+typedef struct
 {
-  if (d) lrg_image_document_resize (d->doc, w, h, nearest);
+  GrlImage *img;                /* owned */
+  int       x, y;               /* its offset */
+} IeLayerNew;
+
+static void
+ie_layer_new_clear (gpointer data)
+{
+  g_clear_object (&((IeLayerNew *) data)->img);
 }
 
-void
+static GArray *
+ie_layers_new (guint n)
+{
+  GArray *a = g_array_sized_new (FALSE, TRUE, sizeof (IeLayerNew), n);
+
+  g_array_set_clear_func (a, ie_layer_new_clear);
+  g_array_set_size (a, n);
+  return a;
+}
+
+/* Make the canvas W x H and give every layer what NEW (freed) holds. */
+static void
+ie_layers_install (CmacsImgeditDoc *d, int w, int h, GArray *new)
+{
+  guint i;
+
+  lrg_image_document_resize (d->doc, w, h, TRUE);
+  for (i = 0; i < new->len; i++)
+    {
+      IeLayerNew *k = &g_array_index (new, IeLayerNew, i);
+      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
+
+      if (l == NULL || k->img == NULL)
+        continue;
+      lrg_image_layer_set_image (l, k->img);
+      lrg_image_layer_set_offset (l, k->x, k->y);
+    }
+  g_array_unref (new);
+  lrg_image_document_mark_dirty (d->doc);
+}
+
+/* Whether D can have a canvas of W x H.  Each of its layers is that big for
+   a moment on the way (see ie_layers_install), so many of them may together
+   take at most four times what one may, unless they did before. */
+static gboolean
+ie_canvas_ok (CmacsImgeditDoc *d, int w, int h)
+{
+  gint64 n = lrg_image_document_get_n_layers (d->doc);
+
+  return cmacs_imgedit_size_ok (w, h)
+         && (n * w * h <= 4 * CMACS_IMGEDIT_MAX_PIXELS
+             || (gint64) w * h
+                <= (gint64) lrg_image_document_get_width (d->doc)
+                   * lrg_image_document_get_height (d->doc));
+}
+
+/* Where the span [POS, POS + LEN) of a canvas FROM long lies when the canvas
+   is TO long.  The edges are what is rounded, so spans that touch still do
+   and one that is the whole canvas stays that. */
+static void
+ie_scale_span (int pos, int len, int from, int to, gint64 *out_pos,
+               gint64 *out_len)
+{
+  double k = (double) to / from;
+  double a = floor (pos * k + 0.5);
+  double b = floor (((double) pos + len) * k + 0.5);
+
+  *out_pos = (gint64) CLAMP (a, G_MININT, G_MAXINT);
+  *out_len = MAX (1, (gint64) (b - a));
+}
+
+/* Resize the canvas to W x H, and every layer with it.  FILTER is -2
+   nearest, -1 bilinear, or a filter of cmacs_imgedit_doc_resize_filtered. */
+static gboolean
+ie_resize (CmacsImgeditDoc *d, int w, int h, int filter)
+{
+  GArray *new;
+  int cw, ch;
+  guint i, n;
+
+  if (d == NULL || !ie_canvas_ok (d, w, h))
+    return FALSE;
+  cw = lrg_image_document_get_width (d->doc);
+  ch = lrg_image_document_get_height (d->doc);
+  n = lrg_image_document_get_n_layers (d->doc);
+
+  /* 1. Nothing is touched unless every layer can be had. */
+  for (i = 0; i < n; i++)
+    {
+      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
+      GrlImage *src = l ? lrg_image_layer_get_image (l) : NULL;
+      int ox = 0, oy = 0;
+      gint64 x, y, lw, lh;
+
+      if (src == NULL)
+        continue;
+      lrg_image_layer_get_offset (l, &ox, &oy);
+      ie_scale_span (ox, grl_image_get_width (src), cw, w, &x, &lw);
+      ie_scale_span (oy, grl_image_get_height (src), ch, h, &y, &lh);
+      if (!cmacs_imgedit_size_ok (lw, lh))
+        return FALSE;
+    }
+
+  /* 2. Resample every layer from its own pixels. */
+  new = ie_layers_new (n);
+  for (i = 0; i < n; i++)
+    {
+      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
+      GrlImage *src = l ? lrg_image_layer_get_image (l) : NULL;
+      IeLayerNew *k = &g_array_index (new, IeLayerNew, i);
+      GrlImage *out = NULL;
+      int ox = 0, oy = 0;
+      gint64 x, y, lw, lh;
+
+      if (src == NULL)
+        continue;
+      lrg_image_layer_get_offset (l, &ox, &oy);
+      ie_scale_span (ox, grl_image_get_width (src), cw, w, &x, &lw);
+      ie_scale_span (oy, grl_image_get_height (src), ch, h, &y, &lh);
+      if (filter >= 0)
+        {
+          static const LrgResampleFilter filters[]
+            = { LRG_RESAMPLE_FILTER_BOX, LRG_RESAMPLE_FILTER_MITCHELL,
+                LRG_RESAMPLE_FILTER_LANCZOS3 };
+          int factor = MIN (grl_image_get_width (src) / (int) lw,
+                            grl_image_get_height (src) / (int) lh);
+
+          factor = CLAMP (factor, 1, LRG_IMAGE_DOWNSAMPLE_MAX_FACTOR);
+          if (factor >= 2)
+            out = lrg_image_downsample (src, (guint) factor,
+                                        filters[MIN (filter, 2)]);
+        }
+      if (out == NULL)
+        out = grl_image_copy (src);
+      if (grl_image_get_width (out) != lw || grl_image_get_height (out) != lh)
+        {
+          if (filter == -2)
+            grl_image_resize_nearest (out, (int) lw, (int) lh);
+          else
+            grl_image_resize (out, (int) lw, (int) lh);
+        }
+      k->img = out;
+      k->x = (int) x;
+      k->y = (int) y;
+    }
+  ie_layers_install (d, w, h, new);
+  return TRUE;
+}
+
+gboolean
+cmacs_imgedit_doc_resize (CmacsImgeditDoc *d, int w, int h, gboolean nearest)
+{
+  return ie_resize (d, w, h, nearest ? -2 : -1);
+}
+
+/* Crop the canvas to the rectangle X Y W H (which may reach past it).  A
+   layer that filled the old canvas fills the new one, as the drawing tools
+   expect; any other keeps the part of it that is inside, where it was. */
+gboolean
 cmacs_imgedit_doc_crop (CmacsImgeditDoc *d, int x, int y, int w, int h)
 {
-  if (d) lrg_image_document_crop (d->doc, x, y, w, h);
+  GrlColor clear = { 0, 0, 0, 0 };
+  GArray *new;
+  int cw, ch;
+  guint i, n;
+
+  if (d == NULL || !ie_canvas_ok (d, w, h))
+    return FALSE;
+  cw = lrg_image_document_get_width (d->doc);
+  ch = lrg_image_document_get_height (d->doc);
+  n = lrg_image_document_get_n_layers (d->doc);
+  new = ie_layers_new (n);
+  for (i = 0; i < n; i++)
+    {
+      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
+      GrlImage *src = l ? lrg_image_layer_get_image (l) : NULL;
+      IeLayerNew *k = &g_array_index (new, IeLayerNew, i);
+      int ox = 0, oy = 0, lw, lh;
+      gint64 x0, y0, x1, y1;            /* what is kept, on the old canvas */
+      gint64 fx, fy;                    /* where the new picture starts */
+      gint64 row;
+      gboolean fills, any;
+      const guint8 *from;
+      guint8 *to;
+      gsize from_n = 0, to_n = 0;
+      int nw, nh;
+
+      if (src == NULL)
+        continue;
+      lrg_image_layer_get_offset (l, &ox, &oy);
+      lw = grl_image_get_width (src);
+      lh = grl_image_get_height (src);
+      x0 = MAX ((gint64) x, ox);
+      y0 = MAX ((gint64) y, oy);
+      x1 = MIN ((gint64) x + w, (gint64) ox + lw);
+      y1 = MIN ((gint64) y + h, (gint64) oy + lh);
+      any = x1 > x0 && y1 > y0;
+      fills = ox <= 0 && oy <= 0 && (gint64) ox + lw >= cw
+              && (gint64) oy + lh >= ch;
+      /* A layer that is wholly outside becomes an empty full one. */
+      if (fills || !any)
+        { fx = x; fy = y; nw = w; nh = h; }
+      else
+        { fx = x0; fy = y0; nw = (int) (x1 - x0); nh = (int) (y1 - y0); }
+      k->img = grl_image_new_color (nw, nh, &clear);
+      k->x = (int) (fx - x);
+      k->y = (int) (fy - y);
+      if (!any)
+        continue;
+      /* Layers are always packed RGBA8. */
+      from = grl_image_get_pixels (src, &from_n);
+      to = grl_image_get_pixels (k->img, &to_n);
+      if (from == NULL || to == NULL || from_n < (gsize) lw * lh * 4
+          || to_n < (gsize) nw * nh * 4)
+        continue;
+      for (row = y0; row < y1; row++)
+        memcpy (to + ((gsize) (row - fy) * nw + (gsize) (x0 - fx)) * 4,
+                from + ((gsize) (row - oy) * lw + (gsize) (x0 - ox)) * 4,
+                (gsize) (x1 - x0) * 4);
+    }
+  ie_layers_install (d, w, h, new);
+  return TRUE;
 }
 
 void
 cmacs_imgedit_doc_rotate (CmacsImgeditDoc *d, gboolean clockwise)
 {
-  if (d) lrg_image_document_rotate (d->doc, clockwise);
+  int cw, ch;
+  guint i, n;
+
+  if (d == NULL)
+    return;
+  cw = lrg_image_document_get_width (d->doc);
+  ch = lrg_image_document_get_height (d->doc);
+  n = lrg_image_document_get_n_layers (d->doc);
+  lrg_image_document_rotate (d->doc, clockwise);
+  for (i = 0; i < n; i++)
+    {
+      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
+      GrlImage *img = l ? lrg_image_layer_get_image (l) : NULL;
+      int ox = 0, oy = 0;
+
+      if (img == NULL)
+        continue;
+      /* IMG is turned already: its width was the layer's height. */
+      lrg_image_layer_get_offset (l, &ox, &oy);
+      if (clockwise)
+        lrg_image_layer_set_offset (l, ch - oy - grl_image_get_width (img),
+                                    ox);
+      else
+        lrg_image_layer_set_offset (l, oy,
+                                    cw - ox - grl_image_get_height (img));
+    }
+  lrg_image_document_mark_dirty (d->doc);
 }
 
 /* ── Sprite mode: slice-to-grid, onion-skin, palette, indexed PNG ────────
@@ -846,17 +1137,23 @@ cmacs_imgedit_doc_slice_grid (CmacsImgeditDoc *d, int cols, int rows)
   GrlImage *flat;
   GrlImage **cells;
   int w, h, cw, ch, total, i, r, c;
+  gboolean onion;
 
   if (!d || cols < 1 || rows < 1)
     return FALSE;
+  /* No more cells than pixels, and no ghosts in the frames. */
+  if ((gint64) cols * rows > (gint64) lrg_image_document_get_width (d->doc)
+                             * lrg_image_document_get_height (d->doc))
+    return FALSE;
+  onion = ie_onion_suspend (d);
   flat = grl_image_copy (lrg_image_document_flatten (d->doc));
   if (flat == NULL)
-    return FALSE;
+    { ie_onion_resume (d, onion); return FALSE; }
   w = grl_image_get_width (flat);
   h = grl_image_get_height (flat);
   cw = w / cols; ch = h / rows;
   if (cw < 1 || ch < 1)
-    { g_object_unref (flat); return FALSE; }
+    { g_object_unref (flat); ie_onion_resume (d, onion); return FALSE; }
   total = cols * rows;
   cells = g_new0 (GrlImage *, total);
   for (r = 0; r < rows; r++)
@@ -874,8 +1171,12 @@ cmacs_imgedit_doc_slice_grid (CmacsImgeditDoc *d, int cols, int rows)
       lrg_image_document_get_n_layers (d->doc) - 1);
   cmacs_imgedit_doc_crop (d, 0, 0, cw, ch);
   if (cells[0])
-    lrg_image_layer_set_image (lrg_image_document_get_layer (d->doc, 0),
-                               cells[0]);
+    {
+      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, 0);
+
+      lrg_image_layer_set_image (l, cells[0]);
+      lrg_image_layer_set_offset (l, 0, 0);
+    }
   for (i = 1; i < total; i++)
     {
       char name[32];
@@ -889,6 +1190,7 @@ cmacs_imgedit_doc_slice_grid (CmacsImgeditDoc *d, int cols, int rows)
   cmacs_imgedit_doc_select_none (d);
   lrg_image_document_set_active_index (d->doc, 0);
   lrg_image_document_mark_dirty (d->doc);
+  ie_onion_resume (d, onion);
   return TRUE;
 }
 
@@ -919,8 +1221,12 @@ cmacs_imgedit_doc_palette (CmacsImgeditDoc *d, int max_colors, guint8 *out_rgb)
   gsize n = 0;
   int w, h, nc;
   guint8 pal[768];
+  gboolean onion;
+
   if (!d || !out_rgb) return 0;
+  onion = ie_onion_suspend (d);
   flat = lrg_image_document_flatten (d->doc);
+  ie_onion_resume (d, onion);   /* FLAT stays as it is until the next one */
   if (flat == NULL) return 0;
   px = grl_image_get_pixels (flat, &n);
   w = grl_image_get_width (flat);
@@ -950,10 +1256,13 @@ cmacs_imgedit_doc_export_indexed_png (CmacsImgeditDoc *d, const char *path,
   guint8 *op, *indices;
   gsize n = 0, on = 0, i;
   int w, h, nc;
-  gboolean ok;
+  gboolean ok, onion;
+  char *tmp;
 
   if (!d || !path) return FALSE;
+  onion = ie_onion_suspend (d);
   flat = lrg_image_document_flatten (d->doc);
+  ie_onion_resume (d, onion);   /* FLAT stays as it is until the next one */
   if (flat == NULL) return FALSE;
   px = grl_image_get_pixels (flat, &n);
   w = grl_image_get_width (flat);
@@ -981,11 +1290,12 @@ cmacs_imgedit_doc_export_indexed_png (CmacsImgeditDoc *d, const char *path,
         op[i*4+3] = px[i*4+3];        /* keep original alpha */
       }
   g_free (indices);
-  ok = grl_image_export (out, path);
+  tmp = cmacs_media_save_begin (path);
+  ok = grl_image_export (out, tmp);
   g_object_unref (out);
   if (!ok && error_msg)
-    *error_msg = g_strdup ("indexed PNG export failed");
-  return ok;
+    *error_msg = g_strdup_printf ("could not export image to '%s'", path);
+  return cmacs_media_save_end (tmp, path, ok, error_msg);
 }
 
 /* Compute a 256-bin histogram of the flattened document.  CHANNEL: 0 luma,
@@ -996,9 +1306,12 @@ cmacs_imgedit_doc_histogram (CmacsImgeditDoc *d, int channel, int *bins)
   GrlImage *flat;
   const guint8 *px;
   gsize n = 0, i;
+  gboolean onion;
   if (!d || !bins) return;
   memset (bins, 0, 256 * sizeof (int));
+  onion = ie_onion_suspend (d);
   flat = lrg_image_document_flatten (d->doc);
+  ie_onion_resume (d, onion);   /* FLAT stays as it is until the next one */
   if (flat == NULL) return;
   px = grl_image_get_pixels (flat, &n);
   if (px == NULL) return;
@@ -1189,7 +1502,8 @@ cmacs_imgedit_doc_export_gif (CmacsImgeditDoc *d, const char *path,
   int w, h;
   guint n, i, frame;
   gboolean *vis;
-  gboolean ok = TRUE;
+  gboolean ok = TRUE, onion;
+  char *tmp;
   GrlGifWriter *gw;
   g_autoptr (GError) err = NULL;
 
@@ -1200,11 +1514,13 @@ cmacs_imgedit_doc_export_gif (CmacsImgeditDoc *d, const char *path,
   n = lrg_image_document_get_n_layers (d->doc);
   if (n == 0)
     { if (error_msg) *error_msg = g_strdup ("no layers"); return FALSE; }
-  gw = grl_gif_writer_new (path, w, h, 0 /* loop forever */, &err);
+  tmp = cmacs_media_save_begin (path);
+  gw = grl_gif_writer_new (tmp, w, h, 0 /* loop forever */, &err);
   if (gw == NULL)
     { if (error_msg)
         *error_msg = g_strdup (err ? err->message : "GIF open failed");
-      return FALSE; }
+      return cmacs_media_save_end (tmp, path, FALSE, error_msg); }
+  onion = ie_onion_suspend (d);
   /* Save current visibility, then render each layer in isolation. */
   vis = g_new (gboolean, n);
   for (i = 0; i < n; i++)
@@ -1229,12 +1545,13 @@ cmacs_imgedit_doc_export_gif (CmacsImgeditDoc *d, const char *path,
                                  vis[i]);
   lrg_image_document_mark_dirty (d->doc);
   g_free (vis);
+  ie_onion_resume (d, onion);
   if (!grl_gif_writer_close (gw, &err))
     ok = FALSE;
   g_object_unref (gw);
   if (!ok && error_msg)
     *error_msg = g_strdup (err ? err->message : "GIF write failed");
-  return ok;
+  return cmacs_media_save_end (tmp, path, ok, error_msg);
 }
 
 /* ── Vector paths: cubic Bézier + SVG import (active layer) ─────────────── */
@@ -1386,67 +1703,14 @@ cmacs_imgedit_doc_gaussian_blur (CmacsImgeditDoc *d, int radius, double sigma,
 /* High-quality resize.  FILTER is 0 box, 1 Mitchell, 2 Lanczos-3
    (LrgResampleFilter).  lrg_image_downsample() only shrinks by a whole
    factor, so each layer is first shrunk in linear light by the largest
-   factor that keeps it at least WxH, and the remaining (< 2x) step, if
-   any, is the ordinary bilinear resize.  Enlarging has nothing to gain
-   from these filters and takes the bilinear path alone.  Every layer is
-   resampled from its ORIGINAL pixels before the document changes size. */
-void
+   factor that keeps it at least as big as it should be, and the remaining
+   (< 2x) step, if any, is the ordinary bilinear resize.  Enlarging has
+   nothing to gain from these filters and takes the bilinear path alone. */
+gboolean
 cmacs_imgedit_doc_resize_filtered (CmacsImgeditDoc *d, int w, int h,
                                    int filter)
 {
-  LrgResampleFilter f;
-  GPtrArray *scaled;
-  guint i, n;
-
-  if (d == NULL || w <= 0 || h <= 0)
-    return;
-  switch (filter)
-    {
-    case 0:  f = LRG_RESAMPLE_FILTER_BOX; break;
-    case 1:  f = LRG_RESAMPLE_FILTER_MITCHELL; break;
-    default: f = LRG_RESAMPLE_FILTER_LANCZOS3; break;
-    }
-  n = lrg_image_document_get_n_layers (d->doc);
-  scaled = g_ptr_array_new_with_free_func (g_object_unref);
-
-  /* 1. Resample every layer from its current pixels. */
-  for (i = 0; i < n; i++)
-    {
-      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
-      GrlImage *src = l ? lrg_image_layer_get_image (l) : NULL;
-      GrlImage *out = NULL;
-      int sw, sh, factor;
-
-      if (src == NULL)
-        {
-          g_ptr_array_add (scaled, NULL);
-          continue;
-        }
-      sw = grl_image_get_width (src);
-      sh = grl_image_get_height (src);
-      factor = MIN (sw / w, sh / h);
-      factor = CLAMP (factor, 1, LRG_IMAGE_DOWNSAMPLE_MAX_FACTOR);
-      if (factor >= 2)
-        out = lrg_image_downsample (src, (guint) factor, f);
-      if (out == NULL)
-        out = grl_image_copy (src);
-      if (grl_image_get_width (out) != w || grl_image_get_height (out) != h)
-        grl_image_resize (out, w, h);
-      g_ptr_array_add (scaled, out);
-    }
-
-  /* 2. Resize the document (its own fast path sets the new size), then
-        put the filtered pixels in place of what it produced. */
-  lrg_image_document_resize (d->doc, w, h, TRUE);
-  for (i = 0; i < n && i < scaled->len; i++)
-    {
-      LrgImageLayer *l = lrg_image_document_get_layer (d->doc, i);
-      GrlImage *img = g_ptr_array_index (scaled, i);
-      if (l != NULL && img != NULL)
-        lrg_image_layer_set_image (l, img);
-    }
-  g_ptr_array_unref (scaled);
-  lrg_image_document_mark_dirty (d->doc);
+  return ie_resize (d, w, h, CLAMP (filter, 0, 2));
 }
 
 /* Procedural noise from libregnum's lrg-noise.h.  KIND 1 is simplex,
@@ -1765,30 +2029,34 @@ gboolean
 cmacs_imgedit_doc_export (CmacsImgeditDoc *d, const char *path,
                           char **error_msg)
 {
-  GError *err = NULL;
+  gboolean ok, onion;
+  char *tmp;
 
   if (d == NULL)
     return FALSE;
-  if (!lrg_image_document_export (d->doc, path, &err))
-    {
-      if (error_msg)
-        *error_msg = g_strdup (err ? err->message : "export failed");
-      g_clear_error (&err);
-      return FALSE;
-    }
-  return TRUE;
+  tmp = cmacs_media_save_begin (path);
+  onion = ie_onion_suspend (d);
+  ok = lrg_image_document_export (d->doc, tmp, NULL);
+  ie_onion_resume (d, onion);
+  if (!ok && error_msg)
+    *error_msg = g_strdup_printf ("could not export image to '%s'", path);
+  return cmacs_media_save_end (tmp, path, ok, error_msg);
 }
 
 guint8 *
-cmacs_imgedit_doc_export_png_bytes (CmacsImgeditDoc *d, gsize *out_n)
+cmacs_imgedit_doc_export_png_bytes (CmacsImgeditDoc *d, gboolean as_shown,
+                                    gsize *out_n)
 {
   GrlImage *flat;
+  gboolean onion;
 
   if (out_n)
     *out_n = 0;
   if (d == NULL)
     return NULL;
+  onion = !as_shown && ie_onion_suspend (d);
   flat = lrg_image_document_flatten (d->doc);
+  ie_onion_resume (d, onion);   /* FLAT stays as it is until the next one */
   if (flat == NULL)
     return NULL;
   /* g_malloc'd buffer; caller g_free's. */

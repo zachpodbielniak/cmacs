@@ -468,5 +468,26 @@ and wipes the PCM only once the result is in."
                      "1 speakers\n\n- *Speaker 1* [00:00:00] hi"))
       (should-error (cmacs-speech-run-now 'nonsense "x")))))
 
+(ert-deftest cmacs-speech-test-forced-backend-brings-its-model ()
+  "Another engine than the configured one uses its own model and options."
+  (cmacs-speech-test--isolated
+    (let ((cmacs-speech-config '((stt alpha :model "alpha-big" :hotwords "x")
+                                 (tts alpha :model "alpha-voice")))
+          got)
+      (cmacs-speech-transcribe "" (lambda (r) (setq got r)) :backend 'beta)
+      (should (equal (alist-get :text got) "beta:beta-stt"))
+      (cmacs-speech-transcribe "" (lambda (r) (setq got r)) :backend 'alpha)
+      (should (equal (alist-get :text got) "alpha:alpha-big"))
+      (cmacs-speech-transcribe "" (lambda (r) (setq got r))
+                               :backend 'beta :model "beta-named")
+      (should (equal (alist-get :text got) "beta:beta-named"))
+      (let ((r (cmacs-speech--resolve-for 'stt '(:backend beta :language "de"))))
+        (should (equal (plist-get r :model) "beta-stt"))
+        (should (equal (plist-get r :options) '(:language "de"))))
+      (should (equal (plist-get (car (cmacs-speech-synthesize
+                                      "hi" #'ignore :backend 'beta))
+                                :model)
+                     "beta-tts")))))
+
 (provide 'cmacs-speech-tests)
 ;;; cmacs-speech-tests.el ends here

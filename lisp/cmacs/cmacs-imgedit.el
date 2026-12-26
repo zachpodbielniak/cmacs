@@ -164,7 +164,8 @@ per-motion redraws while painting)."
         ;; no insert-image (the viewport blits over the whole window).
         (ignore-errors (cmacs-libregnum-image-refresh (current-buffer)))
       (let ((inhibit-read-only t)
-            (png (cmacs-imgedit-export-png-bytes cmacs-imgedit--handle)))
+            ;; As shown: with onion skin.
+            (png (cmacs-imgedit-export-png-bytes cmacs-imgedit--handle t)))
         (erase-buffer)
         (if (cmacs-imgedit--checkerboard-p)
             (insert-image (apply #'create-image png 'png t
@@ -863,14 +864,13 @@ uses this to reload a sprite/tilemap texture after \"Edit sprite image…\".")
   "Save the document to PATH (prompting if needed)."
   (interactive)
   ;; NOTE: distinct from the `cmacs-imgedit-save' C primitive.
-  (let ((p (or path cmacs-imgedit--path
-               (read-file-name "Save image to: "))))
+  (let ((p (expand-file-name (or path cmacs-imgedit--path
+                                 (read-file-name "Save image to: ")))))
     (cmacs-imgedit-save cmacs-imgedit--handle p)
     (setq cmacs-imgedit--path p)
     (set-buffer-modified-p nil)
     (message "Wrote %s" p)
-    (run-hook-with-args 'cmacs-imgedit-after-save-functions
-                        (expand-file-name p))))
+    (run-hook-with-args 'cmacs-imgedit-after-save-functions p)))
 
 (defun cmacs-imgedit-zoom-in ()
   "Increase the zoom factor."

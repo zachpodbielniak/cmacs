@@ -18,6 +18,15 @@
 (require 'cmacs)
 (require 'cmacs-voice)
 
+;; Loaded by the tests themselves, so the compiler has to be told that
+;; these are not lexical.
+(defvar cmacs-whisper-dictate-window-seconds)
+(defvar cmacs-whisper-dictate-partial-interval)
+(defvar cmacs-whisper-dictate--queue)
+(defvar cmacs-whisper-dictate--busy)
+(defvar cmacs-whisper-dictate--target)
+(defvar cmacs-whisper-dictate--buffer)
+
 (defmacro cmacs-voice-tests--with-mic (&rest body)
   "Run BODY with a fake microphone.
 Inside BODY: `mic' is the list of chunks the next drains return (pop),
@@ -500,6 +509,80 @@ the window in progress shows as a partial overlay meanwhile."
           (should-not asked)
           (should (cmacs-voice-confirm-pending-p))
           (setq cmacs-voice--confirm nil))))))
+
+(defmacro cmacs-voice-tests--with-dictation (&rest body)
+  "Run BODY dictating with a fake microphone and a recognizer in `pending'."
+  (declare (indent 0) (debug t))
+  `(cmacs-voice-tests--with-mic
+     (let ((pending nil)
+           (cmacs-whisper-dictate-window-seconds 1.0)
+           (cmacs-whisper-dictate-partial-interval nil)
+           (cmacs-whisper-dictate--queue nil)
+           (cmacs-whisper-dictate--busy nil)
+           (cmacs-whisper-dictate--target nil)
+           (cmacs-whisper-dictate--buffer nil))
+       (cl-letf (((symbol-function 'file-exists-p) (lambda (&rest _) t))
+                 ((symbol-function 'cmacs-whisper-dictate--silent-p) #'ignore)
+                 ((symbol-function 'cmacs-whisper-transcribe-pcm-async)
+                  (lambda (_m _pcm cb &rest _)
+                    (setq pending (append pending (list cb))))))
+         (cl-flet ((say () (setq mic (list (cmacs-voice-tests--pcm 32000)))
+                     (cmacs-voice--tick))
+                   (hear (text) (funcall (pop pending)
+                                         (list (cons :text text)))))
+           ,@body)))))
+
+(ert-deftest cmacs-voice-test-dictate-goes-where-it-was-spoken ()
+  "Speech lands in the buffer it was for, whatever is current by then."
+  (skip-unless (require 'cmacs-whisper-dictate nil t))
+  (cmacs-voice-tests--with-dictation
+    (let ((a (generate-new-buffer " *dict-a*"))
+          (b (generate-new-buffer " *dict-b*")))
+      (unwind-protect
+          (progn
+            (with-current-buffer a (insert "A:") (cmacs-whisper-dictate))
+            (with-current-buffer b
+              (insert "one two")
+              (say)
+              (hear " First words.")
+              (say)
+              (hear " New paragraph.")
+              ;; Dictation moves to B while the last of A is still out.
+              (say)
+              (cmacs-whisper-dictate)
+              (say)
+              (hear " Tail of A.")
+              (hear " Now B."))
+            (should (equal (with-current-buffer a (buffer-string))
+                           "A: First words.\n\nTail of A."))
+            (should (equal (with-current-buffer b (buffer-string))
+                           "one two Now B."))
+            ;; A command that takes an argument works, there too.
+            (say)
+            (with-current-buffer a (hear " Delete word."))
+            (should (equal (with-current-buffer b (buffer-string))
+                           "one two Now ")))
+        (kill-buffer a)
+        (kill-buffer b)))))
+
+(ert-deftest cmacs-voice-test-dictate-ends-with-its-buffer ()
+  "Killing the dictated buffer closes the microphone and runs no command."
+  (skip-unless (require 'cmacs-whisper-dictate nil t))
+  (cmacs-voice-tests--with-dictation
+    (with-temp-buffer
+      (insert "bystander")
+      (let ((here (current-buffer)))
+        ;; Not a temporary buffer: those run no `kill-buffer-hook'.
+        (with-current-buffer (generate-new-buffer " *dict*")
+          (cmacs-whisper-dictate)
+          (say)
+          (should (cmacs-voice-mic-open-p))
+          (kill-buffer))
+        (should-not (cmacs-voice-owners))
+        (should-not (cmacs-voice-mic-open-p))
+        (with-current-buffer here
+          (hear " New line.")
+          (should (equal (buffer-string) "bystander")))))))
 
 (provide 'cmacs-voice-tests)
 

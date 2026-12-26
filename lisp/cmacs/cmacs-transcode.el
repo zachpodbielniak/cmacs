@@ -337,7 +337,7 @@ honoured for audio sessions when set, for backward compatibility."
   container             ; container name (for podman/docker force-kill), or nil
   exec-dir              ; dir to bind as `default-directory' (remote), or nil
   staged-input          ; local temp copy of a remote input (local mode), or nil
-  staged-output         ; local temp for the output before copy-up, or nil
+  staged-output         ; what ffmpeg writes until it is done, or nil
   (tries 0)             ; attempts so far
   cancelled             ; non-nil when the user killed it (no retry)
   note)                 ; extra note for the status line
@@ -1075,42 +1075,36 @@ No two jobs end up with one output, and none with another job's input."
                           (file-exists-p (or staged-out out)))))
             (cond
              ((cmacs-transcode-job-cancelled job)
-              (cmacs-transcode--cleanup-staged job)
+              (cmacs-transcode--abandon-output job)
               (setf (cmacs-transcode-job-status job) 'failed
                     (cmacs-transcode-job-progress job) "killed")
               (cmacs-transcode--advance buffer))
              (ok
               (condition-case err
                   (progn
-                    ;; Under `local' staging, publish the local output to its
-                    ;; final (possibly remote) destination.
+                    ;; Only now does the output get its name: a file there
+                    ;; is a finished one.
                     (when staged-out
                       (make-directory (file-name-directory out) t)
-                      (copy-file staged-out out
-                                 (plist-get cmacs-transcode--options :overwrite)))
+                      (rename-file staged-out out
+                                   (plist-get cmacs-transcode--options :overwrite)))
                     (cmacs-transcode--cleanup-staged job)
                     (setf (cmacs-transcode-job-status job) 'done
                           (cmacs-transcode-job-progress job) "done")
-                    (cmacs-transcode--log "done %s" (file-name-nondirectory out))
-                    (cmacs-transcode--advance buffer))
+                    (cmacs-transcode--log "done %s" (file-name-nondirectory out)))
                 (error
-                 (cmacs-transcode--cleanup-staged job)
-                 (setf (cmacs-transcode-job-status job) 'failed
-                       (cmacs-transcode-job-progress job) "copy-up failed"
-                       (cmacs-transcode-job-note job) (error-message-string err))
-                 (cmacs-transcode--log "FAILED copy-up %s: %s"
-                                       (file-name-nondirectory out)
-                                       (error-message-string err))
-                 (cmacs-transcode--advance buffer))))
+                 (cmacs-transcode--fail job "copy-up failed" err)))
+              (cmacs-transcode--advance buffer))
              ((< (cl-incf (cmacs-transcode-job-tries job))
                  (cmacs-transcode--max-tries))
               (cmacs-transcode--log
                "retry %s (attempt %d)"
                (file-name-nondirectory (cmacs-transcode-job-input job))
                (cmacs-transcode-job-tries job))
-              (cmacs-transcode--spawn buffer job))
+              (unless (cmacs-transcode--try-spawn buffer job)
+                (cmacs-transcode--advance buffer)))
              (t
-              (cmacs-transcode--cleanup-staged job)
+              (cmacs-transcode--abandon-output job)
               (setf (cmacs-transcode-job-status job) 'failed
                     (cmacs-transcode-job-progress job) "failed")
               (cmacs-transcode--log
@@ -1120,6 +1114,30 @@ No two jobs end up with one output, and none with another job's input."
                    (process-exit-status p) "signal"))
               (cmacs-transcode--advance buffer)))
             (cmacs-transcode--render buffer)))))))
+
+(defun cmacs-transcode--fail (job what err)
+  "Mark JOB failed because WHAT, a few words, went wrong with ERR."
+  (cmacs-transcode--abandon-output job)
+  (setf (cmacs-transcode-job-status job) 'failed
+        (cmacs-transcode-job-progress job) what
+        (cmacs-transcode-job-note job) (error-message-string err))
+  (cmacs-transcode--log "FAILED %s: %s: %s"
+                        (file-name-nondirectory (cmacs-transcode-job-input job))
+                        what (error-message-string err)))
+
+(defun cmacs-transcode--try-spawn (buffer job)
+  "Launch JOB in BUFFER; non-nil when it runs.
+A job that cannot be started -- its output directory cannot be made, its
+input cannot be fetched -- is failed itself, not whoever launched it."
+  (condition-case err
+      (progn (cmacs-transcode--spawn buffer job) t)
+    (error
+     (with-current-buffer buffer
+       (when (process-live-p (cmacs-transcode-job-process job))
+         (setf (cmacs-transcode-job-cancelled job) t)
+         (cmacs-transcode--force-kill-job job))
+       (cmacs-transcode--fail job "could not start" err))
+     nil)))
 
 (defun cmacs-transcode--spawn (buffer job)
   "Launch (or relaunch) the ffmpeg process for JOB in BUFFER's session.
@@ -1147,18 +1165,24 @@ copied back on success.  Remote settings honour connection-local profiles."
           (delete-file tout)          ;keep only the name; ffmpeg -y writes it
           (setf (cmacs-transcode-job-staged-input job) tin
                 (cmacs-transcode-job-staged-output job) tout)))
+      ;; Beside the output otherwise.  A job that is killed or fails leaves
+      ;; half a file, which under the final name would pass for a finished
+      ;; one, or have replaced it.
+      (unless (cmacs-transcode-job-staged-output job)
+        (setf (cmacs-transcode-job-staged-output job)
+              (expand-file-name
+               (format ".cmacs-transcode-%d-%d.%s" (emacs-pid)
+                       (cl-incf cmacs-transcode--name-counter)
+                       (or (file-name-extension real-out) "tmp"))
+               (file-name-directory real-out))))
       (let* ((in (or (cmacs-transcode-job-staged-input job) real-in))
-             (out (or (cmacs-transcode-job-staged-output job) real-out))
+             (out (cmacs-transcode-job-staged-output job))
              (default-directory (or exec-dir default-directory)))
         (with-connection-local-variables
          (let* ((kind cmacs-transcode--backend)
-                ;; A staged output, and what an earlier attempt left, are
-                ;; this job's own to write over.
-                (opts (if (or (cmacs-transcode-job-staged-output job)
-                              (> (cmacs-transcode-job-tries job) 0))
-                          (plist-put (copy-sequence cmacs-transcode--options)
-                                     :overwrite t)
-                        cmacs-transcode--options))
+                ;; The staged output is this job's own to write over.
+                (opts (plist-put (copy-sequence cmacs-transcode--options)
+                                 :overwrite t))
                 (media cmacs-transcode--kind)
                 (remote (and exec-dir t))
                 (io (cmacs-transcode--io kind in out))
@@ -1210,22 +1234,20 @@ copied back on success.  Remote settings honour connection-local profiles."
            (cmacs-transcode--render buffer)))))))
 
 (defun cmacs-transcode--launch-next (buffer)
-  "Pop and launch the next queued job in BUFFER, if any."
+  "Launch the next queued job in BUFFER that can be, if any."
   (with-current-buffer buffer
-    ;; Looked at now and not when the job was added: the file may be new.
-    (while (and cmacs-transcode--queue
-                (not (plist-get cmacs-transcode--options :overwrite))
-                ;; Tried before: what is there is its own.
-                (zerop (cmacs-transcode-job-tries (car cmacs-transcode--queue)))
-                (file-exists-p (cmacs-transcode-job-output
-                                (car cmacs-transcode--queue))))
-      (let ((job (pop cmacs-transcode--queue)))
-        (setf (cmacs-transcode-job-status job) 'skipped
-              (cmacs-transcode-job-progress job) "exists")
-        (cmacs-transcode--log "skip %s: it exists and overwrite is off"
-                              (cmacs-transcode-job-output job))))
-    (when cmacs-transcode--queue
-      (cmacs-transcode--spawn buffer (pop cmacs-transcode--queue)))))
+    (let ((started nil))
+      (while (and cmacs-transcode--queue (not started))
+        (let ((job (pop cmacs-transcode--queue)))
+          (if (or (plist-get cmacs-transcode--options :overwrite)
+                  ;; Looked at now and not when the job was added: the
+                  ;; file may be new.
+                  (not (file-exists-p (cmacs-transcode-job-output job))))
+              (setq started (cmacs-transcode--try-spawn buffer job))
+            (setf (cmacs-transcode-job-status job) 'skipped
+                  (cmacs-transcode-job-progress job) "exists")
+            (cmacs-transcode--log "skip %s: it exists and overwrite is off"
+                                  (cmacs-transcode-job-output job))))))))
 
 (defun cmacs-transcode--advance (buffer)
   "Launch the next job, then check whether the session finished."
@@ -1257,18 +1279,29 @@ copied back on success.  Remote settings honour connection-local profiles."
     (let* ((queued (cl-remove-if-not
                     (lambda (j) (eq (cmacs-transcode-job-status j) 'queued))
                     cmacs-transcode--jobs))
-           (n (max 1 (or (plist-get cmacs-transcode--options :parallel) 1))))
+           ;; What runs already has its place in the pool: starting twice
+           ;; must not run twice as many.
+           (n (- (max 1 (or (plist-get cmacs-transcode--options :parallel) 1))
+                 (cl-count 'running cmacs-transcode--jobs
+                           :key #'cmacs-transcode-job-status))))
       (setq cmacs-transcode--queue queued)
       (cmacs-transcode--start-timer buffer)
-      (dotimes (_ (min n (length queued)))
+      (dotimes (_ (max 0 (min n (length queued))))
         (cmacs-transcode--launch-next buffer))
       ;; Every job may have been skipped: then no sentinel says so.
       (when queued
         (cmacs-transcode--maybe-finish buffer))
       (cmacs-transcode--render buffer))))
 
+(defun cmacs-transcode--abandon-output (job)
+  "Forget what JOB has written, which is not going to be its output.
+A file under the output's name is not from JOB then."
+  (cmacs-transcode--cleanup-staged job)
+  (remhash (expand-file-name (cmacs-transcode-job-output job))
+           cmacs-transcode--written))
+
 (defun cmacs-transcode--cleanup-staged (job)
-  "Delete JOB's local staging temp files (`local'-execution mode), if any."
+  "Delete JOB's temporary files, if any."
   (dolist (f (list (cmacs-transcode-job-staged-input job)
                    (cmacs-transcode-job-staged-output job)))
     (when (and f (file-exists-p f)) (ignore-errors (delete-file f))))
@@ -1581,7 +1614,9 @@ current session kind's extensions, so switch to audio with `M' (or open with
      ((null job) (user-error "No job on this line"))
      ((eq (cmacs-transcode-job-status job) 'running)
       (user-error "Job is running; press `k' to kill it first"))
-     (t (setq cmacs-transcode--jobs (delq job cmacs-transcode--jobs))
+     (t (setq cmacs-transcode--jobs (delq job cmacs-transcode--jobs)
+              ;; The pool in progress has a list of its own.
+              cmacs-transcode--queue (delq job cmacs-transcode--queue))
         (cmacs-transcode--render (current-buffer))))))
 
 (defun cmacs-transcode-kill ()

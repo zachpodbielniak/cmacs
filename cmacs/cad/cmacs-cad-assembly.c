@@ -28,7 +28,7 @@ cmacs_cad_asm_doc (Lisp_Object path)
 {
   GError *error = NULL;
   CadDocument *document;
-  CHECK_STRING (path);
+  path = cmacs_cad_file (path);
   document = cmacs_cad_doc_open (SSDATA (path), &error);
   if (document == NULL)
     cmacs_cad_signal (error);

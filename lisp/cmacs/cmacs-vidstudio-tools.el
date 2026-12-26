@@ -96,6 +96,10 @@
                   (handle frame))
 (declare-function cmacs-vidstudio-serialize "cmacs-vidstudio-defuns.c"
                   (handle))
+(declare-function cmacs-vidstudio-export-quality "cmacs-vidstudio-defuns.c"
+                  (handle))
+(declare-function cmacs-vidstudio--delete-partial "cmacs-vidstudio"
+                  (path pid))
 (declare-function cmacs-vidstudio-add-skeleton2d-clip
                   "cmacs-vidstudio-defuns.c"
                   (handle track path &optional animation duration))
@@ -125,17 +129,22 @@ An encode is minutes of work for a long timeline, so this is far above
 \(or (getenv \"CMACS_VIDSTUDIO_EXPORT_CODEC\") \"0\"))) \
 \(threads (string-to-number \
 \(or (getenv \"CMACS_VIDSTUDIO_EXPORT_THREADS\") \"0\"))) \
+\(crf (getenv \"CMACS_VIDSTUDIO_EXPORT_CRF\")) \
+\(rate (getenv \"CMACS_VIDSTUDIO_EXPORT_BITRATE\")) \
 \(data (with-temp-buffer (insert-file-contents src) \
 \(read (current-buffer)))) \
 \(h (cmacs-vidstudio--build-from-sexp data))) \
 \(if gif (cmacs-vidstudio-export-gif h out) \
 \(when (fboundp 'cmacs-vidstudio-set-export-threads) \
 \(cmacs-vidstudio-set-export-threads h threads)) \
+\(cmacs-vidstudio-set-export-quality h \
+\(and crf (not (equal crf \"\")) (string-to-number crf)) \
+\(and rate (not (equal rate \"\")) (string-to-number rate))) \
 \(princ (format \"\\nCMACS-VIDSTUDIO-ENCODER=%s\\n\" \
 \(cmacs-vidstudio-export-video h out codec)))))"
   "What the export child evaluates.
-A constant: the project file, the destination, the format, the codec
-and the thread count reach the child through its environment, so no
+A constant: the project file, the destination, the format, the codec,
+the thread count and the project's quality settings reach the child through its environment, so no
 caller-supplied text is ever read as Lisp.  A video export prints the
 encoder ffmpeg ran, which the tool's answer reports.")
 
@@ -392,6 +401,7 @@ ffmpeg encoder that ran, for a video -- or a string starting \"Error: \"
     (error "This build cannot serialize projects for a background export"))
   (require 'cmacs-vidstudio)
   (let* ((sexp (cmacs-vidstudio-serialize handle))
+         (quality (cmacs-vidstudio-export-quality handle))
          (src (make-temp-file "cmvs-export" nil ".vstudio"))
          (log (generate-new-buffer " *vidstudio-export-log*"))
          (lispdir (file-name-directory (locate-library "cmacs-vidstudio")))
@@ -419,7 +429,11 @@ ffmpeg encoder that ran, for a video -- or a string starting \"Error: \"
                              (format "CMACS_VIDSTUDIO_EXPORT_CODEC=%d"
                                      (or codec 0))
                              (format "CMACS_VIDSTUDIO_EXPORT_THREADS=%d"
-                                     (or threads 0)))
+                                     (or threads 0))
+                             (format "CMACS_VIDSTUDIO_EXPORT_CRF=%s"
+                                     (or (car quality) ""))
+                             (format "CMACS_VIDSTUDIO_EXPORT_BITRATE=%s"
+                                     (or (cdr quality) "")))
                        process-environment)))
           (setq proc
                 (make-process
@@ -430,6 +444,7 @@ ffmpeg encoder that ran, for a video -- or a string starting \"Error: \"
                  :sentinel
                  (lambda (p _event)
                    (when (memq (process-status p) '(exit signal))
+                     (cmacs-vidstudio--delete-partial path (process-id p))
                      (if (and (eq (process-status p) 'exit)
                               (zerop (process-exit-status p))
                               (file-exists-p path))

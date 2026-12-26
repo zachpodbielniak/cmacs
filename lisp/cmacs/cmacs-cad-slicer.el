@@ -231,6 +231,27 @@ Flatpak backends require staging under $HOME."
 
 ;;; Slice
 
+(defun cmacs-cad-slicer-temp-stl ()
+  "A new STL file name in the staging directory.
+Not in `temporary-file-directory': a flatpak slicer has a /tmp of its own."
+  (let ((stage (file-name-as-directory
+                (expand-file-name cmacs-cad-slicer-staging-dir))))
+    (make-directory stage t)
+    (make-temp-file (expand-file-name "cmacs-cad-mcp" stage) nil ".stl")))
+
+(defun cmacs-cad-slicer--reachable-stl (backend stl)
+  "STL, or a copy of it in the staging directory that BACKEND can read.
+A flatpak sees the home directory; a file elsewhere does not exist for it."
+  (let ((home (file-truename (expand-file-name "~/"))))
+    (if (or (not (equal (car (funcall (cmacs-cad-slicer-backend-resolve
+                                       backend)))
+                        "flatpak"))
+            (string-prefix-p home (file-truename stl)))
+        stl
+      (let ((copy (cmacs-cad-slicer-temp-stl)))
+        (copy-file stl copy t)
+        copy))))
+
 (defun cmacs-cad-slicer-argv (backend overrides-ini stl out-gcode)
   "Build the argv to slice STL to OUT-GCODE with BACKEND.
 Loads the base profile (if any) then OVERRIDES-INI (last wins)."
@@ -257,7 +278,8 @@ OUT-GCODE defaults to a sibling .gcode under the staging dir.  EXTRA is an
 alist of per-slice common-param overrides.  CALLBACK, if given, is called
 with (STATUS OUT-GCODE) where STATUS is `done' or `error' on completion."
   (interactive (list (read-file-name "STL to slice: " nil nil t)))
-  (let* ((backend (cmacs-cad-slicer--backend cmacs-cad-slicer-backend))
+  (let* ((stl (expand-file-name stl))
+         (backend (cmacs-cad-slicer--backend cmacs-cad-slicer-backend))
          (stage (file-name-as-directory
                  (expand-file-name cmacs-cad-slicer-staging-dir)))
          (out (or out-gcode
@@ -272,11 +294,14 @@ with (STATUS OUT-GCODE) where STATUS is `done' or `error' on completion."
                   cmacs-cad-slicer-staging-dir))
     (make-directory stage t)
     (cmacs-cad-slicer--write-overrides-ini backend overrides-ini extra)
-    (let* ((argv (cmacs-cad-slicer-argv backend overrides-ini stl out))
+    (let* ((input (cmacs-cad-slicer--reachable-stl backend stl))
+           (argv (cmacs-cad-slicer-argv backend overrides-ini input out))
            (buf (get-buffer-create "*cmacs-cad slice*")))
       (with-current-buffer buf
-        (let ((inhibit-read-only t)) (erase-buffer))
-        (insert (format "$ %s\n\n" (mapconcat #'identity argv " ")))
+        ;; `special-mode' of the slice before made it read-only.
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert (format "$ %s\n\n" (mapconcat #'identity argv " "))))
         (special-mode))
       (make-process
        :name "cmacs-cad-slice"
@@ -286,13 +311,16 @@ with (STATUS OUT-GCODE) where STATUS is `done' or `error' on completion."
        :sentinel
        (lambda (proc _event)
          (when (memq (process-status proc) '(exit signal))
+           (unless (equal input stl)
+             (ignore-errors (delete-file input)))
            (let ((ok (and (= 0 (process-exit-status proc))
                           (file-exists-p out))))
-             (with-current-buffer buf
-               (let ((inhibit-read-only t))
-                 (goto-char (point-max))
-                 (insert (format "\n%s -> %s\n"
-                                 (if ok "Sliced" "FAILED") out))))
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (let ((inhibit-read-only t))
+                   (goto-char (point-max))
+                   (insert (format "\n%s -> %s\n"
+                                   (if ok "Sliced" "FAILED") out)))))
              (when callback (funcall callback (if ok 'done 'error) out))
              (message "Slice %s: %s" (if ok "done" "FAILED") out)))))
       (display-buffer buf)

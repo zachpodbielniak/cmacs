@@ -30,6 +30,7 @@
 
 (require 'cl-lib)
 (require 'cmacs-evil)                   ;Evil/Doom keymap precedence
+(require 'url-util)
 
 (defgroup cmacs-video nil
   "GStreamer-backed inline video embedding."
@@ -399,7 +400,9 @@ nil while it is not drawn, because no window shows the buffer.")
   "Open local video file PATH in a new `cmacs-video-mode' buffer."
   (interactive "fVideo file: ")
   (let* ((abs (expand-file-name path))
-         (uri (concat "file://" abs)))
+         ;; %, # and ? mean something in a URI.
+         (uri (concat "file://" (mapconcat #'url-hexify-string
+                                           (split-string abs "/") "/"))))
     (cmacs-video--standalone-open uri (file-name-nondirectory abs))))
 
 ;;;###autoload

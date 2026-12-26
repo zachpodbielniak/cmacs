@@ -35,6 +35,9 @@ extern gboolean cmacs_cad_code_allowed_p (const char *hash);
 extern void cmacs_cad_code_forget (void);
 extern void cmacs_cad_code_gate_init (void);
 
+/* PATH expanded against `default-directory' and encoded, or a type error. */
+extern Lisp_Object cmacs_cad_file (Lisp_Object path);
+
 /* Error signalling shared with the sketch TU (defined in
  * cmacs-cad-defuns.c).  Both raise the `cmacs-cad-error' condition. */
 extern AVOID cmacs_cad_signal (GError *error);

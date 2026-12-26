@@ -1203,5 +1203,167 @@ Also when grain hides the grid, and when the size is given by hand."
           (should-not (cmacs-imgedit-check-asset "a.fbx" #'ignore)))
       (delete-directory dir t))))
 
+;;;; Sizes, layer geometry, saving
+
+(defun cmacs-imgedit-tests--dot (h x y rgba)
+  "Add to H a layer of one RGBA pixel at X, Y; return its index."
+  (let ((i (cmacs-imgedit-add-layer-rgba h 1 1 (apply #'unibyte-string rgba))))
+    (cmacs-imgedit-set-layer-offset h i x y)
+    i))
+
+(defun cmacs-imgedit-tests--where (h rgba)
+  "Every (X Y) of H's picture that is RGBA."
+  (let (out)
+    (dotimes (y (cmacs-imgedit-height h))
+      (dotimes (x (cmacs-imgedit-width h))
+        (when (equal (cmacs-imgedit-pixel-at h x y) rgba)
+          (push (list x y) out))))
+    (nreverse out)))
+
+(ert-deftest cmacs-imgedit-tests-huge-sizes-are-errors ()
+  "A size nothing can hold is refused; it was a crash in raylib."
+  (cmacs-imgedit-tests--skip-unless)
+  (dolist (s '((40000 40000) (2000000000 2000000000) (4294967297 1) (0 5)
+               (-1 5)))
+    (should-error (apply #'cmacs-imgedit-new s) :type 'cmacs-imgedit-error))
+  (cmacs-imgedit-tests--with-doc h 4 3
+    (dolist (f '(nil t lanczos3))
+      (should-error (cmacs-imgedit-resize h 2000000000 2000000000 f)
+                    :type 'cmacs-imgedit-error))
+    (should-error (cmacs-imgedit-crop h 0 0 40000 40000)
+                  :type 'cmacs-imgedit-error)
+    ;; A sound canvas whose layers would not be: a layer far wider than it.
+    (cmacs-imgedit-add-layer-rgba h 4000 1 (make-string 16000 9 nil))
+    (should-error (cmacs-imgedit-resize h 16000 16000 t)
+                  :type 'cmacs-imgedit-error)
+    (should (equal (list (cmacs-imgedit-width h) (cmacs-imgedit-height h))
+                   '(4 3)))))
+
+(ert-deftest cmacs-imgedit-tests-transforms-keep-small-layers ()
+  "A pasted picture keeps its place and size relative to the canvas.
+Every transform treated a layer as a full canvas and ignored its offset."
+  (cmacs-imgedit-tests--skip-unless)
+  (let ((red '(255 0 0 255)))
+    (dolist (f '(t nil box lanczos3))
+      (cmacs-imgedit-tests--with-doc h 4 4
+        (cmacs-imgedit-tests--dot h 1 2 red)
+        (cmacs-imgedit-resize h 8 8 f)
+        (should (equal (cmacs-imgedit-tests--where h red)
+                       '((2 4) (3 4) (2 5) (3 5))))))
+    (pcase-dolist (`(,what ,want)
+                   `((,(lambda (h) (cmacs-imgedit-flip h t)) (4 2))
+                     (,(lambda (h) (cmacs-imgedit-flip h nil)) (1 1))
+                     (,(lambda (h) (cmacs-imgedit-rotate h t)) (1 1))
+                     (,(lambda (h) (cmacs-imgedit-rotate h nil)) (2 4))
+                     (,(lambda (h) (cmacs-imgedit-crop h 1 1 3 3)) (0 1))
+                     (,(lambda (h) (cmacs-imgedit-crop h -2 -1 8 8)) (3 3))))
+      (cmacs-imgedit-tests--with-doc h 6 4
+        (cmacs-imgedit-tests--dot h 1 2 red)
+        (funcall what h)
+        (should (equal (cmacs-imgedit-tests--where h red) (list want)))))
+    ;; What was cut off is gone, and a layer that filled the canvas does so
+    ;; still: the drawing tools paint in its own coordinates.
+    (cmacs-imgedit-tests--with-doc h 6 4
+      (cmacs-imgedit-tests--dot h 5 3 red)
+      (cmacs-imgedit-crop h 1 1 3 2)
+      (should-not (cmacs-imgedit-tests--where h red))
+      (cmacs-imgedit-set-active-layer h 0)
+      (cmacs-imgedit-set-pixel h 2 1 255 0 0 255)
+      (should (equal (cmacs-imgedit-tests--where h red) '((2 1)))))))
+
+(ert-deftest cmacs-imgedit-tests-exports-leave-onion-skin-out ()
+  "What is written is the picture, not the ghosts of onion skin."
+  (cmacs-imgedit-tests--skip-unless)
+  (let ((dir (make-temp-file "cmie-onion" t)))
+    (unwind-protect
+        (cmacs-imgedit-tests--with-doc h 4 4
+          (cmacs-imgedit-fill h 10 20 30 255)
+          (cmacs-imgedit-add-layer h "f2")
+          (cmacs-imgedit-onion-skin h t 0.3 0.3)
+          (let ((plain (expand-file-name "a.png" dir))
+                (indexed (expand-file-name "b.png" dir))
+                (bytes (expand-file-name "c.png" dir))
+                (coding-system-for-write 'binary))
+            (cmacs-imgedit-save h plain)
+            (cmacs-imgedit-export-indexed-png h indexed 8)
+            (write-region (cmacs-imgedit-export-png-bytes h) nil bytes nil
+                          'silent)
+            (dolist (f (list plain indexed bytes))
+              (let ((r (cmacs-imgedit-open f)))
+                (unwind-protect
+                    (should (equal (nth 3 (cmacs-imgedit-pixel-at r 1 1)) 255))
+                  (cmacs-imgedit-free r)))))
+          ;; The screen still shows them.
+          (should-not (equal (cmacs-imgedit-export-png-bytes h)
+                             (cmacs-imgedit-export-png-bytes h t)))
+          (should (< (nth 3 (cmacs-imgedit-pixel-at h 1 1)) 200)))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-imgedit-tests-save-names-and-failures ()
+  "A name is taken as Emacs takes it, and a failed save spoils nothing."
+  (cmacs-imgedit-tests--skip-unless)
+  (let* ((dir (file-name-as-directory (make-temp-file "cmie-save" t)))
+         (process-environment (cons (concat "HOME=" dir) process-environment))
+         (default-directory dir))
+    (unwind-protect
+        (cmacs-imgedit-tests--with-doc h 4 4
+          (cmacs-imgedit-fill h 1 2 3 255)
+          (cmacs-imgedit-save h "rel.png")
+          (should (file-exists-p (expand-file-name "rel.png" dir)))
+          (cmacs-imgedit-save h "~/home.png")
+          (should (file-exists-p (expand-file-name "home.png" dir)))
+          (cmacs-imgedit-free (cmacs-imgedit-open "~/home.png"))
+          ;; The editor's command hands on what `read-file-name' returns.
+          (with-temp-buffer
+            (setq-local cmacs-imgedit--handle h)
+            (setq-local cmacs-imgedit--path nil)
+            (cmacs-imgedit-save-cmd "~/cmd.png")
+            (should (equal cmacs-imgedit--path (expand-file-name "cmd.png" dir))))
+          ;; An extension nothing can write leaves the old file, and no
+          ;; half a file beside it.
+          (write-region "old" nil "keep.nope" nil 'silent)
+          (should-error (cmacs-imgedit-save h "keep.nope")
+                        :type 'cmacs-imgedit-error)
+          (should (equal (with-temp-buffer (insert-file-contents "keep.nope")
+                                           (buffer-string))
+                         "old"))
+          (should-not (directory-files dir nil "cmacs-save"))
+          ;; A link is written through, and the mode is kept.
+          (set-file-modes "home.png" #o600)
+          (make-symbolic-link "home.png" "link.png")
+          (cmacs-imgedit-save h "link.png")
+          (should (file-symlink-p "link.png"))
+          (should (= (file-modes "home.png") #o600)))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-imgedit-tests-ai-edits-are-one-undo-step ()
+  "Whatever a model does for one instruction, one undo takes it back."
+  (cmacs-imgedit-tests--skip-unless)
+  (skip-unless (require 'cmacs-imgedit-ai nil t))
+  (cmacs-imgedit-tests--with-doc h 4 4
+    (cmacs-imgedit-fill h 100 100 100 255)
+    (cmacs-imgedit-set-pixel h 0 0 255 0 0 255)
+    (cmacs-imgedit-add-layer h "second")
+    (cmacs-imgedit-set-active-layer h 0)
+    (let (tools)
+      (cl-letf (((symbol-function 'cmacs-ai-define-tool)
+                 (lambda (name _doc _params fn)
+                   (push (cons name fn) tools))))
+        (cmacs-imgedit-ai--tools h))
+      (cl-flet ((run (name json) (funcall (cdr (assoc name tools))
+                                          name json "id")))
+        (should (string-match-p "2 layer" (run "describe_image" "{}")))
+        (should-not (cmacs-imgedit-can-undo-p h))
+        (run "flip" "{\"direction\": \"vertical\"}")
+        (should (equal (cmacs-imgedit-pixel-at h 0 3) '(255 0 0 255)))
+        (run "adjust_brightness" "{\"delta\": 40}")
+        (run "crop" "{\"x\": 0, \"y\": 0, \"width\": 2, \"height\": 2}")
+        (should (= (cmacs-imgedit-width h) 2)))
+      (should (cmacs-imgedit-undo h))
+      (should (= (cmacs-imgedit-width h) 4))
+      (should (equal (cmacs-imgedit-pixel-at h 0 0) '(255 0 0 255)))
+      (should (equal (cmacs-imgedit-pixel-at h 1 1) '(100 100 100 255)))
+      (should-not (cmacs-imgedit-can-undo-p h)))))
+
 (provide 'cmacs-imgedit-tests)
 ;;; cmacs-imgedit-tests.el ends here

@@ -60,9 +60,12 @@
 (declare-function cmacs-cad-mcp-open "cmacs-cad-mcp" (path))
 (declare-function cmacs-cad-mcp-get-source "cmacs-cad-mcp" (path))
 (declare-function cmacs-cad-mcp-set-source "cmacs-cad-mcp"
-                  (path source &optional no-write))
-(declare-function cmacs-cad-mcp-patch-source "cmacs-cad-mcp" (path old new))
-(declare-function cmacs-cad-mcp-eval "cmacs-cad-mcp" (path))
+                  (path source &optional no-write callback))
+(declare-function cmacs-cad-mcp-patch-source "cmacs-cad-mcp"
+                  (path old new &optional callback))
+(declare-function cmacs-cad-mcp-eval "cmacs-cad-mcp"
+                  (path &optional callback))
+(declare-function cmacs-cad-slicer-temp-stl "cmacs-cad-slicer" ())
 (declare-function cmacs-cad-mcp-params "cmacs-cad-mcp" (path))
 (declare-function cmacs-cad-mcp-inspect "cmacs-cad-mcp" (path))
 (declare-function cmacs-cad-mcp-feature-tree "cmacs-cad-mcp" (path))
@@ -71,12 +74,14 @@
 (declare-function cmacs-cad-mcp-printers "cmacs-cad-mcp" ())
 (declare-function cmacs-cad-mcp-print "cmacs-cad-mcp"
                   (printer gcode &optional start confirm))
-(declare-function cmacs-cad-mcp-assembly-info "cmacs-cad-mcp" (path name))
-(declare-function cmacs-cad-mcp-assembly-bom "cmacs-cad-mcp" (path name))
+(declare-function cmacs-cad-mcp-assembly-info "cmacs-cad-mcp"
+                  (path name &optional evaluated))
+(declare-function cmacs-cad-mcp-assembly-bom "cmacs-cad-mcp"
+                  (path name &optional evaluated))
 (declare-function cmacs-cad-mcp-assembly-interference "cmacs-cad-mcp"
-                  (path name))
+                  (path name &optional evaluated))
 (declare-function cmacs-cad-mcp-assembly-set-joint "cmacs-cad-mcp"
-                  (path name joint value))
+                  (path name joint value &optional evaluated))
 (declare-function cmacs-cad-export "cmacs-cad-defuns.c" (path out format))
 (declare-function cmacs-cad-render-start "cmacs-cad-render"
                   (path output callback &rest options))
@@ -112,11 +117,38 @@ pass on; a registered tool has a real failure channel."
   (require 'cmacs-cad-mcp)
   (cmacs-cad-tools--report (apply fn args)))
 
+(defconst cmacs-cad-tools--eval-timeout 180
+  "Seconds a tool that evaluates a part may take.
+Above cad-glib's own budget for one evaluation, which is what normally
+ends one that hangs.")
+
+(defun cmacs-cad-tools--done (done)
+  "A callback that takes a helper's result and answers the tool's DONE.
+A result that reports an error is given in the registry's own form."
+  (lambda (text)
+    (funcall done
+             (if (string-prefix-p "error:" text)
+                 (concat "Error: "
+                         (string-trim (substring text (length "error:"))))
+               text))))
+
+(defun cmacs-cad-tools--after-eval (done path fn)
+  "Evaluate PATH on a worker thread, then answer DONE with FN's result.
+FN takes no arguments.  A part may use its whole time budget, which must
+not be time this thread stands still."
+  (require 'cmacs-cad-mcp)
+  (let ((answer (cmacs-cad-tools--done done)))
+    (cmacs-cad-mcp-eval
+     path
+     (lambda (text)
+       (funcall answer (if (string-prefix-p "error:" text) text
+                         (funcall fn)))))))
+
 (defun cmacs-cad-tools--path (path)
-  "Return PATH, or signal when it is missing."
+  "Return PATH expanded, or signal when it is missing."
   (when (or (null path) (string-empty-p path))
     (error "Missing path"))
-  path)
+  (expand-file-name path))
 
 (cmacs-brigade-deftool cad-open
     "Open a .cad/.ccad part; returns its language + capabilities."
@@ -142,8 +174,11 @@ ok+parts or the error with its source location. The edit-eval loop."
   :destructive t
   :undo '(irreversible "no CAD undo is reachable from the tools")
   :confirm 'ask
-  (cmacs-cad-tools--call #'cmacs-cad-mcp-set-source
-                         (cmacs-cad-tools--path path) (or source "")))
+  :async t
+  :timeout cmacs-cad-tools--eval-timeout
+  (require 'cmacs-cad-mcp)
+  (cmacs-cad-mcp-set-source (cmacs-cad-tools--path path) (or source "") nil
+                            (cmacs-cad-tools--done done)))
 
 (cmacs-brigade-deftool cad-patch-source
     "Replace the single occurrence of OLD with NEW in a part, then \
@@ -155,17 +190,24 @@ re-evaluate. Token-economical edits; errors if OLD is absent/ambiguous."
   :destructive t
   :undo '(irreversible "no CAD undo is reachable from the tools")
   :confirm 'ask
+  :async t
+  :timeout cmacs-cad-tools--eval-timeout
   (when (or (null old) (string-empty-p old))
     (error "Missing old"))
-  (cmacs-cad-tools--call #'cmacs-cad-mcp-patch-source
-                         (cmacs-cad-tools--path path) old (or new "")))
+  (require 'cmacs-cad-mcp)
+  (cmacs-cad-mcp-patch-source (cmacs-cad-tools--path path) old (or new "")
+                              (cmacs-cad-tools--done done)))
 
 (cmacs-brigade-deftool cad-eval
     "Re-evaluate a part; report ok+parts/error."
     ((path string "The part file"))
   :group 'cad
+  :async t
+  :timeout cmacs-cad-tools--eval-timeout
   :example "emacsctl tool cad eval --path ~/cad/bracket.cad"
-  (cmacs-cad-tools--call #'cmacs-cad-mcp-eval (cmacs-cad-tools--path path)))
+  (require 'cmacs-cad-mcp)
+  (cmacs-cad-mcp-eval (cmacs-cad-tools--path path)
+                      (cmacs-cad-tools--done done)))
 
 (cmacs-brigade-deftool cad-params
     "List a part's parameters and ranges."
@@ -276,7 +318,7 @@ orange plastic, blue plastic, rubber or glass" :optional t)
   :timeout 900
   :example "emacsctl tool cad render-still --path ~/cad/bracket.cad"
   (require 'cmacs-cad-render)
-  (cmacs-cad-tools--path path)
+  (setq path (cmacs-cad-tools--path path))
   (unless (file-readable-p path)
     (error "Cannot read %s" path))
   (cl-loop for (value name low high) in `((,width "width" 64 4096)
@@ -316,7 +358,7 @@ orange plastic, blue plastic, rubber or glass" :optional t)
   (let* ((path (cmacs-cad-tools--path path))
          (limit (min (if (and (numberp timeout) (> timeout 0)) timeout 300)
                      (- cmacs-cad-tools--slice-timeout 10)))
-         (stl (make-temp-file "cmacs-cad-mcp" nil ".stl"))
+         (stl (cmacs-cad-slicer-temp-stl))
          (timer nil)
          (settled nil)
          (finish
@@ -374,7 +416,8 @@ confirm are true; otherwise it only uploads (the safe default)."
   ;; The upload is asynchronous in the printer backend; the helper
   ;; reports that it was started.  Both flags are passed through as
   ;; given: the helper is where "start AND confirm" is decided.
-  (cmacs-cad-tools--call #'cmacs-cad-mcp-print printer gcode
+  (cmacs-cad-tools--call #'cmacs-cad-mcp-print printer
+                         (expand-file-name gcode)
                          (and start t) (and confirm t)))
 
 (cmacs-brigade-deftool cad-assembly-info
@@ -382,28 +425,40 @@ confirm are true; otherwise it only uploads (the safe default)."
     ((path string "The part file")
      (name string "Assembly name"))
   :group 'cad
+  :async t
+  :timeout cmacs-cad-tools--eval-timeout
   :example "emacsctl tool cad assembly-info --path ~/cad/arm.cad --name arm"
-  (cmacs-cad-tools--call #'cmacs-cad-mcp-assembly-info
-                         (cmacs-cad-tools--path path) name))
+  (let ((path (cmacs-cad-tools--path path)))
+    (cmacs-cad-tools--after-eval
+     done path
+     (lambda () (cmacs-cad-mcp-assembly-info path name t)))))
 
 (cmacs-brigade-deftool cad-assembly-bom
     "Assembly NAME's bill of materials (part, quantity, volume, mass)."
     ((path string "The part file")
      (name string "Assembly name"))
   :group 'cad
+  :async t
+  :timeout cmacs-cad-tools--eval-timeout
   :example "emacsctl tool cad assembly-bom --path ~/cad/arm.cad --name arm"
-  (cmacs-cad-tools--call #'cmacs-cad-mcp-assembly-bom
-                         (cmacs-cad-tools--path path) name))
+  (let ((path (cmacs-cad-tools--path path)))
+    (cmacs-cad-tools--after-eval
+     done path
+     (lambda () (cmacs-cad-mcp-assembly-bom path name t)))))
 
 (cmacs-brigade-deftool cad-assembly-interference
     "Interferences (overlapping instance pairs + volume) in assembly NAME."
     ((path string "The part file")
      (name string "Assembly name"))
   :group 'cad
+  :async t
+  :timeout cmacs-cad-tools--eval-timeout
   :example "emacsctl tool cad assembly-interference --path ~/cad/arm.cad \
 --name arm"
-  (cmacs-cad-tools--call #'cmacs-cad-mcp-assembly-interference
-                         (cmacs-cad-tools--path path) name))
+  (let ((path (cmacs-cad-tools--path path)))
+    (cmacs-cad-tools--after-eval
+     done path
+     (lambda () (cmacs-cad-mcp-assembly-interference path name t)))))
 
 (cmacs-brigade-deftool cad-assembly-set-joint
     "Drive JOINT (id) of assembly NAME to VALUE and re-solve (no source \
@@ -415,14 +470,19 @@ re-eval); report the new instance transforms."
   :group 'cad
   :destructive t
   :undo '(irreversible "no CAD undo is reachable from the tools")
+  :async t
+  :timeout cmacs-cad-tools--eval-timeout
   :example "emacsctl tool cad assembly-set-joint --path ~/cad/arm.cad \
 --name arm --joint 0 --value 45"
   (unless (integerp joint)
     (error "joint must be an integer"))
   (unless (numberp value)
     (error "value must be a number"))
-  (cmacs-cad-tools--call #'cmacs-cad-mcp-assembly-set-joint
-                         (cmacs-cad-tools--path path) name joint value))
+  (let ((path (cmacs-cad-tools--path path)))
+    (cmacs-cad-tools--after-eval
+     done path
+     (lambda ()
+       (cmacs-cad-mcp-assembly-set-joint path name joint value t)))))
 
 (provide 'cmacs-cad-tools)
 

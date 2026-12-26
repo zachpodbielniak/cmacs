@@ -27,13 +27,18 @@
 
 #include <cad-glib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* Per-document bookkeeping beyond what cad-glib stores: a generation
- * counter so stale async completions are discarded. */
+ * counter so stale async completions are discarded, and what the file
+ * was when its text was last looked at. */
 typedef struct
 {
   CadDocument *document;        /* ref */
   guint64 generation;
+  struct timespec mtime;
+  off_t size;
+  ino_t inode;
 } CmacsCadEntry;
 
 static GHashTable *cmacs_cad_docs;   /* abs path -> CmacsCadEntry* */
@@ -154,6 +159,45 @@ cmacs_cad_docs_table (void)
   return cmacs_cad_docs;
 }
 
+/* Remember in ENTRY what the file ABS_PATH is now; TRUE when that is not
+ * what it was.  A file that is gone changes nothing. */
+static gboolean
+cmacs_cad_entry_stat (CmacsCadEntry *entry, const char *abs_path)
+{
+  struct stat st;
+
+  if (stat (abs_path, &st) != 0
+      || (st.st_size == entry->size && st.st_ino == entry->inode
+          && st.st_mtim.tv_sec == entry->mtime.tv_sec
+          && st.st_mtim.tv_nsec == entry->mtime.tv_nsec))
+    return FALSE;
+  entry->size = st.st_size;
+  entry->inode = st.st_ino;
+  entry->mtime = st.st_mtim;
+  return TRUE;
+}
+
+/* Take over the text of ABS_PATH when the file was written since ENTRY
+ * last looked: an agent's editor, a checkout or another program changed
+ * it.  Saving the very text that is in memory is no change. */
+static void
+cmacs_cad_entry_refresh (CmacsCadEntry *entry, const char *abs_path)
+{
+  char *text = NULL;
+  const char *old;
+
+  if (!cmacs_cad_entry_stat (entry, abs_path)
+      || !g_file_get_contents (abs_path, &text, NULL, NULL))
+    return;
+  old = cad_document_get_source (entry->document);
+  if (g_strcmp0 (text, old) != 0)
+    {
+      cad_document_set_source (entry->document, text);
+      entry->generation++;
+    }
+  g_free (text);
+}
+
 /* Returns the entry for PATH, creating (and parsing) on demand. */
 static CmacsCadEntry *
 cmacs_cad_entry_for (const char *path,
@@ -170,6 +214,7 @@ cmacs_cad_entry_for (const char *path,
   entry = g_hash_table_lookup (table, abs_path);
   if (entry != NULL)
     {
+      cmacs_cad_entry_refresh (entry, abs_path);
       g_free (abs_path);
       return entry;
     }
@@ -183,6 +228,7 @@ cmacs_cad_entry_for (const char *path,
 
   entry = g_new0 (CmacsCadEntry, 1);
   entry->document = document;
+  cmacs_cad_entry_stat (entry, abs_path);
   g_hash_table_replace (table, abs_path, entry);
 
   return entry;

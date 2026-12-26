@@ -81,14 +81,18 @@ microphone now and this is just the engine client id.")
 (defvar-local cmacs-whisper-dictate--timer  nil
   "Unused since the engine drains the microphone; kept for compatibility.")
 (defvar-local cmacs-whisper-dictate--state  'idle)   ; idle | recording | thinking
-(defvar-local cmacs-whisper-dictate--target-buffer nil)
-(defvar-local cmacs-whisper-dictate--target-marker nil)
 
+(defvar cmacs-whisper-dictate--target nil
+  "Marker where the dictation in progress is inserted.
+Recognition answers later, from whatever buffer is current then and
+perhaps after dictation has moved on, so every window of speech and every
+stream keeps the marker it was spoken for and hands it to the functions
+below as TARGET.")
 (defvar cmacs-whisper-dictate--buffer nil
   "The buffer dictation is going into, or nil.  One at a time: one mic.")
 (defvar cmacs-whisper-dictate--chunks nil "PCM of the window in progress, newest first.")
 (defvar cmacs-whisper-dictate--bytes 0 "Bytes in the window in progress.")
-(defvar cmacs-whisper-dictate--queue nil "Final windows waiting for whisper, in order.")
+(defvar cmacs-whisper-dictate--queue nil "Final windows waiting for whisper, in order: (PCM . TARGET).")
 (defvar cmacs-whisper-dictate--busy nil "Non-nil while whisper has a window.")
 (defvar cmacs-whisper-dictate--partial-at 0.0 "When the last partial started.")
 (defvar cmacs-whisper-dictate--overlay nil "Overlay showing the partial text.")
@@ -113,11 +117,11 @@ Streaming English models emit upper case without punctuation."
         (concat (upcase (substring s 0 1)) (substring s 1)))
     text))
 
-(defun cmacs-whisper-dictate--stream-final (alist)
-  "A streamed utterance ended: punctuate if possible, then insert it."
+(defun cmacs-whisper-dictate--stream-final (alist target)
+  "A streamed utterance ended: punctuate if possible, insert it at TARGET."
   (let ((text (cmacs-voice-clean (alist-get :text alist))))
     (cmacs-whisper-dictate--clear-partial)
-    (unless (or (string-empty-p text) (cmacs-whisper-dictate--maybe-command text))
+    (unless (or (string-empty-p text) (cmacs-whisper-dictate--maybe-command text target))
       (if (and cmacs-whisper-dictate-auto-punctuate
                (cmacs-speech-can-p 'punctuate 'dictate :run))
           (cmacs-speech-punctuate
@@ -125,9 +129,11 @@ Streaming English models emit upper case without punctuation."
            (lambda (r)
              (cmacs-whisper-dictate--insert
               (or (and (not (assq :error r)) (alist-get :text r))
-                  (cmacs-whisper-dictate--tidy text))))
+                  (cmacs-whisper-dictate--tidy text))
+              target))
            :feature 'dictate)
-        (cmacs-whisper-dictate--insert (cmacs-whisper-dictate--tidy text))))))
+        (cmacs-whisper-dictate--insert (cmacs-whisper-dictate--tidy text)
+                                       target)))))
 
 (defun cmacs-whisper-dictate--stream-ingest (pcm)
   "Engine consumer while streaming: hand PCM to the recognizer."
@@ -151,34 +157,41 @@ Streaming English models emit upper case without punctuation."
       (setq-local cmacs-whisper-dictate--state state)))
   (force-mode-line-update t))
 
-(defun cmacs-whisper-dictate--maybe-command (text)
-  "Run a registered voice command if TEXT matches one.  Return non-nil if matched."
+(defun cmacs-whisper-dictate--run-command (command)
+  "Run COMMAND, a function or a form, at point.
+A command that needs an argument, like `backward-kill-word', gets the
+one it has when it is called with a key."
+  (cond
+   ((not (functionp command)) (eval command t))
+   ((and (commandp command) (> (car (func-arity command)) 0))
+    (let ((current-prefix-arg nil))
+      (call-interactively command)))
+   (t (funcall command))))
+
+(defun cmacs-whisper-dictate--maybe-command (text target)
+  "Run a registered voice command at TARGET if TEXT matches one.
+Return non-nil if matched.  When the dictated buffer is gone nothing is
+run: the command was not meant for any other."
   (let ((clean (downcase (string-trim text "[ \t\n.,!?]+" "[ \t\n.,!?]+"))))
     (catch 'matched
       (dolist (entry cmacs-whisper-dictate-command-words)
         (when (string= clean (car entry))
-          (let ((buf cmacs-whisper-dictate--target-buffer)
-                (mk cmacs-whisper-dictate--target-marker))
-            (if (and (buffer-live-p buf) (markerp mk))
-                (with-current-buffer buf
-                  (save-excursion
-                    (goto-char mk)
-                    (funcall (if (functionp (cdr entry)) (cdr entry)
-                               (eval (cdr entry) t)))
-                    (set-marker mk (point))))
-              (funcall (if (functionp (cdr entry)) (cdr entry)
-                         (eval (cdr entry) t)))))
+          (when (and (markerp target) (marker-buffer target))
+            (with-current-buffer (marker-buffer target)
+              (save-excursion
+                (goto-char target)
+                (cmacs-whisper-dictate--run-command (cdr entry))
+                (set-marker target (point)))))
           (throw 'matched t)))
       nil)))
 
-(defun cmacs-whisper-dictate--insert (text)
-  "Insert TEXT at the dictate marker (with auto-punctuation if enabled)."
-  (let ((buf cmacs-whisper-dictate--target-buffer)
-        (mk  cmacs-whisper-dictate--target-marker))
-    (when (and buf (buffer-live-p buf) mk)
+(defun cmacs-whisper-dictate--insert (text target)
+  "Insert TEXT at TARGET (with auto-punctuation if enabled)."
+  (let ((buf (and (markerp target) (marker-buffer target))))
+    (when buf
       (with-current-buffer buf
         (save-excursion
-          (goto-char mk)
+          (goto-char target)
           (let* ((trimmed (string-trim text))
                  (final   (if cmacs-whisper-dictate-auto-punctuate
                               (concat (when (and (not (bobp))
@@ -189,13 +202,13 @@ Streaming English models emit upper case without punctuation."
                             trimmed)))
             (undo-boundary)
             (insert final)
-            (set-marker mk (point))))))))
+            (set-marker target (point))))))))
 
-(defun cmacs-whisper-dictate--show-partial (text)
-  "Show not-yet-final TEXT at the insertion point."
-  (let ((buf cmacs-whisper-dictate--target-buffer)
-        (mk cmacs-whisper-dictate--target-marker))
-    (when (and (buffer-live-p buf) (markerp mk))
+(defun cmacs-whisper-dictate--show-partial (text target)
+  "Show not-yet-final TEXT at TARGET."
+  (let* ((mk target)
+         (buf (and (markerp mk) (marker-buffer mk))))
+    (when buf
       (with-current-buffer buf
         (unless (overlayp cmacs-whisper-dictate--overlay)
           (setq cmacs-whisper-dictate--overlay (make-overlay mk mk buf nil t)))
@@ -212,16 +225,16 @@ Streaming English models emit upper case without punctuation."
     (delete-overlay cmacs-whisper-dictate--overlay))
   (setq cmacs-whisper-dictate--overlay nil))
 
-(defun cmacs-whisper-dictate--on-result (result)
-  "Callback after whisper finishes one window."
+(defun cmacs-whisper-dictate--on-result (result target)
+  "Callback after whisper finishes one window spoken for TARGET."
   (let* ((text (cmacs-voice-clean (cdr (assq :text result))))
          (err  (cdr (assq :error result))))
     (cmacs-whisper-dictate--clear-partial)
     (cond
      (err (message "cmacs-whisper-dictate: %s" err))
      ((string-empty-p text) nil)
-     ((cmacs-whisper-dictate--maybe-command text) nil)
-     (t (cmacs-whisper-dictate--insert text)))))
+     ((cmacs-whisper-dictate--maybe-command text target) nil)
+     (t (cmacs-whisper-dictate--insert text target)))))
 
 (defun cmacs-whisper-dictate--silent-p (pcm)
   "Non-nil when no window of PCM rises above the energy floor."
@@ -232,7 +245,7 @@ Streaming English models emit upper case without punctuation."
 (defun cmacs-whisper-dictate--pump ()
   "Send the next final window to whisper, one at a time, in order."
   (when (and cmacs-whisper-dictate--queue (not cmacs-whisper-dictate--busy))
-    (let ((pcm (pop cmacs-whisper-dictate--queue)))
+    (pcase-let ((`(,pcm . ,target) (pop cmacs-whisper-dictate--queue)))
       (if (cmacs-whisper-dictate--silent-p pcm)
           (progn (fillarray pcm 0) (cmacs-whisper-dictate--pump))
         (setq cmacs-whisper-dictate--busy t)
@@ -243,7 +256,7 @@ Streaming English models emit upper case without punctuation."
          pcm
          (lambda (result)
            (setq cmacs-whisper-dictate--busy nil)
-           (cmacs-whisper-dictate--on-result result)
+           (cmacs-whisper-dictate--on-result result target)
            (cmacs-whisper-dictate--set-state
             (if (cmacs-whisper-dictate--active-p) 'recording
               (if cmacs-whisper-dictate--queue 'thinking 'idle)))
@@ -257,7 +270,8 @@ Streaming English models emit upper case without punctuation."
       (setq cmacs-whisper-dictate--chunks nil
             cmacs-whisper-dictate--bytes 0)
       (setq cmacs-whisper-dictate--queue
-            (append cmacs-whisper-dictate--queue (list pcm)))
+            (append cmacs-whisper-dictate--queue
+                    (list (cons pcm cmacs-whisper-dictate--target))))
       (cmacs-whisper-dictate--pump))))
 
 (defun cmacs-whisper-dictate--ingest (pcm)
@@ -279,7 +293,8 @@ Streaming English models emit upper case without punctuation."
              (>= (- (float-time) cmacs-whisper-dictate--partial-at)
                  cmacs-whisper-dictate-partial-interval))
     (let ((pcm (apply #'concat (reverse cmacs-whisper-dictate--chunks)))
-          (gen cmacs-whisper-dictate--gen))
+          (gen cmacs-whisper-dictate--gen)
+          (target cmacs-whisper-dictate--target))
       (setq cmacs-whisper-dictate--partial-at (float-time))
       (unless (cmacs-whisper-dictate--silent-p pcm)
         (setq cmacs-whisper-dictate--busy t)
@@ -291,23 +306,28 @@ Streaming English models emit upper case without punctuation."
              (when (and (= gen cmacs-whisper-dictate--gen)
                         (cmacs-whisper-dictate--active-p)
                         (not (string-empty-p text)))
-               (cmacs-whisper-dictate--show-partial text)))
+               (cmacs-whisper-dictate--show-partial text target)))
            (cmacs-whisper-dictate--pump)) :feature 'dictate)))))
 
 (defun cmacs-whisper-dictate--start ()
   "Start dictating into the current buffer at point."
   (require 'cmacs-speech)
-  (setq cmacs-whisper-dictate--stream
-        (and cmacs-whisper-dictate-streaming
-             (cmacs-speech-stream-available-p 'dictate)
-             (cmacs-speech-stream-open
-              :feature 'dictate
-              :on-partial (lambda (p)
-                            (unless (string-empty-p p)
-                              (cmacs-whisper-dictate--show-partial
-                               (cmacs-whisper-dictate--tidy p))))
-              :on-final #'cmacs-whisper-dictate--stream-final
-              :on-error (lambda (e) (message "cmacs-whisper-dictate: %s" e)))))
+  (let ((target (copy-marker (point) t)))
+    (setq cmacs-whisper-dictate--target target
+          cmacs-whisper-dictate--stream
+          (and cmacs-whisper-dictate-streaming
+               (cmacs-speech-stream-available-p 'dictate)
+               (cmacs-speech-stream-open
+                :feature 'dictate
+                :on-partial (lambda (p)
+                              (unless (or (string-empty-p p)
+                                          (not (eq target cmacs-whisper-dictate--target)))
+                                (cmacs-whisper-dictate--show-partial
+                                 (cmacs-whisper-dictate--tidy p) target)))
+                :on-final (lambda (alist)
+                            (cmacs-whisper-dictate--stream-final alist target))
+                :on-error (lambda (e)
+                            (message "cmacs-whisper-dictate: %s" e))))))
   (unless (or cmacs-whisper-dictate--stream
               (file-exists-p (cmacs-whisper-model-path))
               (cmacs-speech-can-p 'stt-live 'dictate :transcribe))
@@ -316,9 +336,6 @@ Streaming English models emit upper case without punctuation."
         cmacs-whisper-dictate--chunks nil
         cmacs-whisper-dictate--bytes 0
         cmacs-whisper-dictate--partial-at (float-time))
-  (setq-local cmacs-whisper-dictate--target-buffer (current-buffer))
-  (setq-local cmacs-whisper-dictate--target-marker (point-marker))
-  (set-marker-insertion-type cmacs-whisper-dictate--target-marker t)
   (condition-case err
       (cmacs-voice-acquire 'dictate :exclusive t
                            :consumer (if cmacs-whisper-dictate--stream
@@ -328,6 +345,8 @@ Streaming English models emit upper case without punctuation."
     (error (setq cmacs-whisper-dictate--buffer nil)
            (signal (car err) (cdr err))))
   (setq-local cmacs-whisper-dictate--handle 'dictate)
+  ;; The microphone is not left open for a buffer that is gone.
+  (add-hook 'kill-buffer-hook #'cmacs-whisper-dictate--buffer-killed nil t)
   (add-hook 'cmacs-voice-tick-functions #'cmacs-whisper-dictate--tick)
   (cmacs-whisper-dictate--set-state 'recording)
   (add-to-list 'mode-line-misc-info
@@ -356,10 +375,17 @@ Streaming English models emit upper case without punctuation."
     (cmacs-whisper-dictate--clear-partial)
     (when (buffer-live-p cmacs-whisper-dictate--buffer)
       (with-current-buffer cmacs-whisper-dictate--buffer
+        (remove-hook 'kill-buffer-hook
+                     #'cmacs-whisper-dictate--buffer-killed t)
         (setq-local cmacs-whisper-dictate--handle nil)))
     (cmacs-whisper-dictate--set-state
      (if (or cmacs-whisper-dictate--busy cmacs-whisper-dictate--queue) 'thinking 'idle))
     (message "cmacs-whisper-dictate: stopped")))
+
+(defun cmacs-whisper-dictate--buffer-killed ()
+  "Stop dictating when the buffer dictated into is killed."
+  (when (eq cmacs-whisper-dictate--buffer (current-buffer))
+    (cmacs-whisper-dictate--stop)))
 
 ;;;###autoload
 (defun cmacs-whisper-dictate ()

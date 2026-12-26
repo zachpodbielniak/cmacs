@@ -46,6 +46,9 @@ enum
   CMACS_VID_FX_GRAIN
 };
 
+/* The largest frame a project may have, in pixels (16384 x 8192). */
+#define CMACS_VIDSTUDIO_MAX_PIXELS ((gint64) 1 << 27)
+
 /* Lifecycle. */
 extern CmacsVidProject *cmacs_vidstudio_proj_new (int w, int h, double fps);
 extern void cmacs_vidstudio_proj_free (CmacsVidProject *p);
@@ -246,6 +249,8 @@ extern void cmacs_vidstudio_proj_set_export_quality (CmacsVidProject *p,
    encoders thread themselves).  0 = the CPU count, capped at 16. */
 extern void cmacs_vidstudio_proj_set_export_threads (CmacsVidProject *p,
                                                      int threads);
+extern void cmacs_vidstudio_proj_export_quality (CmacsVidProject *p, int *crf,
+                                                 int *bitrate_kbps);
 extern int cmacs_vidstudio_proj_export_threads (CmacsVidProject *p);
 /* Render one FRAME straight to PATH (PNG/JPG by extension). */
 extern gboolean cmacs_vidstudio_proj_export_still (CmacsVidProject *p,

@@ -23,6 +23,10 @@
 typedef struct CmacsImgeditDoc CmacsImgeditDoc;
 
 /* Lifecycle. */
+/* The largest canvas or layer, in pixels (16384 x 16384, 1 GiB). */
+#define CMACS_IMGEDIT_MAX_PIXELS ((gint64) 1 << 28)
+extern gboolean cmacs_imgedit_size_ok (gint64 w, gint64 h);
+
 extern CmacsImgeditDoc *cmacs_imgedit_doc_new (int w, int h);
 extern CmacsImgeditDoc *cmacs_imgedit_doc_new_from_file (const char *path,
                                                          char **error_msg);
@@ -123,9 +127,9 @@ extern void cmacs_imgedit_doc_color_replace (CmacsImgeditDoc *d, guint8 fr,
                                              guint8 tr, guint8 tg, guint8 tb,
                                              guint8 ta);
 /* Whole-document geometric transforms. */
-extern void cmacs_imgedit_doc_resize (CmacsImgeditDoc *d, int w, int h,
+extern gboolean cmacs_imgedit_doc_resize (CmacsImgeditDoc *d, int w, int h,
                                       gboolean nearest);
-extern void cmacs_imgedit_doc_crop (CmacsImgeditDoc *d, int x, int y,
+extern gboolean cmacs_imgedit_doc_crop (CmacsImgeditDoc *d, int x, int y,
                                     int w, int h);
 extern void cmacs_imgedit_doc_rotate (CmacsImgeditDoc *d, gboolean clockwise);
 /* Active-layer gradient fill (linear axis, or radial from centre). */
@@ -188,7 +192,7 @@ extern gboolean cmacs_imgedit_doc_gaussian_blur (CmacsImgeditDoc *d,
                                                  char **error_msg);
 /* Whole-document resize through lrg_image_downsample: FILTER 0 box,
    1 Mitchell, 2 Lanczos-3. */
-extern void cmacs_imgedit_doc_resize_filtered (CmacsImgeditDoc *d, int w,
+extern gboolean cmacs_imgedit_doc_resize_filtered (CmacsImgeditDoc *d, int w,
                                                int h, int filter);
 /* KIND 0 value noise (as cmacs_imgedit_doc_noise), 1 simplex, 2 fBm. */
 extern void cmacs_imgedit_doc_noise_ex (CmacsImgeditDoc *d, int kind,
@@ -248,7 +252,8 @@ extern gboolean cmacs_imgedit_doc_export (CmacsImgeditDoc *d, const char *path,
                                           char **error_msg);
 /* Flatten + encode to PNG bytes (g_malloc'd; caller g_free's).  NULL on err. */
 extern guint8  *cmacs_imgedit_doc_export_png_bytes (CmacsImgeditDoc *d,
-                                                    gsize *out_n);
+                                                   gboolean as_shown,
+                                                   gsize *out_n);
 
 /* Borrowed pointer to the flattened RGBA8 buffer (w*h*4); for GPU upload by
  * the viewport.  Valid until the next edit/flatten. */

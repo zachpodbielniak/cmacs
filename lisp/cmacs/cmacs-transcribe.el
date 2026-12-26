@@ -42,6 +42,7 @@
 (require 'cmacs-evil)                   ;Evil/Doom keymap precedence
 (require 'cmacs-transcode)              ;reuse backend / io / command helpers
 (require 'cmacs-whisper nil t)          ;model-path helpers + STT DEFUNs (soft)
+(require 'cmacs-media-save)
 
 ;; Reused from cmacs-transcode (backend resolution + container/host command).
 (declare-function cmacs-transcode--resolve "cmacs-transcode" (&optional noerror))
@@ -721,8 +722,7 @@ No two jobs end up with one transcript."
 (defun cmacs-transcribe--write-string (path string)
   "Write STRING to PATH, creating parent directories."
   (make-directory (file-name-directory path) t)
-  (let ((coding-system-for-write 'utf-8))
-    (with-temp-file path (insert string))))
+  (cmacs-media-save-text path string))
 
 (defun cmacs-transcribe--write-output (in-file path suffix string)
   "Write STRING as IN-FILE's output with SUFFIX, at PATH if that is free.
@@ -731,9 +731,28 @@ another input's result."
   (let ((path (cmacs-transcribe--unique
                in-file path suffix
                (lambda (p) (cmacs-transcribe--org-of-other-p p in-file)))))
-    (cmacs-transcode--record-output path in-file)
     (cmacs-transcribe--write-string path string)
+    (cmacs-transcode--record-output path in-file)
     path))
+
+(defun cmacs-transcribe--write-extra (in-file path suffix string)
+  "Like `cmacs-transcribe--write-output', but a failure is only logged.
+For what goes beside the transcript; returns nil then."
+  (condition-case err
+      (cmacs-transcribe--write-output in-file path suffix string)
+    (error (cmacs-transcribe--log "could not write %s: %s" path
+                                  (error-message-string err))
+           nil)))
+
+(defun cmacs-transcribe--keep-text (in-file text)
+  "Put TEXT, the transcript of IN-FILE, into a buffer; return its name.
+For when it cannot be written: it may have taken an hour to make."
+  (with-current-buffer (generate-new-buffer
+                        (format "*transcript: %s*"
+                                (file-name-nondirectory in-file)))
+    (insert text "\n")
+    (goto-char (point-min))
+    (buffer-name)))
 
 (defun cmacs-transcribe--file-sha256 (file)
   "Return the hex SHA-256 of FILE, or nil.
@@ -849,6 +868,31 @@ The temp dir may be on a remote host (created via `make-nearby-temp-file');
 ;;; Pipeline: convert -> transcribe -> (summarize) -> done
 ;;; ---------------------------------------------------------------------
 
+(defun cmacs-transcribe--fail (buffer job what err)
+  "Mark JOB failed because of ERR while doing WHAT, and go on in BUFFER."
+  (with-current-buffer buffer
+    (cmacs-transcribe--cleanup-wav job)
+    (setf (cmacs-transcribe-job-stage job) 'failed
+          (cmacs-transcribe-job-note job) (error-message-string err)
+          (cmacs-transcribe-job-progress job) (concat what " failed"))
+    (cmacs-transcribe--log "FAILED %s: %s: %s"
+                           (file-name-nondirectory
+                            (cmacs-transcribe-job-input job))
+                           what (error-message-string err))))
+
+(defun cmacs-transcribe--try-start-job (buffer job)
+  "Start JOB in BUFFER; non-nil when it runs, else it is failed.
+Whoever starts it -- often another job that has just finished -- has
+nothing to do with why it cannot."
+  (condition-case err
+      (progn (cmacs-transcribe--start-job buffer job) t)
+    (error
+     (when (process-live-p (cmacs-transcribe-job-process job))
+       (setf (cmacs-transcribe-job-cancelled job) t)
+       (cmacs-transcribe--force-kill-job job))
+     (cmacs-transcribe--fail buffer job "start" err)
+     nil)))
+
 (defun cmacs-transcribe--start-job (buffer job)
   "Begin (or retry) the conversion stage for JOB in BUFFER's session.
 Runs ffmpeg on the job's execution host: locally, or -- for a remote input
@@ -932,14 +976,19 @@ staged down first.  Remote settings honour connection-local profiles."
                     (cmacs-transcribe-job-progress job) "killed")
               (cmacs-transcribe--advance buffer))
              (ok
-              (cmacs-transcribe--on-converted buffer job))
+              (condition-case err
+                  (cmacs-transcribe--on-converted buffer job)
+                (error
+                 (cmacs-transcribe--fail buffer job "transcribe" err)
+                 (cmacs-transcribe--advance buffer))))
              ((< (cl-incf (cmacs-transcribe-job-tries job))
                  (max 1 cmacs-transcribe-max-retries))
               (cmacs-transcribe--log "retry convert %s (attempt %d)"
                                      (file-name-nondirectory
                                       (cmacs-transcribe-job-input job))
                                      (cmacs-transcribe-job-tries job))
-              (cmacs-transcribe--start-job buffer job))
+              (unless (cmacs-transcribe--try-start-job buffer job)
+                (cmacs-transcribe--advance buffer)))
              (t
               (cmacs-transcribe--cleanup-wav job)
               (setf (cmacs-transcribe-job-stage job) 'failed
@@ -1102,6 +1151,82 @@ Emits JSON, reads it back, and hands the parsed result to
         :source cmacs-transcribe-source
         :transcribed-at (format-time-string "%FT%T%z")))
 
+(defun cmacs-transcribe--store-result (buffer job result)
+  "Write what RESULT holds for JOB, then summarise or finish it in BUFFER.
+Called in BUFFER.  Signals when the transcript cannot be written, before
+anything else has happened with the job."
+  (let* ((text (string-trim (or (cdr (assq :text result)) "")))
+         (segments (cdr (assq :segments result)))
+         (opts cmacs-transcribe--options)
+         (in (cmacs-transcribe-job-input job)))
+    (setf (cmacs-transcribe-job-text job) text
+          (cmacs-transcribe-job-segments job) segments
+          (cmacs-transcribe-job-duration job)
+          (cmacs-transcribe--duration segments))
+    ;; Primary transcript: without it the job has failed.
+    (setf (cmacs-transcribe-job-txt job)
+          (cmacs-transcribe--write-output
+           in (cmacs-transcribe-job-txt job) ".txt" (concat text "\n")))
+    ;; Who spoke when: asynchronous, beside the transcript.
+    (when (and cmacs-transcribe-diarize segments
+               (require 'cmacs-speech nil t)
+               (cmacs-speech-can-p 'diarize 'transcribe :run))
+      (let ((dest (cmacs-transcribe--unique
+                   in (cmacs-transcribe--dest in ".speakers.org" (plist-get opts :naming)
+                                              (plist-get opts :output-dir))
+                   ".speakers.org")))
+        ;; Claimed now: the diarizer answers much later.
+        (cmacs-transcode--record-output dest in)
+        (cmacs-speech-diarize-file
+         in (lambda (d)
+              (if (assq :error d)
+                  (cmacs-transcribe--log "diarize %s: %s"
+                                         (file-name-nondirectory in) (alist-get :error d))
+                (cmacs-transcribe--write-string
+                 dest (format "#+title: Who spoke in %s\n\n%s\n"
+                              (file-name-nondirectory in)
+                              (cmacs-speech-label-speakers (alist-get :segments d)
+                                                           segments)))
+                (cmacs-transcribe--log "speakers -> %s" dest)))
+         :feature 'transcribe)))
+    ;; Optional extra outputs from the timestamped segments.
+    (when (and (plist-get opts :emit-srt) segments)
+      (setf (cmacs-transcribe-job-srt job)
+            (cmacs-transcribe--write-extra
+             in (cmacs-transcribe--sub-for in ".srt") ".srt"
+             (cmacs-transcribe--segments->srt segments))))
+    (when (and (plist-get opts :emit-vtt) segments)
+      (setf (cmacs-transcribe-job-vtt job)
+            (cmacs-transcribe--write-extra
+             in (cmacs-transcribe--sub-for in ".vtt") ".vtt"
+             (cmacs-transcribe--segments->vtt segments))))
+    (when (and (plist-get opts :emit-timestamped) segments)
+      (setf (cmacs-transcribe-job-ts job)
+            (cmacs-transcribe--write-extra
+             in (cmacs-transcribe--dest in ".ts.txt" (plist-get opts :naming)
+                                        (plist-get opts :output-dir))
+             ".ts.txt" (cmacs-transcribe--segments->timestamped segments))))
+    (cmacs-transcribe--log "wrote %s (%d chars)"
+                           (file-name-nondirectory (cmacs-transcribe-job-txt job))
+                           (length text))
+    ;; Fire the after-transcription hook with the INFO plist.
+    (ignore-errors
+      (run-hook-with-args 'cmacs-transcribe-after-transcription-functions
+                          (cmacs-transcribe--info-plist job)))
+    ;; Summarise (async) or finish.
+    (if (and (plist-get opts :summarize)
+             (cmacs-transcribe--ai-available-p)
+             (not (string-empty-p text)))
+        (cmacs-transcribe--start-summary buffer job)
+      (when (and (plist-get opts :summarize)
+                 (not (cmacs-transcribe--ai-available-p)))
+        (cmacs-transcribe--log
+         "summary skipped for %s (cmacs-ai unavailable)"
+         (file-name-nondirectory in)))
+      (setf (cmacs-transcribe-job-stage job) 'done
+            (cmacs-transcribe-job-progress job) "done")
+      (cmacs-transcribe--advance buffer))))
+
 (defun cmacs-transcribe--on-transcribed (buffer job result)
   "Handle whisper RESULT for JOB in BUFFER: write outputs, then summary/done."
   (when (buffer-live-p buffer)
@@ -1122,77 +1247,18 @@ Emits JSON, reads it back, and hands the parsed result to
                                  err)
           (cmacs-transcribe--advance buffer))
          (t
-          (let* ((text (string-trim (or (cdr (assq :text result)) "")))
-                 (segments (cdr (assq :segments result)))
-                 (opts cmacs-transcribe--options)
-                 (in (cmacs-transcribe-job-input job)))
-            (setf (cmacs-transcribe-job-text job) text
-                  (cmacs-transcribe-job-segments job) segments
-                  (cmacs-transcribe-job-duration job)
-                  (cmacs-transcribe--duration segments))
-            ;; Primary transcript.
-            (setf (cmacs-transcribe-job-txt job)
-                  (cmacs-transcribe--write-output
-                   in (cmacs-transcribe-job-txt job) ".txt" (concat text "\n")))
-            ;; Who spoke when: asynchronous, beside the transcript.
-            (when (and cmacs-transcribe-diarize segments
-                       (require 'cmacs-speech nil t)
-                       (cmacs-speech-can-p 'diarize 'transcribe :run))
-              (let ((dest (cmacs-transcribe--unique
-                           in (cmacs-transcribe--dest in ".speakers.org" (plist-get opts :naming)
-                                                      (plist-get opts :output-dir))
-                           ".speakers.org")))
-                ;; Claimed now: the diarizer answers much later.
-                (cmacs-transcode--record-output dest in)
-                (cmacs-speech-diarize-file
-                 in (lambda (d)
-                      (if (assq :error d)
-                          (cmacs-transcribe--log "diarize %s: %s"
-                                                 (file-name-nondirectory in) (alist-get :error d))
-                        (cmacs-transcribe--write-string
-                         dest (format "#+title: Who spoke in %s\n\n%s\n"
-                                      (file-name-nondirectory in)
-                                      (cmacs-speech-label-speakers (alist-get :segments d)
-                                                                   segments)))
-                        (cmacs-transcribe--log "speakers -> %s" dest)))
-                 :feature 'transcribe)))
-            ;; Optional extra outputs from the timestamped segments.
-            (when (and (plist-get opts :emit-srt) segments)
-              (setf (cmacs-transcribe-job-srt job)
-                    (cmacs-transcribe--write-output
-                     in (cmacs-transcribe--sub-for in ".srt") ".srt"
-                     (cmacs-transcribe--segments->srt segments))))
-            (when (and (plist-get opts :emit-vtt) segments)
-              (setf (cmacs-transcribe-job-vtt job)
-                    (cmacs-transcribe--write-output
-                     in (cmacs-transcribe--sub-for in ".vtt") ".vtt"
-                     (cmacs-transcribe--segments->vtt segments))))
-            (when (and (plist-get opts :emit-timestamped) segments)
-              (setf (cmacs-transcribe-job-ts job)
-                    (cmacs-transcribe--write-output
-                     in (cmacs-transcribe--dest in ".ts.txt" (plist-get opts :naming)
-                                                (plist-get opts :output-dir))
-                     ".ts.txt" (cmacs-transcribe--segments->timestamped segments))))
-            (cmacs-transcribe--log "wrote %s (%d chars)"
-                                   (file-name-nondirectory (cmacs-transcribe-job-txt job))
-                                   (length text))
-            ;; Fire the after-transcription hook with the INFO plist.
-            (ignore-errors
-              (run-hook-with-args 'cmacs-transcribe-after-transcription-functions
-                                  (cmacs-transcribe--info-plist job)))
-            ;; Summarise (async) or finish.
-            (if (and (plist-get opts :summarize)
-                     (cmacs-transcribe--ai-available-p)
-                     (not (string-empty-p text)))
-                (cmacs-transcribe--start-summary buffer job)
-              (when (and (plist-get opts :summarize)
-                         (not (cmacs-transcribe--ai-available-p)))
-                (cmacs-transcribe--log
-                 "summary skipped for %s (cmacs-ai unavailable)"
-                 (file-name-nondirectory in)))
-              (setf (cmacs-transcribe-job-stage job) 'done
-                    (cmacs-transcribe-job-progress job) "done")
-              (cmacs-transcribe--advance buffer)))))
+          (condition-case problem
+              (cmacs-transcribe--store-result buffer job result)
+            (error
+             (let ((kept (cmacs-transcribe--keep-text
+                          (cmacs-transcribe-job-input job)
+                          (or (cmacs-transcribe-job-text job) ""))))
+               (cmacs-transcribe--fail buffer job "write" problem)
+               (setf (cmacs-transcribe-job-note job)
+                     (format "%s; the text is in the buffer %s"
+                             (cmacs-transcribe-job-note job) kept))
+               (cmacs-transcribe--log "  its text is in the buffer %s" kept)
+               (cmacs-transcribe--advance buffer))))))
         (cmacs-transcribe--render buffer)))))
 
 ;;; ---------------------------------------------------------------------
@@ -1246,15 +1312,19 @@ stage), so the parallel pool is left untouched."
                                    (file-name-nondirectory (cmacs-transcribe-job-input job))
                                    error-msg))
         (setf (cmacs-transcribe-job-org job)
-              (cmacs-transcribe--write-output
+              (cmacs-transcribe--write-extra
                (cmacs-transcribe-job-input job)
                (cmacs-transcribe--org-for (cmacs-transcribe-job-input job))
                ".org" (cmacs-transcribe--org-document job)))
-        (cmacs-transcribe--log "wrote %s"
-                               (file-name-nondirectory (cmacs-transcribe-job-org job)))
-        (ignore-errors
-          (run-hook-with-args 'cmacs-transcribe-after-summary-functions
-                              (cmacs-transcribe--info-plist job))))
+        (if (null (cmacs-transcribe-job-org job))
+            (setf (cmacs-transcribe-job-note job)
+                  "summary: could not be written (see the log)"
+                  error-msg "not written")
+          (cmacs-transcribe--log "wrote %s"
+                                 (file-name-nondirectory (cmacs-transcribe-job-org job)))
+          (ignore-errors
+            (run-hook-with-args 'cmacs-transcribe-after-summary-functions
+                                (cmacs-transcribe--info-plist job)))))
       ;; The transcript is the primary deliverable, so the job is done even
       ;; if the summary failed.
       (setf (cmacs-transcribe-job-stage job) 'done
@@ -1317,10 +1387,11 @@ STANDALONE is forwarded to `cmacs-transcribe--finish-summary'."
 ;;; ---------------------------------------------------------------------
 
 (defun cmacs-transcribe--launch-next (buffer)
-  "Pop and start the next queued job in BUFFER, if any."
+  "Start the next queued job in BUFFER that can be, if any."
   (with-current-buffer buffer
-    (when cmacs-transcribe--queue
-      (cmacs-transcribe--start-job buffer (pop cmacs-transcribe--queue)))))
+    (while (and cmacs-transcribe--queue
+                (not (cmacs-transcribe--try-start-job
+                      buffer (pop cmacs-transcribe--queue)))))))
 
 (defun cmacs-transcribe--advance (buffer)
   "Launch the next job, then check whether the session finished."
@@ -1356,11 +1427,17 @@ STANDALONE is forwarded to `cmacs-transcribe--finish-summary'."
     (let* ((queued (cl-remove-if-not
                     (lambda (j) (eq (cmacs-transcribe-job-stage j) 'queued))
                     cmacs-transcribe--jobs))
-           (n (max 1 (or (plist-get cmacs-transcribe--options :parallel) 1))))
+           ;; What runs already has its place in the pool.
+           (n (- (max 1 (or (plist-get cmacs-transcribe--options :parallel) 1))
+                 (cl-count-if #'cmacs-transcribe--active-p
+                              cmacs-transcribe--jobs))))
       (setq cmacs-transcribe--queue queued)
       (cmacs-transcribe--start-timer buffer)
-      (dotimes (_ (min n (length queued)))
+      (dotimes (_ (max 0 (min n (length queued))))
         (cmacs-transcribe--launch-next buffer))
+      ;; None may have started: then no sentinel says so.
+      (when queued
+        (cmacs-transcribe--maybe-finish buffer))
       (cmacs-transcribe--render buffer))))
 
 ;;; ---------------------------------------------------------------------
@@ -1634,7 +1711,9 @@ With prefix argument RECURSIVE, search directories recursively."
      ((null job) (user-error "No job on this line"))
      ((cmacs-transcribe--active-p job)
       (user-error "Job is running; press `K' to kill it first"))
-     (t (setq cmacs-transcribe--jobs (delq job cmacs-transcribe--jobs))
+     (t (setq cmacs-transcribe--jobs (delq job cmacs-transcribe--jobs)
+              ;; The pool in progress has a list of its own.
+              cmacs-transcribe--queue (delq job cmacs-transcribe--queue))
         (cmacs-transcribe--render (current-buffer))))))
 
 (defun cmacs-transcribe-kill ()

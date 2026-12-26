@@ -9,7 +9,9 @@
 #ifdef HAVE_CMACS_CAD
 
 #include "lisp.h"
+#include "coding.h"             /* ENCODE_FILE */
 #include "cmacs-cad.h"
+#include "cmacs-media-save.h"
 #include "cmacs-cad-internal.h"
 #include "../glib/cmacs-eval-dispatch.h"
 
@@ -35,13 +37,23 @@ cmacs_cad_error_str (const char *msg)
   xsignal1 (Qcmacs_cad_error, build_string (msg));
 }
 
+/* The file name PATH as the C side needs it: absolute (the process works in
+   another directory than `default-directory', and nothing below Lisp knows
+   what ~ is) and encoded.  Shared via cmacs-cad-internal.h. */
+Lisp_Object
+cmacs_cad_file (Lisp_Object path)
+{
+  CHECK_STRING (path);
+  return ENCODE_FILE (Fexpand_file_name (path, Qnil));
+}
+
 static CadDocument *
 cmacs_cad_doc_require (Lisp_Object path)
 {
   GError *error = NULL;
   CadDocument *document;
 
-  CHECK_STRING (path);
+  path = cmacs_cad_file (path);
   document = cmacs_cad_doc_open (SSDATA (path), &error);
   if (document == NULL)
     cmacs_cad_signal (error);
@@ -130,7 +142,7 @@ SOURCE is hashed exactly as `cmacs-cad-set-source' would store it.  */)
   char *hash;
   Lisp_Object result;
 
-  CHECK_STRING (path);
+  path = cmacs_cad_file (path);
   CHECK_STRING (source);
   hash = cmacs_cad_code_hash (SSDATA (path), SSDATA (source));
   result = build_string (hash);
@@ -173,7 +185,7 @@ DEFUN ("cmacs-cad-doc-close", Fcmacs_cad_doc_close, Scmacs_cad_doc_close,
        doc: /* Drop the cached CAD document for PATH.  */)
   (Lisp_Object path)
 {
-  CHECK_STRING (path);
+  path = cmacs_cad_file (path);
 
   return cmacs_cad_doc_close (SSDATA (path)) ? Qt : Qnil;
 }
@@ -187,7 +199,7 @@ Results become stale until the next evaluation.  */)
 {
   GError *error = NULL;
 
-  CHECK_STRING (path);
+  path = cmacs_cad_file (path);
   CHECK_STRING (source);
 
   if (!cmacs_cad_doc_set_source (SSDATA (path), SSDATA (source), &error))
@@ -229,7 +241,7 @@ document cancels this one; stale completions are dropped.  */)
   GHashTable *overrides;
   uint64_t cookie;
 
-  CHECK_STRING (path);
+  path = cmacs_cad_file (path);
 
   overrides = cmacs_cad_overrides_from_alist (params);
   cookie = cmacs_dispatch_callback_register (callback);
@@ -447,8 +459,10 @@ successful evaluation.  */)
   CadSolid *solid;
   CadFileFormat file_format;
   GError *error = NULL;
+  char *tmp, *message = NULL;
+  gboolean ok;
 
-  CHECK_STRING (out_path);
+  out_path = cmacs_cad_file (out_path);
   CHECK_SYMBOL (format);
 
   solid = cad_document_get_solid (document,
@@ -470,8 +484,14 @@ successful evaluation.  */)
   else
     xsignal1 (Qcmacs_cad_error, build_string ("unknown export format"));
 
-  if (!cad_solid_export_file (solid, SSDATA (out_path), file_format,
-                              NULL, &error))
+  tmp = cmacs_media_save_begin (SSDATA (out_path));
+  ok = cad_solid_export_file (solid, tmp, file_format, NULL, &error);
+  if (!cmacs_media_save_end (tmp, SSDATA (out_path), ok, &message)
+      && error == NULL)
+    g_set_error_literal (&error, G_FILE_ERROR, G_FILE_ERROR_FAILED,
+                         message ? message : "export failed");
+  g_free (message);
+  if (error != NULL)
     cmacs_cad_signal (error);
 
   return Qt;

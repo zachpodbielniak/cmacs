@@ -225,8 +225,9 @@ Without -y or -n ffmpeg asked whether to overwrite, and waited."
                     ((symbol-function 'cmacs-transcode--render) #'ignore)
                     ((symbol-function 'cmacs-transcode--start-timer) #'ignore))
             (dolist (case `((nil 0 ("/nonexistent/b.mp3") skipped)
-                            ;; A second attempt writes over its first.
-                            (nil 1 ("/nonexistent/b.mp3" ,there) running)
+                            ;; An earlier attempt left nothing there: a
+                            ;; file with that name is not its own.
+                            (nil 1 ("/nonexistent/b.mp3") skipped)
                             (t 0 ("/nonexistent/b.mp3" ,there) running)))
               (pcase-let ((`(,overwrite ,tries ,want ,status) case))
                 (setq spawned nil
@@ -673,6 +674,116 @@ mirrors it under the output directory (the album/season use case)."
         (delete-file (concat dir "out/talk.mkv"))
         (call-interactively #'cmacs-transcode-start)
         (should-not asked)))))
+
+;;;; The pool
+
+(defmacro cmacs-transcode-tests--with-pool (n parallel &rest body)
+  "Run BODY in a session of N jobs, PARALLEL at once, with a sleeping ffmpeg.
+Binds `dir' and `jobs'.  The command is a shell that writes half a file
+under the name it is given and then waits for \"go\" to appear in `dir'."
+  (declare (indent 2) (debug t))
+  `(let* ((dir (file-name-as-directory
+                (file-truename (make-temp-file "cmacs-pool" t))))
+          (cmacs-transcode--written (make-hash-table :test #'equal))
+          (buf (generate-new-buffer " *transcode-pool*")))
+     (unwind-protect
+         (with-current-buffer buf
+           (cmacs-transcode-mode)
+           (setq cmacs-transcode--kind 'audio
+                 cmacs-transcode--backend 'host
+                 cmacs-transcode--options
+                 (plist-put (plist-put (cmacs-transcode--default-options 'audio)
+                                       :parallel ,parallel)
+                            :overwrite t)
+                 cmacs-transcode--jobs
+                 (cl-loop for i below ,n collect
+                          (cmacs-transcode-job-create
+                           :input (format "%sin%d.wav" dir i)
+                           :output (format "%sout%d.mp3" dir i))))
+           (cl-letf (((symbol-function 'cmacs-transcode--session-execution)
+                      (lambda () 'local))
+                     ((symbol-function 'cmacs-transcode--command)
+                      (lambda (_kind _tool io &rest _)
+                        (list "/bin/sh" "-c"
+                              "echo half > \"$1\"; while [ ! -e \"$2\" ]; \
+do sleep 0.05; done; echo whole >> \"$1\""
+                              "sh" (plist-get io :out) (concat dir "go"))))
+                     ((symbol-function 'message) #'ignore))
+             (let ((jobs cmacs-transcode--jobs))
+               ,@body)))
+       (kill-buffer buf)
+       (delete-directory dir t))))
+
+(defun cmacs-transcode-tests--status ()
+  "The status of every job of the session."
+  (mapcar #'cmacs-transcode-job-status cmacs-transcode--jobs))
+
+(defun cmacs-transcode-tests--until (pred)
+  "Wait up to ten seconds for PRED."
+  (let ((end (+ (float-time) 10)))
+    (while (and (not (funcall pred)) (< (float-time) end))
+      (accept-process-output nil 0.05))
+    (should (funcall pred))))
+
+(ert-deftest cmacs-transcode-test-pool-counts-what-runs ()
+  "Starting again does not run more than was asked for, and `d' removes."
+  (cmacs-transcode-tests--skip-unless-loaded)
+  (cmacs-transcode-tests--with-pool 4 1
+    (cmacs-transcode--run buf)
+    (cmacs-transcode--run buf)
+    (cmacs-transcode--run buf)
+    (should (equal (cmacs-transcode-tests--status)
+                   '(running queued queued queued)))
+    ;; The next in line is taken out while the first runs.
+    (cl-letf (((symbol-function 'cmacs-transcode--job-at-point)
+               (lambda () (nth 1 jobs))))
+      (cmacs-transcode-remove))
+    ;; Raising the number tops the pool up.
+    (setq cmacs-transcode--options
+          (plist-put cmacs-transcode--options :parallel 2))
+    (cmacs-transcode--run buf)
+    (should (equal (cmacs-transcode-tests--status) '(running running queued)))
+    (write-region "" nil (concat dir "go") nil 'silent)
+    (cmacs-transcode-tests--until
+     (lambda () (equal (cmacs-transcode-tests--status) '(done done done))))
+    (should-not (file-exists-p (concat dir "out1.mp3")))
+    (should (file-exists-p (concat dir "out3.mp3")))))
+
+(ert-deftest cmacs-transcode-test-pool-blames-the-right-job ()
+  "A job that cannot start fails itself, and the rest go on."
+  (cmacs-transcode-tests--skip-unless-loaded)
+  (cmacs-transcode-tests--with-pool 3 1
+    (write-region "" nil (concat dir "file") nil 'silent)
+    (setf (cmacs-transcode-job-output (nth 1 jobs))
+          (concat dir "file/below/x.mp3"))
+    (write-region "" nil (concat dir "go") nil 'silent)
+    (cmacs-transcode--run buf)
+    (cmacs-transcode-tests--until
+     (lambda () (equal (cmacs-transcode-tests--status) '(done failed done))))))
+
+(ert-deftest cmacs-transcode-test-half-a-file-has-no-name ()
+  "A killed job leaves neither half an output nor the old one spoiled."
+  (cmacs-transcode-tests--skip-unless-loaded)
+  (cmacs-transcode-tests--with-pool 2 2
+    (write-region "old" nil (concat dir "out1.mp3") nil 'silent)
+    (cmacs-transcode--run buf)
+    (cmacs-transcode-tests--until
+     (lambda () (= 2 (length (directory-files dir nil "\\`\\.cmacs-transcode")))))
+    (should-not (file-exists-p (concat dir "out0.mp3")))
+    (dolist (j jobs)
+      (cl-letf (((symbol-function 'cmacs-transcode--job-at-point)
+                 (lambda () j)))
+        (cmacs-transcode-kill)))
+    (cmacs-transcode-tests--until
+     (lambda () (equal (cmacs-transcode-tests--status) '(failed failed))))
+    (should-not (file-exists-p (concat dir "out0.mp3")))
+    (should (equal (with-temp-buffer
+                     (insert-file-contents (concat dir "out1.mp3"))
+                     (buffer-string))
+                   "old"))
+    (should-not (directory-files dir nil "\\`\\.cmacs-transcode"))
+    ;; And it is still somebody else's file, to be asked about.
+    (should (cmacs-transcode--unknown-file-p (concat dir "out1.mp3")))))
 
 (provide 'cmacs-transcode-tests)
 ;;; cmacs-transcode-tests.el ends here

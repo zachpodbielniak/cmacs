@@ -12,6 +12,7 @@
 #ifdef HAVE_CMACS_VIDSTUDIO
 
 #include "cmacs-vidstudio-proj.h"
+#include "cmacs-media-save.h"
 #include <libregnum.h>
 #include <string.h>
 #include <math.h>
@@ -66,9 +67,9 @@ typedef struct
 } VidShapeKey;
 
 /* The state behind a skeleton2d clip's pose callback.  Owned by the
-   LrgReelSkeleton2DClip (freed by the pose func's destroy notify), so a
-   split's tail -- which shares the clip -- shares it too; VidSeg.skel is a
-   borrowed pointer, valid while the seg holds its clip ref.  Every field
+   LrgReelSkeleton2DClip (freed by the pose func's destroy notify);
+   VidSeg.skel is a borrowed pointer, valid while the seg holds its clip
+   ref, and a split gives its tail a copy.  Every field
    is written on the main thread between renders and only read by the
    callback, which libregnum runs under its skeleton render lock. */
 typedef struct
@@ -119,6 +120,8 @@ typedef struct
   int                 n_params;
   double              in_sec, out_sec;   /* video slice */
   VidSkel            *skel;     /* skeleton2d clips only; borrowed */
+  LrgReelVideoSource *source;   /* owned; the video a clip shows, also when
+                                   it is nested in a loop or a freeze */
 } VidSeg;
 
 /* One animatable channel = a keyframe curve for a (param, effect, prop). */
@@ -211,6 +214,7 @@ vidseg_clear (gpointer p)
 {
   VidSeg *s = p;
   g_clear_object (&s->clip);
+  g_clear_object (&s->source);
   g_clear_object (&s->trans);
   g_clear_pointer (&s->keys, g_array_unref);
   g_clear_pointer (&s->curves, g_ptr_array_unref);
@@ -247,7 +251,9 @@ cmacs_vidstudio_proj_new (int w, int h, double fps)
 {
   CmacsVidProject *p;
 
-  if (w <= 0 || h <= 0 || fps <= 0.0)
+  /* A frame that cannot be allocated is a crash in raylib, not an error. */
+  if (w <= 0 || h <= 0 || fps <= 0.0
+      || (gint64) w * h > CMACS_VIDSTUDIO_MAX_PIXELS)
     return NULL;
   p = g_new0 (CmacsVidProject, 1);
   p->width = w;
@@ -421,6 +427,66 @@ seg_params (CmacsVidProject *p, gint id, int n, double a, double b, double c,
   s->params[0] = a; s->params[1] = b; s->params[2] = c; s->params[3] = d;
 }
 
+/* Record the video SRC that seg ID shows. */
+static void
+seg_source (CmacsVidProject *p, gint id, LrgReelVideoSource *src)
+{
+  VidTrack *t = NULL;
+  guint si = 0;
+
+  if (find_seg (p, id, &t, &si))
+    g_set_object (&g_array_index (t->segs, VidSeg, si).source, src);
+}
+
+/* Whether ffprobe finds a picture stream in the file PATH.  libregnum
+   takes ffprobe's answer for granted: for a sound file, a text file or a
+   missing one it says nothing at all, and lrg_reel_video_source_new_from_file
+   then searches a NULL string.  So nothing may be handed to it before this
+   says yes.  Without ffprobe libregnum reports the error itself. */
+static gboolean
+video_file_ok (const char *path, char **error_msg)
+{
+  g_autofree char *ffprobe = g_find_program_in_path ("ffprobe");
+  g_autofree char *out = NULL;
+  g_autofree char *errout = NULL;
+  const char *argv[] = { ffprobe, "-v", "error", "-select_streams", "v:0",
+                         "-show_entries", "stream=width,height",
+                         "-of", "default=noprint_wrappers=1", path, NULL };
+
+  if (ffprobe == NULL)
+    return TRUE;
+  if (path == NULL || !g_file_test (path, G_FILE_TEST_EXISTS))
+    {
+      if (error_msg)
+        *error_msg = g_strdup_printf ("no such file: %s", path ? path : "");
+      return FALSE;
+    }
+  if (g_spawn_sync (NULL, (char **) argv, NULL, G_SPAWN_DEFAULT, NULL, NULL,
+                    &out, &errout, NULL, NULL)
+      && out != NULL && strstr (out, "width=") != NULL)
+    return TRUE;
+  if (error_msg)
+    *error_msg = g_strdup_printf ("no video in %s%s%s", path,
+                                  errout && *errout ? ": " : "",
+                                  errout ? g_strstrip (errout) : "");
+  return FALSE;
+}
+
+/* The one way a video file becomes a clip here. */
+static LrgReelVideoClip *
+open_video (const char *path, char **error_msg)
+{
+  LrgReelVideoClip *clip;
+  g_autoptr (GError) err = NULL;
+
+  if (!video_file_ok (path, error_msg))
+    return NULL;
+  clip = lrg_reel_video_clip_new_from_file (path, &err);
+  if (clip == NULL && error_msg)
+    *error_msg = g_strdup (err ? err->message : "could not load video");
+  return clip;
+}
+
 gint
 cmacs_vidstudio_proj_add_solid_clip (CmacsVidProject *p, guint track,
                                      int duration, guint8 r, guint8 g,
@@ -534,7 +600,7 @@ cmacs_vidstudio_proj_add_caption (CmacsVidProject *p, guint track, int duration,
 typedef struct
 {
   char          *text;          /* owned plain UTF-8 string */
-  LrgTextEffect *effect;        /* owned, or NULL for no animation */
+  int            effect_type;   /* an LrgTextEffectType, 0 for none */
   int            font_size;
   GrlColor       color;
   gfloat         x, y;
@@ -551,16 +617,22 @@ animtext_render (LrgReelClip *clip, LrgReelContext *ctx,
   const char *p;
   guint idx = 0;
   gfloat penx;
+  g_autoptr (LrgTextEffect) effect = NULL;
   (void) clip;
 
   if (img == NULL || a->text == NULL)
     return;
   penx = a->x;
-  /* Reset + advance to the absolute clip time so seeking is deterministic. */
-  if (a->effect != NULL)
+  /* The effect holds the time it is drawn at, and an export draws several
+     frames at once on its own threads, so every frame has one of its own,
+     advanced to the absolute clip time. */
+  if (a->effect_type > 0)
     {
-      lrg_text_effect_reset (a->effect);
-      lrg_text_effect_update (a->effect,
+      effect = lrg_text_effect_new ((LrgTextEffectType) a->effect_type);
+      lrg_text_effect_set_char_count
+        (effect, (guint) MAX (1, g_utf8_strlen (a->text, -1)));
+      lrg_text_effect_reset (effect);
+      lrg_text_effect_update (effect,
                               fps > 0.0 ? (gfloat) (frame / fps) : 0.0f);
     }
   for (p = a->text; *p != '\0'; p = g_utf8_next_char (p), idx++)
@@ -573,8 +645,8 @@ animtext_render (LrgReelClip *clip, LrgReelContext *ctx,
       g_autoptr (GrlVector2) m = NULL;
       ch[clen] = '\0';
       m = grl_image_measure_text_bitmap (ch, a->font_size);
-      if (a->effect != NULL)
-        lrg_text_effect_apply (a->effect, idx, &ox, &oy, &r, &g, &b, &al);
+      if (effect != NULL)
+        lrg_text_effect_apply (effect, idx, &ox, &oy, &r, &g, &b, &al);
       if (al > 0)                       /* typewriter hides chars via alpha 0 */
         {
           GrlColor col;
@@ -591,8 +663,22 @@ animtext_free (gpointer user_data)
 {
   CmacsVidAnimText *a = user_data;
   g_free (a->text);
-  g_clear_object (&a->effect);
   g_free (a);
+}
+
+static LrgReelClip *
+animtext_clip_new (CmacsVidProject *p, const char *text, int font_size,
+                   int effect_type, guint8 r, guint8 g, guint8 b, guint8 a)
+{
+  CmacsVidAnimText *at = g_new0 (CmacsVidAnimText, 1);
+
+  at->text = g_strdup (text ? text : "");
+  at->effect_type = effect_type;
+  at->font_size = font_size > 0 ? font_size : 32;
+  at->color.r = r; at->color.g = g; at->color.b = b; at->color.a = a;
+  at->x = 20.0f;
+  at->y = (gfloat) (p->height / 2 - at->font_size / 2);
+  return lrg_reel_clip_new_with_func (animtext_render, at, animtext_free);
 }
 
 /* EFFECT_TYPE is an LrgTextEffectType (0 none, 1 shake, 2 wave, 3 rainbow,
@@ -603,62 +689,58 @@ cmacs_vidstudio_proj_add_rich_text_clip (CmacsVidProject *p, guint track,
                                          int font_size, int effect_type,
                                          guint8 r, guint8 g, guint8 b, guint8 a)
 {
-  CmacsVidAnimText *at = g_new0 (CmacsVidAnimText, 1);
   LrgReelClip *clip;
   gint id;
-  long nchars;
 
-  at->text = g_strdup (text ? text : "");
-  at->font_size = font_size > 0 ? font_size : 32;
-  at->color.r = r; at->color.g = g; at->color.b = b; at->color.a = a;
-  at->x = 20.0f;
-  at->y = (gfloat) (p->height / 2 - at->font_size / 2);
-  if (effect_type > 0)
-    {
-      at->effect = lrg_text_effect_new ((LrgTextEffectType) effect_type);
-      nchars = g_utf8_strlen (at->text, -1);
-      lrg_text_effect_set_char_count (at->effect, (guint) MAX (1, nchars));
-    }
-  clip = lrg_reel_clip_new_with_func (animtext_render, at, animtext_free);
+  clip = animtext_clip_new (p, text, font_size, effect_type, r, g, b, a);
   id = append_clip (p, track, clip, duration);
   seg_meta (p, id, CMACS_VID_KIND_RICH_TEXT, text, r, g, b, a, 0, 0);
   seg_params (p, id, 2, font_size, effect_type, 0, 0);
   return id;
 }
 
-/* Wrap a video source in a loop or freeze sequence (a nested clip).  MODE 0 =
-   loop (repeat every LOOP_FRAMES over DURATION); MODE 1 = freeze (hold the
-   frame at PARAM seconds).  DURATION is the on-timeline length in frames. */
-static gint
-proj_add_sequence_video (CmacsVidProject *p, guint track, const char *path,
-                         int duration, int mode, double param,
-                         char **error_msg)
+/* VCLIP in a loop or freeze sequence.  MODE 0 = loop, repeating every PARAM
+   seconds (0: every DURATION frames); MODE 1 = freeze, holding the frame at
+   PARAM seconds. */
+static LrgReelClip *
+sequence_clip_new (CmacsVidProject *p, LrgReelVideoClip *vclip, int duration,
+                   int mode, double param)
 {
-  LrgReelVideoClip *vclip;
-  LrgReelVideoSource *src;
   LrgReelSequence *seq;
-  g_autoptr (GError) err = NULL;
-  gint id;
 
-  vclip = lrg_reel_video_clip_new_from_file (path, &err);
-  if (vclip == NULL)
-    { if (error_msg)
-        *error_msg = g_strdup (err ? err->message : "could not load video");
-      return -1; }
-  src = lrg_reel_video_clip_get_source (vclip);
-  lrg_reel_video_source_set_async_decode (src, TRUE);
-  lrg_reel_video_source_get_frame_count (src);
   if (mode == 1)
     seq = lrg_reel_sequence_new_freeze ((gint) (param * p->fps + 0.5));
   else
     seq = lrg_reel_sequence_new_loop (param > 0.0 ? (gint) (param * p->fps + 0.5)
                                                   : duration, 0);
   lrg_reel_sequence_add_child (seq, LRG_REEL_CLIP (vclip));
-  g_object_unref (vclip);                 /* the sequence holds a ref now */
-  id = append_clip (p, track, LRG_REEL_CLIP (seq), duration);
+  return LRG_REEL_CLIP (seq);
+}
+
+/* Wrap a video source in a loop or freeze sequence (a nested clip); MODE and
+   PARAM as above.  DURATION is the on-timeline length in frames. */
+static gint
+proj_add_sequence_video (CmacsVidProject *p, guint track, const char *path,
+                         int duration, int mode, double param,
+                         char **error_msg)
+{
+  g_autoptr (LrgReelVideoClip) vclip = NULL;
+  LrgReelVideoSource *src;
+  gint id;
+
+  vclip = open_video (path, error_msg);
+  if (vclip == NULL)
+    return -1;
+  src = lrg_reel_video_clip_get_source (vclip);
+  lrg_reel_video_source_set_async_decode (src, TRUE);
+  lrg_reel_video_source_get_frame_count (src);
+  id = append_clip (p, track,
+                    sequence_clip_new (p, vclip, duration, mode, param),
+                    duration);
   seg_meta (p, id, mode == 1 ? CMACS_VID_KIND_FREEZE : CMACS_VID_KIND_LOOP,
             path, 0, 0, 0, 0, 0, 0);
   seg_params (p, id, 1, param, 0, 0, 0);
+  seg_source (p, id, src);
   return id;
 }
 
@@ -1088,17 +1170,13 @@ cmacs_vidstudio_proj_set_skeleton2d_lip_sync (CmacsVidProject *p,
 #undef LIP_FAIL
 }
 
-gboolean
-cmacs_vidstudio_proj_add_skeleton2d_shape_key (CmacsVidProject *p,
-                                               gint clip_id, const char *slot,
-                                               const char *shape, double time,
-                                               double weight)
+/* Key blend shape SHAPE of SLOT at clip second TIME to WEIGHT. */
+static void
+skel_add_shape_key (VidSkel *k, const char *slot, const char *shape,
+                    double time, double weight)
 {
-  VidSkel *k = skel_of (p, clip_id);
   VidShapeKey key;
 
-  if (k == NULL || slot == NULL || shape == NULL || time < 0.0)
-    return FALSE;
   if (k->shapes == NULL)
     {
       k->shapes = lrg_skeleton2d_clip_new ("cmacs-shape-keys");
@@ -1114,6 +1192,19 @@ cmacs_vidstudio_proj_add_skeleton2d_shape_key (CmacsVidProject *p,
   key.time = time;
   key.weight = CLAMP (weight, 0.0, 1.0);
   g_array_append_val (k->shape_keys, key);
+}
+
+gboolean
+cmacs_vidstudio_proj_add_skeleton2d_shape_key (CmacsVidProject *p,
+                                               gint clip_id, const char *slot,
+                                               const char *shape, double time,
+                                               double weight)
+{
+  VidSkel *k = skel_of (p, clip_id);
+
+  if (k == NULL || slot == NULL || shape == NULL || time < 0.0)
+    return FALSE;
+  skel_add_shape_key (k, slot, shape, time, weight);
   p->dirty = TRUE;
   return TRUE;
 }
@@ -1209,15 +1300,10 @@ cmacs_vidstudio_proj_add_video_clip (CmacsVidProject *p, guint track,
   LrgReelVideoSource *src;
   double src_dur, in, out;
   int frames;
-  g_autoptr (GError) err = NULL;
 
-  clip = lrg_reel_video_clip_new_from_file (path, &err);
+  clip = open_video (path, error_msg);
   if (clip == NULL)
-    {
-      if (error_msg)
-        *error_msg = g_strdup (err ? err->message : "could not load video");
-      return -1;
-    }
+    return -1;
   src = lrg_reel_video_clip_get_source (clip);
 
   /* Resolve whole-video / in-out slice.  get_duration is ffprobe-derived at
@@ -1248,8 +1334,10 @@ cmacs_vidstudio_proj_add_video_clip (CmacsVidProject *p, guint track,
   lrg_reel_video_source_set_async_decode (src, TRUE);
   lrg_reel_video_source_get_frame_count (src);
   {
+    g_autoptr (LrgReelVideoSource) keep = g_object_ref (src);
     gint id = append_clip (p, track, LRG_REEL_CLIP (clip), frames);
     seg_meta (p, id, CMACS_VID_KIND_VIDEO, path, 0, 0, 0, 0, in, out);
+    seg_source (p, id, keep);
     return id;
   }
 }
@@ -1542,16 +1630,43 @@ cmacs_vidstudio_proj_export_still (CmacsVidProject *p, int frame,
   LrgReelRenderer *r;
   g_autoptr (GError) err = NULL;
   gboolean ok;
+  guint ti, si;
+  char *tmp;
 
   if (p == NULL || path == NULL)
     return FALSE;
+  /* A video still decoding is drawn as a dark placeholder.  This runs on
+     the main thread, so say so rather than wait for ffmpeg or write that. */
+  for (ti = 0; ti < p->tracks->len; ti++)
+    {
+      VidTrack *t = g_ptr_array_index (p->tracks, ti);
+
+      for (si = 0; si < t->segs->len; si++)
+        {
+          VidSeg *s = &g_array_index (t->segs, VidSeg, si);
+          int start = cmacs_vidstudio_proj_clip_start_frame (p, (gint) s->id);
+
+          if (s->source != NULL && frame >= start
+              && frame < start + s->duration
+              && !lrg_reel_video_source_is_decoded (s->source))
+            {
+              if (error_msg)
+                *error_msg = g_strdup_printf ("clip #%u is still decoding;"
+                                              " try again when it is ready",
+                                              s->id);
+              return FALSE;
+            }
+        }
+    }
   proj_rebuild (p);
+  proj_apply_animation (p, frame);
   r = lrg_reel_renderer_new (p->reel);
-  ok = lrg_reel_renderer_render_still (r, frame, path, &err);
+  tmp = cmacs_media_save_begin (path);
+  ok = lrg_reel_renderer_render_still (r, frame, tmp, &err);
   g_object_unref (r);
   if (!ok && error_msg)
     *error_msg = g_strdup (err ? err->message : "still export failed");
-  return ok;
+  return cmacs_media_save_end (tmp, path, ok, error_msg);
 }
 
 void
@@ -1568,6 +1683,14 @@ cmacs_vidstudio_proj_set_export_threads (CmacsVidProject *p, int threads)
 {
   if (p == NULL) return;
   p->export_threads = threads > 0 ? threads : 0;   /* 0 = CPU count, <= 16 */
+}
+
+void
+cmacs_vidstudio_proj_export_quality (CmacsVidProject *p, int *crf,
+                                     int *bitrate_kbps)
+{
+  *crf = p ? p->export_crf : -1;
+  *bitrate_kbps = p ? p->export_bitrate : 0;
 }
 
 int
@@ -1766,11 +1889,9 @@ cmacs_vidstudio_proj_add_audio_extract_file (CmacsVidProject *p,
   VidAudioSeg a;
   g_autoptr (GError) err = NULL;
 
-  clip = lrg_reel_video_clip_new_from_file (video_path, &err);
+  clip = open_video (video_path, error_msg);
   if (clip == NULL)
-    { if (error_msg)
-        *error_msg = g_strdup (err ? err->message : "could not load video");
-      return -1; }
+    return -1;
   src = lrg_reel_video_clip_get_source (clip);
   if (!lrg_reel_video_source_get_has_audio (src))
     { g_object_unref (clip);
@@ -1877,17 +1998,19 @@ cmacs_vidstudio_proj_export_audio (CmacsVidProject *p, const char *path,
   LrgWaveData *w;
   g_autoptr (GError) err = NULL;
   gboolean ok;
+  char *tmp;
 
   if (p == NULL || path == NULL) return FALSE;
   w = proj_mix_audio (p);
   if (w == NULL)
     { if (error_msg) *error_msg = g_strdup ("no audio to export"); return FALSE; }
-  ax = lrg_reel_audio_exporter_new (path, (LrgReelAudioFormat) format);
+  tmp = cmacs_media_save_begin (path);
+  ax = lrg_reel_audio_exporter_new (tmp, (LrgReelAudioFormat) format);
   ok = lrg_reel_audio_exporter_export (ax, w, &err);
   if (!ok && error_msg)
     *error_msg = g_strdup (err ? err->message : "audio export failed");
   g_object_unref (ax);
-  return ok;
+  return cmacs_media_save_end (tmp, path, ok, error_msg);
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -2424,7 +2547,7 @@ proj_has_video (CmacsVidProject *p)
     {
       VidTrack *t = g_ptr_array_index (p->tracks, ti);
       for (si = 0; si < t->segs->len; si++)
-        if (LRG_IS_REEL_VIDEO_CLIP (g_array_index (t->segs, VidSeg, si).clip))
+        if (g_array_index (t->segs, VidSeg, si).source != NULL)
           return TRUE;
     }
   return FALSE;
@@ -2611,6 +2734,285 @@ cmacs_vidstudio_proj_refresh_all_video_durations (CmacsVidProject *p)
   return any;
 }
 
+/* Copy the settings of effect SRC onto DST, a new one of the same type. */
+static void
+clone_effect (LrgReelEffect *src, LrgReelEffect *dst)
+{
+  guint n = 0, i;
+  GParamSpec **specs
+    = g_object_class_list_properties (G_OBJECT_GET_CLASS (src), &n);
+
+  for (i = 0; i < n; i++)
+    {
+      GValue v = G_VALUE_INIT;
+
+      if (!(specs[i]->flags & G_PARAM_READABLE)
+          || !(specs[i]->flags & G_PARAM_WRITABLE)
+          || (specs[i]->flags & G_PARAM_CONSTRUCT_ONLY))
+        continue;
+      g_value_init (&v, G_PARAM_SPEC_VALUE_TYPE (specs[i]));
+      g_object_get_property (G_OBJECT (src), specs[i]->name, &v);
+      g_object_set_property (G_OBJECT (dst), specs[i]->name, &v);
+      g_value_unset (&v);
+    }
+  g_free (specs);
+}
+
+/* A copy of skeleton state K for seg SEG_ID, with layers of its own.  The
+   lip-sync clip is only ever replaced, never changed, so it is shared. */
+static VidSkel *
+skel_clone (const VidSkel *k, guint seg_id)
+{
+  VidSkel *n = g_new0 (VidSkel, 1);
+  guint i;
+
+  *n = *k;
+  n->seg_id = seg_id;
+  n->animation = g_strdup (k->animation);
+  n->blink_slot = g_strdup (k->blink_slot);
+  n->breathe_slot = g_strdup (k->breathe_slot);
+  n->lips = k->lips ? g_object_ref (k->lips) : NULL;
+  n->lip_file = g_strdup (k->lip_file);
+  n->lip_slot = g_strdup (k->lip_slot);
+  n->proc = lrg_skeleton2d_procedural_new ();
+  skel_rebuild_proc (n);
+  n->shapes = NULL;
+  n->shape_keys = NULL;
+  if (k->shape_keys != NULL)
+    for (i = 0; i < k->shape_keys->len; i++)
+      {
+        const VidShapeKey *sk = &g_array_index (k->shape_keys, VidShapeKey, i);
+
+        skel_add_shape_key (n, sk->slot, sk->shape, sk->time, sk->weight);
+      }
+  return n;
+}
+
+/* A clip that looks like the one of S and shares nothing with it that a
+   setter or a keyframe changes.  What was loaded from a file (a picture, a
+   decoded video, captions, a rig) is shared, so nothing is read again and
+   the file may be gone.  *OUT_SKEL is set for a skeleton2d clip, whose
+   state belongs to seg TAIL_ID.  NULL when the kind is unknown. */
+static LrgReelClip *
+seg_clone_clip (CmacsVidProject *p, VidSeg *s, guint tail_id,
+                VidSkel **out_skel)
+{
+  GrlColor col, col2;
+  LrgReelClip *n = NULL;
+  guint i;
+
+  col.r = s->col[0]; col.g = s->col[1]; col.b = s->col[2]; col.a = s->col[3];
+  col2.r = s->col2[0]; col2.g = s->col2[1];
+  col2.b = s->col2[2]; col2.a = s->col2[3];
+  switch (s->kind)
+    {
+    case CMACS_VID_KIND_SOLID:
+      n = LRG_REEL_CLIP (lrg_reel_solid_clip_new (&col));
+      break;
+    case CMACS_VID_KIND_IMAGE:
+      {
+        LrgReelImageClip *o = LRG_REEL_IMAGE_CLIP (s->clip);
+        LrgReelImageClip *c
+          = lrg_reel_image_clip_new_from_image (lrg_reel_image_clip_get_image
+                                                  (o));
+        gint x, y, w, h;
+
+        lrg_reel_image_clip_set_fit (c, lrg_reel_image_clip_get_fit (o));
+        if (lrg_reel_image_clip_get_box (o, &x, &y, &w, &h))
+          lrg_reel_image_clip_set_box (c, x, y, w, h);
+        n = LRG_REEL_CLIP (c);
+        break;
+      }
+    case CMACS_VID_KIND_VIDEO:
+      {
+        LrgReelVideoClip *o = LRG_REEL_VIDEO_CLIP (s->clip);
+        LrgReelVideoClip *c = lrg_reel_video_clip_new_from_source (s->source);
+        gint x, y, w, h;
+
+        lrg_reel_video_clip_set_trim_start
+          (c, lrg_reel_video_clip_get_trim_start (o));
+        lrg_reel_video_clip_set_trim_end
+          (c, lrg_reel_video_clip_get_trim_end (o));
+        lrg_reel_video_clip_set_fit (c, lrg_reel_video_clip_get_fit (o));
+        lrg_reel_video_clip_set_playback_rate
+          (c, lrg_reel_video_clip_get_playback_rate (o));
+        lrg_reel_video_clip_set_loop (c, lrg_reel_video_clip_get_loop (o));
+        if (lrg_reel_video_clip_get_box (o, &x, &y, &w, &h))
+          lrg_reel_video_clip_set_box (c, x, y, w, h);
+        n = LRG_REEL_CLIP (c);
+        break;
+      }
+    case CMACS_VID_KIND_LOOP:
+    case CMACS_VID_KIND_FREEZE:
+      {
+        g_autoptr (LrgReelVideoClip) c
+          = lrg_reel_video_clip_new_from_source (s->source);
+
+        n = sequence_clip_new (p, c, s->duration,
+                               s->kind == CMACS_VID_KIND_FREEZE ? 1 : 0,
+                               s->params[0]);
+        break;
+      }
+    case CMACS_VID_KIND_TEXT:
+      {
+        LrgReelTextClip *c = lrg_reel_text_clip_new (s->asset ? s->asset : "");
+
+        lrg_reel_text_clip_set_color (c, &col);
+        n = LRG_REEL_CLIP (c);
+        break;
+      }
+    case CMACS_VID_KIND_SHAPE_RECT:
+    case CMACS_VID_KIND_SHAPE_CIRCLE:
+      {
+        const double *q = s->params;
+        LrgReelShapeClip *c
+          = s->kind == CMACS_VID_KIND_SHAPE_RECT
+            ? lrg_reel_shape_clip_new_rect ((gint) q[0], (gint) q[1],
+                                            (gint) q[2], (gint) q[3])
+            : lrg_reel_shape_clip_new_circle ((gint) q[0], (gint) q[1],
+                                              (gint) q[2]);
+
+        lrg_reel_shape_clip_set_fill_color (c, &col);
+        n = LRG_REEL_CLIP (c);
+        break;
+      }
+    case CMACS_VID_KIND_CAPTION:
+      {
+        LrgReelCaptionClip *c = lrg_reel_caption_clip_new ();
+
+        lrg_reel_caption_clip_set_track
+          (c, lrg_reel_caption_clip_get_track (LRG_REEL_CAPTION_CLIP (s->clip)));
+        if (s->params[0] > 0.0)
+          lrg_reel_caption_clip_set_font_size (c, (gint) s->params[0]);
+        lrg_reel_caption_clip_set_color (c, &col);
+        n = LRG_REEL_CLIP (c);
+        break;
+      }
+    case CMACS_VID_KIND_GRADIENT:
+      n = LRG_REEL_CLIP (s->params[0] != 0.0
+                         ? lrg_reel_gradient_clip_new_radial (&col, &col2)
+                         : lrg_reel_gradient_clip_new_linear
+                             (&col, &col2, GRL_GRADIENT_AXIS_VERTICAL));
+      break;
+    case CMACS_VID_KIND_RICH_TEXT:
+      n = animtext_clip_new (p, s->asset, (int) s->params[0],
+                             (int) s->params[1], col.r, col.g, col.b, col.a);
+      break;
+    case CMACS_VID_KIND_SKEL2D:
+      {
+        LrgReelSkeleton2DClip *o = LRG_REEL_SKELETON2D_CLIP (s->clip);
+        LrgReelSkeleton2DClip *c
+          = lrg_reel_skeleton2d_clip_new
+              (lrg_reel_skeleton2d_clip_get_skeleton (o),
+               lrg_reel_skeleton2d_clip_get_animation (o));
+        gdouble x = 0.0, y = 0.0, scale = 1.0;
+
+        lrg_reel_skeleton2d_clip_get_placement (o, &x, &y, &scale);
+        lrg_reel_skeleton2d_clip_set_placement (c, x, y, scale);
+        lrg_reel_skeleton2d_clip_set_speed
+          (c, lrg_reel_skeleton2d_clip_get_speed (o));
+        lrg_reel_skeleton2d_clip_set_loop
+          (c, lrg_reel_skeleton2d_clip_get_loop (o));
+        lrg_reel_skeleton2d_clip_set_flip_x
+          (c, lrg_reel_skeleton2d_clip_get_flip_x (o));
+        *out_skel = skel_clone (s->skel, tail_id);
+        lrg_reel_skeleton2d_clip_set_pose_func (c, skel_pose, *out_skel,
+                                                vidskel_free);
+        n = LRG_REEL_CLIP (c);
+        break;
+      }
+    default:
+      return NULL;
+    }
+
+  lrg_reel_clip_set_opacity (n, lrg_reel_clip_get_opacity (s->clip));
+  lrg_reel_clip_set_blend_mode (n, lrg_reel_clip_get_blend_mode (s->clip));
+  lrg_reel_clip_set_anchor (n, lrg_reel_clip_get_anchor_x (s->clip),
+                            lrg_reel_clip_get_anchor_y (s->clip));
+  lrg_reel_clip_set_transform (n, lrg_reel_clip_get_x (s->clip),
+                               lrg_reel_clip_get_y (s->clip),
+                               lrg_reel_clip_get_scale_x (s->clip),
+                               lrg_reel_clip_get_scale_y (s->clip),
+                               lrg_reel_clip_get_rotation (s->clip));
+  for (i = 0; i < lrg_reel_clip_get_n_effects (s->clip); i++)
+    {
+      LrgReelEffect *o = lrg_reel_clip_get_effect (s->clip, i);
+      g_autoptr (LrgReelEffect) fx = g_object_new (G_OBJECT_TYPE (o), NULL);
+
+      clone_effect (o, fx);
+      lrg_reel_clip_add_effect (n, fx);
+    }
+  return n;
+}
+
+/* Whether A and B are keys of the same channel. */
+static gboolean
+vidkey_same_channel (const VidKey *a, const VidKey *b)
+{
+  return a->param == b->param && a->effect_index == b->effect_index
+         && g_strcmp0 (a->prop, b->prop) == 0;
+}
+
+/* Divide the keys of HEAD at AT_FRAME: HEAD keeps those of its own part
+   and TAIL gets the rest, counted from its own start.  Each side also has
+   the key just past the cut of every channel (so TAIL may hold one at a
+   negative frame): the easing that runs across the cut needs both its
+   ends, and this way every frame is exactly what it was. */
+static void
+seg_split_keys (VidSeg *head, VidSeg *tail, int at_frame)
+{
+  GArray *all = head->keys;
+  GArray *side[2];
+  guint i, j;
+  int k;
+
+  if (all == NULL || all->len == 0)
+    return;
+  g_array_sort (all, vidkey_cmp);
+  for (k = 0; k < 2; k++)
+    {
+      side[k] = g_array_new (FALSE, FALSE, sizeof (VidKey));
+      g_array_set_clear_func (side[k], vidkey_clear);
+    }
+  for (i = 0; i < all->len; i++)
+    {
+      const VidKey *key = &g_array_index (all, VidKey, i);
+      gboolean before = key->frame < at_frame;
+      /* The neighbour across the cut: the last one before it, or the
+         first one at or after it. */
+      gboolean edge = TRUE;
+
+      if (before)
+        {
+          for (j = i + 1; j < all->len && edge; j++)
+            {
+              const VidKey *o = &g_array_index (all, VidKey, j);
+              edge = !(vidkey_same_channel (key, o) && o->frame <= at_frame);
+            }
+        }
+      else
+        for (j = 0; j < i && edge; j++)
+          {
+            const VidKey *o = &g_array_index (all, VidKey, j);
+            edge = !(vidkey_same_channel (key, o) && o->frame >= at_frame);
+          }
+      for (k = 0; k < 2; k++)
+        if (edge || (k == 0) == before)
+          {
+            VidKey copy = *key;
+
+            copy.prop = g_strdup (key->prop);
+            if (k == 1)
+              copy.frame -= at_frame;
+            g_array_append_val (side[k], copy);
+          }
+    }
+  g_array_unref (all);
+  head->keys = side[0];
+  tail->keys = side[1];
+  head->keys_dirty = tail->keys_dirty = TRUE;
+}
+
 gint
 cmacs_vidstudio_proj_split_clip (CmacsVidProject *p, gint clip_id, int at_frame)
 {
@@ -2625,11 +3027,14 @@ cmacs_vidstudio_proj_split_clip (CmacsVidProject *p, gint clip_id, int at_frame)
   if (at_frame <= 0 || at_frame >= s->duration)
     return -1;
 
-  /* Tail shares the same source clip (a fresh ref); v1 does not re-trim the
-     source, so the tail replays from the clip's own start. */
+  /* The tail is a clip of its own; v1 does not re-trim the source, so it
+     replays from the clip's own start. */
   memset (&tail, 0, sizeof tail);
+  tail.clip = seg_clone_clip (p, s, p->next_id, &tail.skel);
+  if (tail.clip == NULL)
+    return -1;
   tail.id = p->next_id++;
-  tail.clip = g_object_ref (s->clip);
+  tail.source = s->source ? g_object_ref (s->source) : NULL;
   tail.trans = NULL;
   tail.duration = s->duration - at_frame;
   tail.trans_overlap = 0;
@@ -2642,7 +3047,8 @@ cmacs_vidstudio_proj_split_clip (CmacsVidProject *p, gint clip_id, int at_frame)
   tail.n_params = s->n_params;
   tail.in_sec = s->in_sec;
   tail.out_sec = s->out_sec;
-  tail.skel = s->skel;        /* the shared clip owns it */
+  seg_split_keys (s, &tail, at_frame);
+  lrg_reel_clip_set_duration_in_frames (tail.clip, tail.duration);
 
   s->duration = at_frame;
   lrg_reel_clip_set_duration_in_frames (s->clip, at_frame);
@@ -2678,6 +3084,7 @@ cmacs_vidstudio_proj_move_clip (CmacsVidProject *p, gint clip_id,
   {
     VidSeg *src = &g_array_index (t->segs, VidSeg, si);
     src->clip = NULL;
+    src->source = NULL;
     src->trans = NULL;
     src->keys = NULL;
     src->curves = NULL;
@@ -2712,6 +3119,7 @@ cmacs_vidstudio_proj_remove_clip (CmacsVidProject *p, gint clip_id,
       s = &g_array_index (t->segs, VidSeg, si);
       g_clear_object (&s->trans);
       g_clear_object (&s->clip);
+      g_clear_object (&s->source);
       s->skel = NULL;           /* freed with the clip it belonged to */
       s->clip = LRG_REEL_CLIP (lrg_reel_solid_clip_new (&clear));
       lrg_reel_clip_set_duration_in_frames (s->clip, s->duration);
@@ -2978,15 +3386,12 @@ cmacs_vidstudio_proj_clip_ready (CmacsVidProject *p, gint clip_id)
 {
   VidTrack *t;
   guint si;
-  LrgReelClip *clip;
+  LrgReelVideoSource *src;
 
   if (p == NULL || !find_seg (p, clip_id, &t, &si))
     return TRUE;                /* unknown id: nothing to wait for */
-  clip = g_array_index (t->segs, VidSeg, si).clip;
-  if (LRG_IS_REEL_VIDEO_CLIP (clip))
-    return lrg_reel_video_source_is_decoded
-      (lrg_reel_video_clip_get_source (LRG_REEL_VIDEO_CLIP (clip)));
-  return TRUE;
+  src = g_array_index (t->segs, VidSeg, si).source;
+  return src == NULL || lrg_reel_video_source_is_decoded (src);
 }
 
 /* Block until every video clip has real frames (export correctness: the
@@ -3003,12 +3408,11 @@ proj_wait_video_clips (CmacsVidProject *p)
 
       for (si = 0; si < t->segs->len; si++)
         {
-          LrgReelClip *clip = g_array_index (t->segs, VidSeg, si).clip;
+          LrgReelVideoSource *src
+            = g_array_index (t->segs, VidSeg, si).source;
 
-          if (LRG_IS_REEL_VIDEO_CLIP (clip))
-            lrg_reel_video_source_wait_decoded
-              (lrg_reel_video_clip_get_source (LRG_REEL_VIDEO_CLIP (clip)),
-               NULL);
+          if (src != NULL)
+            lrg_reel_video_source_wait_decoded (src, NULL);
         }
     }
   /* Sources are decoded now, so any whole-video clip whose length ffprobe
@@ -3027,6 +3431,7 @@ cmacs_vidstudio_proj_export_video (CmacsVidProject *p, const char *path,
   LrgReelVideoCodec c;
   g_autoptr (GError) err = NULL;
   gboolean ok;
+  char *tmp;
 
   if (p == NULL || path == NULL)
     return FALSE;
@@ -3041,7 +3446,8 @@ cmacs_vidstudio_proj_export_video (CmacsVidProject *p, const char *path,
   proj_wait_video_clips (p);
   proj_rebuild (p);
   r = lrg_reel_renderer_new (p->reel);
-  ex = lrg_reel_video_exporter_new (path, c);
+  tmp = cmacs_media_save_begin (path);
+  ex = lrg_reel_video_exporter_new (tmp, c);
   if (p->export_preset != NULL)
     lrg_reel_video_exporter_set_preset (ex, p->export_preset);
   lrg_reel_video_exporter_set_show_progress (ex, TRUE);  /* stderr stats */
@@ -3082,7 +3488,7 @@ cmacs_vidstudio_proj_export_video (CmacsVidProject *p, const char *path,
     }
   g_object_unref (ex);
   g_object_unref (r);
-  return ok;
+  return cmacs_media_save_end (tmp, path, ok, error_msg);
 }
 
 gboolean
@@ -3093,15 +3499,17 @@ cmacs_vidstudio_proj_export_gif (CmacsVidProject *p, const char *path,
   LrgReelGifExporter *ex;
   g_autoptr (GError) err = NULL;
   gboolean ok;
+  char *tmp;
 
   if (p == NULL || path == NULL)
     return FALSE;
-  ex = lrg_reel_gif_exporter_new (path, &err);
+  tmp = cmacs_media_save_begin (path);
+  ex = lrg_reel_gif_exporter_new (tmp, &err);
   if (ex == NULL)
     {
       if (error_msg)
         *error_msg = g_strdup (err ? err->message : "could not open GIF");
-      return FALSE;
+      return cmacs_media_save_end (tmp, path, FALSE, error_msg);
     }
   proj_wait_video_clips (p);
   proj_rebuild (p);
@@ -3111,7 +3519,7 @@ cmacs_vidstudio_proj_export_gif (CmacsVidProject *p, const char *path,
     *error_msg = g_strdup (err ? err->message : "export failed");
   g_object_unref (ex);
   g_object_unref (r);
-  return ok;
+  return cmacs_media_save_end (tmp, path, ok, error_msg);
 }
 
 #endif /* HAVE_CMACS_VIDSTUDIO */

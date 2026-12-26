@@ -24,6 +24,7 @@
 (require 'cmacs-media-menu) ; context-built right-click menus (GTK + --lrg)
 (require 'cmacs-evil)       ; Evil/Doom keymap precedence
 (require 'transient)        ; `?' -> keybinding cheat-sheet menu
+(require 'cmacs-media-save)
 
 (defgroup cmacs-vidstudio nil
   "Reel-based video editor."
@@ -682,8 +683,21 @@ clip the user right-clicked on the timeline strip.")
   "Path this project was loaded from / last saved to.")
 
 (defcustom cmacs-vidstudio-autosave-interval 60
-  "Seconds of idle before autosaving a named project to FILE~ (nil disables)."
+  "Seconds of idle before autosaving a named project to FILE~ (nil disables).
+A project buffer that is killed is saved there as well.  Takes effect for
+projects opened afterwards."
   :type '(choice (const :tag "Off" nil) integer))
+
+(defvar-local cmacs-vidstudio--autosave-timer nil)
+(defvar-local cmacs-vidstudio--autosaved nil
+  "The text last written to the project's file or its autosave.")
+
+(defvar-local cmacs-vidstudio--unloaded nil
+  "What of the project's file could not be loaded, as strings.
+Saving over that file would drop it for good, so it is asked about.")
+
+(defvar cmacs-vidstudio--load-problems nil
+  "Collects, while a project is built, what of it could not be loaded.")
 
 (defun cmacs-vidstudio--sx (key data)
   "Value of (KEY VALUE) in the tail of DATA, or nil."
@@ -842,24 +856,28 @@ read the lane as it is now, for paste and duplicate)."
         (when (> ti 0) (cmacs-vidstudio-add-track handle))
         (dolist (clip (cdr tr))
           (when (eq (car-safe clip) 'clip)
-            (ignore-errors (cmacs-vidstudio--replay-clip handle ti clip))))
+            (condition-case err
+                (cmacs-vidstudio--replay-clip handle ti clip)
+              (error (push (cadr err) cmacs-vidstudio--load-problems)))))
         (setq ti (1+ ti))))
     (dolist (seg (cdr (assq 'audio (cdr data))))
       (when (eq (car-safe seg) 'seg)
         (let ((src (cmacs-vidstudio--sx 'source seg)))
           (when src
             (push
-             (ignore-errors
-              (if (cmacs-vidstudio--sx 'extract seg)
-                  ;; audio was extracted from a video: re-extract on load
-                  (cmacs-vidstudio-add-audio-extract-file
-                   handle src (or (cmacs-vidstudio--sx 'from seg) 0)
-                   (or (cmacs-vidstudio--sx 'volume seg) 1.0))
-                (cmacs-vidstudio-add-audio-file
-                 handle src (or (cmacs-vidstudio--sx 'from seg) 0)
-                 (or (cmacs-vidstudio--sx 'volume seg) 1.0)
-                 (or (cmacs-vidstudio--sx 'trim-start seg) 0.0)
-                 (or (cmacs-vidstudio--sx 'trim-end seg) 0.0))))
+             (condition-case err
+                 (if (cmacs-vidstudio--sx 'extract seg)
+                     ;; audio was extracted from a video: re-extract on load
+                     (cmacs-vidstudio-add-audio-extract-file
+                      handle src (or (cmacs-vidstudio--sx 'from seg) 0)
+                      (or (cmacs-vidstudio--sx 'volume seg) 1.0))
+                   (cmacs-vidstudio-add-audio-file
+                    handle src (or (cmacs-vidstudio--sx 'from seg) 0)
+                    (or (cmacs-vidstudio--sx 'volume seg) 1.0)
+                    (or (cmacs-vidstudio--sx 'trim-start seg) 0.0)
+                    (or (cmacs-vidstudio--sx 'trim-end seg) 0.0)))
+               (error (push (cadr err) cmacs-vidstudio--load-problems)
+                      nil))
              audio-ids)
             (let ((in (cmacs-vidstudio--sx 'fade-in seg))
                   (out (cmacs-vidstudio--sx 'fade-out seg)))
@@ -881,11 +899,50 @@ read the lane as it is now, for paste and duplicate)."
   "Write the project to FILE as a .vstudio S-expression."
   (interactive (list (read-file-name "Save .vstudio: " nil nil nil
                                      (or cmacs-vidstudio--file "project.vstudio"))))
-  (with-temp-file file
-    (insert ";; -*- mode: lisp-data -*- cmacs vidstudio project\n")
-    (insert (cmacs-vidstudio-serialize cmacs-vidstudio--handle) "\n"))
-  (setq cmacs-vidstudio--file file)
-  (message "Saved %s" file))
+  (let ((file (expand-file-name file))
+        (text (cmacs-vidstudio--file-text)))
+    (when (and cmacs-vidstudio--unloaded
+               (equal file cmacs-vidstudio--file)
+               (not (yes-or-no-p
+                     (format "Not in the project, and lost by saving: %s.  Save? "
+                             (string-join cmacs-vidstudio--unloaded "; ")))))
+      (user-error "vidstudio: not saved"))
+    (cmacs-media-save-text file text)
+    (setq cmacs-vidstudio--file file
+          cmacs-vidstudio--autosaved text
+          cmacs-vidstudio--unloaded nil)
+    (message "Saved %s" file)))
+
+(defun cmacs-vidstudio--file-text ()
+  "What a .vstudio file of this buffer's project holds."
+  (concat ";; -*- mode: lisp-data -*- cmacs vidstudio project\n"
+          (cmacs-vidstudio-serialize cmacs-vidstudio--handle) "\n"))
+
+(defun cmacs-vidstudio--autosave ()
+  "Write a named project that has changed to FILE~, as a way back."
+  (when (and cmacs-vidstudio-autosave-interval
+             cmacs-vidstudio--file cmacs-vidstudio--handle
+             (fboundp 'cmacs-vidstudio-serialize))
+    (condition-case err
+        (let ((text (cmacs-vidstudio--file-text)))
+          (unless (equal text cmacs-vidstudio--autosaved)
+            (cmacs-media-save-text (concat cmacs-vidstudio--file "~") text)
+            (setq cmacs-vidstudio--autosaved text)))
+      (error (message "vidstudio: autosave failed: %s"
+                      (error-message-string err))))))
+
+(defun cmacs-vidstudio--autosave-start ()
+  "Autosave this buffer's project whenever Emacs has been idle a while."
+  (when (and cmacs-vidstudio-autosave-interval
+             (null cmacs-vidstudio--autosave-timer))
+    (let ((buffer (current-buffer)))
+      (setq cmacs-vidstudio--autosave-timer
+            (run-with-idle-timer
+             cmacs-vidstudio-autosave-interval t
+             (lambda ()
+               (when (buffer-live-p buffer)
+                 (with-current-buffer buffer
+                   (cmacs-vidstudio--autosave)))))))))
 
 (defun cmacs-vidstudio-save ()
   "Save the project to its file, or prompt if unsaved."
@@ -901,15 +958,23 @@ read the lane as it is now, for paste and duplicate)."
   (unless (and (fboundp 'cmacs-vidstudio-supported-p)
                (cmacs-vidstudio-supported-p))
     (user-error "cmacs was not built with --with-cmacs-vidstudio"))
-  (let* ((data (with-temp-buffer
+  (let* ((file (expand-file-name file))
+         (data (with-temp-buffer
                  (insert-file-contents file)
                  (goto-char (point-min))
                  (read (current-buffer))))
+         (cmacs-vidstudio--load-problems nil)
          (handle (cmacs-vidstudio--build-from-sexp data))
+         (problems (nreverse cmacs-vidstudio--load-problems))
          (buffer (cmacs-vidstudio--open-handle
                   handle (format "*vidstudio %s*" (file-name-nondirectory file))
                   file)))
-    (message "Opened %s" file)
+    (with-current-buffer buffer
+      (setq cmacs-vidstudio--unloaded problems
+            cmacs-vidstudio--autosaved (cmacs-vidstudio--file-text)))
+    (if problems
+        (message "Opened %s without: %s" file (string-join problems "; "))
+      (message "Opened %s" file))
     buffer))
 
 ;;;###autoload
@@ -1527,6 +1592,27 @@ silently updates.  Starting play at the end of the timeline rewinds."
 (defvar-local cmacs-vidstudio--export-process nil
   "The running background export process for this project, or nil.")
 
+(defun cmacs-vidstudio--delete-partial (path pid)
+  "Delete what the export child PID left beside PATH when it was killed.
+The exporters write to a name of their own first; see
+cmacs/vidstudio/cmacs-media-save.h."
+  (when (integerp pid)
+    (let ((dir (file-name-directory (file-truename path))))
+      (dolist (f (and (file-directory-p dir)
+                      (directory-files
+                       dir t (format "\\`\\.cmacs-save-%d-" pid) t)))
+        (ignore-errors (delete-file f))))))
+
+(defun cmacs-vidstudio--export-settings-form (handle)
+  "A Lisp form, as text, that gives `h' the export settings of HANDLE.
+They belong to the open project and are not in its file, which is what
+the export child reads."
+  (let ((quality (cmacs-vidstudio-export-quality handle)))
+    (format "(progn (cmacs-vidstudio-set-export-quality h %S %S) \
+(cmacs-vidstudio-set-export-threads h %d))"
+            (car quality) (cdr quality)
+            (cmacs-vidstudio-export-threads handle))))
+
 (defun cmacs-vidstudio--export-async (path export-form what)
   "Export the current project to PATH in a background Emacs subprocess.
 EXPORT-FORM is a Lisp-form string run in the subprocess with `h' bound to the
@@ -1572,6 +1658,7 @@ echoed to the *Messages* buffer every 30 seconds while it runs."
              (when (memq (process-status p) '(exit signal))
                (when (timerp ptimer) (cancel-timer ptimer))
                (ignore-errors (delete-file tmp))
+               (cmacs-vidstudio--delete-partial path (process-id p))
                (let ((ok (and (eq (process-status p) 'exit)
                               (zerop (process-exit-status p))
                               (file-exists-p path))))
@@ -1623,7 +1710,8 @@ default `veryfast' is much quicker than ffmpeg's slow `medium' default."
                           nil t nil nil "veryfast")))
   (cmacs-vidstudio--export-async
    path
-   (format "(progn (cmacs-vidstudio-set-export-preset h %S) (cmacs-vidstudio-export-video h out %d))"
+   (format "(progn %s (cmacs-vidstudio-set-export-preset h %S) (cmacs-vidstudio-export-video h out %d))"
+           (cmacs-vidstudio--export-settings-form cmacs-vidstudio--handle)
            (or preset "veryfast") (or codec 0))
    "video"))
 
@@ -2631,12 +2719,10 @@ playhead after a scrub."
     (cancel-timer cmacs-vidstudio--play-timer))
   (when cmacs-vidstudio--decode-timer
     (cancel-timer cmacs-vidstudio--decode-timer))
+  (when cmacs-vidstudio--autosave-timer
+    (cancel-timer cmacs-vidstudio--autosave-timer))
   ;; Autosave a named project to FILE~ on kill (cheap crash-recovery point).
-  (when (and cmacs-vidstudio--file cmacs-vidstudio--handle
-             (fboundp 'cmacs-vidstudio-serialize))
-    (ignore-errors
-      (with-temp-file (concat cmacs-vidstudio--file "~")
-        (insert (cmacs-vidstudio-serialize cmacs-vidstudio--handle) "\n"))))
+  (cmacs-vidstudio--autosave)
   ;; Detach the viewport before freeing the project (avoid a dangling ctx).
   (when (and cmacs-vidstudio--live
              (fboundp 'cmacs-libregnum-attached-p)
@@ -2678,6 +2764,7 @@ builder) and then wants it on screen."
             cmacs-vidstudio--file file
             cmacs-vidstudio--playhead 0
             cmacs-vidstudio--active-track 0)
+      (cmacs-vidstudio--autosave-start)
       (setq header-line-format
             '(:eval (format " vidstudio %dx%d @%.0ffps  frame %d/%d  track %d"
                             (cmacs-vidstudio-width cmacs-vidstudio--handle)

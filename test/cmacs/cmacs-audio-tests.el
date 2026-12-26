@@ -16,6 +16,17 @@
 (when (cmacs-feature-p 'audio)
   (require 'cmacs-audio))
 
+;; The compiler does not see the `require' above.  Without these a compiled
+;; test would bind `cmacs-audio-capture-source' lexically, and record from
+;; the microphone of whoever runs the suite.
+(defvar cmacs-audio-capture-source)
+(defvar cmacs-audio--mode-line-state)
+(defvar cmacs-audio--pending-recording)
+(defvar cmacs-voice--owners)
+(defvar cmacs-voice--capture)
+(defvar cmacs-voice--timer)
+(defvar cmacs-voice-owner-change-functions)
+
 (ert-deftest cmacs-audio--supported-matches-feature ()
   "`cmacs-feature-p 'audio' agrees with `cmacs-audio-supported-p'."
   (skip-unless (fboundp 'cmacs-audio-supported-p))
@@ -198,6 +209,79 @@ The file does not exist, so nothing is played."
         (should-not closed)
         (cmacs-audio--close-when-done 7 state)
         (should (equal closed '(7)))))))
+
+(ert-deftest cmacs-audio--level-meter-reports ()
+  "A stream with a level meter calls its handlers and answers a level."
+  (skip-unless (cmacs-feature-p 'audio))
+  (let ((h (cmacs-audio--capture-open-1 :source 'test :rate 16000 :channels 1
+                                        :level-meter t))
+        (seen nil))
+    (unwind-protect
+        (progn
+          (cmacs-audio-add-level-handler
+           h (lambda (handle peak rms) (push (list handle peak rms) seen)))
+          (cmacs-audio-start h)
+          (should (cmacs-audio-tests--wait (lambda () seen) 5))
+          (pcase-let ((`(,handle ,peak ,rms) (car seen)))
+            (should (eql handle h))
+            ;; A tone, in dB below full scale.
+            (should (< -60 rms peak 0.1)))
+          (should-not (equal (cmacs-audio-level h) '(0.0 . 0.0))))
+      (cmacs-audio-close h))))
+
+(ert-deftest cmacs-audio--stop-all-tells-the-engine ()
+  "After stop-all nobody believes that they hold the microphone."
+  (skip-unless (and (cmacs-feature-p 'audio) (require 'cmacs-voice nil t)))
+  (let ((cmacs-audio-capture-source 'test)
+        (cmacs-voice--owners nil) (cmacs-voice--capture nil)
+        (cmacs-voice--timer nil) (cmacs-voice-owner-change-functions nil)
+        (log nil))
+    (unwind-protect
+        (progn
+          (cmacs-voice-acquire 'loop :consumer #'ignore
+                               :suspend (lambda () (push 'suspend log))
+                               :resume (lambda () (push 'resume log))
+                               :stop (lambda () (push 'stop log)
+                                       (cmacs-voice-release 'loop)))
+          (cmacs-audio-open-recorder)
+          (should (cmacs-voice-mic-open-p))
+          (setq log nil)
+          (cmacs-audio-stop-all)
+          (should-not (cmacs-voice-owners))
+          (should-not (cmacs-voice-mic-open-p))
+          (should-not (cmacs-audio-list))
+          ;; Ended, not woken up first.
+          (should (equal log '(stop))))
+      (cmacs-voice-stop-all)
+      (mapc #'cmacs-audio-close (cmacs-audio-list)))))
+
+(ert-deftest cmacs-audio--one-open-ended-recording ()
+  "A second recording without an end is refused; the first can be finished."
+  (skip-unless (cmacs-feature-p 'audio))
+  (let* ((cmacs-audio-capture-source 'test)
+         (cmacs-audio--pending-recording nil)
+         (dir (file-name-as-directory (make-temp-file "cmacs-audio-rec" t)))
+         (default-directory dir))
+    (unwind-protect
+        (progn
+          (cmacs-audio-record-to-file "first.wav")
+          (let ((pending cmacs-audio--pending-recording))
+            (should-error (cmacs-audio-record-to-file "second.wav")
+                          :type 'user-error)
+            (should (equal pending cmacs-audio--pending-recording)))
+          (should (= (length (cmacs-audio-list)) 1))
+          (sleep-for 0.3)
+          (cmacs-audio-finish-recording)
+          (should (file-exists-p (expand-file-name "first.wav" dir)))
+          (should-not (cmacs-audio-list)))
+      (mapc #'cmacs-audio-close (cmacs-audio-list))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-audio--file-names-become-uris ()
+  "What means something in a URI is encoded in a file name, not in a URI."
+  (should (equal (cmacs-audio--uri "/m/a#b 50% ü?.mp3")
+                 "file:///m/a%23b%2050%25%20%C3%BC%3F.mp3"))
+  (should (equal (cmacs-audio--uri "https://x/y?z#1") "https://x/y?z#1")))
 
 (provide 'cmacs-audio-tests)
 

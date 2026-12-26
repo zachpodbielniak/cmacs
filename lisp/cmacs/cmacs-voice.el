@@ -196,7 +196,7 @@ Any engine will do: whisper, or whatever `cmacs-speech' resolves
 
 (defvar cmacs-voice--owners nil
   "Mic owners, the current one first.  Each is a plist with :id,
-:consumer, :suspend, :resume, :preempt and :exclusive.")
+:consumer, :suspend, :resume, :preempt, :stop and :exclusive.")
 (defvar cmacs-voice--capture nil "The one capture handle, while anyone owns the mic.")
 (defvar cmacs-voice--timer nil "The drain timer.")
 
@@ -263,7 +263,7 @@ file recorder, at whatever rate it likes) and only holds the mic so
 that the always-on loop does not listen in."
   (cl-some (lambda (o) (not (plist-get o :external))) cmacs-voice--owners))
 
-(cl-defun cmacs-voice-acquire (id &key consumer suspend resume preempt
+(cl-defun cmacs-voice-acquire (id &key consumer suspend resume preempt stop
                                    exclusive external)
   "Take the microphone for client ID; CONSUMER is called with each PCM chunk.
 PCM is unibyte S16LE mono at `cmacs-voice-rate'.
@@ -278,6 +278,8 @@ A non-exclusive client acquiring while a push-to-talk client holds the
 mic waits below it, suspended.  EXTERNAL marks an exclusive client that
 records through a stream of its own: it suspends the loop like any
 push-to-talk, is never preempted, and opens no engine capture.
+STOP ends the client for good, for
+`cmacs-voice-stop-all'; without it PREEMPT does.
 Re-acquiring with the same ID replaces
 the entry.  Signals when the microphone cannot be opened, leaving the
 owners as they were.
@@ -288,7 +290,8 @@ PROPS are the keywords above.
   (let* ((old (cmacs-voice-owner))
          (exclusive (or exclusive external))
          (entry (list :id id :consumer consumer :suspend suspend
-                      :resume resume :preempt preempt :exclusive exclusive
+                      :resume resume :preempt preempt :stop stop
+                      :exclusive exclusive
                       :external external))
          (saved cmacs-voice--owners))
     (setq cmacs-voice--owners (cl-remove id cmacs-voice--owners
@@ -349,6 +352,19 @@ Returns non-nil when ID held it."
       (unless (cmacs-voice--needs-capture-p) (cmacs-voice--close-capture))
       (cmacs-voice--changed old)
       t)))
+
+(defun cmacs-voice-stop-all ()
+  "End everything that holds the microphone, and close it.
+The streaming clients go first, so that none is resumed by the end of a
+push-to-talk only to be stopped itself."
+  (dolist (o (append (cl-remove-if (lambda (o) (plist-get o :exclusive))
+                                   cmacs-voice--owners)
+                     (cl-remove-if-not (lambda (o) (plist-get o :exclusive))
+                                       cmacs-voice--owners)))
+    (cmacs-voice--call o (if (plist-get o :stop) :stop :preempt))
+    ;; One that did not let go.
+    (cmacs-voice-release (plist-get o :id)))
+  (cmacs-voice--close-capture))
 
 (defun cmacs-voice--fed-owner ()
   "The owner the engine's capture feeds: the first push-to-talk client,

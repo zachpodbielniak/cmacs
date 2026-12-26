@@ -136,6 +136,12 @@
         ((and (null value) default) default)
         (t (error "%s must be an integer" what))))
 
+(defun cmacs-imgedit-tools--path (path)
+  "Return PATH expanded, or signal when it is missing."
+  (when (or (null path) (string-empty-p path))
+    (error "Missing path"))
+  (expand-file-name path))
+
 (defun cmacs-imgedit-tools--choice (value what choices)
   "Return VALUE if it is one of CHOICES, else signal naming WHAT.
 The message is the C handler's: WHAT must be A|B|C."
@@ -158,7 +164,7 @@ The message is the C handler's: WHAT must be A|B|C."
     ((path string "Image file to open"))
   :group 'imgedit
   :example "emacsctl tool imgedit open --path ~/Pictures/shot.png"
-  (let ((h (cmacs-imgedit-open path)))
+  (let ((h (cmacs-imgedit-open (cmacs-imgedit-tools--path path))))
     (format "handle %d (%dx%d)" h
             (cmacs-imgedit-width h) (cmacs-imgedit-height h))))
 
@@ -170,7 +176,8 @@ The message is the C handler's: WHAT must be A|B|C."
   :destructive t
   :undo 'cmacs-brigade-undo-capture-imgedit-save
   :example "emacsctl tool imgedit save --handle 1 --path /tmp/out.png"
-  (cmacs-imgedit-save (cmacs-imgedit-tools--int handle "handle") path)
+  (cmacs-imgedit-save (cmacs-imgedit-tools--int handle "handle")
+                      (cmacs-imgedit-tools--path path))
   "saved")
 
 (cmacs-brigade-deftool imgedit-info

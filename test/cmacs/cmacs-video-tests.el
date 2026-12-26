@@ -420,6 +420,15 @@ It was painted over whatever buffer had taken its window."
         (when (memql h (cmacs-video-list))
           (cmacs-video-close h))))))
 
+(ert-deftest cmacs-video-test-file-names-become-uris ()
+  "A file name with %, # or ? names that file, not a part of a URI."
+  (let (opened)
+    (cl-letf (((symbol-function 'cmacs-video--standalone-open)
+               (lambda (uri name) (setq opened (list uri name)))))
+      (cmacs-video-open-file "/v/50% off #1?.mp4"))
+    (should (equal opened '("file:///v/50%25%20off%20%231%3F.mp4"
+                            "50% off #1?.mp4")))))
+
 (provide 'cmacs-video-tests)
 
 ;;; cmacs-video-tests.el ends here

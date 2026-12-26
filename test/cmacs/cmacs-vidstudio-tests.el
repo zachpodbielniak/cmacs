@@ -1005,5 +1005,351 @@ The first mix used to be kept when clips were added after it."
           (should (equal before (list (funcall red 60 10)
                                       (funcall red 10 10)))))))))
 
+;;;; Files without a video, saving, exports, splitting
+
+(defun cmacs-vidstudio-tests--make-red (file &optional source)
+  "Make the video FILE of SOURCE (default: two seconds of red) with ffmpeg."
+  (should (eq 0 (call-process "ffmpeg" nil nil nil "-y" "-v" "error"
+                              "-f" "lavfi" "-i"
+                              (or source "color=red:size=32x32:rate=10:duration=2")
+                              "-pix_fmt" "yuv420p" file))))
+
+(defun cmacs-vidstudio-tests--gif-pixel (file)
+  "The first pixel of the first frame of FILE, as (R G B)."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (call-process "ffmpeg" nil '(t nil) nil "-v" "error" "-i" file
+                  "-frames:v" "1" "-f" "rawvideo" "-pix_fmt" "rgb24" "-")
+    (list (char-after 1) (char-after 2) (char-after 3))))
+
+(ert-deftest cmacs-vidstudio-tests-no-video-is-an-error ()
+  "A missing file and one without a picture are errors on every way in.
+libregnum searched the empty answer of ffprobe through a NULL pointer."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (executable-find "ffprobe"))
+  (let* ((dir (make-temp-file "cmvs-none" t))
+         (wav (expand-file-name "tone.wav" dir))
+         (txt (expand-file-name "notes.txt" dir))
+         (gone (expand-file-name "gone.mp4" dir)))
+    (unwind-protect
+        (cmacs-vidstudio-tests--with-proj p 32 32 10.0
+          (cmacs-vidstudio-tests--write-wav wav 0.5 0.1)
+          (write-region "only words" nil txt nil 'silent)
+          (dolist (f (list wav txt gone))
+            (should-error (cmacs-vidstudio-add-video-clip p 0 f nil)
+                          :type 'cmacs-vidstudio-error)
+            (should-error (cmacs-vidstudio-add-loop-clip p 0 f 10 0.5)
+                          :type 'cmacs-vidstudio-error)
+            (should-error (cmacs-vidstudio-add-freeze-clip p 0 f 10 0.5)
+                          :type 'cmacs-vidstudio-error)
+            (should-error (cmacs-vidstudio-add-audio-extract-file p f)
+                          :type 'cmacs-vidstudio-error))
+          (should (= (cmacs-vidstudio-track-clip-count p 0) 0))
+          ;; A project whose video has gone opens without it, and says so.
+          (let* ((cmacs-vidstudio--load-problems nil)
+                 (h (cmacs-vidstudio--build-from-sexp
+                     `(vstudio (width 32) (height 32) (fps 10)
+                               (tracks (track
+                                        (clip (kind 2) (asset ,gone) (dur 5))
+                                        (clip (kind 0) (dur 5)
+                                              (color 1 2 3 255))))
+                               (audio (seg (source ,gone) (extract t)))))))
+            (unwind-protect
+                (progn
+                  (should (= (cmacs-vidstudio-track-clip-count h 0) 1))
+                  (should (= (length cmacs-vidstudio--load-problems) 2))
+                  (should (string-search
+                           "gone.mp4" (car cmacs-vidstudio--load-problems))))
+              (cmacs-vidstudio-free h))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-vidstudio-tests-huge-frame-is-an-error ()
+  "A frame size nothing can hold is refused."
+  (cmacs-vidstudio-tests--skip-unless)
+  (dolist (s '((40000 40000) (2000000000 2) (4294967297 1)))
+    (should-error (cmacs-vidstudio-new (car s) (cadr s) 30)
+                  :type 'cmacs-vidstudio-error)))
+
+(ert-deftest cmacs-vidstudio-tests-save-and-autosave ()
+  "The save commands write the project, whole or not at all."
+  (cmacs-vidstudio-tests--skip-unless)
+  (let* ((dir (file-name-as-directory (make-temp-file "cmvs-save" t)))
+         (default-directory dir)
+         (file (expand-file-name "p.vstudio" dir))
+         (read (lambda (f) (with-temp-buffer (insert-file-contents f)
+                                             (read (current-buffer))))))
+    (unwind-protect
+        (cmacs-vidstudio-tests--with-proj p 32 32 10.0
+          (cmacs-vidstudio-add-solid-clip p 0 10 1 2 3 255)
+          (with-temp-buffer
+            (setq-local cmacs-vidstudio--handle p)
+            (cmacs-vidstudio-save-as "p.vstudio")
+            (should (equal cmacs-vidstudio--file file))
+            (should (eq (car (funcall read file)) 'vstudio))
+            ;; Unchanged: nothing to autosave.  Changed: FILE~.
+            (cmacs-vidstudio--autosave)
+            (should-not (file-exists-p (concat file "~")))
+            (cmacs-vidstudio-add-solid-clip p 0 10 9 9 9 255)
+            (let ((cmacs-vidstudio-autosave-interval nil))
+              (cmacs-vidstudio--autosave)
+              (should-not (file-exists-p (concat file "~"))))
+            (cmacs-vidstudio--autosave)
+            (should (string-search "9 9 9" (format "%S" (funcall read (concat file "~")))))
+            (should-not (string-search "9 9 9" (format "%S" (funcall read file))))
+            ;; A project that cannot be serialized leaves the file alone.
+            (cl-letf (((symbol-function 'cmacs-vidstudio-serialize)
+                       (lambda (_) (error "No"))))
+              (should-error (cmacs-vidstudio-save)))
+            (should (eq (car (funcall read file)) 'vstudio))
+            ;; What could not be loaded is not dropped without a word.
+            (setq cmacs-vidstudio--unloaded '("no such file: x.mp4"))
+            (cl-letf (((symbol-function 'yes-or-no-p) #'ignore))
+              (should-error (cmacs-vidstudio-save) :type 'user-error))
+            (should-not (string-search "9 9 9" (format "%S" (funcall read file))))
+            (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+              (cmacs-vidstudio-save))
+            (should (string-search "9 9 9" (format "%S" (funcall read file)))))
+          (should-not (directory-files dir nil "cmacs-save")))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-vidstudio-tests-autosave-timer-ends-with-the-buffer ()
+  "A project buffer has one idle autosave timer, gone when it is killed."
+  (cmacs-vidstudio-tests--skip-unless)
+  (let ((before (length timer-idle-list)))
+    ;; Not a temporary buffer: those run no `kill-buffer-hook'.
+    (with-current-buffer (generate-new-buffer " *vs*")
+      (cmacs-vidstudio-mode)
+      (cmacs-vidstudio--autosave-start)
+      (cmacs-vidstudio--autosave-start)
+      (should (= (length timer-idle-list) (1+ before)))
+      (kill-buffer))
+    (should (= (length timer-idle-list) before))))
+
+(ert-deftest cmacs-vidstudio-tests-nested-video-is-waited-for ()
+  "Loop and freeze clips are not ready, or exported, before their video is.
+The first exported frame was the dark placeholder."
+  (cmacs-vidstudio-tests--skip-unless)
+  (skip-unless (and (executable-find "ffmpeg") (executable-find "ffprobe")))
+  (let* ((dir (make-temp-file "cmvs-nest" t))
+         (red (expand-file-name "red.mp4" dir)))
+    (unwind-protect
+        (progn
+          ;; Large enough that the decode is still running when asked.
+          (cmacs-vidstudio-tests--make-red
+           red "color=red:size=1280x720:rate=30:duration=4")
+          (dolist (add (list (lambda (p) (cmacs-vidstudio-add-loop-clip
+                                          p 0 red 4 0.5))
+                             (lambda (p) (cmacs-vidstudio-add-freeze-clip
+                                          p 0 red 4 0.5))))
+            (cmacs-vidstudio-tests--with-proj p 32 32 10.0
+              (let ((id (funcall add p))
+                    (out (expand-file-name "o.gif" dir))
+                    (still (make-temp-name (expand-file-name "o" dir))))
+                (setq still (concat still ".png"))
+                (should-not (cmacs-vidstudio-clip-ready-p p id))
+                ;; A still does not wait on this thread, but says why.
+                (should-error (cmacs-vidstudio-export-still p 0 still)
+                              :type 'cmacs-vidstudio-error)
+                (should-not (file-exists-p still))
+                (cmacs-vidstudio-export-gif p out)
+                (should (cmacs-vidstudio-clip-ready-p p id))
+                (pcase-let ((`(,r ,g ,b) (cmacs-vidstudio-tests--gif-pixel out)))
+                  (should (> r 200))
+                  (should (< (max g b) 60)))
+                (cmacs-vidstudio-export-still p 0 still)
+                (should (file-exists-p still))))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-vidstudio-tests-animated-text-exports-alike ()
+  "Parallel export draws animated text the same every time.
+Its threads advanced one shared effect."
+  (cmacs-vidstudio-tests--skip-unless)
+  (let ((dir (make-temp-file "cmvs-text" t))
+        (sums nil))
+    (unwind-protect
+        (progn
+          (dotimes (i 4)
+            (cmacs-vidstudio-tests--with-proj p 160 48 30.0
+              (cmacs-vidstudio-add-rich-text p 0 "typewriter text" 60 20 4
+                                             '(255 255 255 255))
+              (let ((f (expand-file-name (format "%d.gif" i) dir)))
+                (cmacs-vidstudio-export-gif p f)
+                (push (with-temp-buffer
+                        (set-buffer-multibyte nil)
+                        (insert-file-contents-literally f)
+                        (secure-hash 'sha256 (current-buffer)))
+                      sums))))
+          (should (= (length (delete-dups sums)) 1)))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-vidstudio-tests-split-makes-two-clips ()
+  "Head and tail are changed apart, whatever kind of clip was split."
+  (cmacs-vidstudio-tests--skip-unless)
+  (let ((png (make-temp-file "cmvs-img" nil ".png"))
+        (srt (make-temp-file "cmvs-srt" nil ".srt")))
+    (unwind-protect
+        (progn
+          (cmacs-vidstudio-tests--with-proj q 8 8 10.0
+            (cmacs-vidstudio-add-solid-clip q 0 1 200 0 0 255)
+            (cmacs-vidstudio-export-still q 0 png))
+          (write-region "1\n00:00:00,000 --> 00:00:05,000\nHI\n\n" nil srt
+                        nil 'silent)
+          (dolist (add (list
+                        (lambda (p) (cmacs-vidstudio-add-solid-clip
+                                     p 0 20 0 200 0 255))
+                        (lambda (p) (cmacs-vidstudio-add-image-clip p 0 png 20))
+                        (lambda (p) (cmacs-vidstudio-add-text-clip
+                                     p 0 "words" 20 1 2 3 255))
+                        (lambda (p) (cmacs-vidstudio-add-shape-rect
+                                     p 0 20 1 2 9 8 '(5 6 7 255)))
+                        (lambda (p) (cmacs-vidstudio-add-shape-circle
+                                     p 0 20 9 9 5 '(5 6 7 255)))
+                        (lambda (p) (cmacs-vidstudio-add-caption
+                                     p 0 srt 20 '(12 9 8 7 255)))
+                        (lambda (p) (cmacs-vidstudio-add-gradient-clip
+                                     p 0 20 '(1 2 3 255) '(200 100 50 255)))
+                        (lambda (p) (cmacs-vidstudio-add-rich-text
+                                     p 0 "abc" 20 14 2 '(9 9 9 255)))))
+            (cmacs-vidstudio-tests--with-proj p 64 48 10.0
+              (let* ((id (funcall add p))
+                     (_ (cmacs-vidstudio-set-transform p id 3 4 1.5 1.5 10))
+                     (_ (cmacs-vidstudio-add-effect p id 0))
+                     (_ (cmacs-vidstudio-set-effect-param p id 0 '("radius" . 3)))
+                     (tail (cmacs-vidstudio-split-clip p id 8))
+                     (sx (lambda (i)
+                           (cl-remove-if
+                            (lambda (e) (memq (car-safe e) '(id dur)))
+                            (let ((cmacs-vidstudio--handle p))
+                              (cmacs-vidstudio--clip-sexp i))))))
+                (should tail)
+                ;; The same clip twice ...
+                (should (equal (funcall sx id) (funcall sx tail)))
+                (should (equal (cmacs-vidstudio-render-png p 0)
+                               (cmacs-vidstudio-render-png p 8)))
+                ;; ... and not one clip.
+                (cmacs-vidstudio-set-opacity p tail 0.25)
+                (cmacs-vidstudio-set-effect-param p tail 0 '("radius" . 7))
+                (should (string-search "(opacity 1)"
+                                       (replace-regexp-in-string
+                                        "1\\.0" "1" (format "%S" (funcall sx id)))))
+                (should-not (equal (assq 'effects (funcall sx id))
+                                   (assq 'effects (funcall sx tail))))))))
+      (delete-file png)
+      (delete-file srt))))
+
+(ert-deftest cmacs-vidstudio-tests-split-divides-the-keyframes ()
+  "After a split every frame looks as before, easing across the cut too."
+  (cmacs-vidstudio-tests--skip-unless)
+  (cmacs-vidstudio-tests--with-proj p 8 8 10.0
+    (let* ((id (cmacs-vidstudio-add-solid-clip p 0 20 200 200 200 255))
+           (look (lambda () (mapcar (lambda (f)
+                                      (cmacs-vidstudio-frame-pixel p f 4 4))
+                                    (append (number-sequence 0 19)
+                                            '(12 3 8 7)))))
+           before tail)
+      (cmacs-vidstudio-add-keyframe p id 0 0 1.0 2)
+      (cmacs-vidstudio-add-keyframe p id 0 4 0.8 3)
+      (cmacs-vidstudio-add-keyframe p id 0 16 0.1 0)
+      (cmacs-vidstudio-add-keyframe p id 0 19 0.6 0)
+      (setq before (funcall look)
+            tail (cmacs-vidstudio-split-clip p id 8))
+      (should (equal before (funcall look)))
+      (should (equal (list (cmacs-vidstudio-keyframe-count p id)
+                           (cmacs-vidstudio-keyframe-count p tail))
+                     '(3 3)))
+      ;; The keys of one are not those of the other.
+      (cmacs-vidstudio-clear-keyframes p id)
+      (should (= (cmacs-vidstudio-keyframe-count p tail) 3))
+      ;; They survive the file, the one before the cut included.
+      (let ((h (cmacs-vidstudio--build-from-sexp
+                (car (read-from-string (cmacs-vidstudio-serialize p))))))
+        (unwind-protect
+            (should (equal (cmacs-vidstudio-frame-pixel h 12 4 4)
+                           (nth 12 before)))
+          (cmacs-vidstudio-free h))))))
+
+(ert-deftest cmacs-vidstudio-tests-split-video-and-skeleton ()
+  "The tail of a video needs no second decode, and a rig keeps its layers."
+  (cmacs-vidstudio-tests--skip-unless)
+  (when (and (executable-find "ffmpeg") (executable-find "ffprobe"))
+    (let ((red (make-temp-file "cmvs-red" nil ".mp4")))
+      (unwind-protect
+          (cmacs-vidstudio-tests--with-proj p 32 32 10.0
+            (cmacs-vidstudio-tests--make-red red)
+            (let ((v (cmacs-vidstudio-add-video-clip p 0 red nil))
+                  (end (+ (float-time) 30)))
+              (while (and (not (cmacs-vidstudio-clip-ready-p p v))
+                          (< (float-time) end))
+                (sleep-for 0.05))
+              (delete-file red)
+              (let ((tail (cmacs-vidstudio-split-clip p v 5)))
+                (should (cmacs-vidstudio-clip-ready-p p tail))
+                (cmacs-vidstudio-set-opacity p v 0.0)
+                (should (> (nth 0 (cmacs-vidstudio-frame-pixel p 6 9 9)) 200))
+                (should (= (nth 3 (cmacs-vidstudio-frame-pixel p 1 9 9)) 0)))))
+        (ignore-errors (delete-file red)))))
+  (skip-unless (fboundp 'cmacs-vidstudio-skeleton2d-blink))
+  (cmacs-vidstudio-tests--with-face f
+    (cmacs-vidstudio-tests--with-proj p 48 48 10.0
+      (let* ((id (cmacs-vidstudio-tests--face-project p f))
+             (_ (cmacs-vidstudio-skeleton2d-blink p id "mouth" 1.0 2.0 0.2 7))
+             (tail (cmacs-vidstudio-split-clip p id 5))
+             (info (lambda (i) (cmacs-vidstudio-skeleton2d-info p i))))
+        (should (equal (funcall info id) (funcall info tail)))
+        (cmacs-vidstudio-skeleton2d-blink p tail nil)
+        (should (= (plist-get (funcall info id) :procedural-layers) 1))
+        (should (= (plist-get (funcall info tail) :procedural-layers) 0))
+        (should (cmacs-vidstudio-tests--red-p p 7 20 13))
+        ;; Either may go first.
+        (cmacs-vidstudio-remove-clip p id nil)
+        (should (cmacs-vidstudio-tests--red-p p 7 20 13))))))
+
+(ert-deftest cmacs-vidstudio-tests-export-settings-reach-the-child ()
+  "Quality and threads belong to the open project, and the child gets them."
+  (cmacs-vidstudio-tests--skip-unless)
+  (cmacs-vidstudio-tests--with-proj p 16 16 10.0
+    (should (equal (cmacs-vidstudio-export-quality p) '(nil)))
+    (cmacs-vidstudio-set-export-quality p 31 900)
+    (cmacs-vidstudio-set-export-threads p 3)
+    (let (form)
+      (with-temp-buffer
+        (setq-local cmacs-vidstudio--handle p)
+        (cl-letf (((symbol-function 'cmacs-vidstudio--export-async)
+                   (lambda (_path f _what) (setq form f))))
+          (cmacs-vidstudio-export-video-cmd "/x.mp4" 1 "fast")))
+      ;; Run what the child runs, up to the export.
+      (cmacs-vidstudio-tests--with-proj h 16 16 10.0
+        (cl-letf (((symbol-function 'cmacs-vidstudio-export-video) #'ignore))
+          (eval `(let ((h ,h) (out "/x.mp4")) (ignore h out)
+                      ,(car (read-from-string form)))
+                t))
+        (should (equal (cmacs-vidstudio-export-quality h) '(31 . 900)))
+        (should (= (cmacs-vidstudio-export-threads h) 3))))))
+
+(ert-deftest cmacs-vidstudio-tests-failed-export-spares-the-file ()
+  "An export that fails leaves the file it was to replace."
+  (cmacs-vidstudio-tests--skip-unless)
+  (let* ((dir (file-name-as-directory (make-temp-file "cmvs-exp" t)))
+         (default-directory dir))
+    (unwind-protect
+        (cmacs-vidstudio-tests--with-proj p 16 16 10.0
+          (cmacs-vidstudio-add-solid-clip p 0 2 1 2 3 255)
+          (write-region "old" nil "s.nope" nil 'silent)
+          (should-error (cmacs-vidstudio-export-still p 0 "s.nope"))
+          (should (equal (with-temp-buffer (insert-file-contents "s.nope")
+                                           (buffer-string))
+                         "old"))
+          ;; A relative name is one of `default-directory'.
+          (cmacs-vidstudio-export-still p 0 "s.png")
+          (should (file-exists-p (expand-file-name "s.png" dir)))
+          (should-not (directory-files dir nil "cmacs-save"))
+          ;; What a killed child leaves goes with it, and nothing else.
+          (write-region "" nil ".cmacs-save-4711-0.mp4" nil 'silent)
+          (write-region "" nil ".cmacs-save-47-0.mp4" nil 'silent)
+          (cmacs-vidstudio--delete-partial (expand-file-name "o.mp4" dir) 4711)
+          (should (equal (directory-files dir nil "cmacs-save")
+                         '(".cmacs-save-47-0.mp4"))))
+      (delete-directory dir t))))
+
 (provide 'cmacs-vidstudio-tests)
 ;;; cmacs-vidstudio-tests.el ends here

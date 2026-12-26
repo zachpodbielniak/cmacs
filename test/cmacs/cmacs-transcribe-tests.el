@@ -469,5 +469,84 @@ The `c' and `n' keys set them there; only the defcustoms were read."
                                 (list (concat dir (nth 1 case))))))))
       (delete-directory dir t))))
 
+(ert-deftest cmacs-transcribe-test-unwritable-transcript ()
+  "A transcript that cannot be written is kept, and the queue goes on."
+  (cmacs-transcribe-tests--skip-unless-loaded)
+  (let ((dir (file-name-as-directory
+              (file-truename (make-temp-file "cmacs-transcribe-" t))))
+        (cmacs-transcode--written (make-hash-table :test #'equal))
+        (cmacs-transcribe-diarize nil)
+        (cmacs-transcribe-after-transcription-functions nil)
+        (started nil))
+    (unwind-protect
+        (with-temp-buffer
+          (cmacs-transcribe-mode)
+          (setq cmacs-transcribe--options
+                (append (list :summarize nil :parallel 1 :emit-srt t
+                              :subtitle-naming 'base)
+                        cmacs-transcribe--options))
+          (write-region "" nil (concat dir "file") nil 'silent)
+          (setq cmacs-transcribe--jobs
+                (list (cmacs-transcribe-job-create
+                       :input (concat dir "a.mp4") :stage 'transcribing
+                       :txt (concat dir "file/no/a.txt"))
+                      (cmacs-transcribe-job-create
+                       :input (concat dir "b.mp4") :stage 'queued
+                       :txt (concat dir "b.txt")))
+                cmacs-transcribe--queue (cdr cmacs-transcribe--jobs))
+          (cl-letf (((symbol-function 'cmacs-transcribe--start-job)
+                     (lambda (_b j)
+                       (push j started)
+                       (setf (cmacs-transcribe-job-stage j) 'converting)))
+                    ((symbol-function 'cmacs-transcribe--render) #'ignore))
+            (cmacs-transcribe--on-transcribed
+             (current-buffer) (car cmacs-transcribe--jobs)
+             '((:text . "an hour of talk")))
+            (should (equal (mapcar #'cmacs-transcribe-job-stage
+                                   cmacs-transcribe--jobs)
+                           '(failed converting)))
+            (should (equal started (cdr cmacs-transcribe--jobs)))
+            (let ((kept (get-buffer "*transcript: a.mp4*")))
+              (should kept)
+              (should (equal (with-current-buffer kept (buffer-string))
+                             "an hour of talk\n"))
+              (should (string-search
+                       (buffer-name kept)
+                       (cmacs-transcribe-job-note (car cmacs-transcribe--jobs))))
+              (kill-buffer kept))))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-transcribe-test-pool ()
+  "Starting again adds none, `d' takes one out, a job that cannot start fails."
+  (cmacs-transcribe-tests--skip-unless-loaded)
+  (with-temp-buffer
+    (cmacs-transcribe-mode)
+    (setq cmacs-transcribe--options
+          (append (list :parallel 1) cmacs-transcribe--options)
+          cmacs-transcribe--jobs
+          (mapcar (lambda (n) (cmacs-transcribe-job-create
+                               :input (format "/nonexistent/%d.mp4" n)
+                               :stage 'queued))
+                  '(0 1 2 3)))
+    (cl-letf (((symbol-function 'cmacs-transcribe--start-job)
+               (lambda (_b j)
+                 (if (string-search "/2.mp4" (cmacs-transcribe-job-input j))
+                     (error "No such directory")
+                   (setf (cmacs-transcribe-job-stage j) 'converting))))
+              ((symbol-function 'cmacs-transcribe--start-timer) #'ignore)
+              ((symbol-function 'cmacs-transcribe--render) #'ignore))
+      (let ((jobs cmacs-transcribe--jobs)
+            (stages (lambda () (mapcar #'cmacs-transcribe-job-stage
+                                       cmacs-transcribe--jobs))))
+        (dotimes (_ 3) (cmacs-transcribe--run (current-buffer)))
+        (should (equal (funcall stages) '(converting queued queued queued)))
+        (cl-letf (((symbol-function 'cmacs-transcribe--job-at-point)
+                   (lambda () (nth 1 jobs))))
+          (cmacs-transcribe-remove))
+        (setf (cmacs-transcribe-job-stage (car jobs)) 'done)
+        (cmacs-transcribe--advance (current-buffer))
+        (should (equal (funcall stages) '(done failed converting)))
+        (dolist (j jobs) (setf (cmacs-transcribe-job-stage j) 'done))))))
+
 (provide 'cmacs-transcribe-tests)
 ;;; cmacs-transcribe-tests.el ends here

@@ -1168,7 +1168,8 @@ through here with synthetic audio."
   (cmacs-voice-acquire 'loop
                        :consumer #'cmacs-voice-loop--ingest
                        :suspend #'cmacs-voice-loop--suspend
-                       :resume #'cmacs-voice-loop--resume)
+                       :resume #'cmacs-voice-loop--resume
+                       :stop #'cmacs-voice-loop-stop)
   (when (eq (cmacs-voice-detector-start #'cmacs-voice-loop--frame) 'energy)
     (message "Voice: no VAD model, using the energy detector (%s)"
              (substitute-command-keys "\\[cmacs-whisper-download-vad-model]")))

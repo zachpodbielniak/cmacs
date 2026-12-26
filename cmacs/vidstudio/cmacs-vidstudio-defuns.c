@@ -12,6 +12,7 @@
 #ifdef HAVE_CMACS_VIDSTUDIO
 
 #include "lisp.h"
+#include "coding.h"              /* ENCODE_FILE */
 #include "buffer.h"             /* CHECK_BUFFER for viewport-render */
 #include "cmacs-vidstudio-proj.h"
 #ifdef HAVE_CMACS_LIBREGNUM
@@ -76,6 +77,16 @@ vs_int (Lisp_Object v, int dflt)
   return INTEGERP (v) ? (int) XFIXNUM (v) : dflt;
 }
 
+/* The file name PATH as the C side needs it: absolute (the process works in
+   another directory than `default-directory', and nothing below Lisp knows
+   what ~ is) and encoded. */
+static Lisp_Object
+vs_file (Lisp_Object path)
+{
+  CHECK_STRING (path);
+  return ENCODE_FILE (Fexpand_file_name (path, Qnil));
+}
+
 /* NUMBERP -> double; nil/other -> DFLT (used for optional seconds args). */
 static double
 vs_dbl (Lisp_Object v, double dflt)
@@ -101,6 +112,11 @@ DEFUN ("cmacs-vidstudio-new", Fcmacs_vidstudio_new, Scmacs_vidstudio_new,
 
   CHECK_FIXNUM (width);
   CHECK_FIXNUM (height);
+  if (XFIXNUM (width) < 1 || XFIXNUM (height) < 1
+      || XFIXNUM (width) > CMACS_VIDSTUDIO_MAX_PIXELS
+      || XFIXNUM (height) > CMACS_VIDSTUDIO_MAX_PIXELS)
+    xsignal3 (Qcmacs_vidstudio_error,
+              build_string ("invalid frame size"), width, height);
   f = FLOATP (fps) ? XFLOAT_DATA (fps)
                    : (INTEGERP (fps) ? (double) XFIXNUM (fps) : 30.0);
   p = cmacs_vidstudio_proj_new ((int) XFIXNUM (width), (int) XFIXNUM (height),
@@ -239,7 +255,7 @@ LOOP-SECS seconds (nil = the whole duration).  */)
   char *err = NULL;
   gint id;
   CHECK_FIXNUM (track);
-  CHECK_STRING (path);
+  path = vs_file (path);
   id = cmacs_vidstudio_proj_add_loop_clip (vs_lookup (handle),
     (guint) XFIXNUM (track), SSDATA (path), vs_int (duration, 0),
     vs_dbl (loop_secs, 0.0), &err);
@@ -259,7 +275,7 @@ frame at FREEZE-SECS seconds (default 0).  */)
   char *err = NULL;
   gint id;
   CHECK_FIXNUM (track);
-  CHECK_STRING (path);
+  path = vs_file (path);
   id = cmacs_vidstudio_proj_add_freeze_clip (vs_lookup (handle),
     (guint) XFIXNUM (track), SSDATA (path), vs_int (duration, 0),
     vs_dbl (freeze_secs, 0.0), &err);
@@ -316,7 +332,7 @@ out.
   Lisp_Object col = CONSP (font_and_color) ? XCDR (font_and_color) : Qnil;
   int fs = CONSP (font_and_color) ? vs_int (XCAR (font_and_color), 0) : 0;
   CHECK_FIXNUM (track);
-  CHECK_STRING (srt);
+  srt = vs_file (srt);
   id = cmacs_vidstudio_proj_add_caption
     (vs_lookup (handle), (guint) XFIXNUM (track), vs_int (duration, 0),
      SSDATA (srt), fs,
@@ -359,7 +375,7 @@ DEFUN ("cmacs-vidstudio-add-image-clip", Fcmacs_vidstudio_add_image_clip,
   gint id;
 
   CHECK_FIXNUM (track);
-  CHECK_STRING (path);
+  path = vs_file (path);
   id = cmacs_vidstudio_proj_add_image_clip (vs_lookup (handle),
                                             (guint) XFIXNUM (track),
                                             SSDATA (path),
@@ -388,7 +404,7 @@ from the resulting slice.  */)
   double in, out;
 
   CHECK_FIXNUM (track);
-  CHECK_STRING (path);
+  path = vs_file (path);
   /* Back-compat: the 4th arg historically was a DURATION in frames.  If IN/OUT
      are omitted but a positive DURATION is given, treat it as a from-start
      slice of that many frames; otherwise IN-SEC/OUT-SEC drive the slice
@@ -618,6 +634,20 @@ DEFUN ("cmacs-vidstudio-set-export-quality",
   return Qnil;
 }
 
+DEFUN ("cmacs-vidstudio-export-quality",
+       Fcmacs_vidstudio_export_quality,
+       Scmacs_vidstudio_export_quality, 1, 1, 0,
+       doc: /* Return HANDLE's (CRF . BITRATE-KBPS) for the next video export.
+Either is nil when the exporter's default applies.  */)
+  (Lisp_Object handle)
+{
+  int crf, bitrate;
+
+  cmacs_vidstudio_proj_export_quality (vs_lookup (handle), &crf, &bitrate);
+  return Fcons (crf >= 0 ? make_fixnum (crf) : Qnil,
+                bitrate > 0 ? make_fixnum (bitrate) : Qnil);
+}
+
 DEFUN ("cmacs-vidstudio-audio-at", Fcmacs_vidstudio_audio_at,
        Scmacs_vidstudio_audio_at, 2, 2, 0,
        doc: /* Return (ID FROM-FRAME FRAMES EXTRACT-P) for audio clip INDEX,
@@ -655,7 +685,7 @@ DEFUN ("cmacs-vidstudio-add-audio-file", Fcmacs_vidstudio_add_audio_file,
 {
   char *err = NULL;
   gint id;
-  CHECK_STRING (path);
+  path = vs_file (path);
   id = cmacs_vidstudio_proj_add_audio_file (vs_lookup (handle), SSDATA (path),
                                             vs_int (from_frame, 0),
                                             vs_dbl (volume, 1.0),
@@ -677,7 +707,7 @@ FROM-FRAME (default 0) with VOLUME (default 1.0).  */)
 {
   char *err = NULL;
   gint id;
-  CHECK_STRING (path);
+  path = vs_file (path);
   id = cmacs_vidstudio_proj_add_audio_extract_file (vs_lookup (handle),
     SSDATA (path), vs_int (from_frame, 0), vs_dbl (volume, 1.0), &err);
   if (id < 0)
@@ -760,7 +790,7 @@ DEFUN ("cmacs-vidstudio-export-audio", Fcmacs_vidstudio_export_audio,
   (Lisp_Object handle, Lisp_Object path, Lisp_Object format)
 {
   char *err = NULL;
-  CHECK_STRING (path);
+  path = vs_file (path);
   if (!cmacs_vidstudio_proj_export_audio (vs_lookup (handle), SSDATA (path),
                                           vs_int (format, 0), &err))
     { Lisp_Object m = build_string (err ? err : "audio export failed");
@@ -826,12 +856,14 @@ DEFUN ("cmacs-vidstudio-keyframe-count", Fcmacs_vidstudio_keyframe_count,
 
 DEFUN ("cmacs-vidstudio-export-still", Fcmacs_vidstudio_export_still,
        Scmacs_vidstudio_export_still, 3, 3, 0,
-       doc: /* Render FRAME straight to PATH (PNG/JPG by extension).  */)
+       doc: /* Render FRAME straight to PATH (PNG/JPG by extension).
+Signal an error while a video on FRAME is still being decoded; see
+`cmacs-vidstudio-clip-ready-p'.  */)
   (Lisp_Object handle, Lisp_Object frame, Lisp_Object path)
 {
   char *err = NULL;
   CHECK_FIXNUM (frame);
-  CHECK_STRING (path);
+  path = vs_file (path);
   if (!cmacs_vidstudio_proj_export_still (vs_lookup (handle),
                                           (int) XFIXNUM (frame),
                                           SSDATA (path), &err))
@@ -910,7 +942,10 @@ DEFUN ("cmacs-vidstudio-set-clip-duration", Fcmacs_vidstudio_set_clip_duration,
 
 DEFUN ("cmacs-vidstudio-split-clip", Fcmacs_vidstudio_split_clip,
        Scmacs_vidstudio_split_clip, 3, 3, 0,
-       doc: /* Split CLIP-ID at AT-FRAME; return the new tail clip id or nil.  */)
+       doc: /* Split CLIP-ID at AT-FRAME; return the new tail clip id or nil.
+The tail is a clip of its own with the same look and effects.  Keyframes
+are divided at the cut, and each side also keeps the next key across it
+(at a negative frame in the tail), so every frame looks as before.  */)
   (Lisp_Object handle, Lisp_Object clip_id, Lisp_Object at_frame)
 {
   gint id;
@@ -1121,7 +1156,7 @@ with a message naming the encoders it tried.  */)
   char *encoder = NULL;
   Lisp_Object result;
 
-  CHECK_STRING (path);
+  path = vs_file (path);
   if (!cmacs_vidstudio_proj_export_video (vs_lookup (handle), SSDATA (path),
                                           vs_int (codec, 0), &encoder, &err))
     {
@@ -1217,7 +1252,7 @@ frame's top-left corner at scale 1 until
   gint id;
 
   CHECK_FIXNUM (track);
-  CHECK_STRING (path);
+  path = vs_file (path);
   id = cmacs_vidstudio_proj_add_skeleton2d_clip (vs_lookup (handle),
                                                  (guint) XFIXNUM (track),
                                                  SSDATA (path),
@@ -1323,6 +1358,9 @@ number of viseme keys written.  */)
   gint n;
 
   CHECK_FIXNUM (clip);
+  /* "" is "no file" to the C side, and must not become a directory. */
+  if (STRINGP (phoneme_file) && SBYTES (phoneme_file) > 0)
+    phoneme_file = vs_file (phoneme_file);
   n = cmacs_vidstudio_proj_set_skeleton2d_lip_sync
         (vs_lookup (handle), (gint) XFIXNUM (clip), vs_int (audio_id, -1),
          vs_opt_str (phoneme_file), vs_opt_str (slot), vs_dbl (start, 0.0),
@@ -1378,7 +1416,7 @@ Return (:animations NAMES :slots NAMES :bones COUNT).  */)
   char *err = NULL;
   Lisp_Object a, sl;
 
-  CHECK_STRING (path);
+  path = vs_file (path);
   if (!cmacs_vidstudio_proj_skeleton2d_file_info (SSDATA (path), &anims,
                                                   &slots, &bones, &err))
     vs_fail (err, "could not load the skeleton");
@@ -1430,7 +1468,7 @@ DEFUN ("cmacs-vidstudio-export-gif", Fcmacs_vidstudio_export_gif,
 {
   char *err = NULL;
 
-  CHECK_STRING (path);
+  path = vs_file (path);
   if (!cmacs_vidstudio_proj_export_gif (vs_lookup (handle), SSDATA (path),
                                         &err))
     {
@@ -1501,6 +1539,7 @@ syms_of_cmacs_vidstudio_defuns (void)
   defsubr (&Scmacs_vidstudio_set_video_rate);
   defsubr (&Scmacs_vidstudio_set_video_loop);
   defsubr (&Scmacs_vidstudio_set_export_quality);
+  defsubr (&Scmacs_vidstudio_export_quality);
   defsubr (&Scmacs_vidstudio_set_export_threads);
   defsubr (&Scmacs_vidstudio_export_threads);
   defsubr (&Scmacs_vidstudio_add_skeleton2d_clip);

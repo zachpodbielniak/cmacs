@@ -89,6 +89,27 @@ ie_dbl (Lisp_Object v, double dflt)
   return NUMBERP (v) ? XFLOATINT (v) : dflt;
 }
 
+/* The file name PATH as the C side needs it: absolute (the process works in
+   another directory than `default-directory', and nothing below Lisp knows
+   what ~ is) and encoded. */
+static Lisp_Object
+ie_file (Lisp_Object path)
+{
+  CHECK_STRING (path);
+  return ENCODE_FILE (Fexpand_file_name (path, Qnil));
+}
+
+/* WIDTH and HEIGHT of a canvas, or an error. */
+static void
+ie_check_size (Lisp_Object width, Lisp_Object height)
+{
+  CHECK_FIXNUM (width);
+  CHECK_FIXNUM (height);
+  if (!cmacs_imgedit_size_ok (XFIXNUM (width), XFIXNUM (height)))
+    xsignal3 (Qcmacs_imgedit_error,
+              build_string ("invalid image dimensions"), width, height);
+}
+
 /* `cmacs-imgedit-undo-memory' in bytes. */
 static gsize
 ie_undo_budget (void)
@@ -116,8 +137,7 @@ DEFUN ("cmacs-imgedit-new", Fcmacs_imgedit_new, Scmacs_imgedit_new, 2, 2, 0,
 {
   CmacsImgeditDoc *d;
 
-  CHECK_FIXNUM (width);
-  CHECK_FIXNUM (height);
+  ie_check_size (width, height);
   d = cmacs_imgedit_doc_new ((int) XFIXNUM (width), (int) XFIXNUM (height));
   if (d == NULL)
     xsignal1 (Qcmacs_imgedit_error,
@@ -132,7 +152,7 @@ DEFUN ("cmacs-imgedit-open", Fcmacs_imgedit_open, Scmacs_imgedit_open, 1, 1, 0,
   CmacsImgeditDoc *d;
   char *err = NULL;
 
-  CHECK_STRING (path);
+  path = ie_file (path);
   d = cmacs_imgedit_doc_new_from_file (SSDATA (path), &err);
   if (d == NULL)
     {
@@ -184,7 +204,7 @@ DEFUN ("cmacs-imgedit-save", Fcmacs_imgedit_save, Scmacs_imgedit_save, 2, 2, 0,
 {
   char *err = NULL;
 
-  CHECK_STRING (path);
+  path = ie_file (path);
   if (!cmacs_imgedit_doc_export (ie_lookup (handle), SSDATA (path), &err))
     {
       Lisp_Object msg = build_string (err ? err : "save failed");
@@ -195,12 +215,15 @@ DEFUN ("cmacs-imgedit-save", Fcmacs_imgedit_save, Scmacs_imgedit_save, 2, 2, 0,
 }
 
 DEFUN ("cmacs-imgedit-export-png-bytes", Fcmacs_imgedit_export_png_bytes,
-       Scmacs_imgedit_export_png_bytes, 1, 1, 0,
-       doc: /* Return the flattened document as a unibyte PNG string.  */)
-  (Lisp_Object handle)
+       Scmacs_imgedit_export_png_bytes, 1, 2, 0,
+       doc: /* Return the flattened document as a unibyte PNG string.
+Onion skin is a way of looking at the document and is left out, unless
+AS-SHOWN is non-nil.  */)
+  (Lisp_Object handle, Lisp_Object as_shown)
 {
   gsize n = 0;
-  guint8 *bytes = cmacs_imgedit_doc_export_png_bytes (ie_lookup (handle), &n);
+  guint8 *bytes = cmacs_imgedit_doc_export_png_bytes (ie_lookup (handle),
+                                                      !NILP (as_shown), &n);
   Lisp_Object res;
 
   if (bytes == NULL || n == 0)
@@ -237,7 +260,7 @@ DEFUN ("cmacs-imgedit-add-layer-from-file", Fcmacs_imgedit_add_layer_from_file,
   char *err = NULL;
   gint idx;
 
-  CHECK_STRING (path);
+  path = ie_file (path);
   idx = cmacs_imgedit_doc_add_layer_from_file (ie_lookup (handle),
                                                SSDATA (path),
                                                ie_opt_str (name), &err);
@@ -722,25 +745,35 @@ one of them is bilinear); any other non-nil value is nearest-neighbour
    Lisp_Object nearest)
 {
   int filter;
+  bool ok;
 
-  CHECK_FIXNAT (width); CHECK_FIXNAT (height);
+  ie_check_size (width, height);
   filter = ie_resample_filter (nearest);
   if (filter >= 0)
-    cmacs_imgedit_doc_resize_filtered (ie_lookup (handle), XFIXNUM (width),
-                                       XFIXNUM (height), filter);
+    ok = cmacs_imgedit_doc_resize_filtered (ie_lookup (handle),
+                                            XFIXNUM (width),
+                                            XFIXNUM (height), filter);
   else
-    cmacs_imgedit_doc_resize (ie_lookup (handle), XFIXNUM (width),
-                              XFIXNUM (height), !NILP (nearest));
+    ok = cmacs_imgedit_doc_resize (ie_lookup (handle), XFIXNUM (width),
+                                   XFIXNUM (height), !NILP (nearest));
+  if (!ok)
+    xsignal3 (Qcmacs_imgedit_error,
+              build_string ("the layers would be too large"), width, height);
   return Qnil;
 }
 
 DEFUN ("cmacs-imgedit-crop", Fcmacs_imgedit_crop, Scmacs_imgedit_crop, 5, 5, 0,
-       doc: /* Crop the whole document to the rectangle X Y WIDTH HEIGHT.  */)
+       doc: /* Crop the whole document to the rectangle X Y WIDTH HEIGHT.
+A layer smaller than the canvas keeps what of it is inside, where it was.  */)
   (Lisp_Object handle, Lisp_Object x, Lisp_Object y, Lisp_Object width,
    Lisp_Object height)
 {
-  cmacs_imgedit_doc_crop (ie_lookup (handle), ie_int (x, 0), ie_int (y, 0),
-                          ie_int (width, 1), ie_int (height, 1));
+  ie_check_size (width, height);
+  if (!cmacs_imgedit_doc_crop (ie_lookup (handle), ie_int (x, 0),
+                               ie_int (y, 0), ie_int (width, 1),
+                               ie_int (height, 1)))
+    xsignal3 (Qcmacs_imgedit_error,
+              build_string ("the layers would be too large"), width, height);
   return Qnil;
 }
 
@@ -995,7 +1028,7 @@ DEFUN ("cmacs-imgedit-export-indexed-png", Fcmacs_imgedit_export_indexed_png,
   (Lisp_Object handle, Lisp_Object path, Lisp_Object max_colors)
 {
   char *err = NULL;
-  CHECK_STRING (path);
+  path = ie_file (path);
   if (!cmacs_imgedit_doc_export_indexed_png (ie_lookup (handle), SSDATA (path),
                                              ie_int (max_colors, 256), &err))
     {
@@ -1094,7 +1127,7 @@ Each layer is one frame at DELAY-CS centiseconds (default 10).  */)
   (Lisp_Object handle, Lisp_Object path, Lisp_Object delay_cs)
 {
   char *err = NULL;
-  CHECK_STRING (path);
+  path = ie_file (path);
   if (!cmacs_imgedit_doc_export_gif (ie_lookup (handle), SSDATA (path),
                                      ie_int (delay_cs, 10), &err))
     {
@@ -1128,7 +1161,7 @@ DEFUN ("cmacs-imgedit-import-svg", Fcmacs_imgedit_import_svg,
   (Lisp_Object handle, Lisp_Object path, Lisp_Object dpi)
 {
   char *err = NULL;
-  CHECK_STRING (path);
+  path = ie_file (path);
   if (!cmacs_imgedit_doc_import_svg (ie_lookup (handle), SSDATA (path),
                                      ie_dbl (dpi, 96.0), &err))
     {

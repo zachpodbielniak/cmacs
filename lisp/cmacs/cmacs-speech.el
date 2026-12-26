@@ -462,6 +462,21 @@ when nothing can serve the component."
           :model model :source source :auto auto
           :options (cmacs-speech--strip plist :model :feature))))
 
+(defun cmacs-speech--force (resolved backend model)
+  "RESOLVED with the caller's BACKEND and MODEL in place, either may be nil.
+What was configured is for the configured engine: another one gets its
+own default model and none of the first one's options."
+  (when (and backend (not (eq backend (plist-get resolved :backend))))
+    (setq resolved (plist-put resolved :backend backend)
+          resolved (plist-put resolved :model
+                              (and (null model)
+                                   (cmacs-speech-backend-default-model
+                                    backend (plist-get resolved :component))))
+          resolved (plist-put resolved :options nil)))
+  (when model
+    (setq resolved (plist-put resolved :model model)))
+  resolved)
+
 (defun cmacs-speech-option (resolved key &optional default)
   "Option KEY of RESOLVED (from `cmacs-speech-resolve'), or DEFAULT."
   (let ((opts (plist-get resolved :options)))
@@ -665,9 +680,8 @@ MODEL and BACKEND force a choice; LANGUAGE is a hint.  THREADS is the
 CPU threads for this transcription (default `cmacs-speech-threads').
 Never signals: a failure to start reaches CALLBACK."
   (let* ((component (or component (if feature 'stt-live 'stt)))
-         (r (cmacs-speech-resolve component feature)))
-    (when backend (setq r (plist-put r :backend backend)))
-    (when model (setq r (plist-put r :model model)))
+         (r (cmacs-speech--force (cmacs-speech-resolve component feature)
+                                 backend model)))
     (when language
       (setq r (plist-put r :options (plist-put (copy-sequence (plist-get r :options))
                                                :language language))))
@@ -860,9 +874,8 @@ of a multi-speaker model) override the configured ones.  With STREAM, a
 function, audio is handed to it as ((:pcm . S) (:sample-rate . R)) per
 sentence while it is generated and the final result carries no :pcm.
 Returns a token for `cmacs-speech-cancel'."
-  (let ((r (cmacs-speech-resolve 'tts feature)))
-    (when backend (setq r (plist-put r :backend backend)))
-    (when voice (setq r (plist-put r :model voice)))
+  (let ((r (cmacs-speech--force (cmacs-speech-resolve 'tts feature)
+                                backend voice)))
     (let ((opts (copy-sequence (plist-get r :options))))
       (when speed (setq opts (plist-put opts :speed speed)))
       (when speaker (setq opts (plist-put opts :speaker speaker)))
@@ -962,9 +975,9 @@ waits; signals on failure or after TIMEOUT seconds."
 KEYS: :feature, :backend, :model, :chunk-fn, and options merged into
 the resolved :options."
   (let* ((feature (plist-get keys :feature))
-         (r (cmacs-speech-resolve component feature)))
-    (when-let* ((b (plist-get keys :backend))) (setq r (plist-put r :backend b)))
-    (when-let* ((m (plist-get keys :model))) (setq r (plist-put r :model m)))
+         (r (cmacs-speech--force (cmacs-speech-resolve component feature)
+                                 (plist-get keys :backend)
+                                 (plist-get keys :model))))
     (setq r (plist-put r :options (append (cmacs-speech--strip keys :feature :backend
                                                                 :model :chunk-fn)
                                           (plist-get r :options))))
@@ -1090,9 +1103,9 @@ cluster ids the diarizer used."
 (defun cmacs-speech--resolve-for (component keys)
   "`cmacs-speech-resolve' COMPONENT, adjusted by KEYS.
 KEYS supply :feature, :backend, :model and options."
-  (let ((r (cmacs-speech-resolve component (plist-get keys :feature))))
-    (when-let* ((b (plist-get keys :backend))) (setq r (plist-put r :backend b)))
-    (when-let* ((m (plist-get keys :model))) (setq r (plist-put r :model m)))
+  (let ((r (cmacs-speech--force
+            (cmacs-speech-resolve component (plist-get keys :feature))
+            (plist-get keys :backend) (plist-get keys :model))))
     (plist-put r :options (append (cmacs-speech--strip keys :feature :backend :model)
                                   (plist-get r :options)))))
 

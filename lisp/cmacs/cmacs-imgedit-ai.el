@@ -76,8 +76,19 @@ ambiguous, say which reading you took."
 
 ;;;; The operations a model may perform
 
-(defun cmacs-imgedit-ai--tools (handle)
-  "Return tool specs operating on HANDLE."
+(defun cmacs-imgedit-ai--undo-once (handle)
+  "A function that pushes one undo step for HANDLE's whole document.
+Only its first call does: what comes after belongs to the same step."
+  (let ((pushed nil))
+    (lambda ()
+      (unless pushed
+        (setq pushed t)
+        (cmacs-imgedit-push-document-undo handle)))))
+
+(cl-defun cmacs-imgedit-ai--tools
+    (handle &aux (step (cmacs-imgedit-ai--undo-once handle)))
+  "Return tool specs operating on HANDLE.
+Everything done with one such list is one undo step."
   (list
    (cmacs-ai-define-tool
     "describe_image"
@@ -95,6 +106,7 @@ brighter); 0 does nothing."
     '(("delta" "integer" "Brightness change, -100 to 100" t))
     (lambda (_name json _id)
       (let ((d (cmacs-imgedit-ai--arg json "delta" 0)))
+        (funcall step)
         (cmacs-imgedit-brightness handle d)
         (format "brightness %+d" d))))
 
@@ -104,6 +116,7 @@ brighter); 0 does nothing."
     '(("delta" "integer" "Contrast change, -100 to 100" t))
     (lambda (_name json _id)
       (let ((d (cmacs-imgedit-ai--arg json "delta" 0)))
+        (funcall step)
         (cmacs-imgedit-contrast handle d)
         (format "contrast %+d" d))))
 
@@ -115,6 +128,7 @@ brighter); 0 does nothing."
       ("width" "integer" "Width" t)
       ("height" "integer" "Height" t))
     (lambda (_name json _id)
+      (funcall step)
       (cmacs-imgedit-ai--crop handle json)))
 
    (cmacs-ai-define-tool
@@ -122,6 +136,7 @@ brighter); 0 does nothing."
     "Remove all colour."
     nil
     (lambda (_name _json _id)
+      (funcall step)
       (cmacs-imgedit-grayscale handle)
       "converted to grayscale"))
 
@@ -130,6 +145,7 @@ brighter); 0 does nothing."
     "Invert the colours."
     nil
     (lambda (_name _json _id)
+      (funcall step)
       (cmacs-imgedit-invert handle)
       "inverted"))
 
@@ -139,6 +155,7 @@ brighter); 0 does nothing."
     '(("radius" "integer" "Blur radius in pixels" t))
     (lambda (_name json _id)
       (let ((r (cmacs-imgedit-ai--arg json "radius" 1)))
+        (funcall step)
         (cmacs-imgedit-blur handle r)
         (format "blurred by %d" r))))
 
@@ -148,7 +165,9 @@ brighter); 0 does nothing."
     '(("direction" "string" "horizontal or vertical" t))
     (lambda (_name json _id)
       (let ((d (cmacs-imgedit-ai--arg-string json "direction" "horizontal")))
-        (cmacs-imgedit-flip handle (if (string-prefix-p "v" d) 1 0))
+        (funcall step)
+        ;; HORIZONTAL is a flag: anything but nil is left-right.
+        (cmacs-imgedit-flip handle (not (string-prefix-p "v" d)))
         (format "flipped %s" d))))))
 
 (defun cmacs-imgedit-ai--arg (json key default)
@@ -193,8 +212,7 @@ brighter); 0 does nothing."
   "Describe HANDLE's image, using a vision model when one is configured."
   (let ((w (cmacs-imgedit-width handle))
         (h (cmacs-imgedit-height handle))
-        (layers (if (fboundp 'cmacs-imgedit-layer-count)
-                    (cmacs-imgedit-layer-count handle) 1)))
+        (layers (cmacs-imgedit-n-layers handle)))
     (format "Image is %dx%d pixels with %d layer(s).%s"
             w h layers
             ;; A histogram is a poor substitute for seeing the picture,
@@ -239,10 +257,8 @@ turns into."
   (let ((handle cmacs-imgedit--handle)
         (buffer (current-buffer)))
     (message "cmacs-imgedit: thinking...")
-    ;; One undo boundary around everything the model does.  Six small
-    ;; adjustments should cost one `u', not six.
-    (with-current-buffer buffer
-      (undo-boundary))
+    ;; Six small adjustments should cost one `u', not six: the tools of
+    ;; one list share one undo step.
     (let ((answer
            (condition-case err
                (cmacs-ai-call
@@ -251,9 +267,9 @@ turns into."
                 :model cmacs-imgedit-ai-model
                 :tools (cmacs-imgedit-ai--tools handle))
              (error (format "Error: %s" (error-message-string err))))))
-      (with-current-buffer buffer
-        (undo-boundary)
-        (when (fboundp 'cmacs-imgedit--render) (cmacs-imgedit--render)))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (when (fboundp 'cmacs-imgedit--render) (cmacs-imgedit--render))))
       (message "%s" answer)
       answer)))
 
@@ -291,13 +307,12 @@ the whole desktop."
               (path (and data
                          (cmacs-ai-image--write-temp
                           data (or (plist-get img :mime) "image/png") 0 1))))
-         (if (not (and path (file-readable-p path)))
+         (if (not (and path (file-readable-p path) (buffer-live-p buffer)))
              (message "cmacs-imgedit: generation returned no usable image")
            (with-current-buffer buffer
-             (undo-boundary)
+             (cmacs-imgedit-push-document-undo doc)
              (cmacs-imgedit-add-layer-from-file doc path)
              (ignore-errors (delete-file path))
-             (undo-boundary)
              (when (fboundp 'cmacs-imgedit--render) (cmacs-imgedit--render)))
            (message "cmacs-imgedit: added generated layer")))))))
 

@@ -233,6 +233,39 @@ cmacs_audio__set_state (CmacsAudioStream *s, CmacsAudioState newst)
                               cmacs_audio__state_idle, handle, g_free);
 }
 
+/* The first channel of ARR, a list of levels in a `level' message.  That
+   element sends a GValueArray, which GLib deprecates and GStreamer still
+   uses there; a GstValueArray is what its other elements send.  */
+static gboolean
+first_channel_level (const GValue *arr, double *db)
+{
+  const GValue *v = NULL;
+
+  if (arr == NULL)
+    return FALSE;
+  if (GST_VALUE_HOLDS_ARRAY (arr))
+    {
+      if (gst_value_array_get_size (arr) > 0)
+        v = gst_value_array_get_value (arr, 0);
+    }
+  else
+    {
+      G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+      if (G_VALUE_HOLDS (arr, G_TYPE_VALUE_ARRAY))
+        {
+          GValueArray *a = g_value_get_boxed (arr);
+
+          if (a != NULL && a->n_values > 0)
+            v = g_value_array_get_nth (a, 0);
+        }
+      G_GNUC_END_IGNORE_DEPRECATIONS
+    }
+  if (v == NULL || !G_VALUE_HOLDS_DOUBLE (v))
+    return FALSE;
+  *db = g_value_get_double (v);
+  return TRUE;
+}
+
 /* --- Bus watch -------------------------------------------------------- */
 
 static gboolean
@@ -298,14 +331,12 @@ cmacs_audio__on_bus_message (GstBus *bus, GstMessage *msg, gpointer user)
           {
             const GValue *rms_arr = gst_structure_get_value (st, "rms");
             const GValue *peak_arr = gst_structure_get_value (st, "peak");
-            if (rms_arr && peak_arr
-                && GST_VALUE_HOLDS_ARRAY (rms_arr)
-                && GST_VALUE_HOLDS_ARRAY (peak_arr)
-                && gst_value_array_get_size (rms_arr) > 0
-                && gst_value_array_get_size (peak_arr) > 0)
+            double rms_db, peak_db;
+            if (first_channel_level (rms_arr, &rms_db)
+                && first_channel_level (peak_arr, &peak_db))
               {
-                s->last_rms_db  = g_value_get_double (gst_value_array_get_value (rms_arr, 0));
-                s->last_peak_db = g_value_get_double (gst_value_array_get_value (peak_arr, 0));
+                s->last_rms_db  = rms_db;
+                s->last_peak_db = peak_db;
                 s->last_level_us = g_get_monotonic_time ();
                 /* Fire level handlers on main thread. */
                 Lisp_Object plist = cmacs_audio__lisp_get (s->handle);

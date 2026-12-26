@@ -23,10 +23,12 @@
 
 (require 'cl-lib)
 (require 'cmacs-cad)
+(require 'cmacs-media-save)
 
 (declare-function cmacs-cad-doc-open "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-set-source "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-eval "cmacs-cad-defuns.c")
+(declare-function cmacs-cad-eval-async "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-params "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-part-names "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-inspect "cmacs-cad-defuns.c")
@@ -35,21 +37,39 @@
 (declare-function cmacs-cad-export "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-supported-p "cmacs-cad-defuns.c")
 (declare-function cmacs-cad-slice "cmacs-cad-slicer")
+(declare-function cmacs-cad-slicer-temp-stl "cmacs-cad-slicer")
 (declare-function cmacs-cad-printer-upload "cmacs-cad-printer")
 (declare-function cmacs-cad-printer-start "cmacs-cad-printer")
 (defvar cmacs-cad-printers)
 
-(defun cmacs-cad-mcp--eval-report (path)
-  "Evaluate PATH and return a one-line status string."
-  (condition-case err
-      (progn
-        (cmacs-cad-eval path)
-        (format "ok; parts: %s" (or (cmacs-cad-part-names path) "(none)")))
-    (error (format "error: %s%s" (error-message-string err)
-                   (if (cmacs-cad-mcp--refused-p path)
-                       " -- only the user can: open the file in Emacs and \
+(defun cmacs-cad-mcp--report (path problem)
+  "The status line of an evaluation of PATH; PROBLEM is its error or nil."
+  (if (null problem)
+      (format "ok; parts: %s" (or (cmacs-cad-part-names path) "(none)"))
+    (format "error: %s%s" problem
+            (if (cmacs-cad-mcp--refused-p path)
+                " -- only the user can: open the file in Emacs and \
 press C-c C-c, or write the part as .cad, which is sandboxed"
-                     "")))))
+              ""))))
+
+(defun cmacs-cad-mcp--eval-report (path &optional callback)
+  "Evaluate PATH and return a one-line status string.
+With CALLBACK, evaluate on a worker thread and call it with the string:
+a part may use its whole time budget, and this thread draws the desktop
+under `emacs --gowl'."
+  (if callback
+      (cmacs-cad-eval-async
+       path
+       (lambda (answer)
+         (funcall callback
+                  (condition-case err
+                      (cmacs-cad-mcp--report path (plist-get answer :error))
+                    (error (format "error: %s"
+                                   (error-message-string err)))))))
+    (cmacs-cad-mcp--report path
+                           (condition-case err
+                               (progn (cmacs-cad-eval path) nil)
+                             (error (error-message-string err))))))
 
 (defun cmacs-cad-mcp--refused-p (path)
   "Non-nil when the file PATH holds C code the user has not let run."
@@ -71,30 +91,37 @@ language it is authoring)."
       (with-temp-buffer (insert-file-contents path) (buffer-string))
     (format "error: %s is not readable" path)))
 
-(defun cmacs-cad-mcp-set-source (path source &optional no-write)
+(defun cmacs-cad-mcp-set-source (path source &optional no-write callback)
   "Replace PATH's source with SOURCE, write it to disk (unless NO-WRITE),
 re-evaluate, and report.  This is the agent's edit-eval inner loop.
-A .ccad source is written but not run until the user agrees to it."
+A .ccad source is written but not run until the user agrees to it.
+With CALLBACK the report is given to it, as in
+`cmacs-cad-mcp--eval-report'."
   (unless no-write
-    (with-temp-file path (insert source)))
+    (cmacs-media-save-text path source))
   (cmacs-cad-set-source path source)
-  (cmacs-cad-mcp--eval-report path))
+  (cmacs-cad-mcp--eval-report path callback))
 
-(defun cmacs-cad-mcp-patch-source (path old new)
+(defun cmacs-cad-mcp-patch-source (path old new &optional callback)
   "Replace the single occurrence of OLD with NEW in PATH, then re-eval.
-Token-economical edits.  Errors if OLD is absent or ambiguous."
-  (let ((text (cmacs-cad-mcp-get-source path)))
-    (let ((first (string-search old text)))
-      (cond
-       ((null first) (format "error: OLD text not found"))
-       ((string-search old text (1+ first))
-        (format "error: OLD text is not unique"))
-       (t (cmacs-cad-mcp-set-source
-           path (string-replace old new text)))))))
+Token-economical edits.  Errors if OLD is absent or ambiguous.
+With CALLBACK the report is given to it."
+  (let* ((text (cmacs-cad-mcp-get-source path))
+         (first (string-search old text))
+         (problem (cond
+                   ((not (file-readable-p path)) text)
+                   ((null first) "error: OLD text not found")
+                   ((string-search old text (1+ first))
+                    "error: OLD text is not unique"))))
+    (cond
+     ((and problem callback) (funcall callback problem))
+     (problem)
+     (t (cmacs-cad-mcp-set-source
+         path (string-replace old new text) nil callback)))))
 
-(defun cmacs-cad-mcp-eval (path)
-  "Evaluate PATH and report."
-  (cmacs-cad-mcp--eval-report path))
+(defun cmacs-cad-mcp-eval (path &optional callback)
+  "Evaluate PATH and report, to CALLBACK when it is given."
+  (cmacs-cad-mcp--eval-report path callback))
 
 (defun cmacs-cad-mcp-params (path)
   "Return PATH's parameters as a readable table."
@@ -190,7 +217,7 @@ WIDTH/HEIGHT size the offscreen view.  Returns a string starting with
   "Export PATH to STL, slice it synchronously (waiting up to TIMEOUT
 seconds, default 300), and report the produced G-code path or an error."
   (require 'cmacs-cad-slicer)
-  (let* ((stl (make-temp-file "cmacs-cad-mcp" nil ".stl"))
+  (let* ((stl (cmacs-cad-slicer-temp-stl))
          (done nil) (result nil)
          (deadline (+ (float-time) (or timeout 300))))
     (cmacs-cad-export path stl 'stl)
@@ -227,17 +254,21 @@ Without both, only uploads (the default safe behaviour)."
 
 ;;;; Assemblies
 
+;; EVALUATED says that PATH has just been evaluated: the tools do that
+;; on a worker thread first.
+
 (declare-function cmacs-cad-assembly-info "cmacs-cad-assembly.c")
 (declare-function cmacs-cad-assembly-bom "cmacs-cad-assembly.c")
 (declare-function cmacs-cad-assembly-interference "cmacs-cad-assembly.c")
 (declare-function cmacs-cad-assembly-set-joint "cmacs-cad-assembly.c")
 
-(defun cmacs-cad-mcp-assembly-info (path name)
-  "Return assembly NAME of PATH as a readable summary."
+(defun cmacs-cad-mcp-assembly-info (path name &optional evaluated)
+  "Return assembly NAME of PATH as a readable summary.
+Evaluate PATH first unless EVALUATED is non-nil."
   (require 'cmacs-cad-assembly nil t)
   (condition-case err
       (progn
-        (cmacs-cad-eval path)
+        (unless evaluated (cmacs-cad-eval path))
         (let ((info (cmacs-cad-assembly-info path name)))
           (format "%s: %s, %d DOF, %d instances\n%s"
                   name (plist-get info :state) (plist-get info :dof)
@@ -251,12 +282,13 @@ Without both, only uploads (the default safe behaviour)."
                    (plist-get info :instances) "\n"))))
     (error (format "error: %s" (error-message-string err)))))
 
-(defun cmacs-cad-mcp-assembly-bom (path name)
-  "Return assembly NAME of PATH as a bill-of-materials table."
+(defun cmacs-cad-mcp-assembly-bom (path name &optional evaluated)
+  "Return assembly NAME of PATH as a bill-of-materials table.
+Evaluate PATH first unless EVALUATED is non-nil."
   (require 'cmacs-cad-assembly nil t)
   (condition-case err
       (progn
-        (cmacs-cad-eval path)
+        (unless evaluated (cmacs-cad-eval path))
         (mapconcat
          (lambda (e)
            (format "%-20s x%-3d  vol=%.3f  mass=%.3f"
@@ -265,12 +297,13 @@ Without both, only uploads (the default safe behaviour)."
          (cmacs-cad-assembly-bom path name) "\n"))
     (error (format "error: %s" (error-message-string err)))))
 
-(defun cmacs-cad-mcp-assembly-interference (path name)
-  "Return interferences in assembly NAME of PATH."
+(defun cmacs-cad-mcp-assembly-interference (path name &optional evaluated)
+  "Return interferences in assembly NAME of PATH.
+Evaluate PATH first unless EVALUATED is non-nil."
   (require 'cmacs-cad-assembly nil t)
   (condition-case err
       (progn
-        (cmacs-cad-eval path)
+        (unless evaluated (cmacs-cad-eval path))
         (let ((hits (cmacs-cad-assembly-interference path name)))
           (if (null hits)
               "no interferences"
@@ -282,12 +315,14 @@ Without both, only uploads (the default safe behaviour)."
              hits "\n"))))
     (error (format "error: %s" (error-message-string err)))))
 
-(defun cmacs-cad-mcp-assembly-set-joint (path name joint value)
-  "Drive JOINT of assembly NAME in PATH to VALUE; report new transforms."
+(defun cmacs-cad-mcp-assembly-set-joint (path name joint value
+                                              &optional evaluated)
+  "Drive JOINT of assembly NAME in PATH to VALUE; report new transforms.
+Evaluate PATH first unless EVALUATED is non-nil."
   (require 'cmacs-cad-assembly nil t)
   (condition-case err
       (progn
-        (cmacs-cad-eval path)
+        (unless evaluated (cmacs-cad-eval path))
         (let ((insts (cmacs-cad-assembly-set-joint path name joint value)))
           (format "joint #%d -> %s\n%s" joint value
                   (mapconcat

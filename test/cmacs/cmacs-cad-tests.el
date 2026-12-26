@@ -1256,5 +1256,148 @@ after, and asserts undo restores the original bytes (geometry restored)."
         (ignore-errors (delete-file snap1))
         (ignore-errors (delete-file snap2))))))
 
+;;;; Recursion, files that change, names, slicing
+
+(ert-deftest cmacs-cad-tests-runaway-recursion-is-an-error ()
+  "A function that never stops calling itself is a part error, not a crash."
+  (skip-unless (cmacs-cad-available-p))
+  (let ((path (cmacs-cad-tests--fixture
+               "(define (f n) (if (= n 0) 0 (+ 1 (f (- n 1)))))
+(defpart p (box (f 1000000000) 1 1))\n"))
+        (answer nil))
+    (unwind-protect
+        (progn
+          (should (string-search
+                   "recursion too deep"
+                   (cadr (should-error (cmacs-cad-eval path)
+                                       :type 'cmacs-cad-error))))
+          ;; And on a worker thread.
+          (cmacs-cad-eval-async path (lambda (r) (setq answer r)))
+          (let ((end (+ (float-time) 60)))
+            (while (and (null answer) (< (float-time) end))
+              (accept-process-output nil 0.05)))
+          (should (string-search "recursion too deep"
+                                 (plist-get answer :error)))
+          ;; Deep is still allowed.
+          (cmacs-cad-set-source
+           path "(define (f n) (if (= n 0) 0 (+ 1 (f (- n 1)))))
+(defpart p (box (f 20000) 1 1))")
+          (should (cmacs-cad-eval path)))
+      (cmacs-cad-doc-close path)
+      (delete-file path))))
+
+(ert-deftest cmacs-cad-tests-eval-reads-a-changed-file ()
+  "An evaluation is of the file as it is now, not as it was first read."
+  (skip-unless (cmacs-cad-available-p))
+  (let ((path (cmacs-cad-tests--fixture "(defpart one (box 1 1 1))\n")))
+    (unwind-protect
+        (progn
+          (should (string-search "one" (cmacs-cad-mcp-eval path)))
+          ;; Unsaved text stays while the file does not change.
+          (cmacs-cad-set-source path "(defpart unsaved (box 1 1 1))\n")
+          (should (string-search "unsaved" (cmacs-cad-mcp-eval path)))
+          (write-region "(defpart two (box 1 1 1))\n" nil path nil 'silent)
+          (should (string-search "two" (cmacs-cad-mcp-eval path)))
+          ;; Saving what is evaluated already does not drop the result.
+          (write-region "(defpart two (box 1 1 1))\n" nil path nil 'silent)
+          (should (cmacs-cad-inspect path)))
+      (cmacs-cad-doc-close path)
+      (delete-file path))))
+
+(ert-deftest cmacs-cad-tests-names-are-expanded ()
+  "~ and a relative name mean to the CAD primitives what they mean in Emacs."
+  (skip-unless (cmacs-cad-available-p))
+  (let* ((dir (file-name-as-directory (file-truename (make-temp-file "cad-n" t))))
+         (process-environment (cons (concat "HOME=" dir) process-environment))
+         (default-directory dir))
+    (unwind-protect
+        (progn
+          (write-region "(defpart t0 (box 1 1 1))\n" nil (concat dir "t.cad")
+                        nil 'silent)
+          (should (equal (cmacs-cad-mcp-set-source
+                          "~/t.cad" "(defpart t1 (box 1 2 3))\n")
+                         "ok; parts: (t1)"))
+          (cmacs-cad-export "t.cad" "~/out.stl" 'stl)
+          (should (file-exists-p (concat dir "out.stl")))
+          (should-not (directory-files dir nil "cmacs-save"))
+          (cmacs-cad-doc-close "t.cad"))
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-cad-tests-tools-evaluate-off-the-main-thread ()
+  "The tools that evaluate answer later, so a runaway part freezes nothing."
+  (skip-unless (cmacs-cad-available-p))
+  (require 'cmacs-cad-tools)
+  (dolist (name '(cad-eval cad-set-source cad-patch-source cad-assembly-info
+                           cad-assembly-bom cad-assembly-interference
+                           cad-assembly-set-joint))
+    (should (cmacs-brigade-tool-async
+             (cmacs-brigade-registry-get 'tool name))))
+  (let ((path (cmacs-cad-tests--fixture "(defpart one (box 1 1 1))\n"))
+        (wait (lambda (start)
+                (let ((got nil) (end (+ (float-time) 30)))
+                  (funcall start (lambda (text) (setq got text)))
+                  (while (and (null got) (< (float-time) end))
+                    (accept-process-output nil 0.05))
+                  got))))
+    (unwind-protect
+        (progn
+          (should (equal (funcall wait (lambda (k) (cmacs-cad-mcp-eval path k)))
+                         "ok; parts: (one)"))
+          (should (equal (funcall wait (lambda (k) (cmacs-cad-mcp-patch-source
+                                                    path "one" "two" k)))
+                         "ok; parts: (two)"))
+          (should (equal (funcall wait (lambda (k) (cmacs-cad-mcp-patch-source
+                                                    path "nope" "x" k)))
+                         "error: OLD text not found"))
+          (should (string-prefix-p
+                   "error: "
+                   (funcall wait (lambda (k) (cmacs-cad-mcp-set-source
+                                              path "(defpart x (bix))" nil k))))))
+      (cmacs-cad-doc-close path)
+      (delete-file path))))
+
+(ert-deftest cmacs-cad-tests-slicing-works-twice ()
+  "A second slice reuses the read-only buffer; a flatpak gets a file it sees."
+  (let* ((dir (file-name-as-directory (file-truename (make-temp-file "cad-s" t))))
+         (cmacs-cad-slicer-staging-dir (concat dir "home/stage/"))
+         (process-environment (cons (concat "HOME=" dir "home")
+                                    process-environment))
+         (stl (concat dir "part.stl"))
+         (sliced nil) (outcome nil)
+         (slice (lambda (program)
+                  (setq outcome nil)
+                  (cl-letf (((symbol-function 'cmacs-cad-slicer--prusa-resolve)
+                             (lambda () (list program))))
+                    (let ((backend (cmacs-cad-slicer--backend 'prusa)))
+                      (cl-letf (((cmacs-cad-slicer-backend-resolve backend)
+                                 (lambda () (list program)))
+                                ((symbol-function 'cmacs-cad-slicer-argv)
+                                 (lambda (_b _ini in out)
+                                   (setq sliced in)
+                                   (list "/bin/cp" in out)))
+                                ((symbol-function 'display-buffer) #'ignore))
+                        (cmacs-cad-slice stl nil nil
+                                         (lambda (s _out) (setq outcome s)))
+                        (let ((end (+ (float-time) 10)))
+                          (while (and (null outcome) (< (float-time) end))
+                            (accept-process-output nil 0.05)))))))))
+    (unwind-protect
+        (progn
+          (make-directory (concat dir "home") t)
+          (write-region (make-string 200 ?s) nil stl nil 'silent)
+          (funcall slice "prusa-slicer")
+          (should (eq outcome 'done))
+          (should (equal sliced stl))
+          (funcall slice "flatpak")
+          (should (eq outcome 'done))
+          (should (string-prefix-p (concat dir "home/") sliced))
+          ;; The copy goes when the slicer has had it.
+          (should-not (file-exists-p sliced))
+          (should (file-exists-p stl))
+          (should (string-prefix-p cmacs-cad-slicer-staging-dir
+                                   (cmacs-cad-slicer-temp-stl))))
+      (when (get-buffer "*cmacs-cad slice*") (kill-buffer "*cmacs-cad slice*"))
+      (delete-directory dir t))))
+
 (provide 'cmacs-cad-tests)
 ;;; cmacs-cad-tests.el ends here

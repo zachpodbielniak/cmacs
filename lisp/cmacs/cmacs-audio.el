@@ -25,6 +25,7 @@
 
 (require 'cl-lib)
 (require 'cmacs-evil)                   ;Evil/Doom keymap precedence
+(require 'url-util)
 
 (defgroup cmacs-audio nil
   "GStreamer-backed audio capture and playback."
@@ -115,6 +116,7 @@ loading this file."
 
 (declare-function cmacs-voice-acquire "cmacs-voice" (id &rest keys))
 (declare-function cmacs-voice-release "cmacs-voice" (id))
+(declare-function cmacs-voice-stop-all "cmacs-voice" ())
 
 (defun cmacs-audio-open-recorder (&optional rate channels)
   "Open and start a capture stream for recording to a file.
@@ -158,8 +160,17 @@ write signals, HANDLE stays open (but stopped) and can be written again."
   "Internal: (HANDLE . PATH) for the most recent open-ended recording.")
 
 (defun cmacs-audio-record-to-file (path &optional seconds)
-  "Capture PATH (WAV) for SECONDS (default: until M-x cmacs-audio-stop)."
+  "Capture PATH (WAV) for SECONDS.
+Without SECONDS, until \\[cmacs-audio-finish-recording].  There is one such
+recording at a time: that command would not know of a second one."
   (interactive "FOutput WAV: \nP")
+  (setq path (expand-file-name path))
+  (when (and (not (numberp seconds))
+             cmacs-audio--pending-recording
+             (memql (car cmacs-audio--pending-recording) (cmacs-audio-list)))
+    (user-error "cmacs-audio: already recording to %s (M-x \
+cmacs-audio-finish-recording ends it)"
+                (cdr cmacs-audio--pending-recording)))
   (unless (file-directory-p (file-name-directory path))
     (make-directory (file-name-directory path) t))
   (let ((h (cmacs-audio-open-recorder)))
@@ -168,7 +179,8 @@ write signals, HANDLE stays open (but stopped) and can be written again."
       (run-at-time seconds nil
                    (lambda ()
                      (condition-case err
-                         (progn
+                         ;; Gone when `cmacs-audio-stop-all' came first.
+                         (when (memql h (cmacs-audio-list))
                            (cmacs-audio--finish-recorder h path)
                            (message "cmacs-audio: wrote %s" path))
                        (error
@@ -196,22 +208,32 @@ cmacs-audio-finish-recording tries again)"
   (when (memq state '(eos error))
     (ignore-errors (cmacs-audio-close handle))))
 
+(defun cmacs-audio--uri (path)
+  "PATH as a URI: itself when it is one, else that of the local file."
+  (if (string-match-p "\\`[a-z]+://" path)
+      path
+    (concat "file://" (mapconcat #'url-hexify-string
+                                 (split-string (expand-file-name path) "/")
+                                 "/"))))
+
 (defun cmacs-audio-play-file (path)
   "Play audio file PATH (file://) on the default sink.  Returns handle.
 The stream closes itself, and its handle becomes invalid, when the file
 ends or cannot be played."
   (interactive "fAudio file: ")
-  (let* ((uri (if (string-match-p "\\`[a-z]+://" path)
-                  path
-                (concat "file://" (expand-file-name path))))
-         (h (cmacs-audio--playback-open-file-1 uri)))
+  (let ((h (cmacs-audio--playback-open-file-1 (cmacs-audio--uri path))))
     (cmacs-audio-add-state-handler h #'cmacs-audio--close-when-done)
     (cmacs-audio-start h)
     h))
 
 (defun cmacs-audio-stop-all ()
-  "Close every live cmacs-audio stream."
+  "Close every live cmacs-audio stream.
+Whoever was using the microphone is told, so nothing goes on believing
+that it listens: dictation ends and the always-on voice loop is turned
+off (`cmacs-voice-loop-mode' starts it again)."
   (interactive)
+  (when (fboundp 'cmacs-voice-stop-all)
+    (cmacs-voice-stop-all))
   (dolist (h (cmacs-audio-list))
     (ignore-errors (cmacs-audio-close h)))
   (setq cmacs-audio--pending-recording nil))
