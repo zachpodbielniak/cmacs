@@ -1585,7 +1585,7 @@ the graph is set, and again after anything that rebuilds the scene.  */)
   nd = cmacs_graph_node (st->graph, (guint) idx);
   if (!nd || !nd->visible) return Qnil;
 
-  enc_path = ENCODE_UTF_8 (svg_path);
+  enc_path = ENCODE_FILE (Fexpand_file_name (svg_path, Qnil));
   ok = cmacs_secondbrain_scene_add_icon (ctx, SSDATA (enc_path),
                                          nd->x, nd->y, nd->z,
                                          nd->radius * 1.9f,

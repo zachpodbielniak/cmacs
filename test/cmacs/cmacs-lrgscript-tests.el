@@ -156,6 +156,23 @@ Only evaluation was guarded: a read error unwound through libregnum."
   (cmacs-lrgscript-eval "(defvar cmacs-lrgscript-tests--ok 3)")
   (should (= 3 (cmacs-lrgscript-get "cmacs-lrgscript-tests--ok"))))
 
+(ert-deftest cmacs-lrgscript-test-throws-stay-in-the-guard ()
+  "A `throw' out of a script is a script error, not a jump over GLib.
+libregnum calls node scripts from the lrgeditor's frame, inside a GLib
+dispatch, which never works again once it is jumped over."
+  (cmacs-lrgscript-tests--skip-unless-built)
+  (should (eq 'contained
+              (catch 'cmacs-lrgscript-tests--tag
+                (should-error
+                 (cmacs-lrgscript-eval
+                  "(throw 'cmacs-lrgscript-tests--tag 'escaped)")
+                 :type 'cmacs-lrgscript-error)
+                'contained)))
+  ;; A script's own catch is its own business.
+  (cmacs-lrgscript-eval
+   "(defun cmacs-lrgscript-tests--catch () (catch 'a (throw 'a 7)))")
+  (should (= 7 (cmacs-lrgscript-call "cmacs-lrgscript-tests--catch"))))
+
 (ert-deftest cmacs-lrgscript-test-game-ends-itself-in-a-hook ()
   "A game may stop, replace or unload itself from any of its hooks.
 Each freed the context that was rendering it.  In a child: it crashed.

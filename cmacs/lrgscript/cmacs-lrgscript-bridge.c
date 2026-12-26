@@ -121,8 +121,46 @@ take_error (Lisp_Object tagged, gchar **err)
   *err = STRINGP (msg) ? g_strdup (SSDATA (msg)) : g_strdup ("elisp error");
 }
 
-/* Run BODY(ARG) under the input guard, catching all signals.  On success
- * return TRUE and store the value in *OUT; on a signalled error return FALSE
+struct guarded_call
+{
+  Lisp_Object (*body) (Lisp_Object);
+  Lisp_Object arg;
+};
+
+static Lisp_Object
+guarded_body (void *data)
+{
+  struct guarded_call *call = data;
+
+  return internal_condition_case_1 (call->body, call->arg, Qt, err_handler);
+}
+
+/* A `throw' out of the script ends here, as an error of the script.
+ * libregnum calls scripts from its frame, and the lrgeditor's frame from a
+ * GLib dispatch: jumping over that leaves the context acquired and no GLib
+ * source ever runs again.  The throw of a `while-no-input' waiting below
+ * is not the script's; it goes back to being the pending quit it was, and
+ * fires at the next quit check (see "No `throw' leaves a GLib callback" in
+ * cmacs-eval-dispatch.c). */
+static Lisp_Object
+guarded_exit (enum nonlocal_exit type, Lisp_Object val)
+{
+  if (type != NONLOCAL_EXIT_THROW)
+    return err_handler (val);
+  if (!NILP (Vthrow_on_input) && CONSP (val)
+      && EQ (XCAR (val), Vthrow_on_input))
+    {
+      Vquit_flag = Vthrow_on_input;
+      return err_handler (list2 (Qerror,
+                                 build_string ("Interrupted by user input")));
+    }
+  return err_handler (CONSP (val)
+                      ? list3 (Qno_catch, XCAR (val), XCDR (val))
+                      : list1 (Qno_catch));
+}
+
+/* Run BODY(ARG) under the input guard, catching all signals and throws.  On
+ * success return TRUE and store the value in *OUT; otherwise return FALSE
  * and set *ERR (caller g_free). */
 static gboolean
 guarded_run (Lisp_Object (*body) (Lisp_Object),
@@ -130,6 +168,7 @@ guarded_run (Lisp_Object (*body) (Lisp_Object),
              Lisp_Object  *out,
              gchar       **err)
 {
+  struct guarded_call call = { body, arg };
   Lisp_Object result;
   bool was_waiting;
   gboolean failed = FALSE;
@@ -139,7 +178,7 @@ guarded_run (Lisp_Object (*body) (Lisp_Object),
   was_waiting = waiting_for_input;
   if (was_waiting)
     clear_waiting_for_input ();
-  result = internal_condition_case_1 (body, arg, Qt, err_handler);
+  result = internal_catch_all (guarded_body, &call, guarded_exit);
   if (CONSP (result) && EQ (XCAR (result), Vlrgscript_err_tag))
     {
       take_error (result, err);

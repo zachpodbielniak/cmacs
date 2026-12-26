@@ -38,6 +38,7 @@ typedef struct
   bool          dragging_middle;    /* middle-drag pans (CAD nav profile) */
   bool          dragging_object;    /* editor: moving the picked node */
   bool          dragging_scene;     /* non-editor: moving a scene node */
+  double        drag_wx, drag_wy, drag_wz; /* where the scene node was last */
   gint          scene_drag_id;      /* the node being dragged, or -1 */
   gint          scene_drag_cand;    /* node under the press, before the
                                        drag threshold is crossed */
@@ -468,6 +469,10 @@ defer_context_menu (CmacsLibregnumView *v, gint id, double fx, double fy,
 static struct window *window_showing_view (Lisp_Object window,
                                            CmacsLibregnumView *v);
 
+/* The document pixel the current left-drag was last over, for a release
+   that finds the view no longer in a window. */
+static int image_last_dx, image_last_dy;
+
 /* Convert a frame-pixel click (X,Y) to view-local pixels (origin
  * top-left) for the window showing view V, and report the view size.
  * Returns false if the click is outside the window or sizes are bad. */
@@ -893,10 +898,32 @@ app_route_scroll (struct frame *f, double dx, double dy, double x, double y)
   return TRUE;
 }
 
-/* The shell's view is being torn down: forget any grab on it. */
+/* Whether a button pressed over a view on F is still held.  The release
+   and the motion until then are that view's, wherever the pointer is. */
+static bool
+view_drag_active (struct frame *f)
+{
+  return drag_state.frame == f && drag_state.view
+         && (drag_state.dragging_left || drag_state.dragging_right
+             || drag_state.dragging_middle
+             || drag_state.dragging_object
+             || drag_state.dragging_scene
+             || drag_state.dragging_gizmo);
+}
+
+/* V is about to be freed: forget any grab on it and any drag in it, which
+   the next motion or release would otherwise still send there. */
 void
 cmacs_libregnum_input_forget_view (CmacsLibregnumView *v)
 {
+  if (drag_state.view == v)
+    {
+      memset (&drag_state, 0, sizeof drag_state);
+      drag_state.scene_drag_id = -1;
+      drag_state.scene_drag_cand = -1;
+      drag_state.last_click_id = -1;
+      image_timeline_active = FALSE;
+    }
   if (app_grab_view == v)
     {
       app_grab_view = NULL;
@@ -904,21 +931,33 @@ cmacs_libregnum_input_forget_view (CmacsLibregnumView *v)
     }
 }
 
+/* The timeline position under (VX,VY) for a drag that began in the strip:
+   the pointer may be above, below or beside it, and the hit test would
+   answer frame 0 there. */
+static void
+image_timeline_drag_hit (CmacsLibregnumRenderCtx *ctx, double vx, double vy,
+                         int vw, int vh, int *frame, int *clip_id, int *edge)
+{
+  int top = cmacs_libregnum_render_ctx_image_timeline_top (vh);
+
+  cmacs_libregnum_render_ctx_image_timeline_hit
+    (ctx, CLAMP (vx, 0.0, MAX (vw - 1, 0)),
+     CLAMP (vy, (double) top, MAX (vh - 1, top)), vw, vh,
+     frame, clip_id, edge);
+}
+
 gboolean
 cmacs_libregnum_handle_motion (struct frame *f, double x, double y)
 {
   if (!f || !FRAME_LIVE_P (f)) return FALSE;
-  if (app_route_motion (f, x, y)) return TRUE;
+  bool drag_active = view_drag_active (f);
+  /* A drag that began in a scene is not the shell's when it crosses it. */
+  if ((app_grab_view || !drag_active) && app_route_motion (f, x, y))
+    return TRUE;
   /* During an active drag the pointer may stray outside the viewport
    * window -- GTK keeps delivering motion to the implicit grab -- so keep
    * driving the view that owns the drag.  Otherwise route to whatever
    * viewport sits under the pointer (not the selected window). */
-  bool drag_active = (drag_state.frame == f && drag_state.view
-                      && (drag_state.dragging_left || drag_state.dragging_right
-                          || drag_state.dragging_middle
-                          || drag_state.dragging_object
-                          || drag_state.dragging_scene
-                          || drag_state.dragging_gizmo));
   CmacsLibregnumView *v = drag_active ? drag_state.view
                                       : pointer_view_for_frame (f, x, y, NULL);
   if (!v) return FALSE;
@@ -953,9 +992,12 @@ cmacs_libregnum_handle_motion (struct frame *f, double x, double y)
     CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
     if (cmacs_libregnum_render_ctx_is_image (ctx))
       {
-        double vx, vy;
-        int vw, vh, dx = 0, dy = 0;
-        gboolean in = frame_to_view_coords (f, v, x, y, &vx, &vy, &vw, &vh);
+        double vx = 0.0, vy = 0.0;
+        int vw = 0, vh = 0, dx = 0, dy = 0;
+        bool in = false;
+        /* A drag goes on past the edge, so points outside map as well. */
+        bool shown = app_view_coords (f, v, x, y, &vx, &vy, &in);
+        cmacs_libregnum_view_get_size (v, &vw, &vh);
         if (drag_state.dragging_middle && drag_state.view == v)
           {
             double s, px, py;
@@ -973,8 +1015,8 @@ cmacs_libregnum_handle_motion (struct frame *f, double x, double y)
             /* Scrub/trim: report the frame + clip under the cursor. */
             int tf = 0, tcid = -1;
             int tedge = 0;
-            cmacs_libregnum_render_ctx_image_timeline_hit
-              (ctx, vx, vy, vw, vh, &tf, &tcid, &tedge);
+            if (!shown) return true;
+            image_timeline_drag_hit (ctx, vx, vy, vw, vh, &tf, &tcid, &tedge);
             defer_image_timeline (v, "cmacs-libregnum--image-timeline-drag",
                                   tf, tcid, tedge);
             cmacs_libregnum_view_request_redraw (v);
@@ -982,7 +1024,9 @@ cmacs_libregnum_handle_motion (struct frame *f, double x, double y)
           }
         if (drag_state.dragging_left && drag_state.view == v)
           {
+            if (!shown) return true;
             cmacs_libregnum_render_ctx_image_view_to_doc (ctx, vx, vy, &dx, &dy);
+            image_last_dx = dx; image_last_dy = dy;
             image_left_moved = TRUE;
             defer_image (v, "cmacs-libregnum--image-drag", dx, dy, 1,
                          image_current_mods ());
@@ -1026,6 +1070,9 @@ cmacs_libregnum_handle_motion (struct frame *f, double x, double y)
         {
           drag_state.dragging_scene = true;
           drag_state.scene_drag_id = drag_state.scene_drag_cand;
+          drag_state.drag_wx = wx;
+          drag_state.drag_wy = wy;
+          drag_state.drag_wz = wz;
           defer_scene_drag (v, ctx, drag_state.scene_drag_id,
                             wx, wy, wz, 0);
         }
@@ -1043,7 +1090,13 @@ cmacs_libregnum_handle_motion (struct frame *f, double x, double y)
       if (frame_to_view_coords (f, v, x, y, &vx, &vy, &vw, &vh)
           && cmacs_libregnum_render_ctx_editor_screen_to_ground
                (ctx, vx, vy, vw, vh, &wx, &wy, &wz))
-        defer_scene_drag (v, ctx, drag_state.scene_drag_id, wx, wy, wz, 1);
+        {
+          drag_state.drag_wx = wx;
+          drag_state.drag_wy = wy;
+          drag_state.drag_wz = wz;
+          defer_scene_drag (v, ctx, drag_state.scene_drag_id,
+                            wx, wy, wz, 1);
+        }
       drag_state.last_x = x;
       drag_state.last_y = y;
       return true;
@@ -1126,17 +1179,15 @@ cmacs_libregnum_handle_button (struct frame *f, int button, int press,
                                double x, double y)
 {
   if (!f || !FRAME_LIVE_P (f)) return FALSE;
-  if (app_route_button (f, button, press, x, y)) return TRUE;
+  bool ending_drag = press == 0 && view_drag_active (f);
+  /* Nor is its release: taken by the shell it would leave the drag on. */
+  if ((app_grab_view || !ending_drag)
+      && app_route_button (f, button, press, x, y))
+    return TRUE;
   /* Route to the viewport under the pointer (press) or, for a button-up
    * that ends a drag, the view that owns the drag (the pointer may have
    * run past the window edge).  NOT the selected window -- so right-drag
    * orbits even while an info/source pane is the selected window. */
-  bool ending_drag = (press == 0 && drag_state.frame == f && drag_state.view
-                      && (drag_state.dragging_left || drag_state.dragging_right
-                          || drag_state.dragging_middle
-                          || drag_state.dragging_object
-                          || drag_state.dragging_scene
-                          || drag_state.dragging_gizmo));
   CmacsLibregnumView *v = ending_drag ? drag_state.view
                                       : pointer_view_for_frame (f, x, y, NULL);
   if (!v) return FALSE;
@@ -1188,10 +1239,15 @@ cmacs_libregnum_handle_button (struct frame *f, int button, int press,
     CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
     if (cmacs_libregnum_render_ctx_is_image (ctx))
       {
-        double vx, vy;
-        int vw, vh, dx = 0, dy = 0, mods = image_current_mods ();
-        gboolean in = frame_to_view_coords (f, v, x, y, &vx, &vy, &vw, &vh);
-        if (in)
+        double vx = 0.0, vy = 0.0;
+        int vw = 0, vh = 0, mods = image_current_mods ();
+        int dx = image_last_dx, dy = image_last_dy;
+        bool in = false;
+        bool shown = app_view_coords (f, v, x, y, &vx, &vy, &in);
+        cmacs_libregnum_view_get_size (v, &vw, &vh);
+        /* Outside the window as well: that is where a line or a circle
+           dragged past the edge ends. */
+        if (shown)
           cmacs_libregnum_render_ctx_image_view_to_doc (ctx, vx, vy, &dx, &dy);
         if (button == 1)
           {
@@ -1221,12 +1277,14 @@ cmacs_libregnum_handle_button (struct frame *f, int button, int press,
                 drag_state.press_x = x; drag_state.press_y = y;
                 drag_state.last_x = x; drag_state.last_y = y;
                 image_left_moved = FALSE;
+                image_last_dx = dx; image_last_dy = dy;
                 defer_image (v, "cmacs-libregnum--image-press", dx, dy, 1, mods);
               }
             else if (image_timeline_active)
               {
-                cmacs_libregnum_render_ctx_image_timeline_hit
-                  (ctx, vx, vy, vw, vh, &tf, &tcid, &tedge);
+                if (shown)
+                  image_timeline_drag_hit (ctx, vx, vy, vw, vh,
+                                           &tf, &tcid, &tedge);
                 image_timeline_active = FALSE;
                 drag_state.dragging_left = false;
                 defer_image_timeline
@@ -1351,11 +1409,18 @@ cmacs_libregnum_handle_button (struct frame *f, int button, int press,
             {
               double vx, vy, wx, wy, wz;
               int vw, vh;
-              if (frame_to_view_coords (f, v, x, y, &vx, &vy, &vw, &vh)
-                  && cmacs_libregnum_render_ctx_editor_screen_to_ground
-                       (ctx, vx, vy, vw, vh, &wx, &wy, &wz))
-                defer_scene_drag (v, ctx, drag_state.scene_drag_id,
-                                  wx, wy, wz, 2);
+              /* Released past the edge, or over the sky: the drag is over
+                 all the same, where the node was last. */
+              if (!frame_to_view_coords (f, v, x, y, &vx, &vy, &vw, &vh)
+                  || !cmacs_libregnum_render_ctx_editor_screen_to_ground
+                        (ctx, vx, vy, vw, vh, &wx, &wy, &wz))
+                {
+                  wx = drag_state.drag_wx;
+                  wy = drag_state.drag_wy;
+                  wz = drag_state.drag_wz;
+                }
+              defer_scene_drag (v, ctx, drag_state.scene_drag_id,
+                                wx, wy, wz, 2);
               drag_state.dragging_scene = false;
               drag_state.scene_drag_id = -1;
               drag_state.scene_drag_cand = -1;

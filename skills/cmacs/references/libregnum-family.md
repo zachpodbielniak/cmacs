@@ -36,7 +36,7 @@ Antialiasing: `cmacs-libregnum-antialias` (4 samples; nil = off; use `setopt`) c
 - Emacs commands live behind `cmacs-lrgeditor-prefix` (`C-\`): `o` other window, `x` M-x, `a` run an action, `f` open, `n` new project, `s` show the socket, `k` close. `cmacs-lrgeditor-passthrough-keys` (`M-x`, `C-g`) always reach Emacs.
 - `C-x C-f` on `.rlevel`, `.rprefab`, `.rmat`, `project.ryaml`, ... opens the file in the shell (`cmacs-lrgeditor-visit-files`). Use `cmacs-lrgeditor-find-file-as-text` to get the text instead.
 - Protocol server: `cmacs-lrgeditor-start-server` (t) serves the editor protocol on `cmacs-lrgeditor-socket`, which `lrgeditorctl --socket` uses. Rendering: `cmacs-lrgeditor-fps` (30), going idle after `cmacs-lrgeditor-idle-seconds` unless a job, play or streaming needs frames.
-- Unsaved work: Emacs asks once, by name, before killing the buffer, exiting or opening another level (`cmacs-lrgeditor-confirm-unsaved`). A tool call gets an error instead of a prompt: save first (`lrgeditor_save`). `(cmacs-lrgeditor-unsaved BUFFER)` lists the names.
+- Unsaved work: Emacs asks once, by name, before killing the buffer, exiting or opening another level (`cmacs-lrgeditor-confirm-unsaved`). A tool call gets an error instead of a prompt: save first (`lrgeditor_save`). `(cmacs-lrgeditor-unsaved BUFFER)` lists the names. The panel editor (`cmacs-libregnum-editor`, `(cmacs-libregnum-editor-unsaved BUFFER)`) follows the same rules.
 - Never generates assets: `generate.start` is refused in C. Use `media_submit`, which asks the user. Ray tracing is off unless `cmacs-lrgeditor-ray-tracing`. Disk cache: `cmacs-lrgeditor-asset-cache`, `-asset-cache-directory`, `-asset-cache-size` (MB).
 - Lisp: `cmacs-lrgeditor-open`, `-new-project`, `-run-action ID`, `-actions BUFFER`, `-socket BUFFER`.
 
@@ -52,14 +52,14 @@ MCP tools `lrgeditor_*` (the old `lrg_editor_*` names are aliases). They act on 
 | `lrgeditor_select` / `_delete` | `id*` |
 | `lrgeditor_save` | `path*` (`.rlevel`) |
 | `lrgeditor_play` / `_stop` | none |
-| `lrgeditor_actions` / `_action` | none / `id*` (e.g. `file.save`, `edit.undo`, `play.start`) |
+| `lrgeditor_actions` / `_action` | none / `id*` (e.g. `file.save`, `edit.undo`, `view.top`) |
 | `lrgeditor_socket` | none |
 | `lrgeditor_methods` | none. Protocol methods allowed below, by class |
 | `lrgeditor_query` | `method*`, `params` (object). Read-only methods: `node.tree`, `level.serialize`, `mesh.info`, `pixel.info`, ... |
 | `lrgeditor_request` | `method*`, `params` (object). Meshes, sculpt, textures, pixel art, nodes, voxels, `render.still`, ... Long work returns a job |
 | `lrgeditor_jobs` / `_job_cancel` | `id` / `id*` |
 
-`lrgeditor_request` refuses what runs code (`script.*`, `play.start`, `run.start`, `export.run`, `action.run`), what loads projects or levels (use `lrgeditor_open`), `generate.start` and `editor.quit`. The allowlist is `cmacs-libregnum-tools-methods`. Level edits can be undone with `action_undo`.
+`lrgeditor_request` refuses what runs code (`script.*`, `play.start`, `run.start`, `export.run`, `action.run`), what loads projects or levels (use `lrgeditor_open`), `generate.start` and `editor.quit`. The allowlist is `cmacs-libregnum-tools-methods`. `lrgeditor_action` has its own, `cmacs-libregnum-tools-actions`: no `run.*`, `script.*`, `debug.*`, `code.*`, opening, importing, pasting, reloading or quitting; play with `lrgeditor_play`. Level edits can be undone with `action_undo`.
 
 Always read `lrgeditor_object_tree` before using an `id`. The ids are valid only for the current document.
 

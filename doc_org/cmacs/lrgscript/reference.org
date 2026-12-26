@@ -94,7 +94,7 @@ exactly; compound values cross as their printed representation.
 
 * Error handling
 
-All entry points that evaluate Lisp catch signals and, on the DEFUN surface,
+All entry points that evaluate Lisp catch signals and throws, and on the DEFUN surface
 re-signal =cmacs-lrgscript-error= with the message.  On the *hook* surface
 (node scripts, game loop) the signal is caught and the loop continues — a buggy
 script never aborts Emacs or, under =--gowl=, the compositor.

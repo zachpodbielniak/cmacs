@@ -438,6 +438,44 @@ PAUSED is whether it starts out paused."
       (cmacs-screensaver--freeze-soon)
       (should (equal calls '(pause))))))
 
+(ert-deftest cmacs-screensaver-test-background-in-power-saver-draws ()
+  "A scene background started or resized in power saver draws first.
+The renderer is shared: a frozen wallpaper left the background blank."
+  (dolist (start (list (lambda () (cmacs-screensaver-attach-background
+                                   (current-buffer) 'x 100 50))
+                       (lambda () (cmacs-screensaver-background-resize 90 40))))
+    (cmacs-screensaver-tests--with-renderer nil
+      (let ((timers nil) (cmacs-screensaver--freeze-timer nil))
+        (cl-letf (((symbol-function 'cmacs-gowl-power-holding-p) (lambda () t))
+                  ((symbol-function 'cmacs-screensaver--resolve-config)
+                   (lambda (_) '("/x.so")))
+                  ((symbol-function 'cmacs-screensaver--attach-background)
+                   (lambda (&rest _) t))
+                  ((symbol-function 'cmacs-screensaver--background-resize)
+                   (lambda (&rest _) t))
+                  ((symbol-function 'run-at-time)
+                   (lambda (_s _r fn &rest _) (push fn timers) nil)))
+          ;; The wallpaper is frozen.
+          (cmacs-screensaver--on-power-hold t)
+          (should is-paused)
+          (should (eq t (funcall start)))
+          (should-not is-paused)
+          (should (= (length timers) 1))
+          (funcall (car timers))
+          (should is-paused))))))
+
+(ert-deftest cmacs-screensaver-test-last-start-freezes-last ()
+  "An earlier start's timer does not freeze a later one early."
+  (cmacs-screensaver-tests--with-renderer nil
+    (let ((cmacs-screensaver--freeze-timer nil)
+          (before (length timer-list)))
+      (cl-letf (((symbol-function 'cmacs-gowl-power-holding-p) (lambda () t)))
+        (unwind-protect
+            (progn (cmacs-screensaver--freeze-soon)
+                   (cmacs-screensaver--freeze-soon)
+                   (should (= (length timer-list) (1+ before))))
+          (cancel-timer cmacs-screensaver--freeze-timer))))))
+
 (ert-deftest cmacs-screensaver-test-every-built-module-is-offered ()
   "Each module built in deps/screensavers has a key and a config."
   (let ((built (file-expand-wildcards

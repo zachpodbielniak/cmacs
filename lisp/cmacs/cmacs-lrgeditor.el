@@ -171,7 +171,8 @@ world that streams in, an animation.  Any input restarts the clock."
   "Whether Emacs asks before it throws away unsaved work in the editor.
 That is when the editor's buffer is killed, when Emacs exits and when a
 command opens another project or level.  The editor's own File > New,
-Open and Quit ask in the editor, by its `confirm-on-close' preference."
+Open and Quit ask in the editor, by its `confirm-on-close' preference.
+The Emacs-panel editor, `cmacs-libregnum-editor', goes by it as well."
   :type 'boolean)
 
 (defcustom cmacs-lrgeditor-ray-tracing nil

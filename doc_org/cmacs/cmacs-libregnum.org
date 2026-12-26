@@ -641,7 +641,7 @@ See =deps/libregnum/docs= for building a game as a dual-target module
 
 | Key   | Command                              |
 |-------+--------------------------------------|
-| q     | =kill-this-buffer=                   |
+| q     | =kill-current-buffer=                |
 | g g   | =cmacs-libregnum-redraw-current=     |
 | g r   | =cmacs-libregnum-reload-from-buffer= |
 | g s   | =cmacs-libregnum-save-to-buffer=     |
@@ -930,6 +930,8 @@ rotate/scale gizmo handles and play-in-editor remain planned (see below).
   firewall, wrapped by these DEFUNs in =cmacs-libregnum-defuns.c=:
   - =cmacs-libregnum-editor-new= /​ =-open= /​ =-save= (BUFFER [PATH])
   - =cmacs-libregnum-editor-active-p= (BUFFER)
+  - =cmacs-libregnum-editor-unsaved= (BUFFER) → the level's file, or =t= for
+    one without a file, when it has unsaved changes; else nil
   - =cmacs-libregnum-editor-add-primitive= (BUFFER PRIM &optional NAME) →
     new scene node id (PRIM is an =LrgPrimitiveType= int)
   - =cmacs-libregnum-editor-delete= /​ =-select= (BUFFER NODE-ID)
@@ -1459,9 +1461,13 @@ The protocol itself is open to agents through five more, without a socket:
 
 =cmacs-libregnum-tools-methods= is the allowlist, name by name; anything not in it is refused, also a method a later libregnum adds.  Left out are methods that run code (=script.*=, =play.start=, =run.*=, =export.run=, =action.run=, =vcs.*=), that load something which may carry scripts that run in the editor (=project.open=, =level.open=, =edit.paste=, =prefab.instantiate=), =generate.start= and =editor.quit=.  =force= is dropped from the parameters.  A change of the level made through =lrgeditor_request= can be undone from the action log: it goes back in the editor's own history, and is refused when the level was edited since.
 
+=lrgeditor_action= presses the shell's own buttons, some of which do what those methods would: =run.start= starts the command a =project.ryaml= names.  =cmacs-libregnum-tools-actions= is its allowlist, by the same rule: saving, undo, selection, the camera, panels, tools in hand and edits of the level, but not =run.*=, =script.*=, =debug.*=, =code.*=, =play.start= (use =lrgeditor_play=), opening, importing, pasting, reloading or quitting.  =file.new-level= is refused while the level has unsaved changes, and =lrgeditor_actions= lists only what is allowed.  The shell's menus and keys and =M-x cmacs-lrgeditor-run-action= take every action.
+
 ** The Emacs-panel editor
 
 =M-x cmacs-libregnum-editor= (the [[*Native editor frontend]] above) stays: an editor made of Emacs buffers (palette, outliner, inspector) around a cmacs-drawn viewport.  It draws libregnum 0.9's new node kinds -- terrain, water, decal, reflection probe, probe volume -- as coloured stand-ins sized by the node's scale; the real heightfield, water surface and baked probes are drawn by libregnum's scene renderer, which only the shell uses.  Its play-in-editor now goes through =LrgEditorPlaySession=, like the shell's: 2D or 3D from the level, transforms written back onto the nodes each tick, and the level restored exactly on stop.
+
+Unsaved work is treated as in the shell.  Running =M-x cmacs-libregnum-editor= again, opening a project, importing a scene, killing the buffer (=q=) and leaving Emacs each ask once, by name; in batch, a tool call or an RPC they are an error.  =cmacs-lrgeditor-confirm-unsaved= switches both editors' questions off.  A CAD viewer uses this editor too, and is not asked about: its document is the CAD file.  That holds until something else is added to its level.
 
 * See also
 

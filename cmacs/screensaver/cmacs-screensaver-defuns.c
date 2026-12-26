@@ -70,7 +70,7 @@ Signals an error on failure.  */)
    Lisp_Object pause_covered)
 {
   CHECK_STRING (so_path);
-  Lisp_Object enc = ENCODE_FILE (so_path);
+  Lisp_Object enc = ENCODE_FILE (Fexpand_file_name (so_path, Qnil));
   char **cargv = cmacs_screensaver__argv_from_list (argv);
   int ifps = FIXNUMP (fps) ? (int) XFIXNUM (fps) : 30;
   char *err = cmacs_screensaver_start (CMACS_SCREENSAVER_WALLPAPER,
@@ -145,7 +145,7 @@ the module will not load.  */)
   ifps = FIXNUMP (fps) ? (int) XFIXNUM (fps) : 30;
 
   {
-    Lisp_Object enc = ENCODE_FILE (so_path);
+    Lisp_Object enc = ENCODE_FILE (Fexpand_file_name (so_path, Qnil));
     cargv = cmacs_screensaver__argv_from_list (argv);
     err = cmacs_screensaver_start_texture (SSDATA (enc),
                                            (const char *const *) cargv,
@@ -234,7 +234,7 @@ error on failure.  */)
   (Lisp_Object so_path, Lisp_Object argv, Lisp_Object fps)
 {
   CHECK_STRING (so_path);
-  Lisp_Object enc = ENCODE_FILE (so_path);
+  Lisp_Object enc = ENCODE_FILE (Fexpand_file_name (so_path, Qnil));
   char **cargv = cmacs_screensaver__argv_from_list (argv);
   int ifps = FIXNUMP (fps) ? (int) XFIXNUM (fps) : 30;
   char *err = cmacs_screensaver_start (CMACS_SCREENSAVER_LOCK,

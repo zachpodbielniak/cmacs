@@ -43,6 +43,13 @@
 ;;     shell refuses it in C as well -- and editor.quit;
 ;;   - source.*, file.open: other programs and other people's servers.
 ;;
+;; `lrgeditor_action' presses the shell's buttons, and an action can do
+;; what a refused method does: run.start starts the command a
+;; project.ryaml names.  So action ids have a list of their own,
+;; `cmacs-libregnum-tools-actions', made by the same rule.  It is for
+;; tool calls only; the menus, the keys and M-x cmacs-lrgeditor-run-action
+;; are the person's and take any id.
+;;
 ;; Ten of the tools were called `lrg_editor_*' before the rename.  The C
 ;; file registered each of those twice; here the old name is an :aliases
 ;; entry on the one tool, so it is published, gated and allowlisted like
@@ -321,9 +328,106 @@ it."
       (cmacs-libregnum-editor-stop buf))
     "stopped"))
 
+;;;; The shell's actions
+
+(defconst cmacs-libregnum-tools-actions
+  '(;; The level's file.  file.new-level is checked for unsaved work.
+    "file.new-level" "file.save" "file.save-as"
+    ;; Edits of the level and its history, and what is selected.
+    "edit.copy" "edit.cut" "edit.delete" "edit.deselect" "edit.duplicate"
+    "edit.find" "edit.redo" "edit.select-all" "edit.undo"
+    "node.add-component" "node.group" "node.move-down" "node.move-up"
+    "node.rename" "node.save-prefab" "node.toggle-lock"
+    "node.toggle-visible" "node.ungroup"
+    "physics.add-body" "physics.add-shape" "physics.fit"
+    "physics.remove-body"
+    ;; The camera and the layout.
+    "view.asset-grid" "view.back" "view.bottom" "view.focus"
+    "view.frame-all" "view.front" "view.grid" "view.icons"
+    "view.layout-quad" "view.layout-single" "view.layout-split-h"
+    "view.layout-split-v" "view.left" "view.next-viewport"
+    "view.orbit-down" "view.orbit-left" "view.orbit-right"
+    "view.orbit-up" "view.perspective" "view.reset-layout" "view.right"
+    "view.stats" "view.toggle-2d" "view.top" "view.wireframe"
+    "view.zoom-in" "view.zoom-out"
+    ;; Panels and overlays.
+    "ai.show" "air.overlay-openings" "air.overlay-parts"
+    "air.overlay-rooms" "air.overlay-slice" "air.overlay-walls"
+    "air.overlay-ways" "air.show" "bake.show" "bake.toggle-preview"
+    "debug.show" "destruction.show" "destruction.stress"
+    "environment.show" "frame.scrub-full" "frame.show" "help.about"
+    "help.shortcuts" "inspector.show" "inspector.toggle-lock"
+    "memory.show-panel" "mixer.show" "nav.overlay-agents"
+    "nav.overlay-areas" "nav.overlay-boundaries" "nav.overlay-edges"
+    "nav.overlay-handles" "nav.overlay-links" "nav.overlay-orca"
+    "nav.overlay-paths" "nav.overlay-polygons" "nav.show"
+    "network.show-panel" "physics.show" "profiler.show-panel"
+    "profiler.view-compare" "profiler.view-flame" "profiler.view-table"
+    "profiler.view-timeline" "render.show" "sculpt.show" "sequence.show"
+    "terrain.show" "tilemap.show-panel" "timeline.show-panel" "voxel.show"
+    ;; Which tool is in hand.
+    "terrain.tool-fill" "terrain.tool-flatten"
+    "terrain.tool-foliage-erase" "terrain.tool-foliage-paint"
+    "terrain.tool-hole" "terrain.tool-lower" "terrain.tool-noise"
+    "terrain.tool-paint" "terrain.tool-raise" "terrain.tool-select"
+    "terrain.tool-smooth" "tool.move" "tool.rotate" "tool.scale"
+    "tool.select" "tool.toggle-snap" "tool.toggle-space"
+    "voxel.tool-add" "voxel.tool-box" "voxel.tool-extrude"
+    "voxel.tool-fill" "voxel.tool-line" "voxel.tool-lower"
+    "voxel.tool-paint" "voxel.tool-pick" "voxel.tool-raise"
+    "voxel.tool-remove" "voxel.tool-replace" "voxel.tool-select"
+    ;; Documents and previews `lrgeditor_request' reaches as well.
+    "destruction.anchor-base" "destruction.bake"
+    "destruction.clear-anchors" "destruction.detonate-tool"
+    "destruction.make" "destruction.play" "destruction.preview"
+    "destruction.restore" "pixel.export-sheet" "pixel.grid" "pixel.new"
+    "pixel.onion" "pixel.outline" "pixel.play" "render.cancel"
+    "render.start" "sculpt.save" "sculpt.toggle" "tilemap.add-layer"
+    "tilemap.brush-grow" "tilemap.brush-shrink" "tilemap.flip-x"
+    "tilemap.flip-y" "tilemap.paint-mode" "tilemap.refresh-rules"
+    "tilemap.remove-layer" "tilemap.rename-layer"
+    "tilemap.reset-transform" "tilemap.rotate" "tilemap.rotate-back"
+    "tilemap.tool-brush" "tilemap.tool-eraser" "tilemap.tool-fill"
+    "tilemap.tool-pick" "tilemap.tool-rect" "timeline.delete"
+    "timeline.delete-key" "timeline.key" "timeline.new"
+    "timeline.next-key" "timeline.prev-key" "timeline.rename"
+    "timeline.stop" "voxel.save"
+    ;; A play that already runs.  Starting one is lrgeditor_play.
+    "play.pause" "play.step" "play.stop"
+    "tools.rebuild-thumbnails" "tools.refresh-assets" "tools.validate")
+  "Action ids of the lrgeditor shell that `lrgeditor_action' passes on.
+Everything that is not here is refused, by the rule of
+`cmacs-libregnum-tools-methods': what runs code (run.*, script.*,
+debug.*), what brings in files that may (file.open-*, file.import-scene,
+edit.paste, node.instantiate-prefab, node.attach-script), what throws
+work away (file.reload, file.quit, data.revert) and whatever nobody has
+looked at yet.")
+
+(defun cmacs-libregnum-tools--action-p (id)
+  "Return non-nil when a tool may run the shell's action ID."
+  (and (member id cmacs-libregnum-tools-actions) t))
+
+(defun cmacs-libregnum-tools--check-action (buffer id)
+  "Signal unless a tool may run action ID in the shell of BUFFER."
+  (cond
+   ((equal id "play.start")
+    (error "The action play.start is not available here; use lrgeditor_play"))
+   ((not (cmacs-libregnum-tools--action-p id))
+    (error "The action %s is not available here; lrgeditor_actions lists \
+the ones that are" id))
+   ((equal id "file.new-level")
+    (cmacs-libregnum-tools--refuse-unsaved buffer))))
+
+(defun cmacs-libregnum-tools--refuse-unsaved (buffer)
+  "Signal when the level in the shell of BUFFER has unsaved changes.
+The person's work goes only when the person says so."
+  (when-let* ((names (cmacs-lrgeditor-unsaved buffer t)))
+    (error "Unsaved changes in %s; save them first"
+           (string-join names ", "))))
+
 (cmacs-brigade-deftool lrgeditor-action
     "Run an lrgeditor action by id (e.g. file.save, edit.undo, \
-play.start, view.top) in the embedded shell. lrgeditor_actions lists \
+tool.move, view.top) in the embedded shell. lrgeditor_actions lists \
 them."
     ((id string "Action id, as lrgeditor_actions lists it"))
   :group 'lrgeditor
@@ -335,6 +439,7 @@ them."
   :surfaces '(agents mcp dbus cli menu)
   :example "emacsctl tool lrgeditor action --id edit.undo"
   (let ((buf (cmacs-libregnum-tools--shell)))
+    (cmacs-libregnum-tools--check-action buf id)
     (unless (cmacs-lrgeditor-activate-action buf id)
       (error "Unknown or disabled action: %s" id))
     "done"))
@@ -344,8 +449,11 @@ them."
     ()
   :group 'lrgeditor
   :example "emacsctl tool lrgeditor actions"
+  ;; Only what lrgeditor_action takes.
   (mapconcat #'identity
-             (cmacs-lrgeditor-actions (cmacs-libregnum-tools--shell))
+             (seq-filter #'cmacs-libregnum-tools--action-p
+                         (cmacs-lrgeditor-actions
+                          (cmacs-libregnum-tools--shell)))
              "\n"))
 
 (cmacs-brigade-deftool lrgeditor-socket
@@ -453,12 +561,10 @@ lists the ones that are" method))
      ((and read-only (not (eq class 'read)))
       (error "%s changes something: use lrgeditor_request" method)))
     (let ((buf (cmacs-libregnum-tools--shell)))
-      ;; The person's work goes only when the person says so.  libregnum
-      ;; does not ask here, and a client can tell it not to with "force".
+      ;; libregnum does not ask here, and a client can tell it not to
+      ;; with "force".
       (when (equal method "level.new")
-        (when-let* ((names (cmacs-lrgeditor-unsaved buf t)))
-          (error "Unsaved changes in %s; save them first"
-                 (string-join names ", "))))
+        (cmacs-libregnum-tools--refuse-unsaved buf))
       (cmacs-libregnum-tools--json
        (cmacs-libregnum-tools--dispatch
         buf method (assq-delete-all 'force (copy-sequence params)))))))

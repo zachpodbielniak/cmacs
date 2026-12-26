@@ -614,7 +614,8 @@ struct CmacsLibregnumRenderCtx
   gboolean           particles_on;
   gint64             particles_last_us;
 
-  /* Hovered scene node id (-1 none); drives hover label policy. */
+  /* Hovered scene node id (-1 none, CMACS_HOVER_STALE after a rebuild);
+   * drives hover label policy. */
   gint              hovered;
 
 #ifdef LRG_BUILD_EDITOR
@@ -685,6 +686,8 @@ struct CmacsLibregnumRenderCtx
    * the orbit camera.  Orbit/pan/zoom/focus are suppressed while active. */
   gboolean          camera_lookthrough;
   gint              camera_lookthrough_id;
+  /* Which node that is.  Ids are handed out anew by every rebuild. */
+  gchar            *camera_lookthrough_guid;
 #endif
 };
 
@@ -777,6 +780,24 @@ cmacs_libregnum_render_ctx_free (CmacsLibregnumRenderCtx *r)
     ctx_destroy (r);
 }
 
+/* The hovered id of a view whose nodes were rebuilt: none of them, and not
+   the -1 of a pointer over empty space either. */
+#define CMACS_HOVER_STALE (-2)
+
+#ifdef LRG_BUILD_EDITOR
+/* Let go of the play session.  It keeps the LrgEditor it was made with, so
+ * it goes whenever R gets another editor or another level: kept, Play
+ * would go on running the level that is no longer there. */
+static void
+ctx_drop_play_session (CmacsLibregnumRenderCtx *r)
+{
+  r->playing = FALSE;
+  if (r->play_session)
+    lrg_editor_play_session_stop (r->play_session);
+  g_clear_object (&r->play_session);
+}
+#endif
+
 static void
 ctx_destroy (CmacsLibregnumRenderCtx *r)
 {
@@ -788,10 +809,9 @@ ctx_destroy (CmacsLibregnumRenderCtx *r)
   /* The shell owns its LrgEditor; drop our reference after it. */
   g_clear_pointer (&r->app_host, cmacs_lrgeditor_host_free);
 #endif
+  ctx_drop_play_session (r);
   g_clear_object (&r->editor);
-  if (r->play_session)
-    lrg_editor_play_session_stop (r->play_session);
-  g_clear_object (&r->play_session);
+  g_clear_pointer (&r->camera_lookthrough_guid, g_free);
   if (r->editor_node_map) g_ptr_array_unref (r->editor_node_map);
   if (r->editor_models)
     {
@@ -971,11 +991,24 @@ ctx_image_apply_upload (CmacsLibregnumRenderCtx *r)
   g_clear_pointer (&r->image_rgba, g_free);
 }
 
-/* Transparency checkerboard under the doc's on-screen rect (8px screen tiles). */
+/* The span [*FROM, *TO) of 8px tiles, in pixels from the doc's edge at
+   ORIGIN, that shows on a view SIZE wide.  *FROM is a multiple of TILE, so
+   the pattern stays fixed to the doc however it is panned. */
+static void
+image_checker_span (int origin, int length, int size, int tile,
+                    int *from, int *to)
+{
+  *from = origin < 0 ? (-origin / tile) * tile : 0;
+  *to = MIN (length, size - origin);
+}
+
+/* Transparency checkerboard under the doc's on-screen rect (8px screen
+   tiles).  Only the tiles in view: zoomed in 64 times, a photo is a
+   hundred thousand pixels wide. */
 static void
 ctx_image_draw_checker (CmacsLibregnumRenderCtx *r)
 {
-  int x0, y0, w, h, xx, yy, t = 8;
+  int x0, y0, w, h, xx, yy, x1, x2, y1, y2, t = 8;
   g_autoptr (GrlColor) c1 = grl_color_new (120, 120, 128, 255);
   g_autoptr (GrlColor) c2 = grl_color_new (90, 90, 98, 255);
 
@@ -985,8 +1018,10 @@ ctx_image_draw_checker (CmacsLibregnumRenderCtx *r)
   y0 = (int) r->image_pan_y;
   w  = (int) (r->image_doc_w * r->image_scale);
   h  = (int) (r->image_doc_h * r->image_scale);
-  for (yy = 0; yy < h; yy += t)
-    for (xx = 0; xx < w; xx += t)
+  image_checker_span (x0, w, r->width, t, &x1, &x2);
+  image_checker_span (y0, h, r->height, t, &y1, &y2);
+  for (yy = y1; yy < y2; yy += t)
+    for (xx = x1; xx < x2; xx += t)
       {
         GrlColor *c = (((xx / t) + (yy / t)) & 1) ? c1 : c2;
         grl_draw_rectangle (x0 + xx, y0 + yy, MIN (t, w - xx), MIN (t, h - yy),
@@ -1119,6 +1154,13 @@ cmacs_libregnum_render_ctx_image_timeline_add_clip (CmacsLibregnumRenderCtx *r,
   g_array_append_val (r->image_clips, c);
 }
 
+/* The view row the timeline strip starts at, for a view VH high. */
+int
+cmacs_libregnum_render_ctx_image_timeline_top (int vh)
+{
+  return vh - MAX (24, vh / 6);
+}
+
 /* Hit-test a view-space point against the timeline strip.  Returns TRUE when
    (VX,VY) is inside the strip (VW×VH view size).  Sets *FRAME to the frame
    under the cursor, *CLIP_ID to the clip there (-1 if none), and *EDGE to
@@ -1137,8 +1179,8 @@ cmacs_libregnum_render_ctx_image_timeline_hit (CmacsLibregnumRenderCtx *r,
   if (edge) *edge = 0;
   if (!r || r->image_clips == NULL || r->image_total_frames <= 0 || vw <= 0)
     return FALSE;
-  strip_h = MAX (24, vh / 6);
-  y0 = vh - strip_h;
+  y0 = cmacs_libregnum_render_ctx_image_timeline_top (vh);
+  strip_h = vh - y0;
   if (vy < y0)
     return FALSE;                        /* above the strip */
   f = (int) (vx * r->image_total_frames / vw);
@@ -1547,6 +1589,7 @@ cmacs_libregnum_render_ctx_app_attach (CmacsLibregnumRenderCtx *r,
                                        CmacsLrgeditorHost *host)
 {
   if (!r || !host) return;
+  ctx_drop_play_session (r);
   g_clear_pointer (&r->app_host, cmacs_lrgeditor_host_free);
   g_clear_object (&r->editor);
   r->app_host = host;
@@ -3308,6 +3351,11 @@ cmacs_libregnum_render_ctx_set_background (CmacsLibregnumRenderCtx *r,
     return FALSE;
   if (kind == CMACS_LIBREGNUM_BG_SOURCE && !r->bg_src)
     return FALSE;      /* nothing would ever be drawn */
+  /* Before anything is assigned: a bad path leaves the background that is
+     there, and the caller is told while it still has somewhere to say so. */
+  if (kind == CMACS_LIBREGNUM_BG_IMAGE
+      && !g_file_test (path, G_FILE_TEST_IS_REGULAR))
+    return FALSE;
 
   r->bg_kind = kind;
   r->bg_top = top;
@@ -3315,17 +3363,6 @@ cmacs_libregnum_render_ctx_set_background (CmacsLibregnumRenderCtx *r,
   g_free (r->bg_path);
   r->bg_path = (path && path[0]) ? g_strdup (path) : NULL;
   r->bg_dirty = TRUE;
-
-  if (kind == CMACS_LIBREGNUM_BG_IMAGE)
-    {
-      /* Validate now rather than at frame time: the caller can then be
-         told the path is bad while it still has somewhere to say so. */
-      if (!g_file_test (r->bg_path, G_FILE_TEST_IS_REGULAR))
-        {
-          r->bg_kind = CMACS_LIBREGNUM_BG_NONE;
-          return FALSE;
-        }
-    }
   return TRUE;
 }
 
@@ -3736,6 +3773,11 @@ cmacs_libregnum_render_ctx_clear_drawables (CmacsLibregnumRenderCtx *r)
    * rebuild starts fresh (and drop any stale selection). */
   if (r->nodes) g_array_set_size (r->nodes, 0);
   r->selected = -1;
+  /* The hovered id is another node's now.  Not -1: that would tell the
+   * next motion over empty space that nothing changed, and Lisp would
+   * never hear that the hover ended. */
+  if (r->hovered >= 0)
+    r->hovered = CMACS_HOVER_STALE;
   r->focusing = FALSE;
 }
 
@@ -6138,7 +6180,8 @@ render_to_bgra_1 (CmacsLibregnumRenderCtx *r, unsigned char *dst,
                   }
                 else if (lk == LRG_NODE_VISUAL_CAMERA)
                   {
-                    g_autoptr (GrlVector3) rot = lrg_node_get_rotation (ln);
+                    /* Borrowed: it is the node's own rotation. */
+                    GrlVector3 *rot = lrg_node_get_rotation (ln);
                     float ry  = rot ? rot->y : 0.0f;
                     float fov = (float)
                       lrg_node_visual_get_param_double (lv, "fov", 50.0);
@@ -7694,6 +7737,23 @@ cmacs_editor_rebuild (CmacsLibregnumRenderCtx *r)
           break;
         }
 
+  /* Keep looking through the same camera, or stop when it is gone. */
+  if (r->camera_lookthrough)
+    {
+      gint cam = -1;
+
+      for (i = 0; i < r->editor_node_map->len; i++)
+        if (g_strcmp0 (lrg_node_get_guid
+                         (g_ptr_array_index (r->editor_node_map, i)),
+                       r->camera_lookthrough_guid) == 0)
+          {
+            cam = (gint) i;
+            break;
+          }
+      r->camera_lookthrough = cam >= 0;
+      r->camera_lookthrough_id = cam;
+    }
+
   /* If shading was already ON before this rebuild, re-attach the lighting
    * material to the freshly-baked models so they stay lit. */
   if (r->shading)
@@ -7713,6 +7773,7 @@ gboolean
 cmacs_libregnum_render_ctx_editor_new (CmacsLibregnumRenderCtx *r)
 {
   if (!r) return FALSE;
+  ctx_drop_play_session (r);
   g_clear_object (&r->editor);
   r->editor = lrg_editor_new ();
   if (!r->editor_node_map) r->editor_node_map = g_ptr_array_new ();
@@ -7729,6 +7790,8 @@ cmacs_libregnum_render_ctx_editor_open (CmacsLibregnumRenderCtx *r,
   if (!r) return FALSE;
   if (!r->editor) r->editor = lrg_editor_new ();
   if (!r->editor_node_map) r->editor_node_map = g_ptr_array_new ();
+  /* Stop first: it restores the level that was playing. */
+  if (r->playing) cmacs_libregnum_render_ctx_editor_stop (r);
   if (!lrg_editor_load_level (r->editor, path, &e))
     {
       if (error_msg) *error_msg = g_strdup (e ? e->message : "load failed");
@@ -7758,6 +7821,7 @@ void
 cmacs_libregnum_render_ctx_editor_close (CmacsLibregnumRenderCtx *r)
 {
   if (!r) return;
+  ctx_drop_play_session (r);
   g_clear_object (&r->editor);
   if (r->editor_node_map) g_ptr_array_set_size (r->editor_node_map, 0);
   cmacs_libregnum_render_ctx_clear_drawables (r);
@@ -7767,6 +7831,18 @@ gboolean
 cmacs_libregnum_render_ctx_editor_active (CmacsLibregnumRenderCtx *r)
 {
   return r && r->editor != NULL;
+}
+
+/* Whether the level has changes no file has.  *PATH (borrowed) becomes the
+ * file it was opened from or last saved to, NULL if there is none. */
+gboolean
+cmacs_libregnum_render_ctx_editor_unsaved (CmacsLibregnumRenderCtx *r,
+                                           const char **path)
+{
+  if (path) *path = NULL;
+  if (!r || !r->editor || !lrg_editor_is_dirty (r->editor)) return FALSE;
+  if (path) *path = lrg_editor_get_path (r->editor);
+  return TRUE;
 }
 
 gint
@@ -8916,6 +8992,8 @@ cmacs_libregnum_render_ctx_editor_import_scene (CmacsLibregnumRenderCtx *r,
   g_object_unref (scene);
   if (!level)
     return FALSE;
+  /* Stop first: it restores the level that was playing. */
+  if (r->playing) cmacs_libregnum_render_ctx_editor_stop (r);
   lrg_editor_set_level (r->editor, level);   /* g_set_object: refs internally */
   g_object_unref (level);
   cmacs_editor_rebuild (r);
@@ -8993,6 +9071,8 @@ cmacs_libregnum_render_ctx_editor_open_project (CmacsLibregnumRenderCtx *r,
   if (!lvl || !lvl[0])
     return FALSE;
   path = g_build_filename (root, lvl, NULL);
+  /* Stop first: it restores the level that was playing. */
+  if (r->playing) cmacs_libregnum_render_ctx_editor_stop (r);
   if (!lrg_editor_load_level (r->editor, path, &error))
     return FALSE;
   cmacs_editor_rebuild (r);
@@ -9485,6 +9565,8 @@ cmacs_libregnum_render_ctx_editor_look_through (CmacsLibregnumRenderCtx *r,
     return FALSE;
   r->camera_lookthrough    = TRUE;
   r->camera_lookthrough_id = id;
+  g_free (r->camera_lookthrough_guid);
+  r->camera_lookthrough_guid = g_strdup (lrg_node_get_guid (ln));
   return TRUE;
 }
 
@@ -9539,6 +9621,9 @@ gboolean cmacs_libregnum_render_ctx_editor_save (CmacsLibregnumRenderCtx *r,
 { (void) r; (void) path; if (error_msg) *error_msg = g_strdup ("editor not built"); return FALSE; }
 void cmacs_libregnum_render_ctx_editor_close (CmacsLibregnumRenderCtx *r) { (void) r; }
 gboolean cmacs_libregnum_render_ctx_editor_active (CmacsLibregnumRenderCtx *r) { (void) r; return FALSE; }
+gboolean cmacs_libregnum_render_ctx_editor_unsaved (CmacsLibregnumRenderCtx *r,
+         const char **path)
+{ (void) r; if (path) *path = NULL; return FALSE; }
 gint cmacs_libregnum_render_ctx_editor_add_primitive (CmacsLibregnumRenderCtx *r,
          int prim, const char *name) { (void) r; (void) prim; (void) name; return -1; }
 void cmacs_libregnum_render_ctx_editor_delete (CmacsLibregnumRenderCtx *r, gint id) { (void) r; (void) id; }

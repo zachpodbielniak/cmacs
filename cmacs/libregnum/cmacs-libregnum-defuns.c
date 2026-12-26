@@ -497,7 +497,7 @@ on a 3D grid sized by file size and coloured by extension.  */)
   CHECK_STRING (root);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) error ("cmacs-libregnum: no view attached to buffer");
-  Lisp_Object encoded = ENCODE_FILE (root);
+  Lisp_Object encoded = ENCODE_FILE (Fexpand_file_name (root, Qnil));
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
   if (!cmacs_libregnum_scene_tree_build (ctx, SSDATA (encoded)))
     error ("cmacs-libregnum: project-tree build failed");
@@ -541,7 +541,7 @@ deterministic radial-cone.  */)
   CHECK_STRING (org_file);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) error ("cmacs-libregnum: no view attached to buffer");
-  Lisp_Object encoded = ENCODE_FILE (org_file);
+  Lisp_Object encoded = ENCODE_FILE (Fexpand_file_name (org_file, Qnil));
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
   if (!cmacs_libregnum_scene_mindmap_build (ctx, SSDATA (encoded)))
     error ("cmacs-libregnum: mindmap scene build failed");
@@ -1167,7 +1167,9 @@ than one that ignores a bad path.  */)
          (ctx, k,
           cmacs_lrg_rgba (top, 0x101017FFu),
           cmacs_lrg_rgba (bottom, 0x05050AFFu),
-          STRINGP (path) ? SSDATA (ENCODE_FILE (path)) : NULL);
+          STRINGP (path)
+            ? SSDATA (ENCODE_FILE (Fexpand_file_name (path, Qnil)))
+            : NULL);
 
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (v) cmacs_libregnum_view_request_redraw (v);
@@ -1591,7 +1593,7 @@ argument warns but does not abort the load.  Signals
   CHECK_STRING (so_path);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) error ("cmacs-libregnum: no view attached to buffer");
-  Lisp_Object encoded = ENCODE_FILE (so_path);
+  Lisp_Object encoded = ENCODE_FILE (Fexpand_file_name (so_path, Qnil));
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
   char **cargv = cmacs_libregnum__argv_from_list (argv, "cmacs-libregnum");
   char *err = NULL;
@@ -1686,7 +1688,7 @@ DEFUN ("cmacs-libregnum-editor-open", Fcmacs_libregnum_editor_open,
   CHECK_STRING (path);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) error ("cmacs-libregnum: no view attached to buffer");
-  Lisp_Object encoded = ENCODE_FILE (path);
+  Lisp_Object encoded = ENCODE_FILE (Fexpand_file_name (path, Qnil));
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
   char *err = NULL;
   if (!cmacs_libregnum_render_ctx_editor_open (ctx, SSDATA (encoded), &err))
@@ -1708,7 +1710,7 @@ DEFUN ("cmacs-libregnum-editor-save", Fcmacs_libregnum_editor_save,
   CHECK_STRING (path);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) error ("cmacs-libregnum: no view attached to buffer");
-  Lisp_Object encoded = ENCODE_FILE (path);
+  Lisp_Object encoded = ENCODE_FILE (Fexpand_file_name (path, Qnil));
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
   char *err = NULL;
   if (!cmacs_libregnum_render_ctx_editor_save (ctx, SSDATA (encoded), &err))
@@ -1718,6 +1720,24 @@ DEFUN ("cmacs-libregnum-editor-save", Fcmacs_libregnum_editor_save,
       xsignal1 (Qcmacs_libregnum_error, msg);
     }
   return Qt;
+}
+
+DEFUN ("cmacs-libregnum-editor-unsaved", Fcmacs_libregnum_editor_unsaved,
+       Scmacs_libregnum_editor_unsaved, 1, 1, 0,
+       doc: /* Return non-nil if the level in BUFFER's view has unsaved changes.
+The value is the level's file, or t for a level that has none yet.  */)
+  (Lisp_Object buffer)
+{
+  CmacsLibregnumView *v;
+  const char *path;
+
+  CHECK_BUFFER (buffer);
+  v = cmacs_libregnum_view_for_buffer (buffer);
+  if (!v
+      || !cmacs_libregnum_render_ctx_editor_unsaved
+            (cmacs_libregnum_view_get_render_ctx (v), &path))
+    return Qnil;
+  return path ? DECODE_FILE (build_unibyte_string (path)) : Qt;
 }
 
 DEFUN ("cmacs-libregnum-editor-active-p", Fcmacs_libregnum_editor_active_p,
@@ -2571,6 +2591,7 @@ DEFUN ("cmacs-libregnum-editor-save-prefab",
   CHECK_BUFFER (buffer);
   CHECK_FIXNUM (node_id);
   CHECK_STRING (file);
+  file = ENCODE_FILE (Fexpand_file_name (file, Qnil));
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
@@ -2588,6 +2609,7 @@ root).  Return the new node id, or nil.  */)
   gint pid, nid;
   CHECK_BUFFER (buffer);
   CHECK_STRING (file);
+  file = ENCODE_FILE (Fexpand_file_name (file, Qnil));
   pid = (FIXNUMP (parent_id)) ? (gint) XFIXNUM (parent_id) : -1;
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
@@ -2607,6 +2629,7 @@ the current level.  */)
 {
   CHECK_BUFFER (buffer);
   CHECK_STRING (file);
+  file = ENCODE_FILE (Fexpand_file_name (file, Qnil));
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
@@ -2648,6 +2671,7 @@ Optional DEFAULT-LEVEL (relative path) and GAME-OUTPUT (.so path).  */)
    Lisp_Object game_output)
 {
   CHECK_STRING (root);
+  root = ENCODE_FILE (Fexpand_file_name (root, Qnil));
   CHECK_STRING (name);
   return cmacs_libregnum_project_create
            (SSDATA (root), SSDATA (name),
@@ -2664,6 +2688,7 @@ level.  */)
 {
   CHECK_BUFFER (buffer);
   CHECK_STRING (root);
+  root = ENCODE_FILE (Fexpand_file_name (root, Qnil));
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) return Qnil;
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
@@ -2684,6 +2709,7 @@ DEFUN ("cmacs-libregnum-assetdb-scan", Fcmacs_libregnum_assetdb_scan,
   gint n, i;
   Lisp_Object result = Qnil;
   CHECK_STRING (dir);
+  dir = ENCODE_FILE (Fexpand_file_name (dir, Qnil));
   db = cmacs_libregnum_assetdb_scan (SSDATA (dir));
   if (!db) return Qnil;
   n = cmacs_libregnum_assetdb_count (db);
@@ -2863,7 +2889,7 @@ automated render verification without a compositor screenshot.  Signals
   CHECK_STRING (path);
   CmacsLibregnumView *v = cmacs_libregnum_view_for_buffer (buffer);
   if (!v) error ("cmacs-libregnum: no view attached to buffer");
-  Lisp_Object encoded = ENCODE_FILE (path);
+  Lisp_Object encoded = ENCODE_FILE (Fexpand_file_name (path, Qnil));
   CmacsLibregnumRenderCtx *ctx = cmacs_libregnum_view_get_render_ctx (v);
   char *err = NULL;
   if (!cmacs_libregnum_render_ctx_snapshot_png (ctx, SSDATA (encoded), &err))
@@ -3447,6 +3473,7 @@ syms_of_cmacs_libregnum_defuns (void)
   defsubr (&Scmacs_libregnum_editor_new);
   defsubr (&Scmacs_libregnum_editor_open);
   defsubr (&Scmacs_libregnum_editor_save);
+  defsubr (&Scmacs_libregnum_editor_unsaved);
   defsubr (&Scmacs_libregnum_editor_active_p);
   defsubr (&Scmacs_libregnum_editor_add_primitive);
   defsubr (&Scmacs_libregnum_editor_delete);

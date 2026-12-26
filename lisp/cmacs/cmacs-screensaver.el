@@ -354,6 +354,9 @@ Keys: :running :pid :fps :paused :gave-up :targets :wallpaper :lock
 (defvar cmacs-screensaver--power-paused nil
   "Non-nil when power saver, and not the user, paused the renderer.")
 
+(defvar cmacs-screensaver--freeze-timer nil
+  "Timer that freezes a renderer started in power saver, or nil.")
+
 (defconst cmacs-screensaver--freeze-delay 3
   "Seconds a renderer started in power saver may draw before it freezes.
 A renderer paused before its first frame leaves an empty wallpaper.")
@@ -382,10 +385,16 @@ Does nothing outside power saver."
     ;; given a new wallpaper has to move again to draw it.
     (when cmacs-screensaver--power-paused
       (cmacs-screensaver--on-power-hold nil))
-    (run-at-time cmacs-screensaver--freeze-delay nil
-                 (lambda ()
-                   (when (cmacs-gowl-power-holding-p)
-                     (cmacs-screensaver--on-power-hold t))))))
+    ;; The last start counts: an earlier one's timer would freeze this
+    ;; one before it has drawn.
+    (when (timerp cmacs-screensaver--freeze-timer)
+      (cancel-timer cmacs-screensaver--freeze-timer))
+    (setq cmacs-screensaver--freeze-timer
+          (run-at-time cmacs-screensaver--freeze-delay nil
+                       (lambda ()
+                         (setq cmacs-screensaver--freeze-timer nil)
+                         (when (cmacs-gowl-power-holding-p)
+                           (cmacs-screensaver--on-power-hold t)))))))
 
 (add-hook 'cmacs-gowl-power-hold-functions
           #'cmacs-screensaver--on-power-hold)
@@ -446,8 +455,9 @@ a timer because it waits, boundedly, for the renderer to load."
   "Render screensaver config NAME behind BUFFER's libregnum scene.
 WIDTH and HEIGHT are the frame size, normally the viewport's."
   (pcase-let ((`(,so . ,argv) (cmacs-screensaver--resolve-config name)))
-    (cmacs-screensaver--attach-background buffer so width height argv
-                                          cmacs-screensaver-fps)))
+    (prog1 (cmacs-screensaver--attach-background
+            buffer so width height argv cmacs-screensaver-fps)
+      (cmacs-screensaver--freeze-soon))))
 
 ;;;###autoload
 (defun cmacs-screensaver-detach-background (buffer)
@@ -457,7 +467,8 @@ WIDTH and HEIGHT are the frame size, normally the viewport's."
 ;;;###autoload
 (defun cmacs-screensaver-background-resize (width height)
   "Re-render the screensaver background at WIDTH x HEIGHT."
-  (cmacs-screensaver--background-resize width height))
+  (prog1 (cmacs-screensaver--background-resize width height)
+    (cmacs-screensaver--freeze-soon)))
 
 (provide 'cmacs-screensaver)
 ;;; cmacs-screensaver.el ends here

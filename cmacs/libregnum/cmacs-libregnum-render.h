@@ -954,6 +954,11 @@ extern gboolean cmacs_libregnum_render_ctx_editor_save
                                const char *path, char **error_msg);
 extern void     cmacs_libregnum_render_ctx_editor_close
                               (CmacsLibregnumRenderCtx *r);
+/* Whether the level has unsaved changes; *PATH gets its file (borrowed) or
+ * NULL. */
+extern gboolean cmacs_libregnum_render_ctx_editor_unsaved
+                                 (CmacsLibregnumRenderCtx *r,
+                                  const char **path);
 extern gboolean cmacs_libregnum_render_ctx_editor_active
                               (CmacsLibregnumRenderCtx *r);
 /* Add a primitive node (PRIM == LrgPrimitiveType int) and select it.
@@ -1299,6 +1304,7 @@ extern void     cmacs_libregnum_render_ctx_image_timeline_add_clip
                                guint8 cb);
 extern void     cmacs_libregnum_render_ctx_image_set_label_font
                               (CmacsLibregnumRenderCtx *r, const char *path);
+extern int cmacs_libregnum_render_ctx_image_timeline_top (int vh);
 extern gboolean cmacs_libregnum_render_ctx_image_timeline_hit
                               (CmacsLibregnumRenderCtx *r, double vx, double vy,
                                int vw, int vh, int *frame, int *clip_id,

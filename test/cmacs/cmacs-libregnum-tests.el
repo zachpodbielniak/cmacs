@@ -6,7 +6,13 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'cmacs-libregnum)
+
+;; The tests below kill editors with levels nobody saved; the ones about
+;; the question bind this to t.
+(defvar cmacs-lrgeditor-confirm-unsaved)
+(setq cmacs-lrgeditor-confirm-unsaved nil)
 
 (defun cmacs-libregnum-tests--gl-skip-or ()
   "Return non-nil and skip if there is no display to host a GL view."
@@ -1695,6 +1701,436 @@ would leave every breathing effect in that buffer frozen."
           (should (eql 2.5 (cmacs-libregnum-set-effect-time buf 2.5)))
           (should (null (cmacs-libregnum-set-effect-time buf nil))))
       (when (buffer-live-p buf) (kill-buffer buf)))))
+
+;;; ─── What a level's getters hand out ───────────────────────────────────
+
+(defun cmacs-libregnum-tests--source-file (name)
+  "Return the source file NAME of this tree, or skip the test."
+  (let ((f (expand-file-name name (or (getenv "EMACS_TEST_SOURCE_DIR")
+                                      source-directory))))
+    (unless (file-readable-p f) (ert-skip (format "no %s here" name)))
+    f))
+
+(defun cmacs-libregnum-tests--transfers ()
+  "Return a hash table of libregnum function name to its transfer word.
+Read from the \"Returns:\" line above each prototype."
+  (let ((table (make-hash-table :test #'equal)))
+    (dolist (dir '("deps/libregnum/src" "deps/libregnum/deps/graylib/src"))
+      (dolist (f (directory-files-recursively
+                  (cmacs-libregnum-tests--source-file dir) "\\.h\\'"))
+        (with-temp-buffer
+          (insert-file-contents f)
+          (while (re-search-forward
+                  "^ \\* Returns: *(transfer \\([a-z]+\\))" nil t)
+            (let ((transfer (match-string 1)))
+              (when (and (search-forward "*/" nil t)
+                         (re-search-forward "\\_<\\([lg]rl?g?_[a-z0-9_]+\\) *("
+                                            nil t))
+                (puthash (match-string 1) transfer table)))))))
+    table))
+
+(ert-deftest cmacs-libregnum-tests-borrowed-getters-are-not-freed ()
+  "No g_autoptr holds what libregnum only lends.
+The camera gizmo freed the node's own rotation each frame, and the
+second frame crashed."
+  (let ((table (cmacs-libregnum-tests--transfers))
+        (checked 0))
+    (should (equal (gethash "lrg_node_get_rotation" table) "none"))
+    (should (equal (gethash "lrg_camera3d_get_position" table) "full"))
+    (dolist (dir '("libregnum" "graphcore" "roamgraph" "secondbrain"
+                   "lrgscript" "screensaver"))
+      (dolist (f (directory-files
+                  (cmacs-libregnum-tests--source-file (concat "cmacs/" dir))
+                  t "\\.[ch]\\'"))
+        (with-temp-buffer
+          (insert-file-contents f)
+          (while (re-search-forward
+                  "g_auto\\(?:ptr *([A-Za-z0-9]+)\\|free [^=;]*?\\)[^=;(]*=[ \n]*\\(?:([^)]*) *\\)?\\([lg]rl?g?_[a-z0-9_]+\\) *("
+                  nil t)
+            (let ((fn (match-string 1)))
+              (setq checked (1+ checked))
+              (ert-info ((format "%s in %s" fn (file-name-nondirectory f)))
+                (should-not (equal (gethash fn table) "none"))))))))
+    ;; Really looked: there are dozens of these.
+    (should (> checked 40))))
+
+(defmacro cmacs-libregnum-tests--with-level (buf &rest body)
+  "Run BODY with BUF bound to a buffer whose view has a new, empty level.
+Skips without a GL context."
+  (declare (indent 1) (debug t))
+  `(let ((,buf (generate-new-buffer " *lrg-level*")))
+     (unwind-protect
+         (progn
+           (cmacs-libregnum-tests--attach-or-skip ,buf 320 240)
+           (cmacs-libregnum-editor-new ,buf)
+           ,@body)
+       (when (buffer-live-p ,buf) (kill-buffer ,buf)))))
+
+(ert-deftest cmacs-libregnum-tests-camera-node-survives-frames ()
+  "A level with a camera node draws, frame after frame."
+  (cmacs-libregnum-tests--with-level buf
+    (let ((png (make-temp-file "lrg-cam-" nil ".png")))
+      (unwind-protect
+          (let ((id (cmacs-libregnum-editor-add-visual
+                     buf cmacs-libregnum-visual-camera nil "cam")))
+            (cmacs-libregnum-editor-set-rotation buf id 0.25 0.5 0.75)
+            (dotimes (_ 6)
+              (cmacs-libregnum-snapshot buf png)
+              (should (equal (cmacs-libregnum-editor-node-rotation buf id)
+                             '(0.25 0.5 0.75)))))
+        (delete-file png)))))
+
+(ert-deftest cmacs-libregnum-tests-look-through-follows-the-camera ()
+  "Look-through stays with its camera when ids change, and ends with it."
+  (cmacs-libregnum-tests--with-level buf
+    (cmacs-libregnum-editor-add-primitive buf 1 "a")
+    (cmacs-libregnum-editor-add-visual
+     buf cmacs-libregnum-visual-camera nil "cam")
+    (cmacs-libregnum-editor-add-primitive buf 1 "z")
+    (should (cmacs-libregnum-editor-look-through buf 1))
+    (cmacs-libregnum-editor-delete buf 0)
+    (should (eql (cmacs-libregnum-editor-look-through-p buf) 0))
+    (cmacs-libregnum-editor-delete buf 0)
+    (should-not (cmacs-libregnum-editor-look-through-p buf))))
+
+(defvar cmacs-libregnum-tests--ran nil
+  "Which level's node script ran, in the test below.")
+
+(ert-deftest cmacs-libregnum-tests-play-runs-the-level-that-is-there ()
+  "Play after a new level runs that one, not the one before it."
+  (skip-unless (bound-and-true-p IS-CMACS-LRGSCRIPT))
+  (let ((dir (file-name-as-directory (make-temp-file "lrg-play-" t))))
+    (unwind-protect
+        (cmacs-libregnum-tests--with-level buf
+          (dolist (n '(1 2 3))
+            (let ((level (format "%s%d.rlevel" dir n))
+                  (script (format "%s%d.el" dir n)))
+              (with-temp-file script
+                (insert (format "(defun lrg-script-update (_d)
+ (setq cmacs-libregnum-tests--ran %d))\n" n)))
+              ;; 2D, where the engine runs node scripts.
+              (with-temp-file level
+                (insert "type: level\ndefault_view: 2d\nnodes:\n"
+                        "- name: c\n  visual:\n    kind: primitive\n"
+                        "    primitive: cube\n  scripts:\n"
+                        "  - language: elisp\n    script: " script
+                        "\n    enabled: true\n"))
+              (setq cmacs-libregnum-tests--ran nil)
+              ;; 1 is stopped, 2 still plays when 3 comes.
+              (cmacs-libregnum-editor-new buf)
+              (should-not (cmacs-libregnum-editor-playing-p buf))
+              (cmacs-libregnum-editor-open buf level)
+              (should (cmacs-libregnum-editor-play buf))
+              (dotimes (_ 3) (cmacs-libregnum-editor-play-tick buf 0.033))
+              (should (eql cmacs-libregnum-tests--ran n))
+              (when (= n 1) (cmacs-libregnum-editor-stop buf))))
+          ;; Another level in the same editor ends the play as well.
+          (cmacs-libregnum-editor-open buf (concat dir "1.rlevel"))
+          (should-not (cmacs-libregnum-editor-playing-p buf)))
+      (fmakunbound 'lrg-script-update)
+      (delete-directory dir t))))
+
+(ert-deftest cmacs-libregnum-tests-bad-background-changes-nothing ()
+  "An image that is not there leaves the background that is."
+  (cmacs-libregnum-tests--with-level buf
+    (cmacs-libregnum-set-background buf 'solid #x20ff20ff 0)
+    (let ((before (cmacs-libregnum-mean-color buf)))
+      (should-not (cmacs-libregnum-set-background
+                   buf 'image nil nil "/nonexistent.png"))
+      (should (equal (cmacs-libregnum-mean-color buf) before)))))
+
+(ert-deftest cmacs-libregnum-tests-save-expands-the-path ()
+  "`~' and relative paths are the buffer's, as everywhere in Emacs."
+  (cmacs-libregnum-tests--with-level buf
+    (let* ((dir (file-name-as-directory (make-temp-file "lrg-save-" t)))
+           (default-directory dir)
+           (process-environment (cons (concat "HOME=" dir)
+                                      process-environment)))
+      (unwind-protect
+          (progn
+            (cmacs-libregnum-editor-save buf "~/a.rlevel")
+            (cmacs-libregnum-editor-save buf "b.rlevel")
+            (should (file-exists-p (concat dir "a.rlevel")))
+            (should (file-exists-p (concat dir "b.rlevel")))
+            (should (cmacs-libregnum-editor-open buf "~/a.rlevel"))
+            ;; What it is called when it has changes, and that it has none.
+            (should-not (cmacs-libregnum-editor-unsaved buf))
+            (cmacs-libregnum-editor-add-primitive buf 1 "c")
+            (should (equal (cmacs-libregnum-editor-unsaved buf)
+                           (concat dir "a.rlevel"))))
+        (delete-directory dir t)))))
+
+(ert-deftest cmacs-libregnum-tests-paths-are-expanded-in-source ()
+  "Every file name a libregnum primitive takes is expanded first.
+For a run without a GL context, where the tests above skip."
+  (with-temp-buffer
+    (insert-file-contents (cmacs-libregnum-tests--source-file
+                           "cmacs/libregnum/cmacs-libregnum-defuns.c"))
+    (let ((n 0))
+      (while (re-search-forward "ENCODE_FILE (" nil t)
+        (setq n (1+ n))
+        (should (looking-at "Fexpand_file_name (")))
+      (should (> n 8)))))
+
+(ert-deftest cmacs-libregnum-tests-zoomed-checkerboard-is-quick ()
+  "Only the part of the checkerboard in view is drawn, in the same place.
+Zoomed in 64 times on a photo it was eight million rectangles a frame."
+  (let ((buf (generate-new-buffer " *lrg-checker*"))
+        (png (make-temp-file "lrg-checker-" nil ".png")))
+    (unwind-protect
+        (progn
+          (cmacs-libregnum-tests--attach-or-skip buf 320 240)
+          (cmacs-libregnum-image-enter buf t)
+          ;; See-through, so that the checkerboard is the picture.
+          (cmacs-libregnum-image-upload-rgba
+           buf 1920 1080 (make-string (* 1920 1080 4) 0))
+          (cmacs-libregnum-image-set-checker buf t)
+          (cl-flet ((shot (scale x y)
+                      (cmacs-libregnum-image-set-view buf scale x y)
+                      (cmacs-libregnum-snapshot buf png)
+                      (with-temp-buffer
+                        (set-buffer-multibyte nil)
+                        (insert-file-contents-literally png)
+                        (buffer-string))))
+            (let ((origin (shot 64.0 0.0 0.0))
+                  (start (float-time)))
+              ;; The pattern repeats every 16 pixels and moves with the doc.
+              (should (equal (shot 64.0 -1600.0 -3200.0) origin))
+              (should-not (equal (shot 64.0 -1608.0 -3200.0) origin))
+              (should-not (equal (shot 64.0 -1603.0 -3200.0) origin))
+              (should (< (- (float-time) start) 3.0)))))
+      (kill-buffer buf)
+      (delete-file png))))
+
+;;; ─── Mouse drags (the C handlers called as GTK calls them) ─────────────
+
+(defun cmacs-libregnum-tests--pointer ()
+  "Return a function sending pointer events to the selected frame.
+Its arguments are EVENT (0 motion, 1 press, 2 release), BUTTON, X and Y;
+it calls the handlers pgtkterm.c calls.  Skips where that cannot be."
+  (unless (and (display-graphic-p) (fboundp 'cmacs-c-compile))
+    (ert-skip "needs a graphical frame and the C introspection"))
+  (let ((h (condition-case nil
+               (cmacs-c-compile
+                (concat
+                 "#include \"frame.h\"\n"
+                 "extern int cmacs_libregnum_handle_motion"
+                 " (struct frame *, double, double);\n"
+                 "extern int cmacs_libregnum_handle_button"
+                 " (struct frame *, int, int, double, double);\n"
+                 "Lisp_Object lrg_test_pointer (Lisp_Object e, Lisp_Object b,"
+                 " Lisp_Object x, Lisp_Object y) {\n"
+                 "  struct frame *f = XFRAME (selected_frame);\n"
+                 "  double fx = XFIXNUM (x), fy = XFIXNUM (y);\n"
+                 "  int r = XFIXNUM (e) == 0\n"
+                 "    ? cmacs_libregnum_handle_motion (f, fx, fy)\n"
+                 "    : cmacs_libregnum_handle_button (f, XFIXNUM (b),"
+                 " XFIXNUM (e) == 1, fx, fy);\n"
+                 "  return r ? Qt : Qnil; }")
+                "lrg_test_pointer"
+                "Lisp_Object(Lisp_Object,Lisp_Object,Lisp_Object,Lisp_Object)")
+             (error (ert-skip "the C compiler for snippets does not work")))))
+    (lambda (event button x y) (cmacs-c-call h event button x y))))
+
+(defun cmacs-libregnum-tests--pump ()
+  "Let the deferred callbacks of pointer events run."
+  (dotimes (_ 5) (accept-process-output nil 0.02)))
+
+(ert-deftest cmacs-libregnum-tests-drag-past-the-edge ()
+  "A drag that leaves the image view maps past the edge, not to garbage.
+A line released outside went to the image's top left corner."
+  (let ((pointer (cmacs-libregnum-tests--pointer))
+        (buf (generate-new-buffer "*lrg-drag*"))
+        (log nil))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer buf)
+          (redisplay t)
+          (pcase-let* ((`(,left ,top ,right ,_)
+                        (window-inside-pixel-edges))
+                       (w (- right left)))
+            (split-window-below)
+            (redisplay t)
+            (setq top (nth 1 (window-inside-pixel-edges)))
+            (let ((h (window-body-height nil t)))
+              (cmacs-libregnum-attach buf w h)
+              (cmacs-libregnum-image-enter buf t)
+              (cmacs-libregnum-image-upload-rgba
+               buf 40 30 (make-string (* 40 30 4) 255))
+              (cmacs-libregnum-image-set-view buf 10.0 0.0 0.0)
+              (dolist (v '((cmacs-libregnum-image-press-function . press)
+                           (cmacs-libregnum-image-drag-function . drag)
+                           (cmacs-libregnum-image-release-function . release)))
+                (set (make-local-variable (car v))
+                     (lambda (_b dx dy &rest _)
+                       (push (list (cdr v) dx dy) log))))
+              (should (funcall pointer 1 1 (+ left 50) (+ top 50)))
+              (funcall pointer 0 0 (+ left 50) (+ top h 100))
+              (funcall pointer 2 1 (+ left 70) (+ top h 100))
+              (cmacs-libregnum-tests--pump)
+              (should (equal (nreverse log)
+                             `((press 5 5)
+                               (drag 5 ,(/ (+ h 100) 10))
+                               (release 7 ,(/ (+ h 100) 10))))))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest cmacs-libregnum-tests-kill-while-dragging ()
+  "A view killed with a button held is forgotten by the pointer code.
+The next motion went to the freed view."
+  (let ((pointer (cmacs-libregnum-tests--pointer))
+        (buf (generate-new-buffer "*lrg-kill*")))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer buf)
+          (redisplay t)
+          (pcase-let ((`(,left ,top ,_ ,_) (window-inside-pixel-edges)))
+            (cmacs-libregnum-attach buf 400 300)
+            (should (funcall pointer 1 1 (+ left 50) (+ top 50)))
+            (should (funcall pointer 0 0 (+ left 80) (+ top 60)))
+            ;; What the kill hook of the libregnum modes does.
+            (cmacs-libregnum-detach buf)
+            (kill-buffer buf)
+            ;; No view under the pointer and no drag: Emacs's own events.
+            (should-not (funcall pointer 0 0 (+ left 90) (+ top 70)))
+            (should-not (funcall pointer 2 1 (+ left 90) (+ top 70)))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest cmacs-libregnum-tests-drag-rules-in-source ()
+  "The rules of the two tests above, for a run that cannot send events."
+  (with-temp-buffer
+    (insert-file-contents (cmacs-libregnum-tests--source-file
+                           "cmacs/libregnum/cmacs-libregnum-input.c"))
+    ;; Tearing a view down ends the drag in it.
+    (should (re-search-forward "^cmacs_libregnum_input_forget_view" nil t))
+    (should (save-excursion
+              (re-search-forward
+               "memset (&drag_state" (save-excursion
+                                       (re-search-forward "^}") (point))
+               t)))
+    ;; The shell does not take the end of a drag that is not its own.
+    (goto-char (point-min))
+    (should (re-search-forward
+             "(app_grab_view || !ending_drag)[ \n]*&& app_route_button" nil t))
+    (should-not (progn (goto-char (point-min))
+                       (re-search-forward
+                        "gboolean in = frame_to_view_coords (f, v, x, y, &vx, &vy, &vw, &vh);[ \n]*if (in)[ \n]*cmacs_libregnum_render_ctx_image"
+                        nil t)))))
+
+(ert-deftest cmacs-libregnum-tests-rebuild-forgets-the-hover ()
+  "A rebuild makes the hovered id stale, and says so apart from \"none\"."
+  (with-temp-buffer
+    (insert-file-contents (cmacs-libregnum-tests--source-file
+                           "cmacs/libregnum/cmacs-libregnum-render.c"))
+    (should (re-search-forward
+             "^cmacs_libregnum_render_ctx_clear_drawables" nil t))
+    (should (re-search-forward
+             "r->hovered = CMACS_HOVER_STALE"
+             (save-excursion (re-search-forward "^}") (point)) t))))
+
+;;; ─── Unsaved levels in the panel editor (batch: the C half stubbed) ────
+
+(defmacro cmacs-libregnum-tests--with-unsaved (unsaved answer &rest body)
+  "Run BODY in a panel editor buffer where the level's UNSAVED value holds.
+ANSWER is what `yes-or-no-p' gives; questions are pushed on `asked'."
+  (declare (indent 2) (debug t))
+  `(let ((asked nil))
+     (with-temp-buffer
+       (setq major-mode 'cmacs-libregnum-editor-mode)
+       (cl-letf (((symbol-function 'cmacs-libregnum-editor-unsaved)
+                  (lambda (&rest _) ,unsaved))
+                 ((symbol-function 'yes-or-no-p)
+                  (lambda (q) (push q asked) ,answer)))
+         (let ((noninteractive nil) (inhibit-interaction nil)
+               (cmacs-lrgeditor-confirm-unsaved t))
+           ,@body)))))
+
+(ert-deftest cmacs-libregnum-tests-editor-asks-before-losing-a-level ()
+  "Killing the buffer, leaving Emacs and starting over each ask, once."
+  (dolist (fn (list #'cmacs-libregnum-editor--confirm-kill
+                    #'cmacs-libregnum-editor--confirm-exit))
+    (cmacs-libregnum-tests--with-unsaved "/p/one.rlevel" nil
+      (should-not (funcall fn))
+      (should (= (length asked) 1))
+      (should (string-match-p "one\\.rlevel" (car asked))))
+    (cmacs-libregnum-tests--with-unsaved t t
+      (should (funcall fn))
+      (should (string-match-p "untitled" (car asked))))
+    (cmacs-libregnum-tests--with-unsaved nil nil
+      (should (funcall fn))
+      (should-not asked)))
+  (cmacs-libregnum-tests--with-unsaved t nil
+    (should-error (cmacs-libregnum-editor--ensure-may-discard
+                   (current-buffer) "Start a new level")
+                  :type 'user-error)))
+
+(ert-deftest cmacs-libregnum-tests-q-works-from-the-keyboard ()
+  "q is not `kill-this-buffer', which signals when a key runs it."
+  (should (eq (lookup-key cmacs-libregnum-mode-map "q")
+              #'kill-current-buffer))
+  ;; The editor inherits it.
+  (should-not (lookup-key (let ((m (copy-keymap cmacs-libregnum-editor-mode-map)))
+                            (set-keymap-parent m nil) m)
+                          "q")))
+
+(ert-deftest cmacs-libregnum-tests-editor-never-prompts-an-rpc ()
+  "In batch, an RPC or a tool call it is an error, not a prompt."
+  (cmacs-libregnum-tests--with-unsaved t t
+    (let ((inhibit-interaction t))
+      (should-error (cmacs-libregnum-editor--confirm-kill))
+      (should-error (cmacs-libregnum-editor--confirm-exit)))
+    (let ((noninteractive t))
+      (should-error (cmacs-libregnum-editor--confirm-kill)))
+    (cl-progv '(cmacs-brigade-current-call) '(t)
+      (should-error (cmacs-libregnum-editor--confirm-kill)))
+    (should-not asked)))
+
+(ert-deftest cmacs-libregnum-tests-cad-viewer-is-not-unsaved-work ()
+  "What a CAD mode put in its viewer is not asked about; an addition is."
+  (let ((nodes [(:name "part") (:name "Printer Bed")]))
+    (cl-letf (((symbol-function 'cmacs-libregnum-tree-nodes)
+               (lambda (&rest _) nodes))
+              ((symbol-function 'cmacs-libregnum-editor-node-kind)
+               (lambda (_b id) (if (= id 0) 9 1))))
+      (cmacs-libregnum-tests--with-unsaved t nil
+        ;; Not a viewer: the same nodes are somebody's level.
+        (should-not (cmacs-libregnum-editor--confirm-kill))
+        (setq asked nil)
+        (setq-local cmacs-libregnum-editor--scratch t)
+        (should (cmacs-libregnum-editor--confirm-kill))
+        (should-not asked)
+        (setq nodes (vconcat nodes [(:name "Cube")]))
+        (should-not (cmacs-libregnum-editor--confirm-kill))
+        (should asked)))))
+
+(ert-deftest cmacs-libregnum-tests-editor-keeps-a-dirty-level ()
+  "The real thing: a second `cmacs-libregnum-editor' and a kill keep it."
+  (when (get-buffer "*cmacs-libregnum editor*")
+    (ert-skip "an editor is open"))
+  (let ((name "*cmacs-libregnum editor*")
+        (cmacs-lrgeditor-confirm-unsaved t)
+        (noninteractive t))
+    (unwind-protect
+        (progn
+          (let ((buf (get-buffer-create name)))
+            (cmacs-libregnum-tests--attach-or-skip buf 320 240)
+            (with-current-buffer buf
+              (cmacs-libregnum-editor-mode)
+              (cmacs-libregnum-editor-new buf)
+              (cmacs-libregnum-editor-add-primitive buf 1 "precious"))
+            (should-error (cmacs-libregnum-editor))
+            (should (= (length (cmacs-libregnum-tree-nodes buf)) 1))
+            (should-error (kill-buffer buf))
+            (should (buffer-live-p buf))
+            ;; Saved, it goes.
+            (let ((f (make-temp-file "lrg-keep-" nil ".rlevel")))
+              (unwind-protect
+                  (progn (cmacs-libregnum-editor-save buf f)
+                         (should (kill-buffer buf)))
+                (delete-file f)))))
+      (when (get-buffer name)
+        (let ((cmacs-lrgeditor-confirm-unsaved nil)) (kill-buffer name))))))
 
 (provide 'cmacs-libregnum-tests)
 ;;; cmacs-libregnum-tests.el ends here

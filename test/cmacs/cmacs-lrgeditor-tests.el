@@ -193,6 +193,11 @@
           (setq buf (cmacs-lrgeditor))
           (should (cmacs-lrgeditor-attached-p buf))
           (should (member "file.save" (cmacs-lrgeditor-actions buf)))
+          ;; The ids a tool may run are real ones.
+          (require 'cmacs-libregnum-tools)
+          (should-not (cl-set-difference cmacs-libregnum-tools-actions
+                                         (cmacs-lrgeditor-actions buf)
+                                         :test #'equal))
           (cmacs-lrgeditor--new-project buf (expand-file-name "game" dir)
                                         "game")
           (should (file-exists-p (expand-file-name "game/project.ryaml" dir)))

@@ -227,7 +227,7 @@ with `setopt\=' or in Customize takes effect at once."
 
 (defvar cmacs-libregnum-mode-map
   (let ((m (make-sparse-keymap)))
-    (define-key m (kbd "q")       #'kill-this-buffer)
+    (define-key m (kbd "q")       #'kill-current-buffer)
     (define-key m (kbd "g r")     #'cmacs-libregnum-reload-from-buffer)
     (define-key m (kbd "g g")     #'cmacs-libregnum-redraw-current)
     (define-key m (kbd "g s")     #'cmacs-libregnum-save-to-buffer)
@@ -1128,7 +1128,85 @@ at the origin (the default camera is framed on it).
   ;; empty model.  (A nil `cmacs-libregnum--children' crashes inherited nav
   ;; with "wrong type argument: hash-table-p, nil".)
   (setq-local cmacs-libregnum--tree-model [])
-  (setq-local cmacs-libregnum--children (make-hash-table :test 'eq)))
+  (setq-local cmacs-libregnum--children (make-hash-table :test 'eq))
+  (add-hook 'kill-buffer-query-functions
+            #'cmacs-libregnum-editor--confirm-kill nil t)
+  (add-hook 'kill-emacs-query-functions
+            #'cmacs-libregnum-editor--confirm-exit))
+
+;;; Unsaved work.  The same rules as in cmacs-lrgeditor.el: one question,
+;;; by name, and an error where nobody is there to answer it.
+
+(defvar-local cmacs-libregnum-editor--scratch nil
+  "Non-nil when a CAD mode opened this editor to show its part.
+It builds a level around the part or toolpath; the document is the CAD
+file, and the level is nothing anybody would save.  See
+`cmacs-libregnum-editor--viewer-p'.")
+
+(defvar cmacs-lrgeditor-confirm-unsaved)
+(defvar cmacs-brigade-current-call)
+(declare-function cmacs-libregnum-editor-unsaved "cmacs-libregnum-defuns.c"
+                  (buffer))
+
+(defun cmacs-libregnum-editor--viewer-p (buffer)
+  "Return non-nil when BUFFER's level holds only what a CAD viewer put there.
+That is CAD parts (visual kind 9) and the printer's bed.  Anything else
+was added by hand, and then the level is the user's."
+  (and (buffer-local-value 'cmacs-libregnum-editor--scratch buffer)
+       (let ((id -1))
+         (seq-every-p
+          (lambda (node)
+            (setq id (1+ id))
+            (or (equal (plist-get node :name) "Printer Bed")
+                (eql (cmacs-libregnum-editor-node-kind buffer id) 9)))
+          (cmacs-libregnum-tree-nodes buffer)))))
+
+(defun cmacs-libregnum-editor--unsaved-names (buffers)
+  "Return the names of the unsaved levels in the editor BUFFERS."
+  (let (names)
+    (dolist (buf buffers (nreverse names))
+      (when (and (buffer-live-p buf)
+                 (eq (buffer-local-value 'major-mode buf)
+                     'cmacs-libregnum-editor-mode))
+        (let ((file (cmacs-libregnum-editor-unsaved buf)))
+          (cond
+           ((stringp file) (push (file-name-nondirectory file) names))
+           ((and file (not (cmacs-libregnum-editor--viewer-p buf)))
+            (push "an untitled level" names))))))))
+
+(defun cmacs-libregnum-editor--may-discard-p (buffers doing)
+  "Return non-nil when the levels in the editor BUFFERS may be thrown away.
+Asks, naming the unsaved ones; DOING says what for, such as \"Close the
+editor\".  Signals an error where nobody can answer: in batch, and in a
+tool call or RPC, where a prompt would hold up the desktop."
+  (let ((names (and (or (not (boundp 'cmacs-lrgeditor-confirm-unsaved))
+                        cmacs-lrgeditor-confirm-unsaved)
+                    (cmacs-libregnum-editor--unsaved-names buffers))))
+    (cond
+     ((null names) t)
+     ((or noninteractive
+          (bound-and-true-p inhibit-interaction)
+          (bound-and-true-p cmacs-brigade-current-call))
+      (error "Level editor: unsaved changes in %s; save them first"
+             (string-join names ", ")))
+     (t (yes-or-no-p (format "%s and lose unsaved changes in %s? "
+                             doing (string-join names ", ")))))))
+
+(defun cmacs-libregnum-editor--ensure-may-discard (buffer doing)
+  "Signal unless the level in BUFFER may be thrown away for DOING."
+  (unless (cmacs-libregnum-editor--may-discard-p (list buffer) doing)
+    (user-error "Kept the level in %s" (buffer-name buffer))))
+
+(defun cmacs-libregnum-editor--confirm-kill ()
+  "Ask before this buffer's level goes unsaved.
+On `kill-buffer-query-functions'."
+  (cmacs-libregnum-editor--may-discard-p (list (current-buffer))
+                                         "Close the level editor"))
+
+(defun cmacs-libregnum-editor--confirm-exit ()
+  "Ask before Emacs exits with an unsaved level.
+On `kill-emacs-query-functions'."
+  (cmacs-libregnum-editor--may-discard-p (buffer-list) "Exit Emacs"))
 
 (defun cmacs-libregnum-editor--buffer ()
   "Return the current editor buffer, or signal if not in one."
@@ -1140,14 +1218,23 @@ at the origin (the default camera is framed on it).
 (defun cmacs-libregnum-editor (&optional file)
   "Open the libregnum level editor.
 With a prefix arg, prompt for a `.rlevel' FILE to open; otherwise start
-an empty level."
+an empty level.  Either replaces the level the editor has; you are asked
+first when that one has unsaved changes."
   (interactive
    (list (when current-prefix-arg
            (read-file-name "Open .rlevel: " nil nil t))))
   (unless (cmacs-libregnum-supported-p)
     (user-error "cmacs-libregnum not built; reconfigure with \
 --with-cmacs-libregnum"))
-  (let ((buf (get-buffer-create "*cmacs-libregnum editor*")))
+  (let ((buf (get-buffer-create "*cmacs-libregnum editor*"))
+        ;; The CAD modes open the editor from Lisp as their viewer.
+        (scratch (and (not (called-interactively-p 'any))
+                      (derived-mode-p 'cmacs-cad-mode 'cmacs-cad-crispy-mode
+                                      'cmacs-cad-gcode-mode
+                                      'cmacs-cad-model-mode)
+                      t)))
+    (cmacs-libregnum-editor--ensure-may-discard
+     buf (if file "Open another level" "Start a new level"))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
         (erase-buffer)
@@ -1156,7 +1243,8 @@ an empty level."
       (cmacs-libregnum-editor-mode)
       (if (and file (file-exists-p file))
           (cmacs-libregnum-editor-open buf (expand-file-name file))
-        (cmacs-libregnum-editor-new buf)))
+        (cmacs-libregnum-editor-new buf))
+      (setq cmacs-libregnum-editor--scratch scratch))
     (switch-to-buffer buf)
     ;; Editor perspective: primitive palette over the node outliner on the
     ;; left, the property inspector on the right, viewport in the middle.
@@ -1501,6 +1589,7 @@ Wraps the `cmacs-libregnum-editor-save-prefab' primitive."
 Wraps the `cmacs-libregnum-editor-import-scene' primitive."
   (interactive (list (read-file-name "Import scene (.yaml): " nil nil t)))
   (let ((buf (cmacs-libregnum-editor--buffer)))
+    (cmacs-libregnum-editor--ensure-may-discard buf "Import a scene")
     (if (cmacs-libregnum-editor-import-scene buf (expand-file-name file))
         (progn
           (when (get-buffer "*cmacs-libregnum outliner*")
@@ -1516,13 +1605,14 @@ levels/main.rlevel."
                      (read-string "Project name: " "Game")))
   (let* ((root (expand-file-name root))
          (lvl  (expand-file-name "levels/main.rlevel" root)))
+    ;; First, as it may refuse: nothing is written then.
+    (cmacs-libregnum-editor)
     (make-directory (expand-file-name "levels" root) t)
     (make-directory (expand-file-name "assets" root) t)
     (make-directory (expand-file-name "scripts" root) t)
     (unless (cmacs-libregnum-project-create root name
                                             "levels/main.rlevel" "build/game.so")
       (user-error "Could not write project manifest"))
-    (cmacs-libregnum-editor)
     (let ((buf (get-buffer "*cmacs-libregnum editor*")))
       (cmacs-libregnum-editor-save buf lvl))
     (message "Project created at %s (level %s)" root lvl)))
