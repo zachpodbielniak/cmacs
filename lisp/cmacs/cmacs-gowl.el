@@ -75,6 +75,7 @@
 (defvar cmacs-gowl-macro-definitions)
 (defvar cmacs-gowl-macro-triggers)
 (declare-function cmacs-tray-mode-global "cmacs-tray" (&optional arg))
+(declare-function cmacs-gowl-palette-apply "cmacs-gowl-palette" ())
 (declare-function cmacs-gowl-palette-follow-theme-mode
                   "cmacs-gowl-palette" (&optional arg))
 
@@ -1416,7 +1417,7 @@ startup respects the YAML's root-level declarations first; this
 defcustom only takes effect when applied at runtime (post-start)
 via `cmacs-gowl-apply-config-evaluation' — at that point the
 compositor is already up, so the gates are informational until
-the next `gowl-reload-config'.
+the next `cmacs-gowl-reload-config'.
 
 Standalone gowl and nested-gowl ignore the two gates entirely;
 they are purely a cmacs `--gowl' concern."
@@ -1446,7 +1447,7 @@ No-op when gowl is not running."
 (defun cmacs-gowl-apply-config-evaluation ()
   "Push `cmacs-gowl-config-evaluation' onto the live GowlConfig.
 Sets the two root-level properties so any subsequent
-`gowl-reload-config' respects them.  No-op if gowl isn't running."
+`cmacs-gowl-reload-config' respects them.  No-op if gowl isn't running."
   (interactive)
   (when (gowl-running-p)
     (let* ((cfg (gowl-config-object))
@@ -1792,8 +1793,13 @@ authoritative and keeps re-runs idempotent."
         (bind "Super+Shift+semicolon" 'cycle-tag-transition nil
               "Cycle the tag transition")
         (bind "Super+Shift+l" 'lock nil "Lock the session")
-        (bind "Super+Shift+q" 'quit nil "Quit cmacs")
-        (bind "Super+Shift+r" 'reload-config nil "Reload gowl config")
+        ;; Both in Lisp, not gowl's own `quit' and `reload-config'
+        ;; actions.  gowl's quit stops the suspend lock and the systemd
+        ;; session before anyone is asked about unsaved work, and its
+        ;; reload swaps in a config with none of cmacs's settings.
+        (bind "Super+Shift+q" 'custom "(cmacs-gowl-quit)" "Quit cmacs")
+        (bind "Super+Shift+r" 'custom "(cmacs-gowl-reload-config)"
+              "Reload gowl config")
         ;; Super+? -- the menu's Keybindings: every key bound right now,
         ;; read out of the running compositor, saying what each runs
         ;; (macros and Elisp called out).  Super+/ is the same in a buffer.
@@ -1953,7 +1959,7 @@ thread is running and applies configuration."
     (add-hook 'server-after-make-frame-hook
               #'cmacs-gowl--tile-server-frame))
   ;; Reflect the Elisp defcustom onto the live GowlConfig so any
-  ;; later `gowl-reload-config' honours it.
+  ;; later `cmacs-gowl-reload-config' honours it.
   (cmacs-gowl-apply-config-evaluation)
   ;; Outputs: the plain per-output settings first, then the profiles
   ;; that override them, then one pass to apply whichever profile the
@@ -2185,6 +2191,8 @@ thread is running and applies configuration."
        (message "cmacs-gowl: session restore failed: %s" err))))
   ;; Install the save-on-exit hook idempotently.
   (add-hook 'kill-emacs-hook #'cmacs-gowl--save-session-if-configured)
+  ;; A reload, whoever asks for it, ends with these options in force.
+  (add-hook 'gowl-config-reloaded-hook #'cmacs-gowl--on-config-reloaded)
   ;; Ensure SOMETHING has keyboard focus.  Emacs's frame may have mapped
   ;; before focus was properly assigned, so give it the keyboard half a
   ;; second in -- but only when nothing holds it.  A window mapped in
@@ -2214,6 +2222,7 @@ thread is running and applies configuration."
   "Stop the Gowl compositor."
   (cmacs-gowl--save-session-if-configured)
   (remove-hook 'kill-emacs-hook #'cmacs-gowl--save-session-if-configured)
+  (remove-hook 'gowl-config-reloaded-hook #'cmacs-gowl--on-config-reloaded)
   (cmacs-gowl-focus-teardown)
   (cmacs-gowl--pointer-confine-indicator nil)
   (when (fboundp 'cmacs-gowl-power--on-stop)
@@ -2227,6 +2236,124 @@ thread is running and applies configuration."
     (gowl-stop))
   (setq cmacs-gowl--keybinds-installed nil)
   (setq cmacs-gowl--active nil))
+
+;;; Reloading the configuration
+
+(defun cmacs-gowl--on-config-reloaded ()
+  "Apply cmacs's options again, on top of what a config reload read.
+On `gowl-config-reloaded-hook'.  These are the options that live in
+gowl's config object.  Keybinds and window rules live there too, but the
+C layer has put those back already, the ones of other files and of your
+init included; what the bar, the scratchpad, hotkeys and the rest are
+given goes to their modules, which a reload does not touch."
+  (when (gowl-running-p)
+    ;; One at a time, so a bad value in one option costs only that one.
+    (dolist (step (list #'cmacs-gowl-apply-config-evaluation
+                        #'cmacs-gowl-apply-output-config
+                        #'cmacs-gowl--apply-dropdowns
+                        (lambda ()
+                          (when (fboundp 'gowl-dropdown-refresh)
+                            (gowl-dropdown-refresh)))
+                        #'cmacs-gowl--apply-lock
+                        #'cmacs-gowl--apply-backdrop
+                        #'cmacs-gowl--apply-hdr
+                        #'cmacs-gowl-apply-output-wallpapers
+                        (lambda ()
+                          (when (bound-and-true-p
+                                 cmacs-gowl-palette-follow-theme-mode)
+                            (cmacs-gowl-palette-apply)))))
+      (condition-case err
+          (funcall step)
+        (error (message "cmacs-gowl: after a config reload: %s"
+                        (error-message-string err)))))))
+
+;;;###autoload
+(defun cmacs-gowl-reload-config ()
+  "Read gowl's configuration file again and apply it.
+The file is the first config.yaml on gowl's search path, normally the
+one in ~/.config/gowl/; `cmacs-gowl-config-evaluation' decides whether
+cmacs reads it at all.  Everything set from Lisp stays on top of
+it: the keybinds and window rules, the default ones and yours, and the
+`cmacs-gowl-' options.  Bound to Super+Shift+r.
+
+A file that does not parse changes nothing, and is reported.  Return
+non-nil when the configuration was reloaded.
+
+A setting you make on `gowl-config-object' yourself loses to a file that
+names it too; add a function to `gowl-config-reloaded-hook' for those."
+  (interactive)
+  (unless (and (fboundp 'gowl-running-p) (gowl-running-p))
+    (user-error "Gowl compositor is not running"))
+  ;; Reported here rather than signalled: the key runs this from the
+  ;; compositor's dispatch, where an error only reaches the log.
+  (condition-case err
+      (let ((read (gowl-reload-config-from-search-path))
+            (problems (gowl-config-problems)))
+        (message "Gowl configuration reloaded%s"
+                 (cond ((not read)
+                        " (from Lisp only: the file is switched off)")
+                       ((> problems 0)
+                        (format ", with %d problem%s in the file (see the log)"
+                                problems (if (= problems 1) "" "s")))
+                       (t "")))
+        t)
+    (gowl-error
+     (message "Gowl configuration not reloaded: %s"
+              (error-message-string err))
+     nil)))
+
+;;; Ending the session
+
+(defvar cmacs-gowl--quit-asking nil
+  "Non-nil while `cmacs-gowl--quit-now' is asking about unsaved work.")
+
+(defun cmacs-gowl--show-emacs ()
+  "Give the keyboard to an Emacs frame, showing its workspace.
+Does nothing when one has it already."
+  (let ((focused (gowl-focused-client))
+        (own (gowl-emacs-client)))
+    (when (and own
+               (not (and focused
+                         (eql (gowl-client-pid focused) (emacs-pid)))))
+      (gowl-focus-client own))))
+
+(defun cmacs-gowl--quit-now (let-go)
+  "Run `save-buffers-kill-emacs' where its questions can be seen.
+LET-GO is as for `cmacs-gowl-quit'."
+  (unless cmacs-gowl--quit-asking
+    (let ((cmacs-gowl--quit-asking t)
+          ;; A timer runs with quitting inhibited, and C-g is one way of
+          ;; saying no.
+          (inhibit-quit nil)
+          (enable-recursive-minibuffers t))
+      ;; The key works from a browser or a game on another workspace.
+      (when (and (fboundp 'gowl-running-p) (gowl-running-p))
+        (ignore-errors (cmacs-gowl--show-emacs)))
+      (condition-case nil
+          (save-buffers-kill-emacs)
+        (quit nil))
+      ;; Still here: the answer was no.
+      (message (if let-go
+                   "Session kept, but gowl no longer locks it before a \
+suspend and its systemd session is stopped; log out when you can"
+                 "Session kept")))))
+
+;;;###autoload
+(defun cmacs-gowl-quit (&optional let-go)
+  "End the session: save what needs saving, then leave Emacs.
+Under `--gowl' the compositor is this Emacs, so this is
+`save-buffers-kill-emacs', from any window and any workspace.  It asks
+before anything is taken down, and answering no leaves the session as it
+was.  Bound to Super+Shift+q.
+
+LET-GO non-nil says that gowl's own `quit' action got here first, from
+its on-screen menu or `gowl-msg'.  That one stops the lock before a
+suspend and the systemd session at once, so \"no\" then keeps a session
+without them, and says so."
+  (interactive)
+  ;; From a timer: a compositor key evaluates this where nothing may
+  ;; prompt.
+  (run-at-time 0 nil #'cmacs-gowl--quit-now let-go))
 
 ;;; Global minor mode
 
@@ -2245,6 +2372,14 @@ When disabled, stops the compositor."
   (if cmacs-gowl-mode
       (cmacs-gowl--start)
     (cmacs-gowl--stop)))
+
+(defun cmacs-gowl--auto-enable ()
+  "Switch on `cmacs-gowl-mode' if your init file has not.
+`cmacs --gowl' puts this on `after-init-hook', from C: see
+`gowl-early-started'.  Under -q and -Q it does nothing: such a session is
+the bare compositor, for whoever started it to set up."
+  (unless (or cmacs-gowl-mode (null init-file-user))
+    (cmacs-gowl-mode 1)))
 
 ;;;###autoload
 (defun cmacs-gowl-attach ()
@@ -3025,12 +3160,29 @@ to replace the buffer (clearing the dedication)."
   (when (bound-and-true-p persp-mode)
     (persp-add-buffer buf)))
 
+(defun gowl-embed--client-id (client)
+  "Return CLIENT's unique number, or nil when it cannot be read.
+What tells windows apart: every DEFUN that returns a client returns a
+new wrapper, so two of the same window are not `eq', and a program with
+several windows (any browser) has one pid for all of them."
+  (condition-case nil
+      (cdr (assq 'id (gowl-client-info client)))
+    (error nil)))
+
+(defun gowl-embed--client-live-p (client)
+  "Return non-nil when CLIENT's window still exists.
+A DEFUN that acts on a client signals when it does not."
+  (and client
+       (condition-case nil
+           (not (gowl-client-destroyed-p client))
+         (error nil))))
+
 (defun gowl-embed--client-has-buffer-p (client)
   "Return non-nil if CLIENT is already owned by an embed buffer."
-  (let ((pid (gowl-client-pid client)))
+  (when-let* ((id (gowl-embed--client-id client)))
     (cl-some (lambda (buf)
-               (let ((buf-pid (buffer-local-value 'gowl-embedded-client-pid buf)))
-                 (and buf-pid (= buf-pid pid))))
+               (when-let* ((c (buffer-local-value 'gowl-embedded-client buf)))
+                 (eql id (gowl-embed--client-id c))))
              (buffer-list))))
 
 (defun gowl-embed--client-staged-p (client)
@@ -3114,14 +3266,16 @@ as is one whose window is gone; the poll stops when none are left."
 
 (defun gowl-embed--check-health ()
   "Kill embed buffers whose clients have exited.
-Uses the cached PID to avoid dereferencing dead client objects
-whose underlying wlr resources may already be freed."
+Asks about the window, not only its process: closing one of a browser's
+windows leaves the process running."
   (let ((client-pids (when (gowl-running-p)
                        (mapcar #'gowl-client-pid (gowl-list-clients))))
         (has-embeds nil))
     (dolist (buf (buffer-list))
       (when-let* ((pid (buffer-local-value 'gowl-embedded-client-pid buf)))
-        (if (memq pid client-pids)
+        (if (and (memq pid client-pids)
+                 (gowl-embed--client-live-p
+                  (buffer-local-value 'gowl-embedded-client buf)))
             (setq has-embeds t)
           ;; Client is gone — clean up without touching the dead object.
           (with-current-buffer buf
@@ -3185,11 +3339,10 @@ current buffer, or the focused gowl client if there is none."
       (user-error "No client to release"))
     ;; Detach elisp-side embed state: walk every buffer that
     ;; references this client and clear its bookkeeping.
-    (let ((target-pid (gowl-client-pid c)))
+    (let ((target (gowl-embed--client-id c)))
       (dolist (buf (buffer-list))
-        (when (and (buffer-local-value 'gowl-embedded-client-pid buf)
-                   (equal (buffer-local-value 'gowl-embedded-client-pid buf)
-                          target-pid))
+        (when-let* ((owned (buffer-local-value 'gowl-embedded-client buf))
+                    ((eql target (gowl-embed--client-id owned))))
           (with-current-buffer buf
             (setq gowl-embedded-client nil)
             (setq gowl-embedded-client-pid nil))
@@ -3214,28 +3367,44 @@ current buffer, or the focused gowl client if there is none."
       (gowl-resize-client c cw ch))
     (message "Released embedded client; floating on monitor center")))
 
+(defun gowl-embed--place (client window offset)
+  "Put embedded CLIENT over WINDOW, or hide it when WINDOW is nil.
+OFFSET is `gowl-embed--frame-offset'.  Leaves a window that is gone
+alone, and never signals: this runs once per embed from the window
+hooks, where one client's error left every later one unplaced."
+  (when (gowl-embed--client-live-p client)
+    (condition-case err
+        (if (null window)
+            (gowl-set-client-visible client nil)
+          (let* ((edges (window-inside-absolute-pixel-edges window))
+                 (x (+ (car offset) (nth 0 edges)))
+                 (y (+ (cdr offset) (nth 1 edges)))
+                 (w (- (nth 2 edges) (nth 0 edges)))
+                 (h (- (nth 3 edges) (nth 1 edges))))
+            (if (and (> w 0) (> h 0))
+                (progn
+                  (gowl-set-client-visible client t)
+                  (gowl-position-embedded client x y w h))
+              (gowl-set-client-visible client nil))))
+      ;; Closed between the question and the answer, most likely.
+      (error (message "gowl-embed: %s" (error-message-string err))))))
+
 (defun gowl-embed--adjust-size (frame)
   "Reposition embedded clients to match their window dimensions in FRAME.
 Enforces single-window display first, then positions each embedded
 client's scene node at monitor-absolute coordinates (frame offset +
 window position)."
   (gowl-embed--enforce-single-window)
-  (let ((offset (gowl-embed--frame-offset)))
-    (walk-windows
-     (lambda (win)
-       (when-let* ((client (buffer-local-value 'gowl-embedded-client
-                                                (window-buffer win))))
-         (let* ((edges (window-inside-absolute-pixel-edges win))
-                (x (+ (car offset) (nth 0 edges)))
-                (y (+ (cdr offset) (nth 1 edges)))
-                (w (- (nth 2 edges) (nth 0 edges)))
-                (h (- (nth 3 edges) (nth 1 edges))))
-           (if (and (> w 0) (> h 0))
-               (progn
-                 (gowl-set-client-visible client t)
-                 (gowl-position-embedded client x y w h))
-             (gowl-set-client-visible client nil)))))
-     'no-minibuf frame)))
+  ;; Without a compositor there is no offset to ask for: it signals, and
+  ;; these hooks run in every session that has loaded this file.
+  (when (gowl-running-p)
+    (let ((offset (gowl-embed--frame-offset)))
+      (walk-windows
+       (lambda (win)
+         (when-let* ((client (buffer-local-value 'gowl-embedded-client
+                                                  (window-buffer win))))
+           (gowl-embed--place client win offset)))
+       'no-minibuf frame))))
 
 (defun gowl-embed--manage-dedication (&rest _)
   "Manage soft dedication for gowl-embed windows.
@@ -3269,20 +3438,11 @@ When a buffer with an embedded client is displayed in a window,
 position the client at that window's monitor-absolute coordinates
 (frame offset + window position).  When the buffer is no longer
 visible, hide the client's scene node."
-  (let ((offset (gowl-embed--frame-offset)))
-    (dolist (buf (buffer-list))
-      (when-let* ((client (buffer-local-value 'gowl-embedded-client buf)))
-        (let ((win (get-buffer-window buf t)))
-          (if win
-              (let* ((edges (window-inside-absolute-pixel-edges win))
-                     (x (+ (car offset) (nth 0 edges)))
-                     (y (+ (cdr offset) (nth 1 edges)))
-                     (w (- (nth 2 edges) (nth 0 edges)))
-                     (h (- (nth 3 edges) (nth 1 edges))))
-                (when (and (> w 0) (> h 0))
-                  (gowl-set-client-visible client t)
-                  (gowl-position-embedded client x y w h)))
-            (gowl-set-client-visible client nil)))))))
+  (when (gowl-running-p)
+    (let ((offset (gowl-embed--frame-offset)))
+      (dolist (buf (buffer-list))
+        (when-let* ((client (buffer-local-value 'gowl-embedded-client buf)))
+          (gowl-embed--place client (get-buffer-window buf t) offset))))))
 
 (add-hook 'kill-buffer-hook #'gowl-embed--on-kill-buffer)
 (add-hook 'window-size-change-functions #'gowl-embed--adjust-size)
@@ -3896,13 +4056,41 @@ CLIENT, when confined, names the window in the help echo.  Runs from
   (interactive)
   (gowl-zoom-client nil))
 
+(defun cmacs-gowl--tiled-on-monitor-p (client monitor)
+  "Return non-nil when CLIENT is tiled in the view MONITOR shows.
+MONITOR is an alist from `gowl-monitor-info'.  A client's monitor is not
+among its properties, so it is told by where the window's middle is."
+  (let* ((info (ignore-errors (gowl-client-info client)))
+         (geom (alist-get 'geometry info))
+         (mon (alist-get 'geometry monitor)))
+    (and geom mon
+         (not (alist-get 'floating info))
+         (not (alist-get 'fullscreen info))
+         (not (alist-get 'embedded info))
+         (not (alist-get 'destroyed info))
+         (or (/= 0 (logand (or (alist-get 'tags info) 0)
+                           (or (alist-get 'tags monitor) 0)))
+             (ignore-errors (gowl-client-sticky-p client)))
+         (let ((cx (+ (nth 0 geom) (/ (nth 2 geom) 2)))
+               (cy (+ (nth 1 geom) (/ (nth 3 geom) 2))))
+           (and (<= (nth 0 mon) cx (+ (nth 0 mon) (nth 2 mon) -1))
+                (<= (nth 1 mon) cy (+ (nth 1 mon) (nth 3 mon) -1)))))))
+
 (defun cmacs-gowl-swap-master ()
-  "Swap the focused client with the master client."
+  "Swap the focused client with the master client.
+The master is the first window tiled in the view the focused monitor
+shows.  Does nothing when the focused window is that one, or floats."
   (interactive)
-  (let* ((focused (gowl-focused-client))
-         (clients (gowl-list-clients))
-         (master (car clients)))
-    (when (and focused master (not (eq focused master)))
+  (let* ((monitor (gowl-monitor-info))
+         (focused (gowl-focused-client))
+         (master (cl-find-if (lambda (c)
+                               (cmacs-gowl--tiled-on-monitor-p c monitor))
+                             (gowl-list-clients))))
+    (when (and focused master
+               (cmacs-gowl--tiled-on-monitor-p focused monitor)
+               ;; By number: two wrappers of one window are not `eq'.
+               (not (eql (gowl-embed--client-id focused)
+                         (gowl-embed--client-id master))))
       (gowl-swap-clients focused master))))
 
 (defun cmacs-gowl-set-repeat (rate delay)
@@ -4136,7 +4324,12 @@ Pushes TEXT to the kill-ring if it differs from the last known value."
               (not (equal text cmacs-gowl--clipboard-last))
               (not (equal text (car kill-ring))))
     (setq cmacs-gowl--clipboard-last text)
-    (kill-new text)))
+    ;; Into the kill ring only.  Through `interprogram-cut-function' this
+    ;; went straight back to the clipboard as Emacs's own copy, plain
+    ;; text, and the other program's formatted text, picture or files
+    ;; were gone before anyone could paste them.
+    (let ((interprogram-cut-function nil))
+      (kill-new text))))
 
 (defun cmacs-gowl--interprogram-cut (text)
   "Cut function for `interprogram-cut-function'.
@@ -4202,24 +4395,33 @@ gowl when the mode is turned on before it runs."
         ;; Remember what was there (normally `gui-select-text' and
         ;; `gui-selection-value'), unless it is already ours -- a second
         ;; enable must not save our own functions as the "previous" ones.
-        (unless (eq interprogram-cut-function #'cmacs-gowl--interprogram-cut)
-          (setq cmacs-gowl--saved-interprogram-cut interprogram-cut-function))
-        (unless (eq interprogram-paste-function
+        ;; The default values throughout: a buffer may have its own (the
+        ;; *clipboard history* buffer has), and turning the mode on or off
+        ;; from there would change that buffer and nothing else.
+        (unless (eq (default-value 'interprogram-cut-function)
+                    #'cmacs-gowl--interprogram-cut)
+          (setq cmacs-gowl--saved-interprogram-cut
+                (default-value 'interprogram-cut-function)))
+        (unless (eq (default-value 'interprogram-paste-function)
                     #'cmacs-gowl--interprogram-paste)
           (setq cmacs-gowl--saved-interprogram-paste
-                interprogram-paste-function))
-        (setq interprogram-cut-function   #'cmacs-gowl--interprogram-cut
-              interprogram-paste-function  #'cmacs-gowl--interprogram-paste))
+                (default-value 'interprogram-paste-function)))
+        (setq-default
+         interprogram-cut-function   #'cmacs-gowl--interprogram-cut
+         interprogram-paste-function #'cmacs-gowl--interprogram-paste))
     (when (fboundp 'gowl-clipboard-unwatch)
       (gowl-clipboard-unwatch))
     ;; Put back what was there before, not nil: nil left kill and yank
     ;; with no clipboard at all once the mode was turned off.  Only when
     ;; the functions are still ours -- something set after enabling wins.
-    (when (eq interprogram-cut-function #'cmacs-gowl--interprogram-cut)
-      (setq interprogram-cut-function cmacs-gowl--saved-interprogram-cut))
-    (when (eq interprogram-paste-function #'cmacs-gowl--interprogram-paste)
-      (setq interprogram-paste-function
-            cmacs-gowl--saved-interprogram-paste))))
+    (when (eq (default-value 'interprogram-cut-function)
+              #'cmacs-gowl--interprogram-cut)
+      (setq-default interprogram-cut-function
+                    cmacs-gowl--saved-interprogram-cut))
+    (when (eq (default-value 'interprogram-paste-function)
+              #'cmacs-gowl--interprogram-paste)
+      (setq-default interprogram-paste-function
+                    cmacs-gowl--saved-interprogram-paste))))
 
 
 ;;; ─── Screenshot & Recording ────────────────────────────────────────

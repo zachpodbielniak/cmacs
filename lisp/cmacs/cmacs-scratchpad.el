@@ -125,15 +125,19 @@ Return nil if point is on a blank line or inside output text."
 ;;; Evaluation
 
 (defun cmacs-scratchpad--read-progn (code)
-  "Read all Lisp forms in CODE and wrap them in a single `progn'."
-  (let ((pos 0)
-        (forms ()))
-    (condition-case nil
-        (while t
-          (pcase-let ((`(,form . ,next) (read-from-string code pos)))
-            (push form forms)
-            (setq pos next)))
-      (end-of-file nil))
+  "Read all Lisp forms in CODE and wrap them in a single `progn'.
+Signals `end-of-file' when the last form is unfinished."
+  (let ((forms ()))
+    (with-temp-buffer
+      (insert code)
+      (goto-char (point-min))
+      ;; Only whitespace and comments left is the end.  Taking the
+      ;; reader's `end-of-file' for it dropped an unbalanced form
+      ;; without a word.
+      (while (progn (with-syntax-table emacs-lisp-mode-syntax-table
+                      (forward-comment (buffer-size)))
+                    (not (eobp)))
+        (push (read (current-buffer)) forms)))
     `(progn ,@(nreverse forms))))
 
 (defun cmacs-scratchpad--bacon-eval (code)

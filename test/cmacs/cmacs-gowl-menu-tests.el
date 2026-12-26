@@ -242,6 +242,45 @@ answer yes without reading."
       (cmacs-gowl-menu-suspend)
       (should (equal (car ran) '("systemctl" "suspend"))))))
 
+;;; Every entry can be run
+
+(ert-deftest cmacs-gowl-menu-test-plain-functions-are-called ()
+  "An entry may name a command or a function that is not one."
+  (let (ran)
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_p labels &rest _) (car labels))))
+      (cmacs-gowl-menu--level
+       (list (list "Plain" :call (lambda () (push 'plain ran)))) "Menu")
+      (cmacs-gowl-menu--level
+       (list (list "Command" :call (lambda () (interactive)
+                                     (push (called-interactively-p 'any) ran))))
+       "Menu"))
+    (should (memq 'plain ran))
+    (should (= 2 (length ran)))))
+
+(ert-deftest cmacs-gowl-menu-test-launcher-is-the-configured-one ()
+  "Launcher and Run use the user's commands, through gowl when it runs."
+  (defvar cmacs-gowl-menu-command)
+  (defvar cmacs-gowl-run-command)
+  (let ((cmacs-gowl-menu-command "fuzzel --x")
+        (cmacs-gowl-run-command "dmenu_run")
+        (running t) ran)
+    (cl-letf (((symbol-function 'gowl-running-p) (lambda (&rest _) running))
+              ((symbol-function 'gowl-spawn)
+               (lambda (c &rest _) (push (list 'gowl c) ran)))
+              ((symbol-function 'start-process-shell-command)
+               (lambda (_n _b c) (push (list 'shell c) ran) nil))
+              ((symbol-function 'set-process-query-on-exit-flag) #'ignore)
+              ((symbol-function 'cmacs-gowl-menu--run)
+               (lambda (&rest args) (push args ran))))
+      (cmacs-gowl-menu--launcher)
+      (cmacs-gowl-menu--runner)
+      (setq running nil)
+      (cmacs-gowl-menu--launcher)
+      (should (equal '((gowl "fuzzel --x") (gowl "dmenu_run")
+                       (shell "fuzzel --x"))
+                     (nreverse ran))))))
+
 (provide 'cmacs-gowl-menu-tests)
 
 ;;; cmacs-gowl-menu-tests.el ends here

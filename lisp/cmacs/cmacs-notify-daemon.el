@@ -298,22 +298,97 @@ ActionInvoked back to the application that sent it."
   (setq buffer-read-only t)
   (setq-local org-startup-folded nil))
 
+;; Any program on the session bus may send a notification, and web pages
+;; send them through a browser.  So everything in one -- names, summary,
+;; body, action keys and labels -- is somebody else's text going into an
+;; Org buffer and, with `cmacs-notify-daemon-log-file', into an Org file.
+;; It may be read there; it may not become a link that runs Lisp or a
+;; shell command, a source block, a keyword, a headline or a file-local
+;; variable.
+
+(defconst cmacs-notify-daemon--dangerous-link-types
+  '("elisp" "shell" "file" "file+sys" "file+emacs" "help" "id" "info"
+    "attachment" "doi" "widget")
+  "Link types broken up in notification text even when Org has not loaded them.
+The log file may be opened later by an Emacs that has.")
+
+(defconst cmacs-notify-daemon--safe-link-types '("http" "https" "mailto")
+  "Link types a notification's text may carry as live links.")
+
+(defun cmacs-notify-daemon--inert (text)
+  "Return TEXT, from a notification, with nothing Org would act on.
+Addresses of `cmacs-notify-daemon--safe-link-types' stay links.  The
+rest reads the same: what is active is broken with a zero-width space,
+which is Org's own way of escaping."
+  (let ((types (cl-set-difference
+                (cl-union cmacs-notify-daemon--dangerous-link-types
+                          (org-link-types) :test #'equal)
+                cmacs-notify-daemon--safe-link-types :test #'equal)))
+    ;; In a buffer, because the text can be as long as its sender likes.
+    (with-temp-buffer
+      (insert (substring-no-properties
+               (if (stringp text) text (format "%s" (or text "")))))
+      (setq case-fold-search t)
+      (pcase-dolist
+          (`(,regexp . ,with)
+           ;; Control characters, and the invisible ones that reorder text.
+           '(("\r\n?" . "\n")
+             ("[\0-\10\13-\37\177\u0080-\u009f\u2028-\u202e\u2066-\u2069]"
+              . "")))
+        (goto-char (point-min))
+        (while (re-search-forward regexp nil t)
+          (replace-match with t t)))
+      ;; Group 1 of each is the place to break it.
+      (dolist (regexp
+               `(,(concat "\\(?:^\\|[^[:alnum:]]\\)" (regexp-opt types)
+                          "\\(:\\)")    ; elisp:(...)
+                 "\\[\\(\\[\\)"         ; [[link]]
+                 "%\\(%(\\)"            ; %%(diary sexp)
+                 "{\\({{\\)"            ; {{{macro}}}
+                 "\\(?:src\\|call\\)\\(_\\)" ; src_LANG{}, call_NAME()
+                 "-\\(\\*-\\)"          ; -*- file variables -*-
+                 "local\\( variables:\\)"
+                 ;; What Org reads at the start of a line: a headline, a
+                 ;; keyword or block, a drawer or property, a table.
+                 "^[ \t]*\\([*#:|]\\)"))
+        (goto-char (point-min))
+        (while (re-search-forward regexp nil t)
+          (goto-char (match-beginning 1))
+          (insert #x200b)))
+      (buffer-string))))
+
+(defun cmacs-notify-daemon--line (text)
+  "Return TEXT, from a notification, as one inert line."
+  (string-trim (replace-regexp-in-string
+                "[ \t\n\r\f\v]+" " "
+                (cmacs-notify-daemon--inert text))))
+
+(defun cmacs-notify-daemon--label (text)
+  "Return TEXT, an action's label, for the description of an Org link."
+  (let ((label (subst-char-in-string
+                ?\[ ?\( (subst-char-in-string
+                         ?\] ?\) (cmacs-notify-daemon--line text)))))
+    (if (string-empty-p label) "Action" label)))
+
 (defun cmacs-notify-daemon--entry-string (n)
-  "Render notification plist N as an Org entry."
+  "Render notification plist N as an Org entry.
+An action's link names it by its position, never by its key: the link is
+Lisp, and the key is the sender's text."
   (let* ((urg (plist-get n :urgency))
          (actions (plist-get n :actions))
          (body (plist-get n :body))
          (id (plist-get n :id)))
     (concat
      (format "* %s%s\n"
-             (plist-get n :summary)
+             (cmacs-notify-daemon--line (plist-get n :summary))
              (pcase urg
                ('critical "  :critical:")
                ('low      "  :low:")
                (_         "")))
      ":PROPERTIES:\n"
      (format ":ID-NUM:   %d\n" id)
-     (format ":APP:      %s\n" (plist-get n :app))
+     (format ":APP:      %s\n"
+             (cmacs-notify-daemon--line (plist-get n :app)))
      (format ":URGENCY:  %s\n" urg)
      (format ":TIME:     %s\n"
              (format-time-string "%Y-%m-%dT%H:%M:%S%z" (plist-get n :time)))
@@ -322,14 +397,16 @@ ActionInvoked back to the application that sent it."
        ":STATE:    closed\n")
      ":END:\n"
      (if (and body (not (string-empty-p body)))
-         (concat body "\n")
+         (concat (cmacs-notify-daemon--inert body) "\n")
        "")
      (if actions
          (concat "\n"
                  (mapconcat
-                  (lambda (a)
-                    (format "  - [[elisp:(cmacs-notify-daemon-invoke-action %d \"%s\")][%s]]"
-                            id (car a) (cdr a)))
+                  (let ((i -1))
+                    (lambda (a)
+                      (format "  - [[elisp:(cmacs-notify-daemon-invoke-action %d %d)][%s]]"
+                              id (setq i (1+ i))
+                              (cmacs-notify-daemon--label (cdr a)))))
                   actions "\n")
                  "\n")
        "")
@@ -378,9 +455,17 @@ ActionInvoked back to the application that sent it."
     (cmacs-notify-daemon-refresh)))
 
 (defun cmacs-notify-daemon-invoke-action (id key)
-  "Send ActionInvoked for notification ID and action KEY."
+  "Send ActionInvoked for notification ID and action KEY.
+KEY is the action's key, or its position among the notification's
+actions, counted from 0, which is what the links in the history use."
+  (when (integerp key)
+    (setq key (or (car (nth key (plist-get (cmacs-notify-daemon--find id)
+                                           :actions)))
+                  (user-error "Notification %d has no such action any more"
+                              id))))
   (cmacs-notify-daemon--emit-action id key)
-  (message "Sent action %s for notification %d" key id))
+  (message "Sent action %s for notification %d"
+           (cmacs-notify-daemon--line key) id))
 
 (defun cmacs-notify-daemon-invoke-action-at-point ()
   "Invoke one of the actions on the notification at point."
@@ -407,13 +492,14 @@ Active notifications are closed first, so their senders are told."
 
 (defun cmacs-notify-daemon--echo (n)
   "Show notification N in the echo area."
-  (let ((body (plist-get n :body)))
+  (let ((body (plist-get n :body))
+        (app (cmacs-notify-daemon--line (plist-get n :app))))
     (message "%s%s%s"
-             (if (string-empty-p (or (plist-get n :app) ""))
-                 "" (format "[%s] " (plist-get n :app)))
-             (plist-get n :summary)
+             (if (string-empty-p app) "" (format "[%s] " app))
+             (cmacs-notify-daemon--line (plist-get n :summary))
              (if (and body (not (string-empty-p body)))
-                 (concat " — " (car (split-string body "\n" t)))
+                 (concat " — " (cmacs-notify-daemon--line
+                              (car (split-string body "\n" t))))
                ""))))
 
 (defun cmacs-notify-daemon--rule-matches-p (rule n)
@@ -533,6 +619,18 @@ it later."
   (let* ((urgency (cmacs-notify-daemon--urgency hints))
          (id (if (and (integerp replaces-id) (> replaces-id 0))
                  replaces-id
+               ;; A sender may name any id in replaces_id, the next one
+               ;; included: pass over those in use, or two notifications
+               ;; share one.
+               (while (or (not (eq 'free (gethash
+                                          cmacs-notify-daemon--next-id
+                                          cmacs-notify-daemon--active 'free)))
+                          (cmacs-notify-daemon--find
+                           cmacs-notify-daemon--next-id))
+                 (setq cmacs-notify-daemon--next-id
+                       (if (>= cmacs-notify-daemon--next-id 4294967295)
+                           1
+                         (1+ cmacs-notify-daemon--next-id))))
                (prog1 cmacs-notify-daemon--next-id
                  ;; Stay inside uint32 and never hand out 0, which the
                  ;; specification reserves.

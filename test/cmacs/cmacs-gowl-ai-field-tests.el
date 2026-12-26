@@ -889,6 +889,21 @@ failure and the answer was lost; run second, it was kept."
     (should-not kill-ring)
     (should-not cmacs-gowl-ai-field--last)))
 
+(ert-deftest cmacs-gowl-ai-field-test-cancel-before-the-read ()
+  "Cancelled before the field answered, the field is free afterwards."
+  (skip-unless (featurep 'cmacs-ai-textops))
+  (cmacs-gowl-ai-field-tests--with
+    (cmacs-gowl-ai-field-proofread)
+    (cmacs-gowl-ai-field-cancel)
+    (should-not cmacs-gowl-ai-field--job)
+    (cmacs-gowl-ai-field-tests--answer
+     'read (cmacs-gowl-ai-field-tests--ok "teh cat" 0))
+    (should-not cmacs-gowl-edit-field--sessions)
+    (should-not (cmacs-gowl-ai-field-tests--called 'session))
+    ;; So the same window's field can be acted on again.
+    (cmacs-gowl-ai-field-proofread)
+    (should (= 2 (length (cmacs-gowl-ai-field-tests--called 'read))))))
+
 (ert-deftest cmacs-gowl-ai-field-test-key-again-offers-cancel ()
   "The chooser key, pressed while an action runs, offers to cancel it."
   (skip-unless (featurep 'cmacs-ai-textops))

@@ -197,6 +197,39 @@ leave the tray buffer unusable because one application misbehaved."
       (cmacs-tray-menu))
     (should (equal clicked 2))))
 
+;;; Watching the applications
+
+(ert-deftest cmacs-tray-test-one-owner-watch-per-application ()
+  "Registering again adds no second watch, and turning off drops them."
+  (let ((cmacs-tray--items nil) (cmacs-tray--owner-watches nil)
+        (cmacs-tray--registered t) (cmacs-tray--objects nil)
+        (cmacs-tray--host-name nil) (cmacs-tray-mode-global t)
+        (cmacs-tray-functions nil) (n 0) live handlers)
+    (cl-letf (((symbol-function 'cmacs-tray--read-item)
+               (lambda (service &rest _) (list :bus ":1.5" :id service)))
+              ((symbol-function 'cmacs-tray--publish-properties) #'ignore)
+              ((symbol-function 'cmacs-tray--emit) #'ignore)
+              ((symbol-function 'dbus-unregister-service) #'ignore)
+              ((symbol-function 'dbus-register-signal)
+               (lambda (&rest args)
+                 (push (nth 5 args) handlers)
+                 (push (list 'watch (setq n (1+ n))) live)
+                 (car live)))
+              ((symbol-function 'dbus-unregister-object)
+               (lambda (object) (setq live (delq object live)))))
+      (dotimes (_ 3) (cmacs-tray--populate "app" ":1.5"))
+      (should (= 1 n))
+      ;; The application exits: its items and its watch go.
+      (funcall (car handlers) ":1.5" ":1.5" "")
+      (should-not cmacs-tray--items)
+      (should-not live)
+      ;; It comes back, and then the tray is turned off.
+      (cmacs-tray--populate "app" ":1.5")
+      (should (= 1 (length live)))
+      (cmacs-tray-mode-global -1)
+      (should-not live)
+      (should-not cmacs-tray--owner-watches))))
+
 (provide 'cmacs-tray-tests)
 
 ;;; cmacs-tray-tests.el ends here

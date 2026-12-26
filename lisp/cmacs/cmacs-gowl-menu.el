@@ -365,7 +365,7 @@ are handed to nmtui, which knows how to ask."
     ("Compositor"
      :when (and (fboundp 'gowl-running-p) (gowl-running-p))
      :items (("Keybind cheatsheet" :call cmacs-gowl-describe-keybinds)
-             ("Reload config"      :call gowl-reload-config)
+             ("Reload config"      :call cmacs-gowl-reload-config)
              ("Layout"             :call cmacs-gowl-menu-layout)
              ("System tray"        :call cmacs-tray
               :when (fboundp 'cmacs-tray))
@@ -406,20 +406,29 @@ not offering it."
   (let ((out (cmacs-gowl-menu--output "systemctl" "hibernate" "--dry-run")))
     (and out t)))
 
+(declare-function gowl-spawn "cmacs-gowl.c" (command))
+
+(defun cmacs-gowl-menu--run-command (command)
+  "Launch COMMAND, a command line: from gowl when it runs, else from here."
+  (if (and (fboundp 'gowl-running-p) (gowl-running-p))
+      (gowl-spawn command)
+    (let ((proc (start-process-shell-command
+                 "cmacs-gowl-menu-command" nil command)))
+      (set-process-query-on-exit-flag proc nil)
+      proc)))
+
 (defun cmacs-gowl-menu--launcher ()
   "Run the configured application launcher."
   (interactive)
-  (if (and (boundp 'cmacs-gowl-menu-command) cmacs-gowl-menu-command
-           (fboundp 'cmacs-gowl-spawn))
-      (cmacs-gowl-spawn cmacs-gowl-menu-command)
+  (if (bound-and-true-p cmacs-gowl-menu-command)
+      (cmacs-gowl-menu--run-command cmacs-gowl-menu-command)
     (cmacs-gowl-menu--run "wofi" "--show" "drun")))
 
 (defun cmacs-gowl-menu--runner ()
   "Run the configured run-command dialog."
   (interactive)
-  (if (and (boundp 'cmacs-gowl-run-command) cmacs-gowl-run-command
-           (fboundp 'cmacs-gowl-spawn))
-      (cmacs-gowl-spawn cmacs-gowl-run-command)
+  (if (bound-and-true-p cmacs-gowl-run-command)
+      (cmacs-gowl-menu--run-command cmacs-gowl-run-command)
     (cmacs-gowl-menu--run "wofi" "--show" "run")))
 
 (defun cmacs-gowl-menu--terminal ()
@@ -623,8 +632,9 @@ not the control surface."
       (cond
        (items (cmacs-gowl-menu--level
                items (concat breadcrumb " / " (car entry))))
-       ((functionp call) (call-interactively call))
-       ((and call (symbolp call) (fboundp call)) (call-interactively call))
+       ;; A plain function is as good as a command here.
+       ((commandp call) (call-interactively call))
+       ((functionp call) (funcall call))
        (call (eval call t))
        (t (user-error "Menu entry %S does nothing" (car entry)))))))
 

@@ -87,8 +87,12 @@
 (declare-function gowl-gabbrev-register-type "cmacs-gowl.c" (type))
 (declare-function gowl-gabbrev-unregister-type "cmacs-gowl.c" (type))
 (declare-function cmacs-ai-make-session "cmacs-ai")
+(declare-function cmacs-ai-free-session "cmacs-ai" (pair))
+(declare-function cmacs-gowl-ai-field--withheld-p "cmacs-gowl-ai-field"
+                  (target))
 (declare-function cmacs-gowl-macro-ensure "cmacs-gowl-macro" ())
 (declare-function cmacs-ai-chat-stream "cmacs-ai-stream.c" (session prompt callback))
+(declare-function cmacs-ai-chat-cancel "cmacs-ai-stream.c" (session))
 (defvar cmacs-gowl-module-event-functions)
 
 (defgroup cmacs-gowl-gabbrev nil
@@ -526,34 +530,80 @@ match's other keys as keywords: `:word', `:left-word', `:right-word',
 
 ;;;; AI: grab, rewrite, put back
 
+(defconst cmacs-gowl-gabbrev--ai-timeout 120
+  "Seconds a rewrite may take.  The module gives up on it then as well.")
+
+(defun cmacs-gowl-gabbrev--withheld-p (ctx)
+  "Return non-nil if the redaction rules keep CTX's window from a model.
+The AI field's own check (Super+Ctrl+a), and as closed as that one: a
+question that cannot be asked is answered yes."
+  (condition-case nil
+      (progn
+        (require 'cmacs-gowl-ai-field)
+        (cmacs-gowl-ai-field--withheld-p
+         (list :app-id (cmacs-gowl-gabbrev-context-app-id ctx)
+               :title (cmacs-gowl-gabbrev-context-title ctx))))
+    (error t)))
+
 (defun cmacs-gowl-gabbrev--ai-function (system)
   "A variable function that rewrites the grabbed text with SYSTEM."
   (lambda (ctx)
     (let ((text (cmacs-gowl-gabbrev-var ctx "text")))
-      (if (or (null text) (string-blank-p text))
-          (progn (cmacs-gowl-gabbrev-fail ctx "nothing to rewrite") :async)
-        (condition-case err
-            (let* ((pair (cmacs-ai-make-session cmacs-gowl-gabbrev-ai-provider
-                                                cmacs-gowl-gabbrev-ai-model
-                                                system))
-                   (acc ""))
-              (cmacs-ai-chat-stream
-               (cdr pair) text
-               (lambda (payload)
-                 (pcase (car-safe payload)
-                   (:delta (setq acc (concat acc (or (cadr payload) ""))))
-                   (:end
-                    (let ((final (plist-get (cdr payload) :text)))
-                      (cmacs-gowl-gabbrev-answer
-                       ctx (string-trim (if (and final (> (length final)
-                                                          (length acc)))
-                                            final acc)))))
-                   (:error
-                    (cmacs-gowl-gabbrev-fail ctx (or (cadr payload)
-                                                     "the model failed"))))))
-              :async)
-          (error (cmacs-gowl-gabbrev-fail ctx (error-message-string err))
-                 :async))))))
+      (cond
+       ((or (null text) (string-blank-p text))
+        (cmacs-gowl-gabbrev-fail ctx "nothing to rewrite"))
+       ((cmacs-gowl-gabbrev--withheld-p ctx)
+        (cmacs-gowl-gabbrev-fail
+         ctx "that window is withheld from models by the redaction rules"))
+       (t (cmacs-gowl-gabbrev--ai-rewrite ctx system text)))
+      :async)))
+
+(defun cmacs-gowl-gabbrev--ai-rewrite (ctx system text)
+  "Have a model rewrite TEXT as SYSTEM says, and answer CTX with it."
+  (let (pair timer (acc "") finished)
+    (cl-flet ((finish (function value)
+                ;; Once: a stream may report an error after its end.
+                (unless finished
+                  (setq finished t)
+                  (when timer (cancel-timer timer))
+                  (when pair
+                    ;; On a later turn of the loop, never from inside the
+                    ;; stream's own callback.
+                    (run-at-time 0 nil
+                                 (lambda ()
+                                   (ignore-errors
+                                     (cmacs-ai-free-session pair)))))
+                  (funcall function ctx value))))
+      (condition-case err
+          (progn
+            (setq pair (cmacs-ai-make-session cmacs-gowl-gabbrev-ai-provider
+                                              cmacs-gowl-gabbrev-ai-model
+                                              system))
+            ;; A model that never answers, or one whose expansion was
+            ;; cancelled meanwhile, does not keep its session either.
+            (setq timer (run-at-time
+                         cmacs-gowl-gabbrev--ai-timeout nil
+                         (lambda ()
+                           (unless finished
+                             (ignore-errors (cmacs-ai-chat-cancel (cdr pair)))
+                             (finish #'cmacs-gowl-gabbrev-fail
+                                     "the model took too long")))))
+            (cmacs-ai-chat-stream
+             (cdr pair) text
+             (lambda (payload)
+               (pcase (car-safe payload)
+                 (:delta (setq acc (concat acc (or (cadr payload) ""))))
+                 (:end
+                  (let ((final (plist-get (cdr payload) :text)))
+                    (finish #'cmacs-gowl-gabbrev-answer
+                            (string-trim (if (and final (> (length final)
+                                                           (length acc)))
+                                             final acc)))))
+                 (:error
+                  (finish #'cmacs-gowl-gabbrev-fail
+                          (or (cadr payload) "the model failed")))))))
+        (error (finish #'cmacs-gowl-gabbrev-fail
+                       (error-message-string err)))))))
 
 (defun cmacs-gowl-gabbrev--ai-matches ()
   "Matches for `cmacs-gowl-gabbrev-ai-actions', when cmacs-ai is here."
@@ -568,7 +618,8 @@ match's other keys as keywords: `:word', `:left-word', `:right-word',
            (cmacs-gowl-gabbrev-define-function
             fname (cmacs-gowl-gabbrev--ai-function system))
            (list :trigger trigger :label label :delete-first t
-                 :force-mode "clipboard" :timeout 120000
+                 :force-mode "clipboard"
+                 :timeout (* 1000 cmacs-gowl-gabbrev--ai-timeout)
                  :replace "{{out}}"
                  :vars (list (list :name "text" :type "selection"
                                    :params (list :scope (symbol-name

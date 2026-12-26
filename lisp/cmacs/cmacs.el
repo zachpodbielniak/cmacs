@@ -229,10 +229,8 @@ embedded dependency docs both appear."
 (autoload 'cmacs-ai-define-tool "cmacs-ai-call"
   "Define a tool spec for `cmacs-ai-call'.")
 
-;;; Auto-enable gowl mode when started with --gowl
-(when (bound-and-true-p gowl-early-started)
-  (add-hook 'after-init-hook
-            (lambda () (cmacs-gowl-mode 1))))
+;;; `cmacs --gowl' switches `cmacs-gowl-mode' on from C (init_cmacs_gowl):
+;;; nothing guarantees that this file is loaded in such a session.
 
 ;;; Auto-enable org-ex mode — hook setup is in cmacs-org-ex.el via autoload.
 

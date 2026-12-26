@@ -697,6 +697,36 @@ redaction rules withhold"))))
           (should-not script))))))
 
 
+(ert-deftest cmacs-deixis-ask-test-web-view-holding-a-secret ()
+  "A page that holds a secret is judged by its address from before.
+`cmacs-gsurf-get-uri' refuses then, and an unknown address passed the
+gate.  With no earlier address the page counts as excluded."
+  (require 'cmacs-gsurf)
+  (with-temp-buffer
+    (let ((here (list :kind 'buffer-position :buffer (current-buffer)
+                      :position 1))
+          (held t))
+      (cmacs-deixis-ask-tests--with-redact
+          (list :url (lambda (url)
+                       (unless (string-search "bank" url) url)))
+        (cl-letf (((symbol-function 'cmacs-gsurf-attached-p) (lambda (&rest _) t))
+                  ((symbol-function 'cmacs-gsurf-secret-hold-p)
+                   (lambda (&rest _) held))
+                  ((symbol-function 'cmacs-gsurf-get-uri)
+                   (lambda (&rest _) (if held (error "Held") ""))))
+          (setq-local cmacs-gsurf--page-uri "https://bank.example/")
+          (should (equal (cmacs-deixis-ask-refusal here)
+                         cmacs-deixis-ask-refusal-text))
+          (setq-local cmacs-gsurf--page-uri "https://example.org/")
+          (should-not (cmacs-deixis-ask-refusal here))
+          (setq-local cmacs-gsurf--page-uri nil)
+          (should (equal (cmacs-deixis-ask-refusal here)
+                         cmacs-deixis-ask-refusal-text))
+          ;; An empty page that holds nothing is as it was.
+          (setq held nil)
+          (should-not (cmacs-deixis-ask-refusal here)))))))
+
+
 ;;;; What is, and is not, a question
 
 (defmacro cmacs-deixis-ask-tests--with-pointing (&rest body)

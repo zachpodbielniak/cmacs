@@ -77,6 +77,22 @@ extern GowlMonitor *cmacs_gowl_focused_monitor (void);
  * lock itself; signals nothing, FALSE with ERROR set on failure. */
 extern gboolean cmacs_gowl_lock_session (GError **error);
 
+/* Read gowl.yaml from its search path into the running config and apply
+ * it, keeping what Lisp added on top.  *READ is FALSE when the config
+ * says cmacs must not evaluate that file.  Takes the gowl lock itself;
+ * signals nothing, FALSE with ERROR set when the file does not parse.
+ * `gowl-config-reloaded-hook' runs from the main loop afterwards. */
+extern gboolean cmacs_gowl_reload_from_search_path (gboolean *read,
+                                                    GError **error);
+
+/* For --gowl's main(), before the dispatch thread runs: point the lock
+ * command at the gowl-lock this build has and get the in-process lock
+ * ready; and keep what a compiled gowl config.c added across a reload
+ * (N_BINDS and N_RULES are the counts before it ran). */
+extern void cmacs_gowl_early_start_lock (void);
+extern void cmacs_gowl_record_c_config (GowlConfig *config, guint n_binds,
+                                        guint n_rules);
+
 /* Inhibit parent compositor keyboard shortcuts (nested mode). */
 extern void cmacs_gowl_inhibit_parent_shortcuts (GowlCompositor *comp);
 

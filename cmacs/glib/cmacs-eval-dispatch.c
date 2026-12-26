@@ -1613,31 +1613,16 @@ cmacs_dispatch_gowl_unlock (GError **error)
 gchar *
 cmacs_dispatch_gowl_reload_config (GError **error)
 {
-  GowlConfig *config;
-  gboolean ok = FALSE;
+  gboolean read;
 
   GOWL_DISPATCH_CHECK ();
 
-  /* The load rewrites the config in place while the dispatch thread
-     may be reading it, and applying the monitor overrides touches
-     live outputs; both belong under the lock.  */
-  cmacs_gowl_lock ();
-  config = gowl_compositor_get_config (cmacs_gowl_compositor);
-  if (config == NULL)
-    g_set_error_literal (error, CMACS_DISPATCH_ERROR_DOMAIN, 1,
-                         "No gowl config loaded");
-  else
-    ok = gowl_config_load_yaml_from_search_path (config, error);
-  /* Apply per-output YAML overrides (transform/scale/mode/...)
-   * to live monitors so the reload's effect is visible without
-   * a compositor restart. */
-  if (ok)
-    gowl_compositor_apply_monitor_configs (cmacs_gowl_compositor);
-  cmacs_gowl_unlock ();
-
-  /* A file that does not load is the caller's to know about; this used
-     to answer "t" for it.  */
-  return ok ? g_strdup ("t") : NULL;
+  /* The same reload as the key and `cmacs-gowl-reload-config': loading
+     the file into the running config appended its binds and rules once
+     more each time.  It takes the gowl lock itself.  A file that does
+     not load is the caller's to know about.  */
+  return cmacs_gowl_reload_from_search_path (&read, error)
+         ? g_strdup ("t") : NULL;
 }
 
 /* ── Input recording ─────────────────────────────────────────────── */

@@ -26,6 +26,8 @@ Inside Emacs, the compositor is controlled via =cmacs-gowl-mode=:
 M-x cmacs-gowl-mode           ;; toggle (usually auto-enabled by --gowl)
 #+end_example
 
+=--gowl= switches the mode on after your init file has run, unless the init file did.  With =-q= or =-Q= it does not: the compositor is then bare, with no binds but those a =config.yaml= gives it.
+
 ** Stopping the compositor
 
 =gowl-stop= (which turning =cmacs-gowl-mode= off calls) tears the compositor down in the order standalone gowl's =main()= does: every module's shutdown hook runs while the compositor is still alive, then the compositor is released and takes its module manager (whose dispose deactivates every module) and its config with it.  gowl's compositor only borrows those two, so cmacs hands its references to the compositor as object data when it makes them, on both launch paths; GObject releases object data at the very end of the compositor's finalization, after its own teardown, which still uses both.  Until this, =gowl-stop= released neither, and the next =gowl-start= made a second set of modules beside the first.  Last, with the compositor gone and no lock held, =gowl-stop= runs =gowl-stopped-hook=: whatever Lisp was waiting on the compositor for --- a text-field read it dropped unanswered, a focus change --- is given up there (the edit-field and AI-field commands do), whoever called =gowl-stop=.
@@ -35,6 +37,27 @@ What =gowl-compositor= returns holds a strong reference, so a wrapper that has n
 cmacs's own per-compositor state -- the clipboard watch, the focus-redirect token, pending embeds -- is reset on the way out, so the next =gowl-start= begins clean.  (=gowl-clipboard-watch= used to answer "already watching" after a restart and connect nothing.)  A =gowl-start= that fails, because a module will not load or wlroots will not start, leaves nothing behind either: before, a module that failed to load left a half-built compositor that =gowl-running-p= reported as running.
 
 The config is handled the same way when it is replaced.  =gowl-reload-config= with no file makes a new config object and releases the one it replaced, which used to be kept forever, about 4 kB a call; a =gowl-config-object= taken before the reset still names the old one, so take it again.  gowl's own =reload_config= keybind makes configs the compositor releases itself, and never releases the one cmacs gave it.
+
+*** Reloading the configuration
+:PROPERTIES:
+:CUSTOM_ID: gowl-reload
+:END:
+
+=M-x cmacs-gowl-reload-config= (Super+Shift+r) reads the first =config.yaml= on gowl's search path again, normally =~/.config/gowl/config.yaml=, and applies it.  =cmacs-gowl-config-evaluation= without =yaml=, or =evaluate-gowl-config-with-cmacs: false= in the file, keeps the file out, as at start.  A file that does not parse changes nothing and is reported.
+
+However a reload is asked for --- that command, =gowl-reload-config=, the =gowl_reload_config= tool, gowl's own =reload-config= action from a bind, a gesture or the on-screen menu, =gowl-msg reload= --- it ends with what Lisp said on top of the file:
+
+- Keybinds and window rules added from Lisp are put back, cmacs's own and the ones your init adds with =gowl-add-keybind= or =gowl-add-rule=.  A key removed from Lisp stays removed.  The file's own binds and rules are replaced by what it says now.
+- The =cmacs-gowl-*= options that live in gowl's config are pushed again: outputs, dropdowns, the lock, the backdrop, HDR, per-screen wallpapers and the theme's colours.
+
+Anything else your init sets directly, such as =(gobject-set (gowl-config-object) "border-width" 3)=, belongs on =gowl-config-reloaded-hook=, a normal hook run after every reload:
+
+#+begin_src emacs-lisp
+(add-hook 'gowl-config-reloaded-hook
+          (lambda () (gobject-set (gowl-config-object) "border-width" 3)))
+#+end_src
+
+=gowl-reload-config= itself is not a command.  With no file it is a reset to gowl's built-in defaults; Lisp's binds, rules and options come back after it.
 
 =gowl-stop= joins the compositor's dispatch thread before it closes the IPC socket, so no request is half-served on a socket being freed.  It refuses (signals) when called with the gowl lock held --- from an Elisp layout or another synchronous compositor callback --- because joining the thread that waits for that lock would deadlock; stop from a timer or a command instead.
 
@@ -784,8 +807,8 @@ holds focus.
 | =Super+Ctrl+Shift+,= / =.= | Move client to previous / next monitor  |
 | =Super+"=               | Cycle the window backdrop: rain, snow, leaves, fizz, water, glass, blur, nothing |
 | =Super+Shift+l=         | Lock the session                        |
-| =Super+Shift+q=         | Quit the compositor                     |
-| =Super+Shift+r=         | Reload config                           |
+| =Super+Shift+q=         | End the session (=cmacs-gowl-quit=): asks about unsaved work first |
+| =Super+Shift+r=         | Reload config (=cmacs-gowl-reload-config=), cmacs's settings kept on top |
 | =Super+/=               | Show the keybind cheatsheet             |
 | =Super+?=               | Every keybinding, in the menu, saying what each runs ([[#gowl-menu-keybinds][Keybindings]]) |
 | =Super+Alt+Shift+s=     | Drag a region; its text goes on the clipboard (OCR, tesseract) |
@@ -805,7 +828,8 @@ it is what [[#keybind-cheatsheet][the cheatsheet]] renders instead of an action 
 
 #+begin_quote
 *Caution:* under =--gowl= the compositor /is/ the Emacs session, so
-=Super+Shift+q= quits Emacs.  Set =cmacs-gowl-default-keybindings= to
+=Super+Shift+q= quits Emacs, the way =C-x C-c= does.  Answer no and
+the session goes on as it was.  Set =cmacs-gowl-default-keybindings= to
 nil and install your own binds with =gowl-add-keybind= to customise.
 #+end_quote
 
@@ -1377,7 +1401,7 @@ The same routing with a C macro file and YAML, or entirely in gowl's C config, i
 From outside Emacs, cmacs's own D-Bus service has =RunMacro(s name, as args) → s= on =org.cmacs.Editor1.Compositor=; it loads the module on first use like any other caller:
 
 #+begin_src sh
-gdbus call --session --dest org.cmacs.Editor1 --object-path /org/cmacs/Editor1 \
+gdbus call --session --dest org.cmacs.Editor --object-path /org/cmacs/Editor \
   --method org.cmacs.Editor1.Compositor.RunMacro sort-windows '["reverse"]'
 #+end_src
 
@@ -1570,7 +1594,7 @@ emacsctl compositor hotkey status
 emacsctl compositor hotkey suspend toggle
 emacsctl compositor hotkey add '{key: F9, do: {notify: hi}}'
 emacsctl compositor hotkey send '^a{Delete}'
-gdbus call --session -d org.cmacs.Editor1 -o /org/cmacs/Editor1 \
+gdbus call --session -d org.cmacs.Editor -o /org/cmacs/Editor \
     -m org.cmacs.Editor1.Compositor.Hotkey list ''
 #+end_src
 
@@ -1945,7 +1969,7 @@ The same commands from elsewhere, all reaching the module's =floatdesk-= words t
 #+begin_src sh
 emacsctl compositor floatdesk toggle
 emacsctl compositor floatdesk snap "left 12"
-gdbus call --session --dest org.cmacs.Editor1 --object-path /org/cmacs/Editor1 \
+gdbus call --session --dest org.cmacs.Editor --object-path /org/cmacs/Editor \
   --method org.cmacs.Editor1.Compositor.Floatdesk toggle ""
 #+end_src
 
@@ -2106,6 +2130,8 @@ Both ways.  *Your abbrevs everywhere*: the tables in =cmacs-gowl-gabbrev-abbrev-
 *The clipboard and the kill ring.*  A paste expansion's text is on the clipboard only to be pasted, so the module marks it the way password managers mark a password: the clipboard history skips it and so does the kill-ring sync (=gowl-clipboard-watch=).  =cmacs-gowl-gabbrev-clipboard-history= lets them in.  The same mark from a password manager (KeePassXC sets it) keeps its copies out of the kill ring too.
 
 *No keys, no clipboard.*  =(setq cmacs-gowl-gabbrev-options '((backend . "text-input")))= --- or =:force-mode "text-input"= on one match --- puts expansions in the way an input method does, through text-input-v3: one edit, any character, nothing on the clipboard.  Applications without a text-input-v3 text field get keys or a paste as before.
+
+*What =;reword= and =;fix= send.*  The line behind the cursor goes to the model of =cmacs-gowl-gabbrev-ai-provider=. Not from a window the redaction rules exclude ([[file:cmacs-redact.org]]): there the expansion fails and says so, as Super+Ctrl+a does, and it also fails when the rules cannot be read.
 
 *Slow expansions.*  An expansion still waiting after 1.5 s (=cmacs-gowl-gabbrev-pending-toast-ms=) --- a slow command, a model, a macro --- raises a toast that opens the bar's =gabbrev= widget (on the top bar by default), which lists it with a cancel.  =M-x cmacs-gowl-gabbrev-cancel= stops every running expansion.
 
@@ -3003,7 +3029,7 @@ window.
 The knobs are gowl YAML config keys --- =glass-bevel=,
 =glass-thickness=, =glass-slope=, =glass-dispersion=, =glass-rim=,
 =glass-shade=, =glass-clarity= and the rest --- set in
-=~/.config/gowl/config.yaml= and applied with =M-x gowl-reload-config=.
+=~/.config/gowl/config.yaml= and applied with =M-x cmacs-gowl-reload-config=.
 They are documented in full in gowl's own
 [[file:../../deps/gowl/docs/configuration.org][configuration guide]].
 There are no Elisp setters for them: unlike the water's preset, which
@@ -3625,14 +3651,16 @@ opens it.
 :END:
 Subject: lunch?
 
-  - [[elisp:(cmacs-notify-daemon-invoke-action 4 "reply")][Reply]]
-  - [[elisp:(cmacs-notify-daemon-invoke-action 4 "archive")][Archive]]
+  - [[elisp:(cmacs-notify-daemon-invoke-action 4 0)][Reply]]
+  - [[elisp:(cmacs-notify-daemon-invoke-action 4 1)][Archive]]
 #+end_example
 
 A notification's *actions* are links in that buffer.  Following one
 emits =ActionInvoked= back to the sending application, so "Reply" on a
 message from any application is a keypress in Emacs.  In the buffer:
 =a= invokes an action, =d= dismisses, =k= clears, =g= refreshes.
+
+Any program on the bus can send a notification, web pages included, so its text is not trusted. Only =http(s):= and =mailto:= addresses in it are links. Everything else Org or Emacs would act on (=elisp:= and =shell:= links, source blocks, keywords, headlines, file-local variables) is broken up with a zero-width space and reads as before, in the buffer and in =cmacs-notify-daemon-log-file=. An action's link names the action by its position, never by the sender's own key. The hook =cmacs-notify-daemon-functions= gets the text as it was sent.
 
 *** Delivery
 
@@ -3694,8 +3722,7 @@ feedback --- the volume moves and nothing says so.
 
 gowl's =custom= action hands its argument to the embedder instead, and
 cmacs evaluates that argument as Elisp.  So these keys run
-=cmacs-gowl-media= commands, which show the resulting level in the
-echo area on the way past:
+=cmacs-gowl-media= commands, which show the resulting level on the way past. gowl's =osd= module draws it as a pill on the screen, with the level, =muted= when it is, or the message of a key with no level (the track, "no player"). A message too long for the pill is cut there and whole in the echo area. Without the module the echo area shows all of it:
 
 #+begin_example
 Volume ██████████░░░░░░  62%
@@ -3919,12 +3946,12 @@ the integer code (0–7) or the canonical name (=normal=, =90=, =180=,
 Discover output names via =M-: (cmacs-gowl-list-monitors)= or
 =cmacsgi monitor list=.
 
-Changes take effect live on =M-: (gowl-reload-config-from-search-path)= /
+Changes take effect live on =M-x cmacs-gowl-reload-config= (Super+Shift+r) /
 =cmacsgi compositor reload= / =Mod+R= — no compositor restart needed.
 
 *** Monitor settings and profiles from Elisp
 
-A =--gowl= session reads no YAML at all — everything is explicit, from Lisp — so the =monitors:= section above is only reachable through =(gowl-reload-config "/path/to.yaml")=. The same two tables are writable directly:
+A =--gowl= session reads the =monitors:= section above with the rest of the file, unless =cmacs-gowl-config-evaluation= says not to; a compositor started with =gowl-start= reads no file until it is told to. The same two tables are writable directly:
 
 #+begin_src elisp
 ;; What an output gets when no profile covers it.
@@ -4525,7 +4552,7 @@ Input injection:
 | =gowl-send-mouse-button=      | Inject a mouse button press/release (evdev code, 272 = left) through the compositor's button handling: focus on click, the bar, mouse binds, the end of a drag |
 | =gowl-send-scroll=            | Scroll by dx, dy wheel notches (fractions allowed) |
 
-=gowl-send-key=, =gowl-send-text=, =gowl-send-mouse-button= and =gowl-send-scroll= signal an error while the session is locked or a launcher or popup holds the keyboard (=gowl-send-mouse-move= only while locked), the same gate targeted delivery applies; before December 2026 they sent the input anyway, so keys an agent typed under a locked screen reached the lock surface.  =gowl-send-key= takes the XKB code and subtracts 8 itself (it used to pass the code through, so cmacs's ESC to an embed arrived as the =8= key), and =gowl-send-text= sends Shift as a =wl_keyboard.modifiers= event rather than a raw Shift key, which clients ignore (=Hello!= used to arrive as =hello1=).  Before December 2026 =gowl-send-mouse-move= used =wlr_cursor_warp_absolute=, which takes 0..1 device coordinates, so every point past (1, 1) parked the cursor in the bottom-right corner, and no focus was resolved; the button and scroll went straight to the seat, past the compositor's held-button record, its grabs and every binding.  All three now go through the compositor's inject API (=gowl_compositor_inject_pointer_warp=, =_inject_button=, =_inject_axis=).  The =GowlCursor= object's signals had no emitter and its mode was never written until then.
+=gowl-send-key=, =gowl-send-text=, =gowl-send-mouse-button= and =gowl-send-scroll= signal an error while the session is locked or a launcher or popup holds the keyboard (=gowl-send-mouse-move= only while locked), the same gate targeted delivery applies.  A /release/ of a key or button always goes through: its press may be what opened the popup, and refusing it left the button held down; before December 2026 they sent the input anyway, so keys an agent typed under a locked screen reached the lock surface.  =gowl-send-key= takes the XKB code and subtracts 8 itself (it used to pass the code through, so cmacs's ESC to an embed arrived as the =8= key), and =gowl-send-text= sends Shift as a =wl_keyboard.modifiers= event rather than a raw Shift key, which clients ignore (=Hello!= used to arrive as =hello1=).  Before December 2026 =gowl-send-mouse-move= used =wlr_cursor_warp_absolute=, which takes 0..1 device coordinates, so every point past (1, 1) parked the cursor in the bottom-right corner, and no focus was resolved; the button and scroll went straight to the seat, past the compositor's held-button record, its grabs and every binding.  All three now go through the compositor's inject API (=gowl_compositor_inject_pointer_warp=, =_inject_button=, =_inject_axis=).  The =GowlCursor= object's signals had no emitter and its mode was never written until then.
 
 Screenshot:
 
@@ -5399,6 +5426,8 @@ The same lock is reachable from a shell with =gowl-msg lock=.
 ;; ext-session-lock-v1 works; swaylock is a drop-in.
 (setq cmacs-gowl-lock-command "gowl-lock -i ~/Pictures/lock.png -m fill")
 
+;; A bare gowl-lock is the one this cmacs ships with, on PATH or not.
+
 ;; Or nil, for the old in-process `screenlock' module.
 (setq cmacs-gowl-lock-command nil)
 
@@ -5506,7 +5535,12 @@ and the module's own screen only when that is nil.
 
 The module is also the automatic fallback when no =gowl-lock= binary can be
 found or started --- a lock that quietly does nothing is the one failure
-a lock must not have.
+a lock must not have.  So it is loaded with every compositor, whatever
+=cmacs-gowl-lock-command= says: Super+Shift+l, =gowl-msg lock= and a
+suspend go to the compositor directly and need it there already.  Loaded
+that way it does not lock by itself; idle locking starts when you give it
+an =auto-lock-timeout= with =gowl-configure-screenlock=.  =gowl-lock=
+signals =gowl-error= when neither the program nor the module can lock.
 
 *Animated lock background.*  When the screensaver subsystem is built
 (=--with-cmacs-screensaver=) and =cmacs-screensaver-lock-config= names a
@@ -5841,13 +5875,19 @@ Until 2026-12 the mode did nothing: it read the tag mask from a key =gowl-monito
 
 ** cmacs-gowl-dashboard
 
-A dashboard buffer that displays a live overview of the compositor:
-connected monitors, active clients, tags, layout, and resource usage.
-Updates in real time via compositor signals.
+An Org page with a slider each for the master factor, the master count, the border width and the keyboard's repeat rate and delay. A slider starts at the running value and changes the compositor as you drag it; the change lasts until the config is loaded again. Sliders need a GTK frame; under =--lrg= and in a terminal they are drawn as text.
 
 #+begin_example
 M-x cmacs-gowl-dashboard
 #+end_example
+
+Two links are below the sliders. /Reload Config/ runs =cmacs-gowl-reload-config=. /Save Generated Config/ (=cmacs-gowl-dashboard-save-yaml=) writes =config.generated.yaml= beside your =~/.config/gowl/config.yaml=, which is *never* written: gowl cannot generate a whole config. =monitors:=, =profiles:=, =modules:=, the settings of modules and effects, and your comments are not in the text, and every live keybind is, those Emacs installed included. The file and the message name the sections your =config.yaml= has and the text lacks. Take the parts you want from it by hand. It asks before replacing the file of an earlier save.
+
+The same sliders work in an Org file of your own: a slider block with =:gowl-property= (=mfact= in percent, =nmaster=, =border-width=, =repeat-rate=, =repeat-delay=), then =M-x cmacs-gowl-dashboard-connect=. See [[file:gowl/examples/dashboard.org]].
+
+** cmacs-gowl-app-mode
+
+A buffer per window, off by default. With =M-x cmacs-gowl-app-mode= each window that opens is taken out of the tiling and gets an Emacs buffer; the window is drawn over whatever Emacs window shows that buffer, follows its size, and is hidden while no Emacs window shows it. Killing the buffer closes the window and the other way round. Floating windows (dialogs), Emacs's own frames, windows =gowl-embed= has and staged windows are left alone, and so are windows that were open before the mode was turned on.
 
 * Window Rules and Floating Popups
 

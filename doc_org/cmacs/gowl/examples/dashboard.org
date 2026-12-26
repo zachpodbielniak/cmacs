@@ -9,22 +9,23 @@ the gowl Wayland compositor.  Each slider widget is bound to a
 compositor property --- dragging it changes the setting in real
 time.
 
-Requires =cmacs-gowl-dashboard-mode= to be active for the
-=:gowl-property= bindings to take effect.
+Run =M-x cmacs-gowl-dashboard-connect= in this buffer to connect the
+sliders.  =M-x cmacs-gowl-dashboard= is the ready-made page, which also
+starts them at the running values.
 
 ** Layout Controls
 
 *** Master Factor
 
 Controls what fraction of the screen the master area occupies
-in tiled layouts:
+in tiled layouts, in percent:
 
 #+BEGIN_WIDGET slider
-:min 0.1
-:max 0.9
-:value 0.55
-:step 0.05
-:publish mfact
+:min 5
+:max 95
+:value 55
+:step 5
+:gowl-property mfact
 #+END_WIDGET
 
 *** Number of Masters
@@ -36,7 +37,7 @@ How many clients appear in the master area:
 :max 5
 :value 1
 :step 1
-:publish nmaster
+:gowl-property nmaster
 #+END_WIDGET
 
 ** Appearance
@@ -50,19 +51,7 @@ Pixel width of client window borders:
 :max 10
 :value 2
 :step 1
-:publish borderpx
-#+END_WIDGET
-
-*** Gap Size
-
-Pixel gap between tiled windows:
-
-#+BEGIN_WIDGET slider
-:min 0
-:max 20
-:value 4
-:step 2
-:publish gappx
+:gowl-property border-width
 #+END_WIDGET
 
 ** Input Settings
@@ -76,7 +65,7 @@ Characters per second when a key is held:
 :max 100
 :value 50
 :step 5
-:publish repeat-rate
+:gowl-property repeat-rate
 #+END_WIDGET
 
 *** Keyboard Repeat Delay
@@ -88,14 +77,14 @@ Milliseconds before repeat starts:
 :max 1000
 :value 300
 :step 50
-:publish repeat-delay
+:gowl-property repeat-delay
 #+END_WIDGET
 
 * Notes
 
-- Activate the dashboard with =M-x cmacs-gowl-dashboard-mode=.
+- Connect the sliders with =M-x cmacs-gowl-dashboard-connect=.
 - Slider values are applied immediately when dragged.
-- The =:publish= property names the channel; the dashboard mode
-  maps channel names to gowl setter functions.
+- =:gowl-property= names the setting: =mfact=, =nmaster=,
+  =border-width=, =repeat-rate= or =repeat-delay=.
 - Changes made here are ephemeral --- they do not persist across
   compositor restarts unless saved to the gowl config file.

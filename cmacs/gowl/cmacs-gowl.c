@@ -57,6 +57,7 @@
 #include <drm_fourcc.h>
 #include <cairo.h>
 #include <pthread.h>
+#include <math.h>
 
 /* Persistent compositor instance.
    NOT static — cmacs-eval-dispatch.c accesses this for gowl dispatch. */
@@ -280,6 +281,17 @@ cmacs_gowl_unlock (void)
   if (outermost && !cmacs_gowl_on_dispatch_thread)
     cmacs_gowl_wake_dispatch ();
 }
+
+/* The last-set wallpaper and the alpha module's two opacities, so that
+   `gowl-wallpaper-info' and `gowl-alpha-info' can answer without poking
+   into the modules' private structs.  Reset in
+   cmacs_gowl_forget_compositor_state.  */
+#define CMACS_GOWL_ALPHA_FOCUSED 1.0f
+#define CMACS_GOWL_ALPHA_UNFOCUSED 0.8f
+static gchar *cmacs_wallpaper_path;
+static gchar *cmacs_wallpaper_mode;
+static gfloat cmacs_alpha_focused = CMACS_GOWL_ALPHA_FOCUSED;
+static gfloat cmacs_alpha_unfocused = CMACS_GOWL_ALPHA_UNFOCUSED;
 
 /* Clipboard sync: signal handler ID (0 = not watching) */
 static gulong cmacs_clipboard_handler_id = 0;
@@ -855,6 +867,9 @@ gowl_embed_view_event (GtkWidget *widget, GdkEvent *event, gpointer data)
     case GDK_SCROLL:
       {
         double dx = 0, dy = 0;
+        int32_t dx120, dy120;
+        enum wl_pointer_axis_source source;
+
         if (event->scroll.direction == GDK_SCROLL_SMOOTH)
           {
             dx = event->scroll.delta_x * 15.0;
@@ -869,21 +884,34 @@ gowl_embed_view_event (GtkWidget *widget, GdkEvent *event, gpointer data)
         else if (event->scroll.direction == GDK_SCROLL_RIGHT)
           dx = 15.0;
 
+        /* The discrete amount is in 120ths of a wheel notch, and a
+           notch is 15 above.  A client that trusts it (Firefox, GTK 4)
+           scrolled an eighth of the way while this passed 15 for a
+           notch.  A delta too small to make one unit is not a wheel
+           click at all, and a WHEEL source with no discrete amount
+           scrolls nothing in such a client: say CONTINUOUS then.  One
+           source for both axes, because a frame has only one.  */
+        dx120 = (int32_t) lround (dx * 8.0);
+        dy120 = (int32_t) lround (dy * 8.0);
+        source = (dx120 != 0 || dy120 != 0
+                  ? WL_POINTER_AXIS_SOURCE_WHEEL
+                  : WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+
         /* Ensure pointer focus — see GDK_MOTION_NOTIFY comment. */
         wlr_seat_pointer_notify_enter (seat, surface,
                                        event->scroll.x, event->scroll.y);
         wlr_seat_pointer_notify_axis (seat, time_ms,
                                       WL_POINTER_AXIS_VERTICAL_SCROLL,
                                       dy,
-                                      (int32_t) dy,
-                                      WL_POINTER_AXIS_SOURCE_WHEEL,
+                                      dy120,
+                                      source,
                                       WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
         if (dx != 0.0)
           wlr_seat_pointer_notify_axis (seat, time_ms,
                                         WL_POINTER_AXIS_HORIZONTAL_SCROLL,
                                         dx,
-                                        (int32_t) dx,
-                                        WL_POINTER_AXIS_SOURCE_WHEEL,
+                                        dx120,
+                                        source,
                                         WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
         handled = TRUE;
         break;
@@ -1406,6 +1434,12 @@ cmacs_gowl_wake_dispatch (void)
 
 /* cmacs_gowl_mutex is defined near the top of this file. */
 
+/* Defined with cmacs_gowl_replace_config, below: takes up a config
+   the compositor put in place by itself.  */
+static void cmacs_gowl_adopt_config (GowlCompositor *comp);
+
+static void cmacs_gowl_run_config_reloaded (void);
+
 static void *
 cmacs_gowl_dispatch_thread (void *data)
 {
@@ -1454,6 +1488,11 @@ cmacs_gowl_dispatch_thread (void *data)
       pthread_mutex_lock (&cmacs_gowl_mutex);
       wl_display_flush_clients (wl_dpy);
       wl_event_loop_dispatch (loop, 0);
+      /* A `reload-config' bind, gesture or menu row, or `gowl-msg
+         reload', has just swapped the config: put what Lisp added to
+         the old one back before another key is read.  One pointer and
+         one lookup when nothing changed.  */
+      cmacs_gowl_adopt_config (comp);
       wl_display_flush_clients (wl_dpy);
       pthread_mutex_unlock (&cmacs_gowl_mutex);
     }
@@ -1567,6 +1606,35 @@ cmacs_gowl_custom_action (GowlCompositor *comp,
 
   g_idle_add (cmacs_gowl_custom_action_idle, g_strdup (arg));
   return true;
+}
+
+/* The compositor was told to end the session (its "shutdown" signal,
+   emitted by gowl_compositor_quit): a `quit' bind that is not cmacs's
+   own, the on-screen menu's "Log out", `gowl-msg action quit', or the
+   close button of a nested gowl.
+
+   Standalone gowl leaves its main loop next.  cmacs's dispatch loop
+   does not end with wl_display_terminate, and must not: the compositor
+   is this Emacs, and there may be unsaved buffers.  So the session
+   used to go on, without its suspend lock and with its systemd targets
+   stopped.  End it the way C-x C-c does instead, on the main thread.
+   The argument says that gowl has let go of those two things whatever
+   the person answers; cmacs's own Super+Shift+q goes to
+   `cmacs-gowl-quit' without coming through here, so there "no" costs
+   nothing.
+
+   `gowl-stop' emits this too, after it has stopped the thread.  */
+static void
+cmacs_gowl_on_shutdown (GowlCompositor *comp, gpointer data)
+{
+  (void) comp;
+  (void) data;
+
+  if (!cmacs_gowl_thread_running)
+    return;
+  g_idle_add (cmacs_gowl_custom_action_idle,
+              g_strdup ("(progn (require 'cmacs-gowl)"
+                        " (cmacs-gowl-quit t))"));
 }
 
 void
@@ -1792,6 +1860,16 @@ cmacs_gowl_unbind_to_and_message (specpdl_ref count, Lisp_Object value,
       message ("%s", text);
       g_free (text);
     }
+  return value;
+}
+
+/* The same for a DEFUN that reloaded the config: release the lock, then
+   run `gowl-config-reloaded-hook'.  */
+static Lisp_Object
+cmacs_gowl_unbind_to_and_run_reloaded (specpdl_ref count, Lisp_Object value)
+{
+  value = unbind_to (count, value);
+  cmacs_gowl_run_config_reloaded ();
   return value;
 }
 
@@ -2476,6 +2554,304 @@ cmacs_gowl_release_gobject (GObject *obj)
     g_object_unref (obj);
 }
 
+/* ── What Lisp put in the config, and a config that changes ──────────
+ *
+ * Every keybind and window rule cmacs installs lives in gowl's config
+ * object, beside the ones a gowl.yaml declares.  A reload used to lose
+ * them: gowl's own `reload-config' action swaps in a new config read
+ * from the file alone, so with no file every Super key stopped working,
+ * the reload key included, and with one the binds became the file's.
+ *
+ * So what Lisp adds is recorded here as well, in a config object that
+ * is never given to a compositor (it is a container that already knows
+ * how to copy and free these entries), and is put back on top of
+ * whatever a reload brings in.  Replaying keeps the meaning a session
+ * start has: the file first, then Lisp.
+ *
+ * All of it belongs to one compositor and is used only under the gowl
+ * lock; cmacs_gowl_forget_compositor_state drops it.  */
+
+struct cmacs_gowl_unbound
+{
+  guint modifiers;
+  guint keysym;
+};
+
+static GowlConfig *cmacs_gowl_lisp_config;
+static GArray *cmacs_gowl_lisp_unbound; /* struct cmacs_gowl_unbound */
+static gboolean cmacs_gowl_lisp_cleared_keybinds;
+static gboolean cmacs_gowl_lisp_cleared_rules;
+
+static GowlConfig *
+cmacs_gowl_lisp_record (void)
+{
+  if (cmacs_gowl_lisp_config == NULL)
+    {
+      cmacs_gowl_lisp_config = gowl_config_new ();
+      cmacs_gowl_lisp_unbound
+        = g_array_new (FALSE, FALSE, sizeof (struct cmacs_gowl_unbound));
+    }
+  return cmacs_gowl_lisp_config;
+}
+
+/* Lisp removed every bind of a key, wherever it came from.  */
+static void
+cmacs_gowl_record_unbind (guint modifiers, guint keysym)
+{
+  struct cmacs_gowl_unbound key;
+  guint i;
+
+  gowl_config_remove_keybind (cmacs_gowl_lisp_record (), modifiers, keysym);
+  for (i = 0; i < cmacs_gowl_lisp_unbound->len; i++)
+    {
+      struct cmacs_gowl_unbound *u
+        = &g_array_index (cmacs_gowl_lisp_unbound,
+                          struct cmacs_gowl_unbound, i);
+
+      if (u->modifiers == modifiers && u->keysym == keysym)
+        return;
+    }
+  key.modifiers = modifiers;
+  key.keysym = keysym;
+  g_array_append_val (cmacs_gowl_lisp_unbound, key);
+}
+
+static void
+cmacs_gowl_forget_lisp_record (void)
+{
+  g_clear_object (&cmacs_gowl_lisp_config);
+  if (cmacs_gowl_lisp_unbound != NULL)
+    g_array_free (cmacs_gowl_lisp_unbound, TRUE);
+  cmacs_gowl_lisp_unbound = NULL;
+  cmacs_gowl_lisp_cleared_keybinds = FALSE;
+  cmacs_gowl_lisp_cleared_rules = FALSE;
+}
+
+/* A compiled gowl config.c is cmacs's to keep across a reload too: only
+   --gowl's main() evaluates it, and only once.  N_BINDS and N_RULES are
+   how many CONFIG held before it ran; what follows them is recorded.  */
+void
+cmacs_gowl_record_c_config (GowlConfig *config, guint n_binds, guint n_rules)
+{
+  GArray *binds = gowl_config_get_keybinds (config);
+  GPtrArray *rules = gowl_config_get_rules (config);
+  guint i;
+
+  for (i = n_binds; binds != NULL && i < binds->len; i++)
+    {
+      GowlKeybindEntry *kb = &g_array_index (binds, GowlKeybindEntry, i);
+
+      gowl_config_add_keybind_ex (cmacs_gowl_lisp_record (), kb->modifiers,
+                                  kb->keysym, kb->action, kb->arg, kb->desc,
+                                  kb->mode, kb->flags);
+    }
+  for (i = n_rules; rules != NULL && i < rules->len; i++)
+    gowl_config_add_rule_entry (cmacs_gowl_lisp_record (),
+                                g_ptr_array_index (rules, i));
+}
+
+/* Put Lisp's binds and rules on top of the ones CONFIG got from a file.
+   CONFIG must not hold them already.  gowl runs the first bind that
+   matches, so a bind of the same key in the same mode goes first.  */
+static void
+cmacs_gowl_reassert_lisp_config (GowlConfig *config)
+{
+  GArray *binds, *mine;
+  GPtrArray *rules;
+  guint i, j;
+
+  if (cmacs_gowl_lisp_config == NULL)
+    return;
+
+  if (cmacs_gowl_lisp_cleared_keybinds)
+    gowl_config_clear_keybinds (config);
+  for (i = 0; i < cmacs_gowl_lisp_unbound->len; i++)
+    {
+      struct cmacs_gowl_unbound *u
+        = &g_array_index (cmacs_gowl_lisp_unbound,
+                          struct cmacs_gowl_unbound, i);
+
+      gowl_config_remove_keybind (config, u->modifiers, u->keysym);
+    }
+
+  binds = gowl_config_get_keybinds (config);
+  mine = gowl_config_get_keybinds (cmacs_gowl_lisp_config);
+  for (i = 0; i < mine->len; i++)
+    {
+      GowlKeybindEntry *kb = &g_array_index (mine, GowlKeybindEntry, i);
+
+      for (j = binds->len; j > 0; j--)
+        {
+          GowlKeybindEntry *old
+            = &g_array_index (binds, GowlKeybindEntry, j - 1);
+
+          if (old->modifiers == kb->modifiers && old->keysym == kb->keysym
+              && g_strcmp0 (old->mode, kb->mode) == 0)
+            g_array_remove_index (binds, j - 1);
+        }
+    }
+  for (i = 0; i < mine->len; i++)
+    {
+      GowlKeybindEntry *kb = &g_array_index (mine, GowlKeybindEntry, i);
+
+      gowl_config_add_keybind_ex (config, kb->modifiers, kb->keysym,
+                                  kb->action, kb->arg, kb->desc, kb->mode,
+                                  kb->flags);
+    }
+
+  if (cmacs_gowl_lisp_cleared_rules)
+    gowl_config_clear_rules (config);
+  rules = gowl_config_get_rules (cmacs_gowl_lisp_config);
+  for (i = 0; i < rules->len; i++)
+    gowl_config_add_rule_entry (config, g_ptr_array_index (rules, i));
+}
+
+/* `gowl-config-reloaded-hook' for a reload that did not come from a
+   DEFUN: one idle on Emacs's thread however many arrive before it runs.
+   PENDING is the work, QUEUED the source; a DEFUN that ran the hook
+   itself takes the work away and leaves the source to find none.  */
+static gint cmacs_gowl_reload_pending;
+static gint cmacs_gowl_reload_queued;
+
+static gboolean
+cmacs_gowl_config_reloaded_idle (gpointer data)
+{
+  GError *err = NULL;
+  gchar *result;
+
+  (void) data;
+  g_atomic_int_set (&cmacs_gowl_reload_queued, 0);
+  if (!g_atomic_int_compare_and_exchange (&cmacs_gowl_reload_pending, 1, 0)
+      || cmacs_gowl_compositor == NULL)
+    return G_SOURCE_REMOVE;
+
+  result = cmacs_dispatch_eval ("(run-hooks 'gowl-config-reloaded-hook)",
+                                &err);
+  if (result == NULL)
+    g_warning ("gowl-config-reloaded-hook failed: %s",
+               err != NULL ? err->message : "unknown error");
+  g_clear_error (&err);
+  g_free (result);
+  return G_SOURCE_REMOVE;
+}
+
+/* Safe from any thread, and with the gowl lock held.  */
+static void
+cmacs_gowl_queue_config_reloaded (void)
+{
+  g_atomic_int_set (&cmacs_gowl_reload_pending, 1);
+  if (g_atomic_int_compare_and_exchange (&cmacs_gowl_reload_queued, 0, 1))
+    g_idle_add (cmacs_gowl_config_reloaded_idle, NULL);
+}
+
+/* The same, now, for a DEFUN that has released the lock.  Under a
+   caller's lock (an Elisp layout) Lisp must not run: queue it.  */
+static void
+cmacs_gowl_run_config_reloaded (void)
+{
+  if (cmacs_gowl_lock_depth > 0)
+    {
+      cmacs_gowl_queue_config_reloaded ();
+      return;
+    }
+  g_atomic_int_set (&cmacs_gowl_reload_pending, 0);
+  /* Not safe_run_hooks: that takes a function which fails once off the
+     hook, and the next reload would lose cmacs's options.  */
+  cmacs_dispatch_safe_call1 (Vrun_hooks, Qgowl_config_reloaded_hook);
+}
+
+/* A file was loaded into a config a compositor is using -- also by code
+   that is not in this file (the RPC reload in cmacs-eval-dispatch.c,
+   gowl's MCP module).  */
+static void
+cmacs_gowl_on_config_reloaded (GowlConfig *config, gpointer data)
+{
+  (void) config;
+  (void) data;
+  cmacs_gowl_queue_config_reloaded ();
+}
+
+#define CMACS_GOWL_WATCHED_KEY "cmacs-gowl-watched"
+
+/* Mark CONFIG as one cmacs has dealt with, and hear when a file is
+   loaded into it.  FALSE when that was done before.  The mark is on the
+   object, not a remembered pointer: a config allocated where a released
+   one was would pass for it.  */
+static gboolean
+cmacs_gowl_watch_config (GowlConfig *config)
+{
+  if (g_object_get_data (G_OBJECT (config), CMACS_GOWL_WATCHED_KEY) != NULL)
+    return FALSE;
+  g_object_set_data (G_OBJECT (config), CMACS_GOWL_WATCHED_KEY,
+                     GINT_TO_POINTER (1));
+  g_signal_connect (config, "reloaded",
+                    G_CALLBACK (cmacs_gowl_on_config_reloaded), NULL);
+  return TRUE;
+}
+
+/* Point a `lock-command' that names a bare gowl-lock -- gowl's default,
+   or one with options after it -- at the gowl-lock this build ships
+   with.  The bare name works only when one is on PATH: true for an
+   installed cmacs, false for a tree built in place and for an install
+   of cmacs alone, which puts it in the libexec directory.  Any other
+   program is left as it is.
+
+   With none anywhere, the default becomes the empty command, which is
+   how the compositor is told to use the screenlock module.  */
+static void
+cmacs_gowl_resolve_lock_command (GowlConfig *config)
+{
+  static const char name[] = "gowl-lock";
+  const gchar *cmd = gowl_config_get_lock_command (config);
+  g_autofree gchar *rest = NULL;
+  g_autofree gchar *bin = NULL;
+
+  if (cmd == NULL || !g_str_has_prefix (cmd, name))
+    return;
+  if (cmd[sizeof name - 1] != '\0' && cmd[sizeof name - 1] != ' ')
+    return;
+  /* A copy: the setter frees what CMD points into.  */
+  rest = g_strdup (cmd + sizeof name - 1);
+
+  bin = cmacs_gowl_find_tool (name);
+  if (bin != NULL)
+    {
+      /* The compositor parses this as a shell does.  Quoted only when
+         it has to be, so `gowl-lock-command' reads as a plain path.  */
+      g_autofree gchar *word
+        = strpbrk (bin, " \t\n'\"\\$`;&|<>()*?[]#~") != NULL
+          ? g_shell_quote (bin) : g_strdup (bin);
+      g_autofree gchar *full = g_strconcat (word, rest, NULL);
+
+      gowl_config_set_lock_command (config, full);
+    }
+  else if (rest[0] == '\0')
+    {
+      gowl_config_set_lock_command (config, "");
+      g_debug ("gowl: no gowl-lock binary; locking falls back to the "
+               "screenlock module");
+    }
+}
+
+/* Take up the config COMP is using, if gowl put it there itself.  On
+   whichever thread ran the reload, which holds the gowl lock already;
+   it is recursive.  */
+static void
+cmacs_gowl_adopt_config (GowlCompositor *comp)
+{
+  GowlConfig *config;
+
+  cmacs_gowl_lock ();
+  config = gowl_compositor_get_config (comp);
+  if (config != NULL && cmacs_gowl_watch_config (config))
+    {
+      cmacs_gowl_resolve_lock_command (config);
+      cmacs_gowl_reassert_lisp_config (config);
+      cmacs_gowl_queue_config_reloaded ();
+    }
+  cmacs_gowl_unlock ();
+}
+
 /* Hand cmacs's references to COMP's config and module manager over to
    COMP, once both are set.  Both launch paths call this: `gowl-start',
    and the --gowl branch of main() in emacs.c.  A second call does
@@ -2499,6 +2875,8 @@ cmacs_gowl_hand_over_config_and_modules (GowlCompositor *comp)
   cmacs_gowl_lock ();
   owned->manager = gowl_compositor_get_module_manager (comp);
   owned->config = gowl_compositor_get_config (comp);
+  if (owned->config != NULL)
+    cmacs_gowl_watch_config (owned->config);
   cmacs_gowl_unlock ();
   g_object_set_data_full (G_OBJECT (comp), CMACS_GOWL_OWNED_KEY, owned,
                           cmacs_gowl_owned_free);
@@ -2527,6 +2905,11 @@ cmacs_gowl_replace_config (GowlCompositor *comp, GowlConfig *config)
 
   cmacs_gowl_lock ();
   old = owned->config;
+  /* Before the compositor has it: gowl leaves a key mode the new
+     config declares no bind for, and the modes may be Lisp's.  */
+  cmacs_gowl_watch_config (config);
+  cmacs_gowl_resolve_lock_command (config);
+  cmacs_gowl_reassert_lisp_config (config);
   gowl_compositor_set_config (comp, config);
   owned->config = config;
   /* A compiled C config resolves `gowl_config' against this process. */
@@ -2536,6 +2919,93 @@ cmacs_gowl_replace_config (GowlCompositor *comp, GowlConfig *config)
 
   g_clear_object (&old);
 }
+
+/* Read gowl.yaml from its search path into the running config, as a
+   session start does: the file first, what Lisp added on top.  *READ
+   says whether a file was let in at all: the
+   `evaluate-gowl-config-with-cmacs' gate, in the running config or in
+   the file, keeps it out here exactly as it does at start.  FALSE with
+   ERROR set, and nothing changed, when the file does not parse.
+
+   Takes the gowl lock itself; signals nothing.  Runs no Lisp: the load
+   emits the config's "reloaded", which queues
+   `gowl-config-reloaded-hook'.  */
+gboolean
+cmacs_gowl_reload_from_search_path (gboolean *read, GError **error)
+{
+  GowlCompositor *comp;
+  GowlConfig *config;
+  gboolean ok = TRUE;
+
+  *read = FALSE;
+  cmacs_gowl_lock ();
+  comp = cmacs_gowl_compositor;
+  config = comp != NULL ? gowl_compositor_get_config (comp) : NULL;
+  if (config == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
+                           "No gowl config");
+      cmacs_gowl_unlock ();
+      return FALSE;
+    }
+
+  if (gowl_config_get_evaluate_gowl_config_with_cmacs (config))
+    {
+      /* A trial read first.  It is where the file's own gate is seen
+         before it has done anything, and what leaves the running
+         config whole when the file is broken.  */
+      GowlConfig *trial = gowl_config_new ();
+
+      ok = gowl_config_load_yaml_from_search_path (trial, error);
+      if (ok && gowl_config_get_evaluate_gowl_config_with_cmacs (trial))
+        {
+          /* A load appends binds and rules.  Without this each reload
+             added the file's again, and a bind edited in the file lost
+             to its own old version.  */
+          gowl_config_clear_keybinds (config);
+          gowl_config_clear_rules (config);
+          ok = gowl_config_load_yaml_from_search_path (config, error);
+          cmacs_gowl_reassert_lisp_config (config);
+          *read = ok;
+        }
+      g_object_unref (trial);
+    }
+
+  if (*read)
+    {
+      GowlIdleManager *idle = gowl_compositor_get_idle_manager (comp);
+      GList *l;
+
+      /* What gowl's own reload applies after it has read the file.  */
+      cmacs_gowl_resolve_lock_command (config);
+      if (!gowl_compositor_key_mode_is_declared (
+            comp, gowl_compositor_get_key_mode (comp)))
+        gowl_compositor_set_key_mode (comp, NULL);
+      if (idle != NULL)
+        {
+          gowl_idle_manager_set_timeout (
+            idle, gowl_config_get_idle_timeout (config));
+          gowl_idle_manager_set_dpms_timeout (
+            idle, gowl_config_get_dpms_timeout (config));
+        }
+      gowl_compositor_apply_keymap (comp);
+      gowl_compositor_apply_input_config (comp);
+      gowl_compositor_input_remap_reevaluate (comp);
+      gowl_compositor_apply_lock_config (comp);
+      gowl_compositor_apply_monitor_configs (comp);
+      for (l = gowl_compositor_get_monitors (comp); l != NULL; l = l->next)
+        gowl_compositor_arrange (comp, GOWL_MONITOR (l->data));
+    }
+  cmacs_gowl_unlock ();
+  return ok;
+}
+
+/* Get the in-process lock ready before anything asks for it.  gowl's own
+   lock routes -- the lock key, `gowl-msg lock', a suspend, the idle
+   timer -- know nothing of cmacs: with an empty lock command, or one
+   that does not start, they hand the lock to a loaded lock handler, and
+   with none loaded they did nothing at all.  Defined with `gowl-lock'.  */
+static void cmacs_gowl_prepare_lock (void);
 
 /* cmacs's own state that belongs to one compositor.  None of it may
    outlive `gowl-stop', because the next `gowl-start' makes another
@@ -2578,6 +3048,18 @@ cmacs_gowl_forget_compositor_state (void)
   /* So the next compositor gets its D-Bus signals and the focus-token
      watch, even if it lands at this one's address.  */
   cmacs_gowl_signals_connected_for = NULL;
+
+  /* What Lisp added to this compositor's config, and a reload hook
+     still queued for it.  */
+  cmacs_gowl_forget_lisp_record ();
+  g_atomic_int_set (&cmacs_gowl_reload_pending, 0);
+
+  /* Pushed to modules that go with this compositor: the next one was
+     never given them, so the info functions must not report them.  */
+  g_clear_pointer (&cmacs_wallpaper_path, g_free);
+  g_clear_pointer (&cmacs_wallpaper_mode, g_free);
+  cmacs_alpha_focused = CMACS_GOWL_ALPHA_FOCUSED;
+  cmacs_alpha_unfocused = CMACS_GOWL_ALPHA_UNFOCUSED;
 
   /* What a compiled C config resolves against this process names the
      running compositor, and there is about to be none.  */
@@ -2706,6 +3188,7 @@ cmacs_gowl_attach_running (void)
                                      NULL);
   /* A clipboard watch asked for before this compositor ran.  */
   cmacs_gowl_clipboard_rearm ();
+  cmacs_gowl_prepare_lock ();
 
   /* Starting the thread under the lock is fine: it only waits for
      the lock before its first dispatch.  */
@@ -2776,28 +3259,7 @@ harmless: nothing already loaded is loaded or started twice.  */)
   {
     GowlConfig *config = gowl_config_new ();
 
-    /* Point `lock-command' at the gowl-lock this build ships with.
-       The default is the bare name "gowl-lock", which only works if one
-       is on PATH -- true for an installed cmacs, false for a tree built
-       in place, where the lock would silently fall back to the
-       in-process module and PAM would end up inside Emacs after all.
-       Resolving it here is what makes `cmacs --gowl' get the same
-       separate lock program standalone gowl gets.  */
-    {
-      g_autofree gchar *lock_bin = cmacs_gowl_find_tool ("gowl-lock");
-
-      if (lock_bin != NULL)
-        gowl_config_set_lock_command (config, lock_bin);
-      else
-        {
-          /* None built or installed: the built-in screenlock module is
-             the fallback, and an empty command is how the compositor is
-             told to use it. */
-          gowl_config_set_lock_command (config, "");
-          g_debug ("gowl: no gowl-lock binary; locking falls back to the "
-                   "screenlock module");
-        }
-    }
+    cmacs_gowl_resolve_lock_command (config);
     gowl_compositor_set_config (cmacs_gowl_compositor, config);
   }
 
@@ -2873,6 +3335,7 @@ harmless: nothing already loaded is loaded or started twice.  */)
      compositor yet, so no lock is needed.  */
   cmacs_gowl_clipboard_rearm ();
 
+  cmacs_gowl_prepare_lock ();
   cmacs_gowl_start_thread ();
 
   return Qt;
@@ -5702,6 +6165,8 @@ all begin \"XF86\".  */)
 
   gowl_config_add_keybind_full (config, modifiers, keysym,
                                  action_val, arg_str, desc_str);
+  gowl_config_add_keybind_full (cmacs_gowl_lisp_record (), modifiers,
+                                keysym, action_val, arg_str, desc_str);
   return unbind_to (count, Qt);
 }
 
@@ -5803,6 +6268,9 @@ Returns t if a bind matched, nil otherwise. */)
   count = cmacs_gowl_lock_scoped ();
   ran = gowl_compositor_dispatch_keybind (cmacs_gowl_compositor,
                                           modifiers, keysym);
+  /* A `reload-config' bind: the dispatch thread would see the new
+     config on its next pass; the caller sees it now.  */
+  cmacs_gowl_adopt_config (cmacs_gowl_compositor);
   return unbind_to (count, ran ? Qt : Qnil);
 }
 
@@ -5834,12 +6302,14 @@ Returns the number of keybinds removed (an integer). */)
     error ("Invalid key string: %s", SSDATA (key));
 
   removed = gowl_config_remove_keybind (config, modifiers, keysym);
+  cmacs_gowl_record_unbind (modifiers, keysym);
   return unbind_to (count, make_fixnum ((gint)removed));
 }
 
 DEFUN ("gowl-clear-keybinds", Fgowl_clear_keybinds, Sgowl_clear_keybinds,
        0, 0, 0,
-       doc: /* Remove every keybind from the gowl config. */)
+       doc: /* Remove every keybind from the gowl config.
+A config reload does not bring the file's back.  */)
   (void)
 {
   GowlConfig *config;
@@ -5851,6 +6321,9 @@ DEFUN ("gowl-clear-keybinds", Fgowl_clear_keybinds, Sgowl_clear_keybinds,
   if (config == NULL)
     return unbind_to (count, Qnil);
   gowl_config_clear_keybinds (config);
+  gowl_config_clear_keybinds (cmacs_gowl_lisp_record ());
+  g_array_set_size (cmacs_gowl_lisp_unbound, 0);
+  cmacs_gowl_lisp_cleared_keybinds = TRUE;
   return unbind_to (count, Qt);
 }
 
@@ -5888,6 +6361,8 @@ TAGS is a bitmask, FLOATING is a boolean, MONITOR is an integer (-1 for any). */
 
   gowl_config_add_rule (config, app_str, title_str,
                          tags_val, float_val, mon_val);
+  gowl_config_add_rule (cmacs_gowl_lisp_record (), app_str, title_str,
+                        tags_val, float_val, mon_val);
   return unbind_to (count, Qt);
 }
 
@@ -5952,6 +6427,7 @@ minimal legacy form.  */)
     rule.regex_mode = regex_val;
     rule.sticky = FALSE;
     gowl_config_add_rule_entry (config, &rule);
+    gowl_config_add_rule_entry (cmacs_gowl_lisp_record (), &rule);
   }
   return unbind_to (count, Qt);
 }
@@ -6073,6 +6549,7 @@ This is the form with every field a YAML `rules:' entry has.  */)
   if (NUMBERP (v)) rule.height_pct = CLAMP (XFLOATINT (v), 0.0, 1.0);
 
   gowl_config_add_rule_entry (config, &rule);
+  gowl_config_add_rule_entry (cmacs_gowl_lisp_record (), &rule);
   return unbind_to (count, Qt);
 }
 
@@ -6098,6 +6575,7 @@ Returns t if a rule was removed, nil otherwise. */)
   if (STRINGP (title))   title_str = SSDATA (title);
 
   removed = gowl_config_remove_rule (config, app_str, title_str);
+  gowl_config_remove_rule (cmacs_gowl_lisp_record (), app_str, title_str);
   return unbind_to (count, removed > 0 ? Qt : Qnil);
 }
 
@@ -6114,6 +6592,8 @@ DEFUN ("gowl-clear-rules", Fgowl_clear_rules, Sgowl_clear_rules, 0, 0, 0,
   if (config == NULL)
     return unbind_to (count, Qnil);
   gowl_config_clear_rules (config);
+  gowl_config_clear_rules (cmacs_gowl_lisp_record ());
+  cmacs_gowl_lisp_cleared_rules = TRUE;
   return unbind_to (count, Qt);
 }
 
@@ -6480,23 +6960,64 @@ cmacs_gowl_resolve_pam_service (void)
   return NULL;
 }
 
-/* Ensure the `screenlock' lock-handler module is loaded and active.
-   Returns the module, or NULL with ERROR set -- so callers never engage
-   a lock with no handler to draw the prompt / take the password.
+/* Give the screenlock module MGR holds a PAM service and, when IDLE is
+   non-NULL, an auto-lock timeout in seconds.  */
+static void
+cmacs_gowl_configure_screenlock (GowlModuleManager *mgr, const char *pam,
+                                 const char *idle)
+{
+  GHashTable *inner = g_hash_table_new (g_str_hash, g_str_equal);
+  GHashTable *outer = g_hash_table_new (g_str_hash, g_str_equal);
+
+  g_hash_table_insert (inner, (gpointer) "pam-service", (gpointer) pam);
+  if (idle != NULL)
+    g_hash_table_insert (inner, (gpointer) "auto-lock-timeout",
+                         (gpointer) idle);
+  g_hash_table_insert (outer, (gpointer) "screenlock", inner);
+  gowl_module_manager_configure_all (mgr, outer);
+  g_hash_table_unref (outer);
+  g_hash_table_unref (inner);
+}
+
+/* Ensure the `screenlock' lock-handler module is loaded and active, with
+   a PAM service that exists.  Returns the service, or NULL with ERROR
+   set -- so callers never engage a lock with no handler to draw the
+   prompt / take the password, or one no password could open.
+
    Startup is dispatched only on the first load.  Signals nothing: the
    RPC lock (cmacs-eval-dispatch.c) runs it too, where a longjmp would
    leave the gowl lock held. */
-static GowlModule *
-cmacs_gowl_ensure_screenlock (GowlModuleManager *mgr, GError **error)
+static const char *
+cmacs_gowl_ensure_screenlock (GError **error)
 {
+  GowlModuleManager *mgr;
   GowlModule *mod;
+  const char *pam_service;
+
+  mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
+  if (mgr == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "No module manager");
+      return NULL;
+    }
+
+  /* A working PAM service is required, or the lock could never open. */
+  pam_service = cmacs_gowl_resolve_pam_service ();
+  if (pam_service == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                           "Refusing to lock: no PAM service in /etc/pam.d"
+                           " (install one: `sudo make install-cmacs-pam')");
+      return NULL;
+    }
 
   mod = gowl_module_manager_find_module (mgr, "screenlock");
   if (mod != NULL)
     {
       if (!gowl_module_get_is_active (mod))
         gowl_module_activate (mod);
-      return mod;
+      return pam_service;
     }
 
   {
@@ -6530,10 +7051,66 @@ cmacs_gowl_ensure_screenlock (GowlModuleManager *mgr, GError **error)
     }
 
   gowl_module_activate (mod);
+  /* The module locks by itself after five idle minutes unless told
+     otherwise.  cmacs loads it at every start as the fallback, and
+     nobody who did not ask for idle locking may get it from that; zero
+     would leave it without the timer that a later
+     `gowl-configure-screenlock' sets, so the longest one it can hold in
+     milliseconds: 24 days without a key or a movement.  */
+  cmacs_gowl_configure_screenlock (mgr, pam_service, "2147483");
   if (GOWL_IS_STARTUP_HANDLER (mod))
     gowl_startup_handler_on_startup (GOWL_STARTUP_HANDLER (mod),
                                      cmacs_gowl_compositor);
-  return mod;
+  return pam_service;
+}
+
+/* See the declaration.  Loaded whatever the lock command is: a program
+   that is there may still not start, or die each time it does, and the
+   module is then what is left.  A failure is only logged; `gowl-lock'
+   reports it to whoever asks for a lock.  */
+static void
+cmacs_gowl_prepare_lock (void)
+{
+  GError *err = NULL;
+
+  cmacs_gowl_lock ();
+  if (cmacs_gowl_compositor != NULL
+      && cmacs_gowl_ensure_screenlock (&err) == NULL)
+    {
+      g_warning ("gowl: no in-process lock to fall back to: %s",
+                 err != NULL ? err->message : "unknown error");
+      g_clear_error (&err);
+    }
+  cmacs_gowl_unlock ();
+}
+
+void
+cmacs_gowl_early_start_lock (void)
+{
+  GowlConfig *config;
+
+  cmacs_gowl_lock ();
+  config = gowl_compositor_get_config (cmacs_gowl_compositor);
+  if (config != NULL)
+    cmacs_gowl_resolve_lock_command (config);
+  cmacs_gowl_prepare_lock ();
+  cmacs_gowl_unlock ();
+}
+
+/* Whether CMD names a program that is there to be started.  The
+   compositor spawns it without a shell and does not say how that went.  */
+static gboolean
+cmacs_gowl_command_exists (const gchar *cmd)
+{
+  gchar **argv = NULL;
+  gchar *path = NULL;
+
+  if (cmd == NULL || !g_shell_parse_argv (cmd, NULL, &argv, NULL))
+    return FALSE;
+  path = g_find_program_in_path (argv[0]);
+  g_strfreev (argv);
+  g_free (path);
+  return path != NULL;
 }
 
 /* Lock the session the one real way: the configured lock program
@@ -6554,7 +7131,7 @@ cmacs_gowl_lock_session (GError **error)
   GowlConfig *config;
   const gchar *cmd;
   const char *pam_service;
-  GHashTable *inner, *outer;
+  GError *fallback_error = NULL;
   gboolean ok = FALSE;
 
   if (cmacs_gowl_compositor == NULL)
@@ -6575,54 +7152,47 @@ cmacs_gowl_lock_session (GError **error)
       goto done;
     }
 
+  /* Before the program is tried: it is what the compositor falls back
+     to when the program does not start.  */
+  pam_service = cmacs_gowl_ensure_screenlock (&fallback_error);
+
   /* The separate program, when there is one.  The compositor spawns it
      and owns the locked state, so there is nothing to wait for here:
      the lock is up when the client takes the session, and
-     `gowl-locked-p' (or `cmacs-gowl-lock-changed-functions') says so.  */
+     `gowl-locked-p' (or `cmacs-gowl-lock-changed-functions') says so.
+
+     One that is not there is not a lock.  The compositor then hands
+     over to the module, which locks before this returns.  */
   config = gowl_compositor_get_config (cmacs_gowl_compositor);
   cmd = config != NULL ? gowl_config_get_lock_command (config) : NULL;
   if (cmd != NULL && cmd[0] != '\0')
     {
-      gowl_compositor_lock_session (cmacs_gowl_compositor);
-      ok = TRUE;
+      gboolean exists = cmacs_gowl_command_exists (cmd);
+
+      if (exists || pam_service != NULL)
+        gowl_compositor_lock_session (cmacs_gowl_compositor);
+      ok = exists || gowl_compositor_is_locked (cmacs_gowl_compositor);
+      if (!ok)
+        g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                     "Cannot lock: the lock program `%s' is not there, "
+                     "and the in-process lock did not engage (%s)", cmd,
+                     fallback_error != NULL ? fallback_error->message
+                     : "it is loaded");
       goto done;
     }
 
-  mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
-  if (mgr == NULL)
-    {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                           "No module manager");
-      goto done;
-    }
-
-  /* A working PAM service is required, or the lock could never open. */
-  pam_service = cmacs_gowl_resolve_pam_service ();
   if (pam_service == NULL)
     {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
-                           "Refusing to lock: no PAM service in /etc/pam.d"
-                           " (install one: `sudo make install-cmacs-pam')");
+      g_propagate_error (error, g_steal_pointer (&fallback_error));
       goto done;
     }
-
-  if (cmacs_gowl_ensure_screenlock (mgr, error) == NULL)
-    goto done;
 
   /* Point the screenlock at the resolved service, then engage the lock
      via the handler (draws the password UI; key input is routed to it
      by the compositor's locked-key path). */
-  inner = g_hash_table_new (g_str_hash, g_str_equal);
-  g_hash_table_insert (inner, (gpointer) "pam-service",
-                       (gpointer) pam_service);
-  outer = g_hash_table_new (g_str_hash, g_str_equal);
-  g_hash_table_insert (outer, (gpointer) "screenlock", inner);
-
-  gowl_module_manager_configure_all (mgr, outer);
+  mgr = gowl_compositor_get_module_manager (cmacs_gowl_compositor);
+  cmacs_gowl_configure_screenlock (mgr, pam_service, NULL);
   gowl_module_manager_dispatch_lock (mgr, (gpointer) cmacs_gowl_compositor);
-
-  g_hash_table_unref (outer);
-  g_hash_table_unref (inner);
 
   /* Never report success on a half-locked state. */
   ok = gowl_compositor_is_locked (cmacs_gowl_compositor);
@@ -6631,6 +7201,7 @@ cmacs_gowl_lock_session (GError **error)
                          "Lock handler failed to engage the session");
 
  done:
+  g_clear_error (&fallback_error);
   cmacs_gowl_unlock ();
   return ok;
 }
@@ -6654,6 +7225,10 @@ automatically when no gowl-lock binary can be found.
 This is also what Super+Shift+l and `gowl-msg lock' run, so locking
 works on any tag and whatever window has the keyboard -- an Emacs
 command alone needs Emacs focused.
+
+Returns t once the session is locked or the lock program was started;
+`gowl-locked-p' says when that program has taken the screen.  Signals
+`gowl-error' when neither the program nor the module can lock.
 
 Unlock with your account password, or `M-x gowl-unlock' as an
 administrative override.  */)
@@ -6760,7 +7335,10 @@ It must speak ext-session-lock-v1 -- gowl-lock and swaylock both do.
 nil or "" falls back to the in-process `screenlock' module, which draws
 the prompt inside Emacs and runs PAM here.  That is the older
 arrangement and it works, but it puts your password and PAM's modules in
-the editor's address space; prefer a separate program.  */)
+the editor's address space; prefer a separate program.
+
+A command that starts with the bare name "gowl-lock" runs the one this
+cmacs ships with, on PATH or not.  */)
   (Lisp_Object command)
 {
   GowlConfig *config;
@@ -6779,6 +7357,10 @@ the editor's address space; prefer a separate program.  */)
     }
   gowl_config_set_lock_command (config,
                                 NILP (command) ? "" : SSDATA (command));
+  cmacs_gowl_resolve_lock_command (config);
+  /* The lock key goes to the compositor, not through here, so what an
+     empty command falls back to has to be there before it is pressed. */
+  cmacs_gowl_prepare_lock ();
   return unbind_to (count, Qt);
 }
 
@@ -8383,6 +8965,10 @@ editor.  */)
   (Lisp_Object key, Lisp_Object x, Lisp_Object y)
 {
   CHECK_STRING (key);
+  if (!NILP (x))
+    CHECK_FIXNUM (x);
+  if (!NILP (y))
+    CHECK_FIXNUM (y);
   gowl_tray_activate (gowl_tray_get_default (), SSDATA (key),
                       NILP (x) ? 0 : (gint) XFIXNUM (x),
                       NILP (y) ? 0 : (gint) XFIXNUM (y));
@@ -8397,6 +8983,10 @@ What that means is entirely the application's business.  */)
   (Lisp_Object key, Lisp_Object x, Lisp_Object y)
 {
   CHECK_STRING (key);
+  if (!NILP (x))
+    CHECK_FIXNUM (x);
+  if (!NILP (y))
+    CHECK_FIXNUM (y);
   gowl_tray_secondary_activate (gowl_tray_get_default (), SSDATA (key),
                                 NILP (x) ? 0 : (gint) XFIXNUM (x),
                                 NILP (y) ? 0 : (gint) XFIXNUM (y));
@@ -8414,6 +9004,10 @@ it, which is what the bar widget does.  */)
   (Lisp_Object key, Lisp_Object x, Lisp_Object y)
 {
   CHECK_STRING (key);
+  if (!NILP (x))
+    CHECK_FIXNUM (x);
+  if (!NILP (y))
+    CHECK_FIXNUM (y);
   gowl_tray_context_menu (gowl_tray_get_default (), SSDATA (key),
                           NILP (x) ? 0 : (gint) XFIXNUM (x),
                           NILP (y) ? 0 : (gint) XFIXNUM (y));
@@ -9304,7 +9898,12 @@ DEFUN ("gowl-reload-config", Fgowl_reload_config, Sgowl_reload_config,
        doc: /* Reload gowl config from PATH, a YAML file.
 If PATH is nil, reset the config to built-in defaults without
 loading any file.  This never searches the user's config directory;
-all configuration when embedded is explicit.
+all configuration when embedded is explicit.  To read your gowl.yaml
+again, use the command `cmacs-gowl-reload-config'.
+
+Binds and window rules added from Lisp are kept, on top of the file's,
+and `gowl-config-reloaded-hook' runs, which is where `cmacs-gowl-mode'
+applies its options again.
 
 The reset replaces the config object, so a `gowl-config-object'
 taken before it still names the old one; take it again after.  */)
@@ -9341,7 +9940,7 @@ taken before it still names the old one; take it again after.  */)
         }
     }
 
-  return unbind_to (count, Qt);
+  return cmacs_gowl_unbind_to_and_run_reloaded (count, Qt);
 }
 
 DEFUN ("gowl-reload-config-from-search-path",
@@ -9350,37 +9949,41 @@ DEFUN ("gowl-reload-config-from-search-path",
        doc: /* Reload gowl's config from its search path, in place.
 Reads the first gowl.yaml the search path gives (the user's config
 directory, then the system ones), loads it into the running config
-object and applies the monitor section to the outputs.  Return t.
+object and applies it to the outputs, the keyboards and the idle timers.
+Return t, or nil when the file was not read because
+`evaluate-gowl-config-with-cmacs' is off, in the running config or in the
+file itself (see `cmacs-gowl-config-evaluation').  A file that does not
+parse signals `gowl-error' and changes nothing.
+
+Binds and window rules added from Lisp stay, on top of the file's; the
+ones an earlier read of the file brought are replaced.  Then
+`gowl-config-reloaded-hook' runs.
 
 Unlike `gowl-reload-config', this does search the user's config
-directory: it is what a standalone gowl's reload does, offered for the
-`gowl_reload_config' tool and for a session configured from gowl.yaml
-rather than from Lisp.  The config object is loaded into, not replaced,
-so a `gowl-config-object' taken earlier stays valid.  */)
+directory: it is what the command `cmacs-gowl-reload-config' and the
+`gowl_reload_config' tool do.  The config object is loaded into, not
+replaced, so a `gowl-config-object' taken earlier stays valid.  */)
   (void)
 {
-  GowlConfig *config;
+  GError *err = NULL;
+  gboolean read;
   specpdl_ref count;
-  g_autoptr (GError) err = NULL;
 
   GOWL_CHECK_RUNNING ();
 
   count = cmacs_gowl_lock_scoped ();
-  config = gowl_compositor_get_config (cmacs_gowl_compositor);
-  if (config == NULL)
-    error ("No gowl config");
-  if (!gowl_config_load_yaml_from_search_path (config, &err))
+  if (!cmacs_gowl_reload_from_search_path (&read, &err))
     {
-      /* Copied out before the signal: a longjmp runs no g_autoptr
-         cleanup, so signalling with the GError live would leak it.  */
+      /* Copied out before the signal: a longjmp runs no cleanup.  */
       Lisp_Object msg = build_string (err != NULL ? err->message
-                                      : "no gowl.yaml on the search path");
+                                      : "gowl.yaml could not be read");
       g_clear_error (&err);
       xsignal1 (Qgowl_error, msg);
     }
-  gowl_compositor_apply_monitor_configs (cmacs_gowl_compositor);
 
-  return unbind_to (count, Qt);
+  /* Also when the file was kept out: Lisp's settings are asked for
+     again, and that is all a reload is then.  */
+  return cmacs_gowl_unbind_to_and_run_reloaded (count, read ? Qt : Qnil);
 }
 
 
@@ -10107,11 +10710,6 @@ was registered.  */)
  * WALLPAPER
  * ══════════════════════════════════════════════════════════════════════ */
 
-/* Track the last-set wallpaper path and mode so gowl-wallpaper-info can
-   return them without poking into the module's private struct. */
-static gchar *cmacs_wallpaper_path;
-static gchar *cmacs_wallpaper_mode;
-
 DEFUN ("gowl-set-wallpaper", Fgowl_set_wallpaper, Sgowl_set_wallpaper,
        1, 2, 0,
        doc: /* Set the desktop wallpaper to IMAGE-PATH.
@@ -10248,9 +10846,6 @@ Returns nil if no wallpaper has been set. */)
 /* ══════════════════════════════════════════════════════════════════════
  * ALPHA / OPACITY
  * ══════════════════════════════════════════════════════════════════════ */
-
-static gfloat cmacs_alpha_focused = 1.0f;
-static gfloat cmacs_alpha_unfocused = 0.8f;
 
 DEFUN ("gowl-set-client-alpha", Fgowl_set_client_alpha,
        Sgowl_set_client_alpha, 2, 3, 0,
@@ -11761,7 +12356,12 @@ The string is sent as-is on the IPC event channel. */)
    gowl_compositor_send_key_to_client() applies.  These DEFUNs went to
    the seat with no check, so keys an agent typed while the screen was
    locked landed in the lock surface.  Called under the scoped lock,
-   so the error unwinds through it. */
+   so the error unwinds through it.
+
+   Not asked for a release.  The press may be what opened the menu that
+   now holds the keyboard, and refusing its release left the button in
+   the compositor's held list with the pointer grab still running; a
+   release alone types and clicks nothing.  */
 static void
 cmacs_gowl_check_input_allowed (const char *what)
 {
@@ -11775,8 +12375,8 @@ DEFUN ("gowl-send-key", Fgowl_send_key, Sgowl_send_key, 2, 2, 0,
        doc: /* Send a synthetic key event to the focused surface.
 KEYCODE is the XKB keycode, which is the evdev code plus 8 (Escape is
 9); a keycode below 8 is ignored.  PRESSED is non-nil for press, nil
-for release.  Signals an error while the session is locked or a
-launcher or popup holds the keyboard. */)
+for release.  A press signals an error while the session is locked or a
+launcher or popup holds the keyboard; a release always goes through. */)
   (Lisp_Object keycode, Lisp_Object pressed)
 {
   specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
@@ -11784,7 +12384,8 @@ launcher or popup holds the keyboard. */)
 
   GOWL_CHECK_RUNNING ();
   CHECK_FIXNAT (keycode);
-  cmacs_gowl_check_input_allowed ("gowl-send-key");
+  if (!NILP (pressed))
+    cmacs_gowl_check_input_allowed ("gowl-send-key");
   seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
   if (seat != NULL)
     gowl_seat_send_key (seat, (guint32) XFIXNAT (keycode), !NILP (pressed));
@@ -11825,15 +12426,17 @@ BUTTON is the evdev button code (272 is the left button).  PRESSED is
 non-nil for press, nil for release.  The click goes through the
 compositor's own button handling, as a real one does: focus on click,
 the bar, mouse bindings and the end of a window drag all see it.
-Signals an error while the session is locked or a launcher or popup
-holds the keyboard. */)
+A press signals an error while the session is locked or a launcher or
+popup holds the keyboard; a release always goes through, so a button
+whose press opened a menu does not stay down. */)
   (Lisp_Object button, Lisp_Object pressed)
 {
   specpdl_ref lock_count = cmacs_gowl_lock_scoped ();
 
   GOWL_CHECK_RUNNING ();
   CHECK_FIXNAT (button);
-  cmacs_gowl_check_input_allowed ("gowl-send-mouse-button");
+  if (!NILP (pressed))
+    cmacs_gowl_check_input_allowed ("gowl-send-mouse-button");
   /* Not straight to the seat (gowl_seat_send_mouse_button), which
      skipped the compositor's held-button record, its grabs and every
      binding. */
@@ -13636,6 +14239,31 @@ session is locked (it reads the window, not the lock screen). */)
     }
 
   g_bytes_unref (data);
+
+  /* The picture on the clipboard, from the file just written: one
+     encode is enough, and its bytes are what a paste should give.  The
+     compositor feeds the reader from its own event loop, so nothing
+     waits here.  A failure costs the copy, not the screenshot.  */
+  if (NILP (no_clipboard))
+    {
+      gchar *png = NULL;
+      gsize len = 0;
+
+      if (g_file_get_contents (save_path, &png, &len, NULL) && len > 0)
+        {
+          GBytes *bytes = g_bytes_new_take (g_steal_pointer (&png), len);
+          GowlSeat *seat;
+
+          cmacs_gowl_lock ();
+          seat = gowl_compositor_get_seat (cmacs_gowl_compositor);
+          if (seat != NULL)
+            gowl_seat_set_clipboard_bytes (seat, bytes, "image/png");
+          cmacs_gowl_unlock ();
+          g_bytes_unref (bytes);
+        }
+      g_free (png);
+    }
+
   return build_string (save_path);
 }
 
@@ -14950,6 +15578,12 @@ NO-REPEAT stops it repeating while the key is held.  */)
                               STRINGP (desc) ? SSDATA (desc) : NULL,
                               STRINGP (mode) ? SSDATA (mode) : NULL,
                               flags);
+  gowl_config_add_keybind_ex (cmacs_gowl_lisp_record (), modifiers, keysym,
+                              action_val,
+                              STRINGP (arg) ? SSDATA (arg) : NULL,
+                              STRINGP (desc) ? SSDATA (desc) : NULL,
+                              STRINGP (mode) ? SSDATA (mode) : NULL,
+                              flags);
   return unbind_to (count, Qt);
 }
 
@@ -15635,6 +16269,9 @@ cmacs_gowl_connect_dbus_signals (GowlCompositor *comp)
                     G_CALLBACK (cmacs_gowl_on_pointer_confine_dbus), NULL);
   g_signal_connect (comp, "module-event",
                     G_CALLBACK (cmacs_gowl_on_module_event_dbus), NULL);
+  /* Not a D-Bus signal, but connected once per compositor like them. */
+  g_signal_connect (comp, "shutdown",
+                    G_CALLBACK (cmacs_gowl_on_shutdown), NULL);
 }
 
 void
@@ -15659,6 +16296,20 @@ signal -- will never be answered, so this is where it is given up.
 Runs on Emacs's thread with no gowl lock held; an error in a function
 is reported and does not stop the others.  */);
   Vgowl_stopped_hook = Qnil;
+
+  DEFSYM (Qgowl_config_reloaded_hook, "gowl-config-reloaded-hook");
+  DEFVAR_LISP ("gowl-config-reloaded-hook", Vgowl_config_reloaded_hook,
+               doc: /* Normal hook run after gowl's configuration was loaded again.
+However it was: `gowl-reload-config', the command
+`cmacs-gowl-reload-config', gowl's own `reload-config' action, `gowl-msg
+reload' or an RPC.  Binds and window rules added from Lisp are already
+back by then; other settings a file may have overwritten, or a reset
+dropped, are for this hook.  `cmacs-gowl-mode' applies its options here.
+Add a function for what your own init sets on `gowl-config-object'.
+
+Runs on Emacs's thread with no gowl lock held.  An error in a function
+is reported, and the functions after it do not run.  */);
+  Vgowl_config_reloaded_hook = Qnil;
 
   DEFSYM (Qgowl_recording_finished_functions,
           "gowl-recording-finished-functions");
@@ -15693,8 +16344,11 @@ in a function is reported and does not stop the others.  */);
 
   DEFVAR_BOOL ("gowl-early-started", gowl_early_started,
                doc: /* Non-nil if the gowl compositor was started via --gowl.
-The elisp layer uses this to auto-enable `cmacs-gowl-mode'. */);
-  gowl_early_started = cmacs_gowl_compositor != NULL;
+`cmacs-gowl-mode' is then switched on after your init file, if it is not
+on already.  Not with -q or -Q.  */);
+  /* The real value is set in init_cmacs_gowl: this runs in temacs, and
+     what it assigns is what the dump holds.  */
+  gowl_early_started = false;
 
   /* Lifecycle */
   defsubr (&Sgowl_start);
@@ -16126,8 +16780,26 @@ The elisp layer uses this to auto-enable `cmacs-gowl-mode'. */);
 void
 init_cmacs_gowl (void)
 {
-  /* Nothing to do here — the dispatch thread is started from
-     --gowl in emacs.c or from gowl-start. */
+  Lisp_Object hook, function;
+
+  /* main() started the compositor for --gowl before Lisp existed.  The
+     dispatch thread is running already; what is left is the Lisp half,
+     which nothing else brings up: cmacs.el is loaded by whoever wants
+     it, so it cannot be what switches the mode on.  */
+  gowl_early_started = cmacs_gowl_compositor != NULL;
+  if (!gowl_early_started || noninteractive)
+    return;
+
+  /* Last on the hook, so an init file that sets the mode up on the same
+     hook has done so first.  */
+  hook = intern_c_string ("after-init-hook");
+  function = intern_c_string ("cmacs-gowl--auto-enable");
+  if (NILP (Ffboundp (function)))
+    Fautoload (function, build_string ("cmacs-gowl"), Qnil, Qnil, Qnil);
+  if (NILP (Fboundp (hook)))
+    return;
+  Fset (hook, nconc2 (Fcopy_sequence (Fsymbol_value (hook)),
+                      list1 (function)));
 }
 
 #endif /* HAVE_CMACS_GOWL */

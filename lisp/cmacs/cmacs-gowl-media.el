@@ -153,9 +153,15 @@ own main loop."
 ;;; OSD
 
 (defun cmacs-gowl-media-osd-echo (_label _value text)
-  "Show TEXT in the echo area.  The default `cmacs-gowl-media-osd-function'."
+  "Show TEXT in the echo area.
+What `cmacs-gowl-media-osd-compositor' falls back to."
   (let ((message-log-max nil))          ; an OSD does not belong in *Messages*
     (message "%s" text)))
+
+(defconst cmacs-gowl-media--osd-pill-width 22
+  "Columns of text the `osd' module's pill has room for.
+It is 260 pixels wide, 64 of them the icon's, in a 15 pixel bold face,
+and it does not cut or wrap what it is given.")
 
 (defun cmacs-gowl-media-osd-compositor (label value text)
   "Draw an OSD pill in the compositor for LABEL at VALUE.
@@ -164,19 +170,42 @@ loaded, so a session without it still reports the level rather than
 going silent.
 
 VALUE is a float in 0.0-1.0, or nil for a message with no level.  TEXT
-is the echo-area rendering, used only by the fallback."
+is the echo-area rendering.  A state word after its percentage goes to
+the pill with the level; for a message without one the pill shows what
+TEXT says, cut to what the pill has room for -- and a longer TEXT also
+goes to the echo area, so an explanation is not lost."
   (let* ((kind (cond ((string-match-p "\\`\\(?:Volume\\|Sink\\)" label) "volume")
                      ((string-match-p "\\`\\(?:Mic\\|Source\\)" label) "mic")
                      ((string-match-p "\\`Brightness" label) "brightness")
                      (t "show")))
+         (level (and value (not (string= kind "show"))))
+         ;; One line: a track's title is the player's text.
+         (line (string-trim
+                (replace-regexp-in-string
+                 "[[:cntrl:][:space:]]+" " "
+                 (cond ((and value (not level))
+                        (format "%s %d%%" label (round (* 100 value))))
+                       (text) (label)))))
+         (state (and level (string-match "[0-9]%[ \t]+\\([^ ].*\\)\\'" line)
+                     (match-string 1 line)))
+         (short (truncate-string-to-width
+                 ;; The label is the least of it when space is short.
+                 (if (and (not value) (string-prefix-p (concat label ": ") line)
+                          (> (string-width line)
+                             cmacs-gowl-media--osd-pill-width))
+                     (substring line (+ 2 (length label)))
+                   line)
+                 cmacs-gowl-media--osd-pill-width nil nil t))
          (reply
           (ignore-errors
-            (if (and value (not (string= kind "show")))
-                (gowl-run-command
-                 (format "osd %s %d" kind (round (* 100 value))))
-              (gowl-run-command (format "osd show %s" label))))))
+            (gowl-run-command
+             (if level
+                 (concat (format "osd %s %d" kind (round (* 100 value)))
+                         (and state (concat " " state)))
+               (concat "osd show " short))))))
     ;; run-command answers nothing when no module claims the name.
-    (unless (and reply (string-prefix-p "OK" reply))
+    (unless (and reply (string-prefix-p "OK" reply)
+                 (or level (string-suffix-p short line)))
       (cmacs-gowl-media-osd-echo label value text))))
 
 (defun cmacs-gowl-media--osd (label value &optional suffix)

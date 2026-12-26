@@ -260,21 +260,38 @@ SERVICE carries only an object path."
         (message "cmacs-tray: %s removed (%s)"
                  (cmacs-tray--label (cdr entry)) reason)))))
 
+(defvar cmacs-tray--owner-watches nil
+  "Alist of (BUS . OBJECT): the owner watch of each bus name with an item.")
+
+(defun cmacs-tray--unwatch-owner (bus)
+  "Stop watching BUS, or every bus name when it is nil."
+  (dolist (watch (copy-sequence cmacs-tray--owner-watches))
+    (when (or (null bus) (equal (car watch) bus))
+      (ignore-errors (dbus-unregister-object (cdr watch)))
+      (setq cmacs-tray--owner-watches
+            (delq watch cmacs-tray--owner-watches)))))
+
 (defun cmacs-tray--watch-owner (bus)
-  "Notice when BUS disappears and drop its items.
+  "Notice when BUS disappears and drop its items.  One watch per BUS.
 
 Applications exit without unregistering -- there is no
 UnregisterStatusNotifierItem in the specification at all -- so tracking
 name ownership is the only way a tray ever shrinks."
-  (dbus-register-signal
-   :session dbus-service-dbus dbus-path-dbus
-   dbus-interface-dbus "NameOwnerChanged"
-   (lambda (name _old new)
-     (when (and (equal name bus) (string-empty-p (or new "")))
-       (dolist (entry (copy-sequence cmacs-tray--items))
-         (when (equal (plist-get (cdr entry) :bus) bus)
-           (cmacs-tray--forget (car entry) "application exited")))))
-   bus))
+  (unless (assoc bus cmacs-tray--owner-watches)
+    (push
+     (cons
+      bus
+      (dbus-register-signal
+       :session dbus-service-dbus dbus-path-dbus
+       dbus-interface-dbus "NameOwnerChanged"
+       (lambda (name _old new)
+         (when (and (equal name bus) (string-empty-p (or new "")))
+           (cmacs-tray--unwatch-owner bus)
+           (dolist (entry (copy-sequence cmacs-tray--items))
+             (when (equal (plist-get (cdr entry) :bus) bus)
+               (cmacs-tray--forget (car entry) "application exited")))))
+       bus))
+     cmacs-tray--owner-watches)))
 
 ;;; Specification methods
 
@@ -689,6 +706,7 @@ running with no visible interface at all."
       (dolist (obj cmacs-tray--objects)
         (ignore-errors (dbus-unregister-object obj)))
       (setq cmacs-tray--objects nil)
+      (cmacs-tray--unwatch-owner nil)
       (ignore-errors
         (dbus-unregister-service :session cmacs-tray-watcher-service))
       (when cmacs-tray--host-name

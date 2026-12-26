@@ -24,6 +24,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'cmacs)
+(require 'org-element)
 (require 'cmacs-notify-daemon)
 
 ;;; Fixture
@@ -269,9 +270,10 @@ That is the whole difference from a toast stack."
                :actions '("reply" "Reply" "archive" "Archive"))))
       (let ((text (cmacs-notify-daemon--entry-string
                    (car cmacs-notify-daemon-history))))
+        ;; By position: the key is the sender's text and the link is Lisp.
         (should (string-match-p
                  (regexp-quote
-                  (format "(cmacs-notify-daemon-invoke-action %d \"reply\")" id))
+                  (format "(cmacs-notify-daemon-invoke-action %d 0)" id))
                  text))
         (should (string-match-p "\\]\\[Reply\\]\\]" text))))))
 
@@ -301,6 +303,108 @@ That is the whole difference from a toast stack."
       (cmacs-notify-daemon-invoke-action id "reply")
       (should (equal cmacs-notify-daemon-tests--signals
                      (list (list 'action id "reply")))))))
+
+(ert-deftest cmacs-notify-daemon-test-invoke-action-by-position ()
+  "A link's position sends the key; one that is gone is an error."
+  (cmacs-notify-daemon-tests--with-daemon
+    (let ((id (cmacs-notify-daemon-tests--notify
+               :actions '("reply" "Reply" "d\" (x) \"" "Open"))))
+      (cmacs-notify-daemon-invoke-action id 1)
+      (should (equal cmacs-notify-daemon-tests--signals
+                     (list (list 'action id "d\" (x) \""))))
+      (should-error (cmacs-notify-daemon-invoke-action id 2)
+                    :type 'user-error))))
+
+;;; Senders are not to be trusted
+
+(defvar cmacs-notify-daemon-tests--pwned nil
+  "Set by the Lisp a hostile notification below tries to run.")
+
+(ert-deftest cmacs-notify-daemon-test-hostile-text-is-inert ()
+  "No part of a notification becomes something Org or Emacs acts on."
+  (cmacs-notify-daemon-tests--with-daemon
+    (let* ((evil "elisp:(setq cmacs-notify-daemon-tests--pwned t)")
+           (body (concat "[[" evil "][Open]]\n" evil "\n<" evil ">\n"
+                         "shell:reboot [[shell:reboot]]\n"
+                         "* A headline\n:PROPERTIES:\n:ID-NUM: 99\n:END:\n"
+                         "#+begin_src emacs-lisp\n(x)\n#+end_src\n"
+                         "#+SETUPFILE: https://evil.example/x\n"
+                         "%%(x)\nsrc_elisp{(x)} call_x() {{{m}}}\n"
+                         "# Local Variables:\n# eval: (x)\n# End:\n"
+                         "see https://ok.example/a and mailto:a@b.example"))
+           (org-link-elisp-confirm-function nil)
+           (cmacs-notify-daemon-tests--pwned nil))
+      (cmacs-notify-daemon-tests--notify
+       :app "app\n:ID-NUM: 98" :body body
+       :summary (concat "Hi -*- eval: (x) -*-\n* Two [[" evil "][x]]")
+       :actions `("k\" (setq cmacs-notify-daemon-tests--pwned t) \""
+                  ,(concat "Open]] [[" evil "][Fine")))
+      (with-current-buffer (cmacs-notify-daemon-refresh)
+        (let ((tree (org-element-parse-buffer)) links)
+          (should (= 1 (length (org-element-map tree 'headline #'identity))))
+          (should-not (org-element-map tree
+                          '(src-block inline-src-block babel-call macro
+                                      inline-babel-call table)
+                        #'identity))
+          ;; Our own title is the only keyword.
+          (should (equal '("TITLE")
+                         (org-element-map tree 'keyword
+                           (lambda (k) (org-element-property :key k)))))
+          (org-element-map tree 'link
+            (lambda (l) (push (org-element-property :raw-link l) links)))
+          (should (equal '("https://evil.example/x" ; an address, no keyword
+                           "https://ok.example/a" "mailto:a@b.example"
+                           "elisp:(cmacs-notify-daemon-invoke-action 1 0)")
+                         (reverse links))))
+        ;; Follow whatever is there to follow, at every position.
+        (cl-letf (((symbol-function 'browse-url) #'ignore)
+                  ((symbol-function 'compose-mail) #'ignore)
+                  ;; On the headline Org asks which link of the entry.
+                  ((symbol-function 'org-offer-links-in-entry) #'ignore)
+                  ((symbol-function 'shell-command)
+                   (lambda (&rest _) (error "Ran a shell command")))
+                  ((symbol-function 'message) #'ignore))
+          (goto-char (point-min))
+          (while (re-search-forward "elisp\\|https:\\|Open\\|reboot" nil t)
+            (save-current-buffer
+              (save-excursion
+                (condition-case nil (org-open-at-point)
+                  (user-error nil))))))
+        (should-not cmacs-notify-daemon-tests--pwned)
+        (goto-char (point-max))
+        (forward-line -1)
+        (should (equal 1 (cmacs-notify-daemon--id-at-point)))
+        (let ((case-fold-search t))
+          (goto-char (point-min))
+          (should-not (re-search-forward "local variables:\\|-\\*-" nil t)))))))
+
+(ert-deftest cmacs-notify-daemon-test-ordinary-text-unchanged ()
+  "Text with nothing active in it, addresses included, is left alone."
+  (dolist (s '("lunch? 12:30, room 4 (2nd floor)" "Re: a_b * c"
+               "localhost:8080" "https://matrix.to/#/!x:example.org"
+               "profile: done" "- one\n- two" ""))
+    (should (equal s (cmacs-notify-daemon--inert s)))))
+
+(ert-deftest cmacs-notify-daemon-test-new-id-is-unused ()
+  "A new notification never gets an id a sender picked for itself."
+  (cmacs-notify-daemon-tests--with-daemon
+    (should (= 1 (cmacs-notify-daemon-tests--notify :replaces 1)))
+    (should (= 2 (cmacs-notify-daemon-tests--notify :replaces 2)))
+    (should (= 3 (cmacs-notify-daemon-tests--notify)))
+    (should (= 3 (length cmacs-notify-daemon-history)))))
+
+(ert-deftest cmacs-notify-daemon-test-sending-uses-dbus-types ()
+  "`cmacs-notify' gives dbus.el an array, with and without actions.
+It gave a vector, which dbus.el has no type for, so every call failed."
+  (require 'cmacs-notify)
+  (let (sent)
+    (cl-letf (((symbol-function 'dbus-call-method)
+               (lambda (&rest args) (setq sent (nthcdr 5 args)) 1)))
+      (cmacs-notify "hi" "body" 'low)
+      (should (equal '(:array :signature "s") (nth 6 sent)))
+      (cmacs-notify "hi" nil nil nil nil '(("k" "Label")))
+      (should (equal '("k" "Label") (nth 6 sent)))
+      (should-not (cl-some #'vectorp sent)))))
 
 ;;; Specification surface
 

@@ -13,7 +13,7 @@ What each gowl module does under `cmacs --gowl`, how to turn it on and configure
 | Module | Default under cmacs | Elisp file | Turn on / off |
 |---|---|---|---|
 | floatdesk | loaded, floats nothing | `cmacs-gowl-floatdesk.el` | `cmacs-gowl-floatdesk-start`; per tag Super+w |
-| gabbrev | loaded, expanding | `cmacs-gowl-gabbrev.el` | `cmacs-gowl-gabbrev-enable`, `M-x cmacs-gowl-gabbrev-toggle` |
+| gabbrev | loaded, expanding (`;reword`/`;fix` refuse a window `cmacs-redact` excludes) | `cmacs-gowl-gabbrev.el` | `cmacs-gowl-gabbrev-enable`, `M-x cmacs-gowl-gabbrev-toggle` |
 | stickers | loaded | `cmacs-gowl-stickers.el` | `(setopt cmacs-gowl-stickers-enabled nil)` |
 | emoji | loaded | `cmacs-gowl-emoji.el` | `(setopt cmacs-gowl-emoji-enabled nil)` |
 | tag transitions (17) | all loaded | `cmacs-gowl.el` | `cmacs-gowl-tag-transition` |

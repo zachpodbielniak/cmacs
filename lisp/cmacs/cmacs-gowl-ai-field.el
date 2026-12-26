@@ -783,7 +783,12 @@ longer than could be read)")
 (defun cmacs-gowl-ai-field--on-field (job event field &rest args)
   "Take EVENT with ARGS from FIELD, the edit-field session of JOB.
 See \"Headless sessions\" in cmacs-gowl-edit-field.el for the events."
-  (when (cmacs-gowl-ai-field--live-p job)
+  (if (not (cmacs-gowl-ai-field--live-p job))
+      ;; Cancelled before the read answered, when there was no field yet
+      ;; to let go of.  Kept, it would hold its window's field against
+      ;; every later action.
+      (when (eq event 'read)
+        (cmacs-gowl-edit-field-release field))
     (pcase event
       ('read
        (setf (cmacs-gowl-ai-field--job-field job) field)

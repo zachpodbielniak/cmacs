@@ -117,7 +117,8 @@
 (declare-function cmacs-gowl-ai-field--read-instruction "cmacs-gowl-ai-field"
                   (label))
 (declare-function cmacs-gsurf-attached-p "cmacs-gsurf-defuns.c" (buffer))
-(declare-function cmacs-gsurf-get-uri "cmacs-gsurf-defuns.c" (buffer))
+(declare-function cmacs-gsurf-known-uri "cmacs-gsurf" (buffer))
+(declare-function cmacs-gsurf-secret-hold-p "cmacs-gsurf-control.c" (buffer))
 (declare-function cmacs-gsurf-run-javascript-async "cmacs-gsurf-defuns.c"
                   (buffer script callback))
 (declare-function cmacs-ai-textops-stream "cmacs-ai-textops"
@@ -422,6 +423,23 @@ Never signals: most of this file runs from callbacks."
        (fboundp 'cmacs-gsurf-attached-p)
        (ignore-errors (cmacs-gsurf-attached-p buffer))))
 
+(defun cmacs-deixis-ask--page-url (buffer)
+  "The address of gsurf BUFFER's page, or nil.
+While the page holds a secret, the one from before the hold; the
+primitive that reads the present one refuses then."
+  (require 'cmacs-gsurf)
+  (cmacs-gsurf-known-uri buffer))
+
+(defun cmacs-deixis-ask--page-withheld-p (buffer)
+  "Non-nil when the page in gsurf BUFFER must not be shown to a model.
+A page that holds a secret and whose address is not known counts as
+excluded: there is nothing to put to the rules."
+  (let ((url (cmacs-deixis-ask--page-url buffer)))
+    (if (and (stringp url) (not (string-empty-p url)))
+        (null (cmacs-redact-url url))
+      (and (fboundp 'cmacs-gsurf-secret-hold-p)
+           (cmacs-gsurf-secret-hold-p buffer)))))
+
 (defun cmacs-deixis-ask--denied-p (app title)
   "Non-nil when the window APP / TITLE is on the edit-field deny list."
   (and (require 'cmacs-gowl-edit-field nil t)
@@ -465,10 +483,8 @@ file does not load, a rule signals -- that is a refusal too."
               (cond
                ((cmacs-redact-buffer-p buffer) cmacs-deixis-ask-refusal-text)
                ((cmacs-deixis-ask--gsurf-p buffer)
-                (let ((url (ignore-errors (cmacs-gsurf-get-uri buffer))))
-                  (and (stringp url) (not (string-empty-p url))
-                       (null (cmacs-redact-url url))
-                       cmacs-deixis-ask-refusal-text)))))
+                (and (cmacs-deixis-ask--page-withheld-p buffer)
+                     cmacs-deixis-ask-refusal-text))))
           (error cmacs-deixis-ask-refusal-text)))))
    (t "There is nothing there to ask about.")))
 
@@ -924,7 +940,7 @@ return JSON.stringify(o);})(%.4f,%.4f,%d,%d)"
   "The web extractor: REFERENT's page, read by one asynchronous script."
   (let* ((buffer (plist-get referent :buffer))
          (at (cmacs-deixis-ask--window-fraction referent))
-         (url (ignore-errors (cmacs-gsurf-get-uri buffer))))
+         (url (ignore-errors (cmacs-deixis-ask--page-url buffer))))
     (cmacs-gsurf-run-javascript-async
      buffer
      (cmacs-deixis-ask--web-script (car at) (cdr at))

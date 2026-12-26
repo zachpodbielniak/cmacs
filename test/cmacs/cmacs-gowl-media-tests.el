@@ -152,6 +152,47 @@ No bar and no percentage, because there is nothing to measure."
     (should-not (cmacs-gowl-media-tests--capture-osd
                   (cmacs-gowl-media--osd "Volume" 0.5)))))
 
+;;; The compositor's pill
+
+(defun cmacs-gowl-media-tests--pill (&rest osd)
+  "Send OSD to the default renderer: (COMMAND . ECHOED)."
+  (let ((cmacs-gowl-media-osd t)
+        (cmacs-gowl-media-osd-function #'cmacs-gowl-media-osd-compositor)
+        command echoed)
+    (cl-letf (((symbol-function 'gowl-run-command)
+               (lambda (line &rest _) (setq command line) "OK"))
+              ((symbol-function 'cmacs-gowl-media-osd-echo)
+               (lambda (_label _value text) (setq echoed text))))
+      (apply #'cmacs-gowl-media--osd osd))
+    (cons command echoed)))
+
+(ert-deftest cmacs-gowl-media-test-pill-says-muted ()
+  "The state word goes to the pill with the level."
+  (should (equal '("osd volume 40 muted")
+                 (cmacs-gowl-media-tests--pill "Volume" 0.4 "muted")))
+  (should (equal '("osd volume 40")
+                 (cmacs-gowl-media-tests--pill "Volume" 0.4))))
+
+(ert-deftest cmacs-gowl-media-test-pill-says-the-message ()
+  "A message without a level is shown, not only its label."
+  (should (equal '("osd show Stop: no player")
+                 (cmacs-gowl-media-tests--pill "Stop" nil "no player")))
+  ;; Too long with its label: the label goes first.
+  (should (equal '("osd show Sabaton - Bismarck")
+                 (cmacs-gowl-media-tests--pill
+                  "Play/pause" nil "Sabaton - Bismarck")))
+  ;; Too long without it as well: cut, and whole in the echo area.
+  (let ((sent (cmacs-gowl-media-tests--pill
+               "Brightness" nil
+               "HDR: the panel ignores the backlight -- dim it in the bar")))
+    (should (string-prefix-p "osd show HDR: the panel" (car sent)))
+    (should (<= (string-width (car sent))
+                (+ 9 cmacs-gowl-media--osd-pill-width)))
+    (should (string-match-p "dim it in the bar" (cdr sent))))
+  ;; One command, whatever a player calls its track.
+  (should-not (string-search "\n" (car (cmacs-gowl-media-tests--pill
+                                        "Next" nil "a\nquit")))))
+
 ;;; Brightness on an output that ignores its backlight
 
 (defmacro cmacs-gowl-media-tests--with-hdr (hdr &rest body)

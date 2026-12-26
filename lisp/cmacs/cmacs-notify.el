@@ -13,6 +13,7 @@
 ;;; Code:
 
 (require 'dbus)
+(eval-when-compile (require 'cl-lib))
 
 (defcustom cmacs-notify-app-name "cmacs"
   "Application name passed to org.freedesktop.Notifications."
@@ -41,10 +42,12 @@ Returns the notification id on success."
                 (critical 2)
                 (t        1)))
          (hints `((:dict-entry "urgency" (:variant :byte ,urg))))
-         (action-vec (apply #'vector
-                            (apply #'append
-                                   (mapcar (lambda (p) (list (car p) (cadr p)))
-                                           actions)))))
+         ;; dbus.el has no array type for a Lisp vector, and an empty
+         ;; list needs its type said: `as' is what the method takes.
+         (action-list (or (apply #'append
+                                 (mapcar (lambda (p) (list (car p) (cadr p)))
+                                         actions))
+                          '(:array :signature "s"))))
     (dbus-call-method
      :session "org.freedesktop.Notifications"
      "/org/freedesktop/Notifications"
@@ -54,7 +57,7 @@ Returns the notification id on success."
      (or icon cmacs-notify-default-icon)
      summary
      (or body "")
-     action-vec
+     action-list
      hints
      :int32 (or timeout cmacs-notify-default-timeout))))
 

@@ -48,7 +48,11 @@ The watch is remembered, not tied to one compositor.  =gowl-stop= takes its hand
 
 Every kill used to be an ordinary copy, so a password copied by =password-store-copy= ended up in =~/.local/state/gowl/clipboard/= and outlived password-store's own clear, which only replaces the kill.  =cmacs-gowl-kill-ring-sync= follows the same rule.
 
+*Deleting an entry of the history.*  In =M-x cmacs-clipboard= you kill the line of an entry and save.  That kill stays in the kill ring and does not go to the clipboard, where the history would store it again; it also carries the =cmacs-gowl-transient= property, for the commands that send the kill ring on later.  When the compositor does not answer, saving signals an error and the entry stays on the list.
+
 *A clipboard whose owner went away.*  gowl announces the clear (=clipboard-changed= with no clipboard) and the sync forgets the text it last pushed, so copying the same text again is a kill again.
+
+*What another program copied stays as it was copied.*  The sync puts the text in the kill ring and leaves the clipboard alone, so formatted text, a picture or files copied elsewhere can still be pasted as such.
 
 * How It Works
 

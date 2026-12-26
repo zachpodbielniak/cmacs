@@ -55,8 +55,8 @@ The cmacs-specific keys an agent should know: compositor (Super) binds installed
 | Super+Shift+apostrophe (Super+") | cycle window backdrop (`cmacs-gowl-cycle-backdrop`) | gowl fx |
 | Super+Shift+semicolon (Super+:) | cycle tag transition (`cmacs-gowl-cycle-tag-transition`) | transitions |
 | Super+Shift+l | lock session | gowl-lock |
-| Super+Shift+q | quit cmacs | gowl |
-| Super+Shift+r | reload gowl config | gowl |
+| Super+Shift+q | end the session (`cmacs-gowl-quit`; asks about unsaved work first) | elisp |
+| Super+Shift+r | reload gowl config (`cmacs-gowl-reload-config`; Lisp's binds, rules and options stay on top) | elisp |
 | Super+Shift+slash (Super+?) | menu: every keybinding | gowl menu |
 | Super+slash | `cmacs-gowl-describe-keybinds` cheatsheet buffer | cmacs-gowl |
 | Super+Escape | `cmacs-gowl-menu` control surface (power, audio, network) | cmacs-gowl-menu |

@@ -115,6 +115,20 @@
     (should (string-match-p "=> 12" (buffer-string)))
     (should-not (string-match-p "=> 3\\b" (buffer-string)))))
 
+(ert-deftest cmacs-scratchpad-eval-elisp-unbalanced ()
+  "An unfinished form is an error, not a silent nil."
+  (should (string-match-p "\\`error: .*end-of-file"
+                          (cmacs-scratchpad--eval 'elisp "(message \"hi\"")))
+  ;; Nothing of the block runs when part of it cannot be read.
+  (defvar cmacs-scratchpad-tests--ran)
+  (setq cmacs-scratchpad-tests--ran nil)
+  (cmacs-scratchpad--eval 'elisp
+                          "(setq cmacs-scratchpad-tests--ran t)\n(car '(1)")
+  (should-not cmacs-scratchpad-tests--ran)
+  ;; A comment after the last form is still the end.
+  (should (equal "=> 3" (cmacs-scratchpad--eval
+                         'elisp "(+ 1 2) ; three (or so\n;; done\n"))))
+
 (ert-deftest cmacs-scratchpad-eval-elisp-error ()
   "Errors are reported inline instead of signaling."
   (cmacs-scratchpad-tests--with-buffer "(error \"boom\")\n"

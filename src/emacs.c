@@ -196,6 +196,8 @@ extern gboolean cmacs_gowl_load_default_modules (GowlCompositor *, GError **);
 extern void cmacs_gowl_hand_over_config_and_modules (GowlCompositor *);
 extern void cmacs_gowl_inhibit_parent_shortcuts (GowlCompositor *comp);
 extern gboolean cmacs_gowl_detect_nested (void);
+extern void cmacs_gowl_early_start_lock (void);
+extern void cmacs_gowl_record_c_config (GowlConfig *, guint, guint);
 #endif
 
 #if defined HAVE_CMACS_GSURF || defined HAVE_XWIDGETS
@@ -1661,11 +1663,20 @@ android_emacs_init (int argc, char **argv, char *dump_file)
                                are expected to be defined by the
                                embedding process (cmacs-gowl.c). */
                             gowl_config = config;
+                            /* CMACS: a config reload reads only the
+                               YAML; what the C config adds has to
+                               outlive it.  cmacs-gowl.c.  */
+                            guint n_binds
+                              = gowl_config_get_keybinds (config)->len;
+                            guint n_rules
+                              = gowl_config_get_rules (config)->len;
                             if (!gowl_config_compiler_load_and_apply (
                                     compiler, so_path, &c_err))
                               {
                                 g_clear_error (&c_err);
                               }
+                            cmacs_gowl_record_c_config (config, n_binds,
+                                                        n_rules);
                           }
                         g_free (so_path);
                         g_free (c_source);
@@ -1718,6 +1729,10 @@ android_emacs_init (int argc, char **argv, char *dump_file)
                  runtime module loads can see the compositor. */
               gowl_compositor = comp;
               cmacs_gowl_inhibit_parent_shortcuts (comp);
+              /* CMACS: `gowl-start' does this for its own compositor;
+                 without it the lock key had no program to run and no
+                 module to fall back to.  cmacs-gowl.c.  */
+              cmacs_gowl_early_start_lock ();
               cmacs_gowl_start_thread ();
             }
             break;
