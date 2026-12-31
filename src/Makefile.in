@@ -1304,7 +1304,7 @@ $(CMACS_WHISPER_SHARED_LIB): FORCE
 	      test "$$(cat build/.cmacs-cmake-args 2>/dev/null)" = "$$args" ; } || \
 	    { rm -rf build && cmake -B build $$args && \
 	      printf '%s\n' "$$args" > build/.cmacs-cmake-args ; } ; } && \
-	  cmake --build build --config Release --parallel
+	  cmake --build build --config Release -j$$(nproc)
 $(CMACS_WHISPER_OBJ): $(CMACS_WHISPER_SHARED_LIB)
 endif
 
@@ -1348,7 +1348,7 @@ $(CMACS_SHERPA_STATIC_LIB): FORCE
 	      -DSHERPA_ONNX_LINK_LIBSTDCPP_STATICALLY=OFF ; } ; } && \
 	  SHERPA_ONNXRUNTIME_INCLUDE_DIR='$(CMACS_SHERPA_ORT_INCDIR)' \
 	  SHERPA_ONNXRUNTIME_LIB_DIR='$(CMACS_SHERPA_ORT_LIBDIR)' \
-	    cmake --build build --config Release --parallel && \
+	    cmake --build build --config Release -j$$(nproc) && \
 	  cmake --install build >/dev/null
 ## The plist -> struct field tables are generated from c-api.h, so a
 ## submodule bump that renames a field is a compile error here, not a
