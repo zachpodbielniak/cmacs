@@ -1924,6 +1924,14 @@ endif
 ## Ordered after liblc rather than beside it: libclawt is layered on
 ## libreclaw, and two sub-makes reaching the shared archives at once is
 ## the `ar' race cmacs-canonical-deps exists to prevent.
+##
+## LIBRECLAW_OUTDIR: clawtilla hardcodes build/release, but with
+## --enable-cmacs-deps-debug the liblc built above is in build/debug.
+## Finding none, clawtilla ran its own `deps', whose clean-deps follows
+## the redirected paths and wiped the canonical crispy and bacon while
+## libregnum was compiling against them.  MATRIX_GLIB=0: should it ever
+## build libreclaw itself, the matrix-glib it wants by default is a
+## submodule cmacs does not clone.
 ifneq ($(CMACS_CLAWTILLA_OBJ),)
 CMACS_CLAWTILLA_STATIC_LIB = $(srcdir)/../deps/clawtilla/build/$(CMACS_DEP_BUILDTYPE)/libclawt-1.0.a
 $(CMACS_CLAWTILLA_STATIC_LIB): $(CMACS_LIBRECLAW_STATIC_LIB) FORCE
@@ -1935,6 +1943,8 @@ $(CMACS_CLAWTILLA_STATIC_LIB): $(CMACS_LIBRECLAW_STATIC_LIB) FORCE
 	    BACON_DIR=$(abs_top_srcdir)/deps/bacon \
 	    PODOMATION_DIR=$(abs_top_srcdir)/deps/podomation \
 	    $(CMACS_CLAWTILLA_DEP_DIRS) \
+	    LIBRECLAW_OUTDIR=$(abs_top_srcdir)/deps/clawtilla/deps/libreclaw/build/$(CMACS_DEP_BUILDTYPE) \
+	    MATRIX_GLIB=0 \
 	    static
 
 $(CMACS_CLAWTILLA_OBJ): $(CMACS_CLAWTILLA_STATIC_LIB)
