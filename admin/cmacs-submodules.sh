@@ -146,6 +146,27 @@ while [ ${#queue[@]} -gt 0 ]; do
 		fi
 	done
 
+	# Finish checkouts an interrupted run left undone.  git clones every
+	# submodule before it checks any out, and a later `update' skips one
+	# whose HEAD already equals the pinned commit -- which a fresh clone's
+	# does whenever the pin is the tip of the default branch.  It then
+	# stays empty for good while `git submodule status' looks clean.
+	# No index and nothing but .git means there is no work to lose.
+	while read -r path; do
+		[ -n "$path" ] || continue
+		sub="$dir/$path"
+		[ -e "$sub/.git" ] || continue
+		gitdir=$(git -C "$sub" rev-parse --absolute-git-dir) || continue
+		if [ ! -e "$gitdir/index" ] \
+			&& [ -z "$(find "$sub" -mindepth 1 -maxdepth 1 ! -name .git)" ]
+		then
+			echo "Restoring unfinished checkout of $sub"
+			git -C "$sub" reset -q --hard HEAD
+		fi
+	done < <(git config -f "$dir/.gitmodules" \
+	           --get-regexp '^submodule\..*\.path$' 2>/dev/null \
+	         | awk '{print $2}')
+
 	# No recursion on the fetch this update runs inside each child: it
 	# reaches the child's skipped copies before the loop above has
 	# configured that child, which on a tree predating a skip is the
