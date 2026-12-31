@@ -37,8 +37,12 @@
 (defvar cmacs-rt-tests--ffmpeg-fails nil "What ffmpeg says when it is to fail.")
 
 (defun cmacs-rt-tests--audio (seconds &optional speech)
-  "SECONDS of silence, or of SPEECH, in whole frames."
-  (make-string (* 1024 (round (/ (* seconds 1000) 32))) (if speech 100 0)))
+  "SECONDS of silence, or of SPEECH, in whole frames.
+Not one value all through: that is a microphone that is off."
+  (let ((pcm (make-string (* 1024 (round (/ (* seconds 1000) 32)))
+                          (if speech 100 0))))
+    (unless (string-empty-p pcm) (aset pcm (1- (length pcm)) 1))
+    pcm))
 
 (defmacro cmacs-rt-tests--with (streaming offline &rest body)
   "Run BODY in a world of fakes, in a directory of its own.
@@ -114,7 +118,10 @@ STREAMING and OFFLINE say which recognizers are installed."
                ((symbol-function 'cmacs-speech-stream-finish) #'ignore)
                ((symbol-function 'cmacs-speech-stream-close) #'ignore)
                ((symbol-function 'cmacs-transcribe-realtime--levels)
-                (lambda (pcm) (make-vector (/ (length pcm) 1024) -30.0)))
+                (lambda (pcm)
+                  (vconcat (cl-loop for i from 0 below (length pcm) by 1024
+                                    collect (pcase (aref pcm i)
+                                              (0 -80.0) (50 -40.0) (_ -30.0))))))
                ((symbol-function 'cmacs-transcribe-realtime--start-timer)
                 (lambda (s)
                   (setf (cmacs-transcribe-realtime--session-last-tick s)
@@ -367,6 +374,67 @@ The other source goes on, and time stays right."
       (cmacs-rt-tests--say s 'input 0.3 "yes")
       (should (>= (length (caar cmacs-rt-tests--heard)) 32000)))))
 
+;; A byte of 50 is sound that the voice detector does not take for speech.
+
+(defun cmacs-rt-tests--noise (seconds)
+  "SECONDS of sound without voice."
+  (let ((pcm (cmacs-rt-tests--audio seconds)))
+    (dotimes (i (length pcm)) (aset pcm i 50))
+    (aset pcm (1- (length pcm)) 1)
+    pcm))
+
+(cmacs-rt-tests--deftest cmacs-rt-test-output-sound-is-transcribed
+  "What an output plays is recognised when it does not sound like talking.
+An input, and an output when so configured, goes by the voice detector."
+  (pcase-dolist (`(,role ,detection ,texts)
+                 '((output sound ("a song")) (output voice nil) (input sound nil)))
+    (cmacs-rt-tests--with nil t
+      (let* ((cmacs-transcribe-realtime-output-detection detection)
+             (s (cmacs-rt-tests--start)))
+        (setq cmacs-rt-tests--answers '("a song"))
+        (cmacs-rt-tests--pass s 3 role (cmacs-rt-tests--noise 3))
+        (cmacs-rt-tests--pass s 1)
+        (should (equal (cmacs-rt-tests--texts s) texts))))))
+
+(cmacs-rt-tests--deftest cmacs-rt-test-output-noise-does-not-hold-a-line
+  "A pause in the speech ends the line though the noise behind it goes on.
+A word or two is not enough: singing would be cut to pieces."
+  (cmacs-rt-tests--with nil t
+    (let ((s (cmacs-rt-tests--start)))
+      (cmacs-rt-tests--pass s 3 'output (concat (cmacs-rt-tests--noise 1)
+                                               (cmacs-rt-tests--audio 2 t)))
+      (should-not cmacs-rt-tests--heard)
+      (cmacs-rt-tests--pass s 1 'output (cmacs-rt-tests--noise 1))
+      (should (= (length cmacs-rt-tests--heard) 1))))
+  (cmacs-rt-tests--with nil t
+    (let ((s (cmacs-rt-tests--start)))
+      (cmacs-rt-tests--pass s 4 'output (concat (cmacs-rt-tests--noise 1)
+                                               (cmacs-rt-tests--audio 0.3 t)
+                                               (cmacs-rt-tests--noise 2.7)))
+      (should-not cmacs-rt-tests--heard)
+      ;; Sound without voice is cut sooner than somebody talking.
+      (cmacs-rt-tests--pass s 8 'output (cmacs-rt-tests--noise 8))
+      (should (= (length cmacs-rt-tests--heard) 1)))))
+
+(cmacs-rt-tests--deftest cmacs-rt-test-dead-microphone
+  "An input that never made a sound is reported once; a gated one is not."
+  (cmacs-rt-tests--with nil t
+    (let ((s (cmacs-rt-tests--start))
+          (dead (make-string 32000 128)))
+      (dotimes (_ 12) (cmacs-rt-tests--pass s 1 'input dead 'output dead))
+      (should (= (cl-count-if
+                  (lambda (e) (string-match-p "sends no sound"
+                                              (cmacs-transcribe-realtime--entry-text e)))
+                  (cmacs-transcribe-realtime--session-entries s))
+                 1))
+      (should (= (cmacs-transcribe-realtime--src-level (cmacs-rt-tests--source s 'input))
+                 -90.0))))
+  (cmacs-rt-tests--with nil t
+    (let ((s (cmacs-rt-tests--start)))
+      (cmacs-rt-tests--pass s 1)
+      (dotimes (_ 12) (cmacs-rt-tests--pass s 1 'input (make-string 32000 0)))
+      (should-not (string-match-p "sends no sound" (cmacs-rt-tests--buffer s))))))
+
 (cmacs-rt-tests--deftest cmacs-rt-test-monologue-is-cut
   "Somebody who does not pause is cut, and no audio is lost or doubled."
   (cmacs-rt-tests--with t t
@@ -377,7 +445,7 @@ The other source goes on, and time stays right."
       (let ((heard (cl-loop for (pcm . _) in cmacs-rt-tests--heard
                             sum (cl-count 100 pcm))))
         (should (>= (length cmacs-rt-tests--heard) 3))
-        (should (= heard (* 50 (length (cmacs-rt-tests--audio 0.992 t)))))))))
+        (should (= heard (* 50 (cl-count 100 (cmacs-rt-tests--audio 0.992 t)))))))))
 
 (cmacs-rt-tests--deftest cmacs-rt-test-detector-failure
   "When the detector fails loudness takes over, and nothing is lost."
@@ -591,10 +659,16 @@ It did: no timer, no header, and nothing written, until C-c C-c."
 
 (cmacs-rt-tests--deftest cmacs-rt-test-missing-models
   "A mode without its model falls back and says so; without any, no session."
-  (cmacs-rt-tests--with nil t
-    (let ((s (cmacs-rt-tests--start)))
-      (should (eq (cmacs-transcribe-realtime--session-mode s) 'sentences))
-      (should (string-match-p "no streaming model" (cmacs-rt-tests--buffer s)))))
+  ;; The engine that is missing is not reported as a missing model: the
+  ;; model may well be there.
+  (dolist (case '((t . "no streaming model is installed")
+                  (nil . "built without sherpa")))
+    (cl-letf (((symbol-function 'cmacs-speech-sherpa-available-p)
+               (lambda (&rest _) (car case))))
+      (cmacs-rt-tests--with nil t
+        (let ((s (cmacs-rt-tests--start)))
+          (should (eq (cmacs-transcribe-realtime--session-mode s) 'sentences))
+          (should (string-match-p (cdr case) (cmacs-rt-tests--buffer s)))))))
   (cmacs-rt-tests--with t nil
     (let ((s (cmacs-rt-tests--start)))
       (should (eq (cmacs-transcribe-realtime--session-mode s) 'streaming))
@@ -798,6 +872,52 @@ An overriding map takes its parent's keys from Evil as well."
           (setq playing nil)
           (cmacs-transcribe-realtime-play)
           (should (= (length played) 3)))))))
+
+(cmacs-rt-tests--deftest cmacs-rt-test-play-in-mpv
+  "S-RET opens mpv at the line: on a copy while recording, else on the .ogg."
+  (cmacs-rt-tests--with t t
+    (let ((s (cmacs-rt-tests--start)) (runs nil))
+      (should (eq (lookup-key cmacs-transcribe-realtime-mode-map (kbd "S-<return>"))
+                  #'cmacs-transcribe-realtime-play-in-mpv))
+      (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) t))
+                ((symbol-function 'process-status) (lambda (_) 'exit))
+                ((symbol-function 'process-exit-status) (lambda (_) 0))
+                ((symbol-function 'make-process) (lambda (&rest p) (push p runs) 'mpv)))
+        (cmacs-rt-tests--pass s 4)
+        (cmacs-rt-tests--say s 'output 3 "we ship the new version in March")
+        (with-current-buffer (cmacs-transcribe-realtime--session-buffer s)
+          (goto-char (point-min))
+          (search-forward "March")
+          (cmacs-transcribe-realtime-play-in-mpv)
+          (let* ((args (car cmacs-rt-tests--ffmpeg))
+                 (command (plist-get (car runs) :command))
+                 (copy (car (last command))))
+            ;; All of it, or there would be nothing to seek in.
+            (should (equal (cadr (member "-ss" args)) "0.000"))
+            (should-not (member "-t" args))
+            (should (equal (car command) "mpv"))
+            (should (cl-some (lambda (a) (string-match-p "\\`--start=[34]\\." a)) command))
+            (should (file-exists-p copy))
+            ;; What mpv plays is no new speech; what is said meanwhile is.
+            (cmacs-rt-tests--say s 'output 3 "we ship the new version in March")
+            (cmacs-rt-tests--say s 'output 1 "in March")
+            (cmacs-rt-tests--say s 'output 3 "who writes the release notes")
+            (should (equal (cmacs-rt-tests--texts s)
+                           '("we ship the new version in March" "in March"
+                             "who writes the release notes")))
+            (funcall (plist-get (car runs) :sentinel) 'mpv "finished")
+            (should-not (file-exists-p copy)))
+          (cmacs-rt-tests--pass s 10)
+          (cmacs-rt-tests--say s 'output 3 "we ship the new version in March")
+          (should (= (length (cmacs-rt-tests--texts s)) 4))
+          (cmacs-rt-tests--finish s)
+          (goto-char (point-min))
+          (search-forward "March")
+          (cmacs-transcribe-realtime-play-in-mpv)
+          (let ((ogg (cmacs-transcribe-realtime--path s "audio.ogg")))
+            (should (equal (car (last (plist-get (car runs) :command))) ogg))
+            (funcall (plist-get (car runs) :sentinel) 'mpv "finished")
+            (should (file-exists-p ogg))))))))
 
 ;;;; Files
 

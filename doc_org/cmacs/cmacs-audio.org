@@ -121,6 +121,8 @@ Voice note 2026-05-23
 
 With ~:monitor t~ a capture records an output instead of an input: a copy of what the speakers play, whichever program it comes from.  ~:device~ then names the output, with or without PulseAudio's ~.monitor~ suffix, and without it the default output is recorded.  PipeWire has no monitor devices of its own; the stream asks for the sink with ~stream.capture.sink~, and with no device named it follows the default sink when that changes.  An idle output delivers silence, not nothing.
 
+A PipeWire capture negotiates 16 buffers (=CMACS_AUDIO_PIPEWIRE_BUFFERS=).  ~pipewiresrc~ asks for one, and then loses a quarter or more of the audio, without an error, from when another program shortens the graph's cycle until the stream is opened again.
+
 PipeWire gives a stream whose target is missing the default device instead.  For a recording that is the wrong room, so with ~:strict t~ the stream stays silent until the device it names is there.
 
 #+begin_src emacs-lisp

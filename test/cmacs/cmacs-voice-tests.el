@@ -20,6 +20,7 @@
 
 ;; Loaded by the tests themselves, so the compiler has to be told that
 ;; these are not lexical.
+(defvar cmacs-whisper-dictate-streaming)
 (defvar cmacs-whisper-dictate-window-seconds)
 (defvar cmacs-whisper-dictate-partial-interval)
 (defvar cmacs-whisper-dictate--queue)
@@ -404,6 +405,7 @@ the window in progress shows as a partial overlay meanwhile."
     (let ((replies (list " Hello there." " General Kenobi." " the rest"
                          " partial words"))
           (pending nil)
+          (cmacs-whisper-dictate-streaming nil) ; whisper's windows
           (cmacs-whisper-dictate-window-seconds 1.0)
           (cmacs-whisper-dictate-partial-interval 0.0)
           (cmacs-whisper-dictate--queue nil)
@@ -451,6 +453,7 @@ the window in progress shows as a partial overlay meanwhile."
   (cmacs-voice-tests--with-mic
     (let ((cmacs-whisper-dictate-window-seconds 1.0)
           (cmacs-whisper-dictate-partial-interval nil)
+          (cmacs-whisper-dictate-streaming nil) ; whisper's windows
           (cmacs-whisper-dictate--queue nil)
           (cmacs-whisper-dictate--busy nil))
       (cl-letf (((symbol-function 'file-exists-p) (lambda (&rest _) t))
@@ -515,6 +518,7 @@ the window in progress shows as a partial overlay meanwhile."
   (declare (indent 0) (debug t))
   `(cmacs-voice-tests--with-mic
      (let ((pending nil)
+           (cmacs-whisper-dictate-streaming nil) ; whisper's windows
            (cmacs-whisper-dictate-window-seconds 1.0)
            (cmacs-whisper-dictate-partial-interval nil)
            (cmacs-whisper-dictate--queue nil)

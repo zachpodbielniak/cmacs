@@ -900,7 +900,10 @@ not uninstall what the machine has."
         (should (string-match-p
                  (format "MISSING required dependencies (1):\n +%s\n"
                          (regexp-quote m))
-                 (check m)))))
+                 (check m))))
+      ;; Without it configure drops sherpa with only a notice.
+      (should (string-match-p "OPTIONAL dependencies (1)[^!]*\n +libonnxruntime\n"
+                              (check "libonnxruntime"))))
     (should (string-match-p "libgccjit" (cmacs-packaging-tests--functions
                                          "install-deps" "check_build_deps")))))
 

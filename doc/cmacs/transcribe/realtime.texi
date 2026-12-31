@@ -205,6 +205,13 @@ The same, for terminals, which cannot send @kbd{C-S-s}.
 @kindex RET @r{(live transcript)}
 @findex cmacs-transcribe-realtime-play
 Play the recording from this line; while it plays, stop it.
+@item @kbd{S-<return>} (@code{cmacs-transcribe-realtime-play-in-mpv})
+@kindex S-<return> @r{(live transcript)}
+@findex cmacs-transcribe-realtime-play-in-mpv
+Open the recording in mpv at this line, to seek there.
+@item @kbd{P} (@code{cmacs-transcribe-realtime-play-in-mpv})
+@kindex P @r{(live transcript)}
+The same, for terminals, which send @kbd{RET} for @kbd{S-<return>}.
 @item @kbd{m} (@code{cmacs-transcribe-realtime-bookmark})
 @kindex m @r{(live transcript)}
 @findex cmacs-transcribe-realtime-bookmark
@@ -349,6 +356,12 @@ line at point.
 starts ten seconds earlier, because a mark is made after what it is about.  It
 works while recording: the transcript goes on, and what is played is
 recognised as a replay and left out.
+@item
+@kbd{S-<return>} (or @kbd{P}) opens the recording in mpv at the same place,
+with mpv's own keys to seek.  While recording, mpv gets what was recorded
+until then; press it again for more.  What mpv plays is left out of the
+transcript as well, except for lines of one or two words.  The command it runs
+is @code{cmacs-transcribe-realtime-mpv-command}.
 @item
 @kbd{c} opens a short answer to "what did I miss": what was asked of you
 first, then what was said and decided in the last
@@ -509,6 +522,10 @@ The default is @code{t}.
 @vindex cmacs-transcribe-realtime-labels
 What lines are labelled.
 The default is @code{((input . "Me") (output . "Them"))}.
+@item cmacs-transcribe-realtime-output-detection
+@vindex cmacs-transcribe-realtime-output-detection
+Of an output, transcribe any @code{sound}, or only @code{voice}.
+The default is @code{sound}.
 @item cmacs-transcribe-realtime-echo-similarity
 @vindex cmacs-transcribe-realtime-echo-similarity
 Share of words that makes a line an echo.  nil keeps every line.
@@ -521,6 +538,10 @@ The default is @code{5}.
 @vindex cmacs-transcribe-realtime-play-seconds
 Seconds that @kbd{RET} plays.
 The default is @code{30}.
+@item cmacs-transcribe-realtime-mpv-command
+@vindex cmacs-transcribe-realtime-mpv-command
+What @kbd{S-<return>} runs.
+The default is @code{("mpv" "--force-window=yes")}.
 @item cmacs-transcribe-realtime-summary-type
 @vindex cmacs-transcribe-realtime-summary-type
 Key in @code{cmacs-transcribe-summary-templates}.
@@ -622,6 +643,19 @@ recording is not affected.
 the default one.  Look at the bar in the header line while they speak, then
 choose the right output with @kbd{C-c v T}.
 @item
+@strong{"@dots{} sends no sound".}  The microphone has delivered one constant
+value since it was opened, so it is muted, switched off or broken, or it is
+not the one you speak into.  Choose another with @kbd{C-c v T}.
+@item
+@strong{Nothing from me, but no such line.}  The microphone works and does not
+hear you.  Look at the bar in the header line while you speak: if it does not
+move, choose the right one with @kbd{C-c v T}.
+@item
+@strong{Lyrics are wrong or missing.}  The models are made for talking.  A
+larger @code{stt-live} model does better with singing.  Set
+@code{cmacs-transcribe-realtime-output-detection} to @code{voice} to leave
+music out.
+@item
 @strong{Everything the others say appears twice.}  That is echo that was heard
 too differently to be recognised as one.  Lower
 @code{cmacs-transcribe-realtime-echo-similarity}, or use headphones.
@@ -678,7 +712,11 @@ machine was asleep, is taken out of the clock.
 @item
 @strong{Cutting.}  Audio goes to a voice activity detector in frames of 32 ms,
 on a worker thread.  Three voiced frames in a row start an utterance, with 0.4
-seconds from before them.
+seconds from before them.  The detector passes over singing and over speech
+with music behind it, so on an output every frame above -50 dBFS counts too
+(@code{cmacs-transcribe-realtime-output-detection}).  There a pause in the
+voice still ends a line, and sound without voice is cut after 10 seconds
+instead of 20.
 @item
 @strong{Recognising.}  Finished utterances wait in one queue and are
 recognised one at a time, in order.  When more than three wait, live words are

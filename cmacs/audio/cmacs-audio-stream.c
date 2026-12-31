@@ -564,6 +564,9 @@ cmacs_audio__set_device (GstElement *e, const char *device, gboolean monitor,
   return TRUE;
 }
 
+/* Buffers a capture negotiates with PipeWire; see its use. */
+#define CMACS_AUDIO_PIPEWIRE_BUFFERS (16)
+
 static GstElement *
 cmacs_audio__make_capture_source (CmacsAudioSourceKind requested,
                                   const char *device, gboolean monitor,
@@ -588,6 +591,13 @@ cmacs_audio__make_capture_source (CmacsAudioSourceKind requested,
       if (e) *out_chosen = requested;
     }
   if (!e) return NULL;
+  /* pipewiresrc asks for one buffer.  When another program makes the graph's
+     cycle shorter (1024 frames to 256), one buffer is not back in time for
+     the next cycle, and a quarter or more of the audio is lost without an
+     error until the stream is opened again. */
+  if (*out_chosen == CMACS_AUDIO_SOURCE_PIPEWIRE
+      && g_object_class_find_property (G_OBJECT_GET_CLASS (e), "min-buffers"))
+    g_object_set (e, "min-buffers", CMACS_AUDIO_PIPEWIRE_BUFFERS, NULL);
   if (requested == CMACS_AUDIO_SOURCE_AUDIOTESTSRC)
     /* Real-time, like the microphone it stands in for.  Otherwise it runs
        as fast as the CPU allows into a stream that keeps everything. */

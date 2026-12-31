@@ -283,6 +283,23 @@ The file does not exist, so nothing is played."
                  "file:///m/a%23b%2050%25%20%C3%BC%3F.mp3"))
   (should (equal (cmacs-audio--uri "https://x/y?z#1") "https://x/y?z#1")))
 
+;;;; Buffers
+
+(ert-deftest cmacs-audio--capture-asks-pipewire-for-buffers ()
+  "A capture does not make do with the one buffer pipewiresrc asks for.
+With one, a quarter or more of the audio was lost from when another
+program shortened the graph's cycle.  It takes a PipeWire server with
+two clients to see, so only the setting is checked."
+  (let ((file (expand-file-name "cmacs/audio/cmacs-audio-stream.c" source-directory)))
+    (skip-unless (file-readable-p file))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (should (re-search-forward "^#define CMACS_AUDIO_PIPEWIRE_BUFFERS (\\([0-9]+\\))" nil t))
+      (should (>= (string-to-number (match-string 1)) 8))
+      (should (re-search-forward
+               "g_object_set (e, \"min-buffers\", CMACS_AUDIO_PIPEWIRE_BUFFERS, NULL);"
+               nil t)))))
+
 ;;;; Output monitors
 
 (ert-deftest cmacs-audio--monitor-capture ()

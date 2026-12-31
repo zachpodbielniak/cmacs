@@ -94,6 +94,8 @@ Several microphones in one room all hear you, so each of your sentences then app
 | =C-c C-S-s=   | =cmacs-transcribe-realtime-summarize-with=   | Summarise, asking for the provider and the model                         |
 | =S=           | =cmacs-transcribe-realtime-summarize-with=   | The same, for terminals, which cannot send =C-S-s=                       |
 | =RET=         | =cmacs-transcribe-realtime-play=             | Play the recording from this line; while it plays, stop it               |
+| =S-<return>=  | =cmacs-transcribe-realtime-play-in-mpv=      | Open the recording in mpv at this line, to seek there                    |
+| =P=           | =cmacs-transcribe-realtime-play-in-mpv=      | The same, for terminals, which send =RET= for =S-<return>=               |
 | =m=           | =cmacs-transcribe-realtime-bookmark=         | Mark this moment                                                         |
 | =a=           | =cmacs-transcribe-realtime-note=             | Add a note of your own                                                   |
 | =c=           | =cmacs-transcribe-realtime-catch-up=         | Summarise the last minutes; a prefix argument says how many              |
@@ -167,6 +169,7 @@ This compares text, so it is not perfect: if you repeat somebody's sentence word
 
 - =m= puts a bookmark at this moment.  =a= asks for a note and puts it at the moment you pressed the key, not when you finished typing.  Both are listed again under /Marked/ at the top of =transcript.org=, and the summary is told that they matter to you.  After the session they go to the line at point.
 - =RET= plays the recording from the line at point, for =cmacs-transcribe-realtime-play-seconds=.  On a bookmark or a note it starts ten seconds earlier, because a mark is made after what it is about.  It works while recording: the transcript goes on, and what is played is recognised as a replay and left out.
+- =S-<return>= (or =P=) opens the recording in mpv at the same place, with mpv's own keys to seek.  While recording, mpv gets what was recorded until then; press it again for more.  What mpv plays is left out of the transcript as well, except for lines of one or two words.  The command it runs is =cmacs-transcribe-realtime-mpv-command=.
 - =c= opens a short answer to "what did I miss": what was asked of you first, then what was said and decided in the last =cmacs-transcribe-realtime-catch-up-minutes=.
 
 * Who is speaking
@@ -235,9 +238,11 @@ If Emacs is killed or crashes, the audio up to the last second and the transcrip
 | =cmacs-transcribe-realtime-audio-bitrate=     | ="32k"=                                     | Its Opus bitrate                                                        |
 | =cmacs-transcribe-realtime-diarize=           | =t=                                         | Tell speakers apart afterwards                                          |
 | =cmacs-transcribe-realtime-labels=            | =((input . "Me") (output . "Them"))=        | What lines are labelled                                                 |
+| =cmacs-transcribe-realtime-output-detection=  | =sound=                                     | Of an output, transcribe any =sound=, or only =voice=                   |
 | =cmacs-transcribe-realtime-echo-similarity=   | =0.7=                                       | Share of words that makes a line an echo.  nil keeps every line         |
 | =cmacs-transcribe-realtime-catch-up-minutes=  | =5=                                         | Minutes that =c= summarises                                             |
 | =cmacs-transcribe-realtime-play-seconds=      | =30=                                        | Seconds that =RET= plays                                                |
+| =cmacs-transcribe-realtime-mpv-command=       | =("mpv" "--force-window=yes")=              | What =S-<return>= runs                                                  |
 | =cmacs-transcribe-realtime-summary-type=      | =meeting=                                   | Key in =cmacs-transcribe-summary-templates=                             |
 | =cmacs-transcribe-realtime-auto-summarize=    | =nil=                                       | Summarise without being asked                                           |
 | =cmacs-transcribe-realtime-timestamps=        | =elapsed=                                   | Show the =elapsed= time or the =clock= in the buffer                    |
@@ -298,6 +303,9 @@ the problem in one line, what was tried, what we promised and by when.")))
 
 - *A mode hook failed: ...* in the echo area.  A function another package put on =after-change-major-mode-hook= or =special-mode-hook= signalled an error in the transcript's buffer.  The recording is not affected.
 - *Nothing from the others.*  The meeting plays to an output that is not the default one.  Look at the bar in the header line while they speak, then choose the right output with =C-c v T=.
+- *"... sends no sound".*  The microphone has delivered one constant value since it was opened, so it is muted, switched off or broken, or it is not the one you speak into.  Choose another with =C-c v T=.
+- *Nothing from me, but no such line.*  The microphone works and does not hear you.  Look at the bar in the header line while you speak: if it does not move, choose the right one with =C-c v T=.
+- *Lyrics are wrong or missing.*  The models are made for talking.  A larger =stt-live= model does better with singing.  Set =cmacs-transcribe-realtime-output-detection= to =voice= to leave music out.
 - *Everything the others say appears twice.*  That is echo that was heard too differently to be recognised as one.  Lower =cmacs-transcribe-realtime-echo-similarity=, or use headphones.
 - *A line of mine is missing.*  It was taken for an echo.  Raise =cmacs-transcribe-realtime-echo-similarity=.
 - *Every line appears once for each microphone.*  Listen to one of them only.
@@ -314,7 +322,7 @@ For whoever changes it.  All of it is in =lisp/cmacs/cmacs-transcribe-realtime.e
 
 - *Taps.*  Each device is a capture of its own, =cmacs-voice-tap-open= in =cmacs-voice.el=, beside the one of the voice engine.  An output is captured with =:monitor= of =cmacs-audio--capture-open-1= (see [[file:../cmacs-audio.org][Audio]]).  The session also acquires the microphone as an =:external= owner, which is what suspends the voice loop.
 - *One clock.*  A timer reads every tap five times a second.  A source that is more than 0.6 seconds behind the session's clock is padded with silence.  So a byte offset, a time in the transcript and a position in =audio.ogg= are the same for every source.  Paused time, and time the machine was asleep, is taken out of the clock.
-- *Cutting.*  Audio goes to a voice activity detector in frames of 32 ms, on a worker thread.  Three voiced frames in a row start an utterance, with 0.4 seconds from before them.
+- *Cutting.*  Audio goes to a voice activity detector in frames of 32 ms, on a worker thread.  Three voiced frames in a row start an utterance, with 0.4 seconds from before them.  The detector passes over singing and over speech with music behind it, so on an output every frame above -50 dBFS counts too (=cmacs-transcribe-realtime-output-detection=).  There a pause in the voice still ends a line, and sound without voice is cut after 10 seconds instead of 20.
 - *Recognising.*  Finished utterances wait in one queue and are recognised one at a time, in order.  When more than three wait, live words are no longer computed.  Audio is never dropped.
 - *Entries.*  The transcript is a list of structs, sorted by start time.  The buffer, the Org file, the prompt and the recovery state are all made from it.  Text that is not final is only in an overlay at the end of the buffer.
 - *Stages.*  Stopping goes through draining, speakers and encoding.  Each is asynchronous, and the unpacked audio is deleted only after the last one succeeded.

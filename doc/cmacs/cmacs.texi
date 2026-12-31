@@ -9408,6 +9408,11 @@ delivers silence.  PipeWire gives a stream whose target is missing the
 default device instead; with @code{:strict t} the stream stays silent
 until the device it names is there.
 
+A PipeWire capture negotiates 16 buffers.  @code{pipewiresrc} asks for
+one, and then loses a quarter or more of the audio, without an error, from
+when another program shortens the graph's cycle until the stream is opened
+again.
+
 Lisp uses this through @dfn{taps}, streams beside the one microphone of
 the voice engine:
 

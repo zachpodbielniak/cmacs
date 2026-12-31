@@ -850,8 +850,11 @@ CHECK_REQUIRED=(
 # them here is what makes that visible.  girepository-2.0, luajit,
 # python3-embed and gjs-1.0 are libregnum's optional scripting backends
 # (configure.ac probes them in a loop); elisp scripting needs none of them.
+# Without libonnxruntime the whole sherpa speech engine is left out (live
+# words, wake words, speaker labels) and hand tracking has no inference;
+# the runtime library alone, which has no .pc file, is not enough.
 CHECK_OPTIONAL=(
-	xcb xcb-icccm girepository-2.0
+	xcb xcb-icccm girepository-2.0 libonnxruntime
 	libdecor-0 libeis-1.0 libvirt libdebuginfod
 	libpipewire-0.3 libpulse eigen3 luajit python3-embed gjs-1.0
 )

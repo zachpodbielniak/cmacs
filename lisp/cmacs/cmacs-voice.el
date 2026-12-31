@@ -593,9 +593,10 @@ holds on to it until then).  A failure to start reaches CALLBACK as
 ;;;; Text
 
 (defun cmacs-voice-clean (text)
-  "TEXT without whisper's [annotations] and (sounds), trimmed, single-spaced."
+  "TEXT without whisper's [annotations], (sounds) and notes around singing.
+Trimmed and single-spaced."
   (let ((s (replace-regexp-in-string
-            "\\[[^]]*\\]\\|([^)]*)\\|\\*[^*]*\\*" " " (or text ""))))
+            "\\[[^]]*\\]\\|([^)]*)\\|\\*[^*]*\\*\\|[♪♫]" " " (or text ""))))
     (string-trim (replace-regexp-in-string "[ \t\n]+" " " s))))
 
 (defun cmacs-voice-sentence-case (text)
