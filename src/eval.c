@@ -1889,7 +1889,11 @@ probably_quit (void)
   specpdl_ref gc_count = inhibit_garbage_collection ();
   if (!NILP (Vquit_flag) && NILP (Vinhibit_quit))
     process_quit_flag ();
-  else if (pending_signals)
+  /* CMACS: not while input is blocked.  GTK runs a D-Bus call's Lisp from
+     xg_select, which blocks input; there gobble_input cannot read and only
+     sets pending_signals again, so that every maybe_quit came here and made
+     four system calls.  unblock_input does it when the block ends.  */
+  else if (pending_signals && !input_blocked_p ())
     process_pending_signals ();
   unbind_to (gc_count, Qnil);
 }

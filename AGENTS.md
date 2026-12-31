@@ -66,6 +66,8 @@ cmacs tracks upstream GNU Emacs and merges it in every few weeks. Keep merges pa
   refuses a missing stamp, or one that is not in HEAD's history.
 
 Current upstream touch-points (keep minimal): `process.c` pselect hooks (GLib loop),
+`src/eval.c` `probably_quit` (no signal handling while input is blocked, where GTK runs a
+D-Bus call's Lisp; without it such Lisp is ten times slower),
 `src/pgtkterm.c` paint hooks (video / libregnum / ink overlays), `src/emacs.c` early
 `main()` hooks (`--bacon` / `--gowl` entry, JSC GC-signal redirect) plus the guarded
 `syms_of_/init_cmacs_*` block (which now also makes one unconditional

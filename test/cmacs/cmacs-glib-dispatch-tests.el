@@ -318,5 +318,22 @@ config file that does not load is an error, not \"t\"."
      (gowl-stop))
    'bus '("WLR_HEADLESS_OUTPUTS=2")))
 
+(ert-deftest cmacs-glib-dispatch-no-signals-under-blocked-input ()
+  "`probably_quit' leaves pending signals alone while input is blocked.
+GTK blocks input around the D-Bus callbacks it dispatches.  Without the
+check every `maybe_quit' of the Lisp they run made four system calls,
+and loading a package from one took ten times as long.  Upstream has no
+such check, so a merge can lose it, and nothing else would notice."
+  (let ((file (expand-file-name "src/eval.c" source-directory)))
+    (skip-unless (file-readable-p file))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (should (re-search-forward "^probably_quit (void)\n{" nil t))
+      (narrow-to-region (point) (progn (re-search-forward "^}") (point)))
+      (goto-char (point-min))
+      (should (re-search-forward
+               "if (pending_signals && !input_blocked_p ())\\s-+process_pending_signals ();"
+               nil t)))))
+
 (provide 'cmacs-glib-dispatch-tests)
 ;;; cmacs-glib-dispatch-tests.el ends here

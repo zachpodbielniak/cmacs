@@ -547,6 +547,51 @@ DONE(d) FAILED(f) CANCELLED(c)\n\n"
       (ignore-errors (cmacs-brigade-task-forget "plan-restore-done"))
       (ignore-errors (cmacs-brigade-task-forget "plan-restore-live")))))
 
+(ert-deftest cmacs-brigade-plan-restore-is-not-opening-a-file ()
+  "Restoring reads the plans without anybody's file or mode hooks.
+It runs when the brigade loads, which the first D-Bus call of a session
+can do.  Visiting the plan ran all of Doom's deferred setup in there,
+and the editor stood still for half a minute."
+  (skip-unless (cmacs-brigade-plan-tests--available-p))
+  (cmacs-brigade-plan-tests--with-plan-dir
+      (list (cons "p.org" cmacs-brigade-plan-tests--finished-plan))
+    (let* ((ran nil)
+           (note (lambda (what) (lambda (&rest _) (push what ran))))
+           (visited (funcall note 'after-find-file))
+           (find-file-hook (list (funcall note 'find-file-hook)))
+           (org-mode-hook (list (funcall note 'org-mode-hook)))
+           (after-change-major-mode-hook
+            (list (funcall note 'after-change-major-mode-hook)))
+           (buffers (buffer-list)))
+      (unwind-protect
+          (progn
+            (advice-add 'after-find-file :before visited)
+            (should (= 2 (cmacs-brigade-plan-restore)))
+            (should-not ran)
+            ;; And nothing is left open.
+            (should-not (cl-remove-if-not #'buffer-file-name
+                                          (cl-set-difference (buffer-list) buffers))))
+        (advice-remove 'after-find-file visited)
+        (ignore-errors (cmacs-brigade-task-forget "plan-restore-done"))
+        (ignore-errors (cmacs-brigade-task-forget "plan-restore-live"))))))
+
+(ert-deftest cmacs-brigade-plan-restore-saves-the-ids-it-mints ()
+  "A task without an id gets one, and it reaches the file."
+  (skip-unless (cmacs-brigade-plan-tests--available-p))
+  (cmacs-brigade-plan-tests--with-plan-dir
+      (list (cons "n.org" "* TODO Caf\u00e9 \u2014 new  :brigade:\n  :PROPERTIES:\n  :AGENT: general\n  :END:\n"))
+    (let (id)
+      (unwind-protect
+          (progn
+            (should (= 1 (cmacs-brigade-plan-restore)))
+            (with-temp-buffer
+              (insert-file-contents (expand-file-name "n.org" dir))
+              (should (search-forward "Caf\u00e9 \u2014 new" nil t))
+              (should (re-search-forward ":ID: +\\(\\S-+\\)" nil t))
+              (setq id (match-string 1)))
+            (should (cmacs-brigade-task-get id)))
+        (when id (ignore-errors (cmacs-brigade-task-forget id)))))))
+
 (ert-deftest cmacs-brigade-plan-restore-does-not-resurrect-live-states ()
   "A task that was running at exit comes back `interrupted'.
 

@@ -143,6 +143,12 @@ This matters more here than upstream because *this tree rebuilds constantly and 
 
 Re-apply on merge: keep =*saved_cu = comp_u_lisp_obj;= inside the =if (!comp_u->loaded_once)= block, after the =xsignal1 (Qnative_lisp_file_inconsistent, ...)=. Covered by =test/cmacs/cmacs-comp-tests.el=, which loads a deliberately-stale eln twice in a subprocess and fails if the child dies by signal.
 
+** src/eval.c --- no signal handling under blocked input
+
+=probably_quit= handles pending signals only while input is not blocked: =else if (pending_signals && !input_blocked_p ())=.  Upstream never runs Lisp with input blocked, but here GTK's event loop runs it: =xg_select= blocks input around =g_main_context_dispatch=, and that is where D-Bus calls arrive.  =gobble_input= cannot read then and only sets =pending_signals= again, so every =maybe_quit= made four system calls to re-arm the timers.  Lisp run from a D-Bus call that matched many regexps or loaded packages took about ten times as long, most of it in the kernel.  The signals are handled by =unblock_input= when the block ends.
+
+Re-apply on merge: the one condition.  =cmacs-glib-dispatch-no-signals-under-blocked-input= in =test/cmacs/cmacs-glib-dispatch-tests.el= fails without it.
+
 ** src/process.c --- GLib event-loop hooks
 
 cmacs does *not* replace Emacs's event loop; it hooks Emacs's =pselect()=

@@ -17834,7 +17834,7 @@ below compiles out.
 
 @menu
 * Upstream Generated Files::    Build artifacts that auto-pick-up cmacs.
-* Upstream C Sources::          emacs.c, process.c, pgtkterm.c, xwidget.c, lisp.h.
+* Upstream C Sources::          emacs.c, eval.c, process.c, pgtkterm.c, xwidget.c, lisp.h.
 * Upstream Build System::       configure.ac, config.in, epaths.in, Makefile.in.
 * Upstream Lisp::               lisp/startup.el.
 * Re-applying After a Merge::   How to restore the hunks.
@@ -17991,6 +17991,23 @@ Re-apply on merge: keep @code{*saved_cu = comp_u_lisp_obj;} inside the
 @code{if (!comp_u->loaded_once)} block, after the
 @code{xsignal1 (Qnative_lisp_file_inconsistent, ...)}.  Covered by
 @file{test/cmacs/cmacs-comp-tests.el}.
+
+@subsection src/eval.c --- no signal handling under blocked input
+
+@code{probably_quit} handles pending signals only while input is not
+blocked: @code{else if (pending_signals && !input_blocked_p ())}.  Upstream
+never runs Lisp with input blocked, but here GTK's event loop runs it:
+@code{xg_select} blocks input around @code{g_main_context_dispatch}, and
+that is where D-Bus calls arrive.  @code{gobble_input} cannot read then and
+only sets @code{pending_signals} again, so every @code{maybe_quit} made four
+system calls to re-arm the timers.  Lisp run from a D-Bus call that matched
+many regexps or loaded packages took about ten times as long, most of it in
+the kernel.  The signals are handled by @code{unblock_input} when the block
+ends.
+
+Re-apply on merge: the one condition.
+@code{cmacs-glib-dispatch-no-signals-under-blocked-input} in
+@file{test/cmacs/cmacs-glib-dispatch-tests.el} fails without it.
 
 @subsection src/process.c --- GLib event-loop hooks
 

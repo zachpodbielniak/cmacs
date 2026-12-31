@@ -858,6 +858,26 @@ for why that is not merely tidiness."
                        (file-name-nondirectory f)))))))
     (nreverse out)))
 
+(defun cmacs-brigade-plan--read-buffer (file)
+  "Return a new buffer visiting FILE in Org mode, having run no hooks.
+Not `find-file-noselect': to everything that hangs on it the user has
+opened a file.  Doom does its deferred setup then, dozens of packages,
+and this runs while the brigade loads, which the first D-Bus or MCP call
+of a session can be what does."
+  (let ((buf (create-file-buffer file))
+        (org-inhibit-startup t)
+        done)
+    (unwind-protect
+        (with-current-buffer buf
+          (insert-file-contents file t)
+          (setq buffer-file-truename (abbreviate-file-name (file-truename file)))
+          (delay-mode-hooks (org-mode))
+          (setq done t)
+          buf)
+      (unless done
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf)))))
+
 ;;;###autoload
 (defun cmacs-brigade-plan-restore (&optional force)
   "Adopt every plan on disk, restoring each task's recorded state.
@@ -893,7 +913,7 @@ not be able to hide every other task you have."
             (let ((buf (find-buffer-visiting file))
                   (org-id-track-globally nil)
                   (org-agenda-files nil))
-              (with-current-buffer (or buf (find-file-noselect file t))
+              (with-current-buffer (or buf (cmacs-brigade-plan--read-buffer file))
                 (unless (derived-mode-p 'org-mode) (org-mode))
                 ;; Adopting must not look like an edit: it writes ids
                 ;; into entries that lack them, and a plan the user never
