@@ -61,6 +61,7 @@ Both are no-ops when Evil is absent, and defer their work with =with-eval-after-
 | Mode                             | Treatment                                             |
 |----------------------------------+-------------------------------------------------------|
 | =cmacs-transcribe-mode=          | intercept (copied)                                    |
+| =cmacs-transcribe-realtime-mode= | intercept (copied); motion stays Evil's               |
 | =cmacs-transcode-mode=           | intercept (copied)                                    |
 | =cmacs-imgedit-mode=             | intercept (copied)                                    |
 | =cmacs-vidstudio-mode=           | intercept (copied); =SPC= is the leader under Doom    |

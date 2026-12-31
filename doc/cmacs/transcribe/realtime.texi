@@ -1,0 +1,699 @@
+@c realtime.texi --- the live transcript
+@c Copyright (C) 2026 Zach Podbielniak
+@c SPDX-License-Identifier: AGPL-3.0-or-later
+@c
+@c Mirrors doc_org/cmacs/transcribe/realtime.org; change both.  A test,
+@c cmacs-transcribe-realtime-doc-tests.el, compares them with the code.
+
+@node CMacs Transcribe Realtime
+@chapter CMacs Transcribe Realtime: A Live Transcript of a Meeting
+
+@cindex live transcript
+@cindex transcribing a meeting
+@cindex meeting transcript
+@cindex recording what the speakers play
+@cindex output monitor
+@findex cmacs-transcribe-realtime
+
+@code{cmacs-transcribe-realtime} writes what is said into a buffer while it is
+said: what you say, from the microphone, and what everybody else says, from
+what your speakers play.  In a meeting you can look at it when you missed
+something, scroll back without losing the live end, mark a moment, ask for a
+summary of the last five minutes, and at the end have the transcript, the
+recording and a summary as files.
+
+It is the live sibling of @code{cmacs-transcribe} (@pxref{CMacs Transcribe}),
+which works on finished files.  Everything is recognised on this machine.
+Nothing leaves it unless you ask for a summary from a model that runs
+somewhere else.
+
+@menu
+* Realtime Quick Start::          From the first word to the summary.
+* Realtime Requirements::         Models and programs.
+* Realtime Devices::              Microphones and outputs.
+* Realtime Buffer::               Keys, header line, following, Evil.
+* Realtime Text::                 Live words and corrections, models, echo.
+* Realtime Marks::                Bookmarks, notes, hearing a line again.
+* Realtime Speakers::             Labels, and speakers told apart.
+* Realtime Summaries::            Which model, which instructions.
+* Realtime Files::                What is kept, and after a crash.
+* Realtime Privacy::              Who can start it and who hears of it.
+* Realtime Options::              Every option and face.
+* Realtime Hooks::                When a session is finished.
+* Realtime Recipes::              Configurations to copy.
+* Realtime Troubleshooting::      Symptoms and what to do.
+* Realtime Internals::            For whoever changes it.
+@end menu
+
+@node Realtime Quick Start
+@section Quick start
+
+@enumerate
+@item
+Press @kbd{C-c v t} (@kbd{M-x cmacs-transcribe-realtime}).  Recording starts
+at once, on your default microphone and your default output.
+@item
+Text appears in the buffer.  Dimmed words are live and may still change;
+normal text is final.
+@item
+Press @kbd{C-c C-c} to pause, and again to go on.
+@item
+Press @kbd{C-c C-k} to stop.  The last words are recognised, the speakers are
+told apart, and the audio is saved.
+@item
+Press @kbd{C-c C-s} for a summary, during the meeting or after it.
+@end enumerate
+
+@example
+ ● TRANSCRIBING  00:12:41  ▅ default input  ▂ default output
+Meeting 2026-12-31 10:00
+
+[00:12:02] Them: So the migration is planned for the second week of January.
+[00:12:09] Me: Do we freeze the schema before that?
+[00:12:13] Them: Yes, from the fifth.  Can you tell the support team?
+[00:12:20] ★ Bookmark
+[00:12:24] Me: I will write to them today.
+Them: Perfect and the last point on the list is …
+@end example
+
+A prefix argument, @kbd{C-u C-c v t}, asks for a title first.  It names the
+session and its directory.
+
+@node Realtime Requirements
+@section What it needs
+
+@itemize @bullet
+@item
+A build with @option{--with-cmacs-transcribe} and @option{--with-cmacs-audio},
+both on by default, and PipeWire or PulseAudio.
+@item
+A speech model.  @kbd{M-x cmacs-speech} shows what is installed and downloads
+more.
+@item
+@code{ffmpeg}, for the @file{.ogg} and for playing a line.
+@item
+@code{pactl}, for choosing devices by name.  The defaults work without it.
+@end itemize
+
+@multitable @columnfractions .20 .45 .35
+@headitem Component @tab Used for @tab A model that works
+@item @code{stt-live} @tab The final text of each utterance @tab whisper @code{ggml-base.en.bin}, or a larger one
+@item @code{stt-stream} @tab Words while they are spoken @tab @code{sherpa-onnx-streaming-zipformer-en-20M-2023-02-17}
+@item @code{vad} @tab Where an utterance starts and ends @tab @code{ggml-silero-v6.2.0.bin}
+@item @code{diarize} @tab Telling speakers apart afterwards @tab @code{sherpa-onnx-reverb-diarization-v1}
+@item @code{punctuate} @tab Punctuation, in @code{streaming} mode only @tab @code{sherpa-onnx-online-punct-en-2024-08-06}
+@end multitable
+
+@code{stt-stream}, @code{diarize} and @code{punctuate} are done by
+sherpa-onnx, so they need a build with @option{--with-cmacs-sherpa}, which is
+skipped when @code{onnxruntime-devel} is not installed.  A build without it
+still transcribes, with whisper, in @code{sentences} mode.
+
+Only one of the first two is required.  Without a @code{vad} model loudness is
+used instead, which is worse in a noisy room.
+
+On Fedora the packages are @code{ffmpeg-free}, @code{pulseaudio-utils} and
+@code{pipewire-gstreamer}.
+
+@node Realtime Devices
+@section Choosing what to listen to
+
+@subsection The defaults
+
+@code{cmacs-transcribe-realtime} listens to
+@code{cmacs-transcribe-realtime-inputs} and
+@code{cmacs-transcribe-realtime-outputs}.  Both are @code{(default)}: one
+microphone and one output.
+
+@itemize @bullet
+@item
+The default input is @code{cmacs-voice-device} or
+@code{cmacs-audio-default-device} when you have set one of them, and otherwise
+the default source of the system.
+@item
+The default output is the default sink of the system.  PipeWire follows it:
+plug in a headset during the meeting and the transcript goes on with it.
+@end itemize
+
+An output is recorded through its @dfn{monitor}, a copy of what it plays.  So
+it does not matter which program the meeting is in, and also not whether it is
+a browser, but everything else that output plays is heard as well, music and
+notification sounds included.
+
+@subsection Choosing for one session
+
+@findex cmacs-transcribe-realtime-specific
+@kbd{C-c v T} (@kbd{M-x cmacs-transcribe-realtime-specific}) asks for the
+inputs and then the outputs, by their description.  Each list starts with the
+default device and @code{none}; separate several with @code{;}.  Choose
+@code{none} for the output to dictate minutes, or @code{none} for the input to
+transcribe a talk you only listen to.  @code{none} for both is refused.
+
+@subsection Naming devices in your configuration
+
+@findex cmacs-transcribe-realtime-devices
+@kbd{M-x cmacs-transcribe-realtime-devices} lists every input and output with
+the name to use:
+
+@lisp
+;; The microphone on the desk, and two outputs: speakers and headset.
+(setq cmacs-transcribe-realtime-inputs
+      '("alsa_input.usb-audio-technica_AT2020USB_-00.analog-stereo")
+      cmacs-transcribe-realtime-outputs
+      '(default "alsa_output.usb-Generic_USB_Audio-00.analog-stereo"))
+@end lisp
+
+A device you name is recorded or nothing is.  If it does not exist, starting
+is refused.  If it disappears during the meeting, a line says so, it is tried
+again every few seconds, and the other devices go on.  It is never replaced by
+another microphone.
+
+Several microphones in one room all hear you, so each of your sentences then
+appears once for each of them.  Name one.
+
+@node Realtime Buffer
+@section The buffer
+
+@subsection Keys
+
+@table @asis
+@item @kbd{C-c C-c} (@code{cmacs-transcribe-realtime-toggle})
+@kindex C-c C-c @r{(live transcript)}
+@findex cmacs-transcribe-realtime-toggle
+Pause, or go on.  Paused, the devices are closed.
+@item @kbd{C-c C-k} (@code{cmacs-transcribe-realtime-stop})
+@kindex C-c C-k @r{(live transcript)}
+@findex cmacs-transcribe-realtime-stop
+Stop and finish the files; asks first.
+@item @kbd{C-c C-s} (@code{cmacs-transcribe-realtime-summarize})
+@kindex C-c C-s @r{(live transcript)}
+@findex cmacs-transcribe-realtime-summarize
+Summarise with the default model; with @kbd{C-u}, ask which.
+@item @kbd{s} (@code{cmacs-transcribe-realtime-summarize})
+@kindex s @r{(live transcript)}
+@findex cmacs-transcribe-realtime-summarize
+The same.
+@item @kbd{C-c C-S-s} (@code{cmacs-transcribe-realtime-summarize-with})
+@kindex C-c C-S-s @r{(live transcript)}
+@findex cmacs-transcribe-realtime-summarize-with
+Summarise, asking for the provider and the model.
+@item @kbd{S} (@code{cmacs-transcribe-realtime-summarize-with})
+@kindex S @r{(live transcript)}
+@findex cmacs-transcribe-realtime-summarize-with
+The same, for terminals, which cannot send @kbd{C-S-s}.
+@item @kbd{RET} (@code{cmacs-transcribe-realtime-play})
+@kindex RET @r{(live transcript)}
+@findex cmacs-transcribe-realtime-play
+Play the recording from this line; while it plays, stop it.
+@item @kbd{m} (@code{cmacs-transcribe-realtime-bookmark})
+@kindex m @r{(live transcript)}
+@findex cmacs-transcribe-realtime-bookmark
+Mark this moment.
+@item @kbd{a} (@code{cmacs-transcribe-realtime-note})
+@kindex a @r{(live transcript)}
+@findex cmacs-transcribe-realtime-note
+Add a note of your own.
+@item @kbd{c} (@code{cmacs-transcribe-realtime-catch-up})
+@kindex c @r{(live transcript)}
+@findex cmacs-transcribe-realtime-catch-up
+Summarise the last minutes; a prefix argument says how many.
+@item @kbd{F} (@code{cmacs-transcribe-realtime-toggle-follow})
+@kindex F @r{(live transcript)}
+@findex cmacs-transcribe-realtime-toggle-follow
+Turn following new text on or off.
+@item @kbd{o} (@code{cmacs-transcribe-realtime-open-file})
+@kindex o @r{(live transcript)}
+@findex cmacs-transcribe-realtime-open-file
+Visit @file{transcript.org}.
+@item @kbd{?} (@code{cmacs-transcribe-realtime-help})
+@kindex ? @r{(live transcript)}
+@findex cmacs-transcribe-realtime-help
+Describe the keys.
+@item @kbd{q} (@code{quit-window})
+@kindex q @r{(live transcript)}
+@findex quit-window
+Put the buffer away.  Recording goes on.
+@end table
+
+@vindex display-buffer-alist @r{(live transcript)}
+The buffer opens in the selected window and splits nothing.  To have it
+elsewhere, say so in @code{display-buffer-alist}:
+
+@lisp
+;; Beside what you are working on.
+(add-to-list 'display-buffer-alist
+             '("\\`\\*live transcript: " display-buffer-in-direction
+               (direction . right)))
+@end lisp
+
+@kbd{C-c v t} brings the buffer back from anywhere.  Killing the buffer of a
+running session asks, and then finishes it in the background.
+
+@subsection The header line
+
+@itemize @bullet
+@item
+@code{● TRANSCRIBING}, @code{⏸ PAUSED}, @code{FINISHING} with what is being
+done, or @code{■ DONE}.
+@item
+The time recorded.  Pauses are not part of it.
+@item
+Each device with how loud it is.  A bar that never moves is a device that
+hears nothing.  A red @code{!} is one that delivers nothing at all.
+@item
+@code{12 s behind} when recognition cannot keep up.  Nothing is lost; it
+catches up in the next pause.
+@end itemize
+
+@subsection Following and reading back
+
+The window follows new text while point is at the end.  Move up and it stays
+where you are while text goes on arriving below; go to the end and it follows
+again.  @kbd{F} stops it from following altogether.
+
+@subsection Evil and Doom Emacs
+
+The buffer starts in normal state.  Motion is Evil's own: @kbd{h}, @kbd{j},
+@kbd{k}, @kbd{l}, @kbd{gg}, @kbd{G}, @kbd{/}, @kbd{n} and so on, and visual
+state and @kbd{y} copy text.  The single keys in the table above win over Evil
+and @code{evil-snipe}, as described in Evil and Doom (@pxref{Evil and Doom}).
+
+Under Doom the commands are also on the localleader, @kbd{SPC m}: @kbd{p}
+pause, @kbd{k} stop, @kbd{s} and @kbd{S} summary, @kbd{c} catch up, @kbd{m}
+bookmark, @kbd{a} note, @kbd{r} play, @kbd{f} follow, @kbd{o} open the file.
+
+@node Realtime Text
+@section How the text is made
+
+@code{cmacs-transcribe-realtime-text-mode} chooses between three ways:
+
+@multitable @columnfractions .20 .45 .35
+@headitem Mode @tab You see @tab Costs
+@item @code{corrected} @tab Dimmed words as they are spoken, replaced by better text after each pause @tab Two models per device while someone speaks
+@item @code{sentences} @tab Nothing until the speaker pauses, then the final text @tab One model, after each utterance
+@item @code{streaming} @tab Words as they are spoken, final as they are @tab One small model all the time
+@end multitable
+
+@code{corrected} is the default.  An utterance ends after 0.6 seconds of
+quiet, or after 20 seconds if there is none, at the quietest moment of the
+last five.  In @code{corrected} and @code{sentences} the whole utterance is
+then given to the offline model, which hears it in context and is considerably
+more accurate.
+
+When a mode needs a model that is not installed, another mode is used and the
+first line of the transcript says so.
+
+@subsection Choosing engines and models
+
+The feature is called @code{transcribe-realtime} in the speech layer, so it
+can have models of its own (see Speech (@pxref{CMacs Speech})).  In @kbd{M-x
+cmacs-speech}, or in your configuration:
+
+@lisp
+;; A larger whisper model for meetings only; dictation keeps its own.
+(cmacs-speech-set 'stt-live 'whisper
+                  :feature 'transcribe-realtime
+                  :model "ggml-small.en.bin")
+@end lisp
+
+A larger model is more accurate and takes longer.  If the header line keeps
+saying that it is behind, take a smaller one or give it more @code{:threads}.
+
+@subsection Echo
+
+Without headphones the microphone hears the speakers, and what the others say
+would appear twice, once as you.  An input line is dropped when at least
+@code{cmacs-transcribe-realtime-echo-similarity} of its words (0.7) were said
+in the same order on an output at the same time.  What you say while they
+speak is kept.
+
+This compares text, so it is not perfect: if you repeat somebody's sentence
+word for word while they say it, your copy is dropped.  With headphones set it
+to nil.  For real echo cancellation see
+@code{cmacs-voice-loop-echo-cancel-config} in the voice loop (@pxref{CMacs
+Whisper}).
+
+@node Realtime Marks
+@section Marks, playback and catching up
+
+@itemize @bullet
+@item
+@kbd{m} puts a bookmark at this moment.  @kbd{a} asks for a note and puts it
+at the moment you pressed the key, not when you finished typing.  Both are
+listed again under @dfn{Marked} at the top of @file{transcript.org}, and the
+summary is told that they matter to you.  After the session they go to the
+line at point.
+@item
+@kbd{RET} plays the recording from the line at point, for
+@code{cmacs-transcribe-realtime-play-seconds}.  On a bookmark or a note it
+starts ten seconds earlier, because a mark is made after what it is about.  It
+works while recording: the transcript goes on, and what is played is
+recognised as a replay and left out.
+@item
+@kbd{c} opens a short answer to "what did I miss": what was asked of you
+first, then what was said and decided in the last
+@code{cmacs-transcribe-realtime-catch-up-minutes}.
+@end itemize
+
+@node Realtime Speakers
+@section Who is speaking
+
+While the meeting goes on there are two labels: yours for the inputs and one
+for the outputs.  @code{cmacs-transcribe-realtime-labels} changes them.
+
+After you stop, the output side is split by voice and its lines become
+@code{Speaker 1}, @code{Speaker 2} and so on, numbered in the order in which
+they first speak.  With one voice the label stays @code{Them}.  It is not done
+with more than one output, or without a @code{diarize} model.
+
+It can take minutes after a long meeting.  Emacs stays usable, and @kbd{C-c
+C-k} skips it.  Set @code{cmacs-transcribe-realtime-diarize} to nil to never
+do it.
+
+@node Realtime Summaries
+@section Summaries
+
+@kbd{C-c C-s} sends the transcript to a model and shows the answer in an Org
+buffer as it arrives.  Each answer is also saved, as @file{summary.org}, then
+@file{summary-2.org} and so on; none is ever overwritten.  In the answer's
+window @kbd{C-c C-c} asks a follow-up question and @kbd{C-c C-p} turns it into
+a chat.
+
+@itemize @bullet
+@item
+The model is that of @code{cmacs-transcribe-summary-provider} and
+@code{cmacs-transcribe-summary-model} when they are set, and otherwise
+@code{cmacs-ai-default-provider} and @code{cmacs-ai-default-model}.
+@item
+@kbd{C-c C-S-s}, @kbd{S} and @kbd{C-u C-c C-s} ask for both.
+@item
+The instructions are the @code{meeting} template of
+@code{cmacs-transcribe-summary-templates}: decisions, action items, open
+questions.  @code{cmacs-transcribe-realtime-summary-type} picks another one,
+and you can add your own.
+@item
+@code{cmacs-transcribe-realtime-auto-summarize} asks for it by itself when a
+session is finished.
+@end itemize
+
+A provider that is not on this machine receives the whole transcript,
+including what other people said.  With @code{ollama} it stays here:
+
+@lisp
+(setq cmacs-transcribe-summary-provider 'ollama
+      cmacs-transcribe-summary-model "qwen3.5:9b")
+@end lisp
+
+@node Realtime Files
+@section Files
+
+Each session has a directory of its own in
+@code{cmacs-transcribe-realtime-directory}:
+
+@example
+~/Documents/recordings/meetings/2026-12-31_10-00_weekly_sync/
+    transcript.org      the transcript, written every few seconds
+    audio.ogg           all devices mixed, Opus, about 15 MB an hour
+    summary.org         one for each summary
+@end example
+
+@itemize @bullet
+@item
+The directory and the files can be read by you only.
+@item
+@file{transcript.org} is written while the meeting goes on, so it can be
+opened or searched at any time.  If you edit it meanwhile it is left alone,
+and the session goes on in @file{transcript-2.org}.
+@item
+The times in it are positions in @file{audio.ogg}, also when
+@code{cmacs-transcribe-realtime-timestamps} shows the time of day in the
+buffer.
+@item
+While recording, the audio is kept unpacked in @file{input-1.s16} and
+@file{output-1.s16}, about 115 MB an hour each.  They are deleted after
+@file{audio.ogg} has been made, and kept if that fails.
+@item
+With @code{cmacs-transcribe-realtime-save-audio} set to nil there is no
+@file{audio.ogg}, and the unpacked audio is deleted when the session is
+finished.
+@end itemize
+
+@subsection After a crash
+
+@findex cmacs-transcribe-realtime-recover
+If Emacs is killed or crashes, the audio up to the last second and the
+transcript up to the last few seconds are on disk.  The next
+@code{cmacs-transcribe-realtime} mentions it, and @kbd{M-x
+cmacs-transcribe-realtime-recover} finishes it: what was recorded but not yet
+recognised is recognised, and the audio is saved as usual.  Quitting Emacs
+during a session is the same.
+
+@node Realtime Privacy
+@section Privacy
+
+@itemize @bullet
+@item
+The mode line shows 🎤 while any device is open, whichever command opened it.
+A paused session has none open.
+@item
+Only you can start or resume it.  The commands refuse an agent, an MCP or
+D-Bus client, @code{emacsctl eval}, a timer and a hook, and there is no tool
+for it.
+@item
+The buffer is not among what a chat is told is on your screen.
+@item
+What is heard does not run voice commands and does not raise the speech events
+that start automation.  Somebody on the call cannot operate your computer by
+talking.
+@item
+The always-on voice loop is suspended while recording, so it does not answer
+the meeting.  Push-to-talk works.
+@item
+Recording people without telling them is illegal in many places, and rude in
+the rest.  Say that you are doing it.
+@end itemize
+
+@node Realtime Options
+@section Options
+
+@table @code
+@item cmacs-transcribe-realtime-inputs
+@vindex cmacs-transcribe-realtime-inputs
+Inputs to listen to: @code{default} or names.  nil is none.
+The default is @code{(default)}.
+@item cmacs-transcribe-realtime-outputs
+@vindex cmacs-transcribe-realtime-outputs
+Outputs to listen to, likewise.
+The default is @code{(default)}.
+@item cmacs-transcribe-realtime-text-mode
+@vindex cmacs-transcribe-realtime-text-mode
+@code{corrected}, @code{sentences} or @code{streaming}.
+The default is @code{corrected}.
+@item cmacs-transcribe-realtime-directory
+@vindex cmacs-transcribe-realtime-directory
+Where sessions are kept.
+The default is @code{"~/Documents/recordings/meetings/"}.
+@item cmacs-transcribe-realtime-save-audio
+@vindex cmacs-transcribe-realtime-save-audio
+Keep @file{audio.ogg}.
+The default is @code{t}.
+@item cmacs-transcribe-realtime-audio-bitrate
+@vindex cmacs-transcribe-realtime-audio-bitrate
+Its Opus bitrate.
+The default is @code{"32k"}.
+@item cmacs-transcribe-realtime-diarize
+@vindex cmacs-transcribe-realtime-diarize
+Tell speakers apart afterwards.
+The default is @code{t}.
+@item cmacs-transcribe-realtime-labels
+@vindex cmacs-transcribe-realtime-labels
+What lines are labelled.
+The default is @code{((input . "Me") (output . "Them"))}.
+@item cmacs-transcribe-realtime-echo-similarity
+@vindex cmacs-transcribe-realtime-echo-similarity
+Share of words that makes a line an echo.  nil keeps every line.
+The default is @code{0.7}.
+@item cmacs-transcribe-realtime-catch-up-minutes
+@vindex cmacs-transcribe-realtime-catch-up-minutes
+Minutes that @kbd{c} summarises.
+The default is @code{5}.
+@item cmacs-transcribe-realtime-play-seconds
+@vindex cmacs-transcribe-realtime-play-seconds
+Seconds that @kbd{RET} plays.
+The default is @code{30}.
+@item cmacs-transcribe-realtime-summary-type
+@vindex cmacs-transcribe-realtime-summary-type
+Key in @code{cmacs-transcribe-summary-templates}.
+The default is @code{meeting}.
+@item cmacs-transcribe-realtime-auto-summarize
+@vindex cmacs-transcribe-realtime-auto-summarize
+Summarise without being asked.
+The default is @code{nil}.
+@item cmacs-transcribe-realtime-timestamps
+@vindex cmacs-transcribe-realtime-timestamps
+Show the @code{elapsed} time or the @code{clock} in the buffer.
+The default is @code{elapsed}.
+@end table
+
+The faces are @code{cmacs-transcribe-realtime-time},
+@code{cmacs-transcribe-realtime-input},
+@code{cmacs-transcribe-realtime-output},
+@code{cmacs-transcribe-realtime-partial} (live words),
+@code{cmacs-transcribe-realtime-mark}, @code{cmacs-transcribe-realtime-event}
+(pauses and device messages) and @code{cmacs-transcribe-realtime-recording}
+(the header line).
+
+@node Realtime Hooks
+@section Hooks
+
+When a session is finished two abnormal hooks run, each with one plist:
+@code{cmacs-transcribe-after-transcription-functions}, which also runs for
+@code{cmacs-transcribe} files, and then
+@code{cmacs-transcribe-realtime-finished-functions}, which runs only here.
+
+@itemize @bullet
+@item
+The keys are those in the reference (@pxref{Transcribe Hooks}).
+@code{:source} is @code{"cmacs-transcribe-realtime"}, @code{:text-file} is
+@file{transcript.org}, and @code{:input-file} is @file{audio.ogg}, or the
+transcript when no audio is kept.  There is no @code{:file-hash}.
+@item
+Each of the @code{:segments} also has a @code{:speaker}.
+@item
+In addition there are @code{:directory}, @code{:title} and @code{:notes}, a
+list of @code{((:start . MS) (:kind . bookmark) (:text . nil))}, where the
+kind can also be @code{note}.
+@end itemize
+
+@node Realtime Recipes
+@section Recipes
+
+@subsection Only what you hear, without audio
+
+@lisp
+(setq cmacs-transcribe-realtime-inputs nil
+      cmacs-transcribe-realtime-save-audio nil)
+@end lisp
+
+@subsection Less CPU on battery
+
+@lisp
+(setq cmacs-transcribe-realtime-text-mode 'sentences
+      cmacs-transcribe-realtime-diarize nil)
+@end lisp
+
+@subsection A note in your inbox for each meeting
+
+@lisp
+(add-hook 'cmacs-transcribe-realtime-finished-functions
+          (lambda (info)
+            (let ((file (expand-file-name
+                         (concat (file-name-nondirectory (plist-get info :directory))
+                                 ".org")
+                         "~/Documents/notes/00_inbox/")))
+              (unless (file-exists-p file)
+                (with-temp-file file
+                  (insert "#+title: " (plist-get info :title) "\n\n"
+                          "- [[file:" (plist-get info :text-file) "][Transcript]]\n"
+                          "- [[file:" (plist-get info :input-file) "][Recording]]\n"))))))
+@end lisp
+
+@subsection A template of your own
+
+@lisp
+(with-eval-after-load 'cmacs-transcribe
+  (add-to-list 'cmacs-transcribe-summary-templates
+               '(customer-call . "Summarise this customer call in Org markup: \
+the problem in one line, what was tried, what we promised and by when.")))
+(setq cmacs-transcribe-realtime-summary-type 'customer-call)
+@end lisp
+
+@node Realtime Troubleshooting
+@section When something is wrong
+
+@itemize @bullet
+@item
+@strong{A mode hook failed: @dots{}} in the echo area.  A function another
+package put on @code{after-change-major-mode-hook} or
+@code{special-mode-hook} signalled an error in the transcript's buffer.  The
+recording is not affected.
+@item
+@strong{Nothing from the others.}  The meeting plays to an output that is not
+the default one.  Look at the bar in the header line while they speak, then
+choose the right output with @kbd{C-c v T}.
+@item
+@strong{Everything the others say appears twice.}  That is echo that was heard
+too differently to be recognised as one.  Lower
+@code{cmacs-transcribe-realtime-echo-similarity}, or use headphones.
+@item
+@strong{A line of mine is missing.}  It was taken for an echo.  Raise
+@code{cmacs-transcribe-realtime-echo-similarity}.
+@item
+@strong{Every line appears once for each microphone.}  Listen to one of them
+only.
+@item
+@strong{No dimmed words.}  The mode is @code{sentences}, there is no
+@code{stt-stream} model, or cmacs was built without sherpa
+(@code{IS-CMACS-SHERPA} is nil); the first line says so.  They also stop while
+recognition is far behind.
+@item
+@strong{It keeps falling behind.}  Take a smaller @code{stt-live} model or
+give it more threads.  Look at @kbd{M-x cmacs-speech-describe}.
+@item
+@strong{"nothing arrives from ..."}  The device was unplugged or another
+program holds it.  It is tried again until it answers.
+@item
+@strong{Words nobody said in a silence.}  whisper invents text for noise.
+Install a @code{vad} model, or a larger @code{stt-live} one.
+@item
+@strong{No @file{audio.ogg}.}  The last line of the transcript says why.
+Install ffmpeg with Opus, then run @kbd{M-x
+cmacs-transcribe-realtime-recover}.
+@item
+@strong{Anything else.}  Errors are in the buffer
+@code{*cmacs-transcribe-log*}.
+@end itemize
+
+@node Realtime Internals
+@section How it works
+
+For whoever changes it.  All of it is in
+@file{lisp/cmacs/cmacs-transcribe-realtime.el}, whose commentary says the same
+in short.
+
+@itemize @bullet
+@item
+@strong{Taps.}  Each device is a capture of its own,
+@code{cmacs-voice-tap-open} in @file{cmacs-voice.el}, beside the one of the
+voice engine.  An output is captured with @code{:monitor} of
+@code{cmacs-audio--capture-open-1} (see Audio (@pxref{CMacs Audio})).  The
+session also acquires the microphone as an @code{:external} owner, which is
+what suspends the voice loop.
+@item
+@strong{One clock.}  A timer reads every tap five times a second.  A source
+that is more than 0.6 seconds behind the session's clock is padded with
+silence.  So a byte offset, a time in the transcript and a position in
+@file{audio.ogg} are the same for every source.  Paused time, and time the
+machine was asleep, is taken out of the clock.
+@item
+@strong{Cutting.}  Audio goes to a voice activity detector in frames of 32 ms,
+on a worker thread.  Three voiced frames in a row start an utterance, with 0.4
+seconds from before them.
+@item
+@strong{Recognising.}  Finished utterances wait in one queue and are
+recognised one at a time, in order.  When more than three wait, live words are
+no longer computed.  Audio is never dropped.
+@item
+@strong{Entries.}  The transcript is a list of structs, sorted by start time.
+The buffer, the Org file, the prompt and the recovery state are all made from
+it.  Text that is not final is only in an overlay at the end of the buffer.
+@item
+@strong{Stages.}  Stopping goes through draining, speakers and encoding.  Each
+is asynchronous, and the unpacked audio is deleted only after the last one
+succeeded.
+@item
+@strong{Tests.}  @file{test/cmacs/cmacs-transcribe-realtime-tests.el} runs
+sessions with fake devices, recognizers and a fake clock.
+@file{test/cmacs/cmacs-transcribe-realtime-doc-tests.el} fails when a command,
+option or key is missing from this page or from the Info manual.
+@end itemize

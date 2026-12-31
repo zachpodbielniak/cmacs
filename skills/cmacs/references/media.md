@@ -182,6 +182,25 @@ Queue settings are seeded from these customs once per session. Changing a settin
 
 The single-file MCP tool is `transcribe` (`audio_path*`, `language backend model diarize`), or `emacsctl tool audio transcribe --audio-path FILE`. It is documented in `voice-speech.md`.
 
+## transcribe-realtime (live transcript of a meeting)
+
+`M-x cmacs-transcribe-realtime` (`C-c v t`) transcribes the default microphone ("Me") and what the default output plays ("Them") into a buffer while it is said. `cmacs-transcribe-realtime-specific` (`C-c v T`) picks the devices for one session, each side can be `none`. `cmacs-transcribe-realtime-recover` finishes one that a crash interrupted.
+
+- **Only the user can start or resume it.** Agents, MCP, D-Bus, `emacsctl eval`, timers and hooks are refused, and there is no tool for it. Tell the user the command instead.
+- **Keys:** `C-c C-c` pause/continue, `C-c C-k` stop, `C-c C-s` or `s` summary, `C-c C-S-s` or `S` summary asking for the model, `RET` play from the line, `m` bookmark, `a` note, `c` catch me up, `F` follow, `o` open the file, `q` bury (goes on recording).
+- **Files:** `~/Documents/recordings/meetings/<date>_<title>/` with `transcript.org`, `audio.ogg`, `summary.org`. Reading those is fine; the live buffer is hidden from `current_view`.
+- **Options** (`cmacs-transcribe-realtime-*`): `-inputs`, `-outputs` (`(default)` or device names from `M-x cmacs-transcribe-realtime-devices`, nil = none), `-text-mode` (`corrected`, `sentences`, `streaming`), `-directory`, `-save-audio`, `-audio-bitrate`, `-diarize`, `-labels`, `-echo-similarity`, `-catch-up-minutes`, `-play-seconds`, `-summary-type`, `-auto-summarize`, `-timestamps`. Models: speech feature `transcribe-realtime`. Summary model: `cmacs-transcribe-summary-provider` / `-model`, else the cmacs-ai defaults.
+- **Hooks:** `cmacs-transcribe-after-transcription-functions` (`:source` is `"cmacs-transcribe-realtime"`) and `cmacs-transcribe-realtime-finished-functions`, which adds `:directory`, `:title`, `:notes`.
+
+```elisp
+;;; -*- lexical-binding: t; -*-
+(setq cmacs-transcribe-realtime-text-mode 'sentences   ; less CPU
+      cmacs-transcribe-realtime-outputs '(default)
+      cmacs-transcribe-summary-provider 'ollama)       ; stays on this machine
+(cmacs-speech-set 'stt-live 'whisper :feature 'transcribe-realtime
+                  :model "ggml-small.en.bin")
+```
+
 ## Video overlay (`cmacs/video`, GStreamer `playbin3`, pgtk)
 
 - Inline: `#+BEGIN_VIDEO :src URI :width :height :autoplay :loop :start :audio :volume :insecure :ca-file :latency` in Org.
@@ -199,6 +218,6 @@ emacsctl tool video list          # then MCP video_snapshot {"handle": N}
 
 - `doc_org/cmacs/cmacs-imgedit.org`, `doc_org/cmacs/cmacs-vidstudio.org`
 - `doc_org/cmacs/transcode/index.org`, `doc_org/cmacs/transcode/reference.org`
-- `doc_org/cmacs/transcribe/index.org`, `doc_org/cmacs/transcribe/reference.org`
+- `doc_org/cmacs/transcribe/index.org`, `doc_org/cmacs/transcribe/reference.org`, `doc_org/cmacs/transcribe/realtime.org`
 - `doc_org/cmacs/cmacs-video.org`
 - `lisp/cmacs/cmacs-media-menu.el`, `cmacs-imgedit-tools.el`, `cmacs-vidstudio-tools.el`, `cmacs-video-tools.el`

@@ -184,6 +184,7 @@ cmacs queue buffer under Doom."
   ;; in the per-state auxiliary keymaps installed with `evil-define-key*',
   ;; so the expected set is read from there instead of the base map.
   '((cmacs-transcribe      cmacs-transcribe-mode-map)
+    (cmacs-transcribe-realtime cmacs-transcribe-realtime-mode-map)
     (cmacs-transcode       cmacs-transcode-mode-map)
     (cmacs-calculator-menu cmacs-calculator-menu-mode-map)
     (cmacs-calculator-chart cmacs-calculator-chart-mode-map)

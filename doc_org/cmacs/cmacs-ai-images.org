@@ -38,7 +38,7 @@ and anything that takes images takes a list of them (one plist alone is accepted
 | =(cmacs-ai-session-append-message SESSION 'user TEXT IMAGES)=    | fourth, user only |
 | =(cmacs-ai--call PROMPT PROVIDER SYSTEM MODEL EXECUTOR MAX-TOKENS IMAGES)= | seventh |
 | =(cmacs-ai-harness-send-input HANDLE LINE IMAGES)=        | third                |
-| =(cmacs-ai-textops-stream TITLE SUBTITLE SYSTEM PROMPT RETRY IMAGES)= | sixth   |
+| =(cmacs-ai-textops-stream TITLE SUBTITLE SYSTEM PROMPT RETRY IMAGES DONE)= | sixth   |
 
 The C reads and checks each one at the DEFUN boundary, on the main thread, before anything is added to a conversation:
 

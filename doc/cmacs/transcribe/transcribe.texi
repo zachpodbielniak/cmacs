@@ -41,6 +41,10 @@ needs @option{--with-cmacs-whisper} plus podman/docker or a host
 @command{ffmpeg} (and @option{--with-cmacs-ai} for summaries).  The build flag is
 exposed as @code{IS-CMACS-TRANSCRIBE} and @code{(cmacs-feature-p 'transcribe)}.
 
+To transcribe a meeting @emph{while it goes on}, from the microphone and
+the speakers, use @kbd{M-x cmacs-transcribe-realtime}
+(@pxref{CMacs Transcribe Realtime}).
+
 @menu
 * Transcribe Quick Start::      Open the queue and run it.
 * Transcribe Queue Buffer::     The control panel and status view.

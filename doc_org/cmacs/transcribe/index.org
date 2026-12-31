@@ -28,6 +28,8 @@ It is a *pure-Elisp subsystem* (no C of its own).  Enable it with
 =--with-cmacs-ai= for summaries).  The build flag is exposed as
 =IS-CMACS-TRANSCRIBE= and =(cmacs-feature-p 'transcribe)=.
 
+To transcribe a meeting *while it goes on*, from the microphone and the speakers, use =M-x cmacs-transcribe-realtime=: see [[file:realtime.org][the live transcript]].
+
 See also [[file:reference.org][the option, output, and hook reference]].
 
 * Quick start

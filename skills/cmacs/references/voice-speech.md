@@ -18,7 +18,7 @@ Rule: never open the mic yourself; everything but `cmacs-audio-record-to-file` g
 ## Components and features
 
 - Components: `stt`, `stt-live`, `stt-stream`, `wake`, `vad`, `tts`, `diarize`, `speaker-id`, `punctuate`, `lang-id`, `audio-tag`, `denoise`, `separate`.
-- Features (consumers): `voice-loop`, `dictate`, `voice-commands`, `ai-voice`, `brigade`, `vr`, `gowl-macro`, `transcribe`, `secondbrain`, `meeting`, `libreclaw`, `audio-org`, `rpc`, `reader`. RPC callers resolve as feature `rpc`.
+- Features (consumers): `voice-loop`, `dictate`, `voice-commands`, `ai-voice`, `brigade`, `vr`, `gowl-macro`, `transcribe`, `transcribe-realtime` (raises no speech events), `secondbrain`, `meeting`, `libreclaw`, `audio-org`, `rpc`, `reader`. RPC callers resolve as feature `rpc`.
 
 Precedence, highest first: `cmacs-speech-with-config` around a call > session override (settings buffer `o`, or `speech_set` over RPC) > init.el (`cmacs-speech-config` / `cmacs-speech-set`) > `cmacs-speech-state-file` (`~/.config/cmacs/speech.eld`) > `auto` (`cmacs-speech-auto-preference`). `auto` keeps whisper for STT/VAD until a sherpa model for that component is installed. `M-x cmacs-speech-describe` says which layer answered.
 
@@ -108,6 +108,7 @@ PCM = unibyte S16LE mono, 16 kHz unless `:rate`. Convert with `cmacs-speech-read
 - Streaming clients (the loop) yield to exclusive push-to-talk clients; `cmacs-voice-ptt-stops-speech` silences TTS when PTT starts.
 - PTT: `cmacs-voice-ptt-start` ID `&key max-seconds on-timeout preempt`, `cmacs-voice-ptt-stop` (returns PCM), `cmacs-voice-ptt-cancel`, `cmacs-voice-ptt-active-p`.
 - `cmacs-voice-transcribe` PCM CB (wipes PCM after), `cmacs-voice-speak` TEXT `&optional` VOICE (ordered queue), `cmacs-voice-stop-speaking`, `cmacs-voice-run-later`. State: `cmacs-voice-owner`, `cmacs-voice-mic-open-p`, hook `cmacs-voice-owner-change-functions`.
+- Taps, several devices at once: `cmacs-voice-tap-open` `&optional` DEVICE MONITOR (MONITOR = record what output DEVICE plays; nil = default), `cmacs-voice-tap-read` (PCM, `""` when nothing new, nil when failed), `cmacs-voice-tap-close`. A named device is recorded or nothing is.
 
 ## Keys under `C-c v` (`cmacs-voice-map`)
 
@@ -116,6 +117,7 @@ PCM = unibyte S16LE mono, 16 kHz unless `:rate`. Convert with `cmacs-speech-read
 | `d` | `cmacs-whisper-dictate` (toggle dictation at point; streams with `cmacs-whisper-dictate-streaming`) |
 | `s` / `S` | `cmacs-piper-speak-region` / `cmacs-piper-stop` |
 | `r` `R` `p` `x` | `cmacs-audio-record-to-file` / `-finish-recording` / `-play-file` / `-stop-all` (also ends dictation and turns the voice loop off) |
+| `t` / `T` | `cmacs-transcribe-realtime` / `-specific`: live transcript of mic + speakers (see `media.md`) |
 | `l` / `j` | `cmacs-voice-loop-mode` / `cmacs-voice-loop-listen-now` |
 | `v` / `?` | `cmacs-voice-command` (PTT command) / `cmacs-voice-commands-help` |
 | `,` | `cmacs-speech` settings |

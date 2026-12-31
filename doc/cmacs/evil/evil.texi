@@ -130,6 +130,7 @@ Emacs build behaves as if none of this existed.
 @multitable @columnfractions .45 .55
 @headitem Mode @tab Treatment
 @item @code{cmacs-transcribe-mode} @tab intercept (copied)
+@item @code{cmacs-transcribe-realtime-mode} @tab intercept (copied); motion stays Evil's
 @item @code{cmacs-transcode-mode} @tab intercept (copied)
 @item @code{cmacs-imgedit-mode} @tab intercept (copied)
 @item @code{cmacs-vidstudio-mode} @tab intercept; @key{SPC} is the Doom leader

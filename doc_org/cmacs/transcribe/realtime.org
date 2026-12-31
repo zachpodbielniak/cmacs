@@ -1,0 +1,321 @@
+#+TITLE: CMacs Transcribe Realtime — A Live Transcript of a Meeting
+#+AUTHOR: Zach Podbielniak
+#+OPTIONS: toc:2 num:nil
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+=cmacs-transcribe-realtime= writes what is said into a buffer while it is said: what you say, from the microphone, and what everybody else says, from what your speakers play.  In a meeting you can look at it when you missed something, scroll back without losing the live end, mark a moment, ask for a summary of the last five minutes, and at the end have the transcript, the recording and a summary as files.
+
+It is the live sibling of [[file:index.org][=cmacs-transcribe=]], which works on finished files.  Everything is recognised on this machine.  Nothing leaves it unless you ask for a summary from a model that runs somewhere else.
+
+* Quick start
+
+1. Press =C-c v t= (=M-x cmacs-transcribe-realtime=).  Recording starts at once, on your default microphone and your default output.
+2. Text appears in the buffer.  Dimmed words are live and may still change; normal text is final.
+3. Press =C-c C-c= to pause, and again to go on.
+4. Press =C-c C-k= to stop.  The last words are recognised, the speakers are told apart, and the audio is saved.
+5. Press =C-c C-s= for a summary, during the meeting or after it.
+
+#+begin_example
+ ● TRANSCRIBING  00:12:41  ▅ default input  ▂ default output
+Meeting 2026-12-31 10:00
+
+[00:12:02] Them: So the migration is planned for the second week of January.
+[00:12:09] Me: Do we freeze the schema before that?
+[00:12:13] Them: Yes, from the fifth.  Can you tell the support team?
+[00:12:20] ★ Bookmark
+[00:12:24] Me: I will write to them today.
+Them: Perfect and the last point on the list is …
+#+end_example
+
+A prefix argument, =C-u C-c v t=, asks for a title first.  It names the session and its directory.
+
+* What it needs
+
+- A build with =--with-cmacs-transcribe= and =--with-cmacs-audio=, both on by default, and PipeWire or PulseAudio.
+- A speech model.  =M-x cmacs-speech= shows what is installed and downloads more.
+- =ffmpeg=, for the =.ogg= and for playing a line.
+- =pactl=, for choosing devices by name.  The defaults work without it.
+
+| Component    | Used for                                | A model that works                              |
+|--------------+-----------------------------------------+-------------------------------------------------|
+| =stt-live=   | The final text of each utterance        | whisper =ggml-base.en.bin=, or a larger one     |
+| =stt-stream= | Words while they are spoken             | =sherpa-onnx-streaming-zipformer-en-20M-2023-02-17= |
+| =vad=        | Where an utterance starts and ends      | =ggml-silero-v6.2.0.bin=                        |
+| =diarize=    | Telling speakers apart afterwards       | =sherpa-onnx-reverb-diarization-v1=             |
+| =punctuate=  | Punctuation, in =streaming= mode only   | =sherpa-onnx-online-punct-en-2024-08-06=        |
+
+=stt-stream=, =diarize= and =punctuate= are done by sherpa-onnx, so they need a build with =--with-cmacs-sherpa=, which is skipped when =onnxruntime-devel= is not installed.  A build without it still transcribes, with whisper, in =sentences= mode.
+
+Only one of the first two is required.  Without a =vad= model loudness is used instead, which is worse in a noisy room.
+
+On Fedora the packages are =ffmpeg-free=, =pulseaudio-utils= and =pipewire-gstreamer=.
+
+* Choosing what to listen to
+
+** The defaults
+
+=cmacs-transcribe-realtime= listens to =cmacs-transcribe-realtime-inputs= and =cmacs-transcribe-realtime-outputs=.  Both are =(default)=: one microphone and one output.
+
+- The default input is =cmacs-voice-device= or =cmacs-audio-default-device= when you have set one of them, and otherwise the default source of the system.
+- The default output is the default sink of the system.  PipeWire follows it: plug in a headset during the meeting and the transcript goes on with it.
+
+An output is recorded through its /monitor/, a copy of what it plays.  So it does not matter which program the meeting is in, and also not whether it is a browser, but everything else that output plays is heard as well, music and notification sounds included.
+
+** Choosing for one session
+
+=C-c v T= (=M-x cmacs-transcribe-realtime-specific=) asks for the inputs and then the outputs, by their description.  Each list starts with the default device and =none=; separate several with =;=.  Choose =none= for the output to dictate minutes, or =none= for the input to transcribe a talk you only listen to.  =none= for both is refused.
+
+** Naming devices in your configuration
+
+=M-x cmacs-transcribe-realtime-devices= lists every input and output with the name to use:
+
+#+begin_src emacs-lisp
+;; The microphone on the desk, and two outputs: speakers and headset.
+(setq cmacs-transcribe-realtime-inputs
+      '("alsa_input.usb-audio-technica_AT2020USB_-00.analog-stereo")
+      cmacs-transcribe-realtime-outputs
+      '(default "alsa_output.usb-Generic_USB_Audio-00.analog-stereo"))
+#+end_src
+
+A device you name is recorded or nothing is.  If it does not exist, starting is refused.  If it disappears during the meeting, a line says so, it is tried again every few seconds, and the other devices go on.  It is never replaced by another microphone.
+
+Several microphones in one room all hear you, so each of your sentences then appears once for each of them.  Name one.
+
+* The buffer
+
+** Keys
+
+| Key           | Command                                      | Does                                                                     |
+|---------------+----------------------------------------------+--------------------------------------------------------------------------|
+| =C-c C-c=     | =cmacs-transcribe-realtime-toggle=           | Pause, or go on.  Paused, the devices are closed                         |
+| =C-c C-k=     | =cmacs-transcribe-realtime-stop=             | Stop and finish the files; asks first                                    |
+| =C-c C-s=     | =cmacs-transcribe-realtime-summarize=        | Summarise with the default model; with =C-u=, ask which                  |
+| =s=           | =cmacs-transcribe-realtime-summarize=        | The same                                                                 |
+| =C-c C-S-s=   | =cmacs-transcribe-realtime-summarize-with=   | Summarise, asking for the provider and the model                         |
+| =S=           | =cmacs-transcribe-realtime-summarize-with=   | The same, for terminals, which cannot send =C-S-s=                       |
+| =RET=         | =cmacs-transcribe-realtime-play=             | Play the recording from this line; while it plays, stop it               |
+| =m=           | =cmacs-transcribe-realtime-bookmark=         | Mark this moment                                                         |
+| =a=           | =cmacs-transcribe-realtime-note=             | Add a note of your own                                                   |
+| =c=           | =cmacs-transcribe-realtime-catch-up=         | Summarise the last minutes; a prefix argument says how many              |
+| =F=           | =cmacs-transcribe-realtime-toggle-follow=    | Turn following new text on or off                                        |
+| =o=           | =cmacs-transcribe-realtime-open-file=        | Visit =transcript.org=                                                   |
+| =?=           | =cmacs-transcribe-realtime-help=             | Describe the keys                                                        |
+| =q=           | =quit-window=                                | Put the buffer away.  Recording goes on                                  |
+
+The buffer opens in the selected window and splits nothing.  To have it elsewhere, say so in =display-buffer-alist=:
+
+#+begin_src emacs-lisp
+;; Beside what you are working on.
+(add-to-list 'display-buffer-alist
+             '("\\`\\*live transcript: " display-buffer-in-direction
+               (direction . right)))
+#+end_src
+
+=C-c v t= brings the buffer back from anywhere.  Killing the buffer of a running session asks, and then finishes it in the background.
+
+** The header line
+
+- =● TRANSCRIBING=, =⏸ PAUSED=, =FINISHING= with what is being done, or =■ DONE=.
+- The time recorded.  Pauses are not part of it.
+- Each device with how loud it is.  A bar that never moves is a device that hears nothing.  A red =!= is one that delivers nothing at all.
+- =12 s behind= when recognition cannot keep up.  Nothing is lost; it catches up in the next pause.
+
+** Following and reading back
+
+The window follows new text while point is at the end.  Move up and it stays where you are while text goes on arriving below; go to the end and it follows again.  =F= stops it from following altogether.
+
+** Evil and Doom Emacs
+
+The buffer starts in normal state.  Motion is Evil's own: =h=, =j=, =k=, =l=, =gg=, =G=, =/=, =n= and so on, and visual state and =y= copy text.  The single keys in the table above win over Evil and =evil-snipe=, as described in [[file:../evil.org][Evil and Doom]].
+
+Under Doom the commands are also on the localleader, =SPC m=: =p= pause, =k= stop, =s= and =S= summary, =c= catch up, =m= bookmark, =a= note, =r= play, =f= follow, =o= open the file.
+
+* How the text is made
+
+=cmacs-transcribe-realtime-text-mode= chooses between three ways:
+
+| Mode        | You see                                                                    | Costs                                      |
+|-------------+----------------------------------------------------------------------------+--------------------------------------------|
+| =corrected= | Dimmed words as they are spoken, replaced by better text after each pause  | Two models per device while someone speaks |
+| =sentences= | Nothing until the speaker pauses, then the final text                      | One model, after each utterance            |
+| =streaming= | Words as they are spoken, final as they are                                | One small model all the time               |
+
+=corrected= is the default.  An utterance ends after 0.6 seconds of quiet, or after 20 seconds if there is none, at the quietest moment of the last five.  In =corrected= and =sentences= the whole utterance is then given to the offline model, which hears it in context and is considerably more accurate.
+
+When a mode needs a model that is not installed, another mode is used and the first line of the transcript says so.
+
+** Choosing engines and models
+
+The feature is called =transcribe-realtime= in the speech layer, so it can have models of its own (see [[file:../cmacs-speech.org][Speech]]).  In =M-x cmacs-speech=, or in your configuration:
+
+#+begin_src emacs-lisp
+;; A larger whisper model for meetings only; dictation keeps its own.
+(cmacs-speech-set 'stt-live 'whisper
+                  :feature 'transcribe-realtime
+                  :model "ggml-small.en.bin")
+#+end_src
+
+A larger model is more accurate and takes longer.  If the header line keeps saying that it is behind, take a smaller one or give it more =:threads=.
+
+** Echo
+
+Without headphones the microphone hears the speakers, and what the others say would appear twice, once as you.  An input line is dropped when at least =cmacs-transcribe-realtime-echo-similarity= of its words (0.7) were said in the same order on an output at the same time.  What you say while they speak is kept.
+
+This compares text, so it is not perfect: if you repeat somebody's sentence word for word while they say it, your copy is dropped.  With headphones set it to nil.  For real echo cancellation see =cmacs-voice-loop-echo-cancel-config= in [[file:../cmacs-voice-loop.org][the voice loop]].
+
+* Marks, playback and catching up
+
+- =m= puts a bookmark at this moment.  =a= asks for a note and puts it at the moment you pressed the key, not when you finished typing.  Both are listed again under /Marked/ at the top of =transcript.org=, and the summary is told that they matter to you.  After the session they go to the line at point.
+- =RET= plays the recording from the line at point, for =cmacs-transcribe-realtime-play-seconds=.  On a bookmark or a note it starts ten seconds earlier, because a mark is made after what it is about.  It works while recording: the transcript goes on, and what is played is recognised as a replay and left out.
+- =c= opens a short answer to "what did I miss": what was asked of you first, then what was said and decided in the last =cmacs-transcribe-realtime-catch-up-minutes=.
+
+* Who is speaking
+
+While the meeting goes on there are two labels: yours for the inputs and one for the outputs.  =cmacs-transcribe-realtime-labels= changes them.
+
+After you stop, the output side is split by voice and its lines become =Speaker 1=, =Speaker 2= and so on, numbered in the order in which they first speak.  With one voice the label stays =Them=.  It is not done with more than one output, or without a =diarize= model.
+
+It can take minutes after a long meeting.  Emacs stays usable, and =C-c C-k= skips it.  Set =cmacs-transcribe-realtime-diarize= to nil to never do it.
+
+* Summaries
+
+=C-c C-s= sends the transcript to a model and shows the answer in an Org buffer as it arrives.  Each answer is also saved, as =summary.org=, then =summary-2.org= and so on; none is ever overwritten.  In the answer's window =C-c C-c= asks a follow-up question and =C-c C-p= turns it into a chat.
+
+- The model is that of =cmacs-transcribe-summary-provider= and =cmacs-transcribe-summary-model= when they are set, and otherwise =cmacs-ai-default-provider= and =cmacs-ai-default-model=.
+- =C-c C-S-s=, =S= and =C-u C-c C-s= ask for both.
+- The instructions are the =meeting= template of =cmacs-transcribe-summary-templates=: decisions, action items, open questions.  =cmacs-transcribe-realtime-summary-type= picks another one, and you can add your own.
+- =cmacs-transcribe-realtime-auto-summarize= asks for it by itself when a session is finished.
+
+A provider that is not on this machine receives the whole transcript, including what other people said.  With =ollama= it stays here:
+
+#+begin_src emacs-lisp
+(setq cmacs-transcribe-summary-provider 'ollama
+      cmacs-transcribe-summary-model "qwen3.5:9b")
+#+end_src
+
+* Files
+
+Each session has a directory of its own in =cmacs-transcribe-realtime-directory=:
+
+#+begin_example
+~/Documents/recordings/meetings/2026-12-31_10-00_weekly_sync/
+    transcript.org      the transcript, written every few seconds
+    audio.ogg           all devices mixed, Opus, about 15 MB an hour
+    summary.org         one for each summary
+#+end_example
+
+- The directory and the files can be read by you only.
+- =transcript.org= is written while the meeting goes on, so it can be opened or searched at any time.  If you edit it meanwhile it is left alone, and the session goes on in =transcript-2.org=.
+- The times in it are positions in =audio.ogg=, also when =cmacs-transcribe-realtime-timestamps= shows the time of day in the buffer.
+- While recording, the audio is kept unpacked in =input-1.s16= and =output-1.s16=, about 115 MB an hour each.  They are deleted after =audio.ogg= has been made, and kept if that fails.
+- With =cmacs-transcribe-realtime-save-audio= set to nil there is no =audio.ogg=, and the unpacked audio is deleted when the session is finished.
+
+** After a crash
+
+If Emacs is killed or crashes, the audio up to the last second and the transcript up to the last few seconds are on disk.  The next =cmacs-transcribe-realtime= mentions it, and =M-x cmacs-transcribe-realtime-recover= finishes it: what was recorded but not yet recognised is recognised, and the audio is saved as usual.  Quitting Emacs during a session is the same.
+
+* Privacy
+
+- The mode line shows 🎤 while any device is open, whichever command opened it.  A paused session has none open.
+- Only you can start or resume it.  The commands refuse an agent, an MCP or D-Bus client, =emacsctl eval=, a timer and a hook, and there is no tool for it.
+- The buffer is not among what a chat is told is on your screen.
+- What is heard does not run voice commands and does not raise the speech events that start automation.  Somebody on the call cannot operate your computer by talking.
+- The always-on voice loop is suspended while recording, so it does not answer the meeting.  Push-to-talk works.
+- Recording people without telling them is illegal in many places, and rude in the rest.  Say that you are doing it.
+
+* Options
+
+| Option                                        | Default                                     | Meaning                                                                 |
+|-----------------------------------------------+---------------------------------------------+-------------------------------------------------------------------------|
+| =cmacs-transcribe-realtime-inputs=            | =(default)=                                 | Inputs to listen to: =default= or names.  nil is none                   |
+| =cmacs-transcribe-realtime-outputs=           | =(default)=                                 | Outputs to listen to, likewise                                          |
+| =cmacs-transcribe-realtime-text-mode=         | =corrected=                                 | =corrected=, =sentences= or =streaming=                                 |
+| =cmacs-transcribe-realtime-directory=         | ="~/Documents/recordings/meetings/"=        | Where sessions are kept                                                 |
+| =cmacs-transcribe-realtime-save-audio=        | =t=                                         | Keep =audio.ogg=                                                        |
+| =cmacs-transcribe-realtime-audio-bitrate=     | ="32k"=                                     | Its Opus bitrate                                                        |
+| =cmacs-transcribe-realtime-diarize=           | =t=                                         | Tell speakers apart afterwards                                          |
+| =cmacs-transcribe-realtime-labels=            | =((input . "Me") (output . "Them"))=        | What lines are labelled                                                 |
+| =cmacs-transcribe-realtime-echo-similarity=   | =0.7=                                       | Share of words that makes a line an echo.  nil keeps every line         |
+| =cmacs-transcribe-realtime-catch-up-minutes=  | =5=                                         | Minutes that =c= summarises                                             |
+| =cmacs-transcribe-realtime-play-seconds=      | =30=                                        | Seconds that =RET= plays                                                |
+| =cmacs-transcribe-realtime-summary-type=      | =meeting=                                   | Key in =cmacs-transcribe-summary-templates=                             |
+| =cmacs-transcribe-realtime-auto-summarize=    | =nil=                                       | Summarise without being asked                                           |
+| =cmacs-transcribe-realtime-timestamps=        | =elapsed=                                   | Show the =elapsed= time or the =clock= in the buffer                    |
+
+The faces are =cmacs-transcribe-realtime-time=, =cmacs-transcribe-realtime-input=, =cmacs-transcribe-realtime-output=, =cmacs-transcribe-realtime-partial= (live words), =cmacs-transcribe-realtime-mark=, =cmacs-transcribe-realtime-event= (pauses and device messages) and =cmacs-transcribe-realtime-recording= (the header line).
+
+* Hooks
+
+When a session is finished two abnormal hooks run, each with one plist: =cmacs-transcribe-after-transcription-functions=, which also runs for =cmacs-transcribe= files, and then =cmacs-transcribe-realtime-finished-functions=, which runs only here.
+
+- The keys are those in [[file:reference.org][the reference]].  =:source= is ="cmacs-transcribe-realtime"=, =:text-file= is =transcript.org=, and =:input-file= is =audio.ogg=, or the transcript when no audio is kept.  There is no =:file-hash=.
+- Each of the =:segments= also has a =:speaker=.
+- In addition there are =:directory=, =:title= and =:notes=, a list of =((:start . MS) (:kind . bookmark) (:text . nil))=, where the kind can also be =note=.
+
+* Recipes
+
+** Only what you hear, without audio
+
+#+begin_src emacs-lisp
+(setq cmacs-transcribe-realtime-inputs nil
+      cmacs-transcribe-realtime-save-audio nil)
+#+end_src
+
+** Less CPU on battery
+
+#+begin_src emacs-lisp
+(setq cmacs-transcribe-realtime-text-mode 'sentences
+      cmacs-transcribe-realtime-diarize nil)
+#+end_src
+
+** A note in your inbox for each meeting
+
+#+begin_src emacs-lisp
+(add-hook 'cmacs-transcribe-realtime-finished-functions
+          (lambda (info)
+            (let ((file (expand-file-name
+                         (concat (file-name-nondirectory (plist-get info :directory))
+                                 ".org")
+                         "~/Documents/notes/00_inbox/")))
+              (unless (file-exists-p file)
+                (with-temp-file file
+                  (insert "#+title: " (plist-get info :title) "\n\n"
+                          "- [[file:" (plist-get info :text-file) "][Transcript]]\n"
+                          "- [[file:" (plist-get info :input-file) "][Recording]]\n"))))))
+#+end_src
+
+** A template of your own
+
+#+begin_src emacs-lisp
+(with-eval-after-load 'cmacs-transcribe
+  (add-to-list 'cmacs-transcribe-summary-templates
+               '(customer-call . "Summarise this customer call in Org markup: \
+the problem in one line, what was tried, what we promised and by when.")))
+(setq cmacs-transcribe-realtime-summary-type 'customer-call)
+#+end_src
+
+* When something is wrong
+
+- *A mode hook failed: ...* in the echo area.  A function another package put on =after-change-major-mode-hook= or =special-mode-hook= signalled an error in the transcript's buffer.  The recording is not affected.
+- *Nothing from the others.*  The meeting plays to an output that is not the default one.  Look at the bar in the header line while they speak, then choose the right output with =C-c v T=.
+- *Everything the others say appears twice.*  That is echo that was heard too differently to be recognised as one.  Lower =cmacs-transcribe-realtime-echo-similarity=, or use headphones.
+- *A line of mine is missing.*  It was taken for an echo.  Raise =cmacs-transcribe-realtime-echo-similarity=.
+- *Every line appears once for each microphone.*  Listen to one of them only.
+- *No dimmed words.*  The mode is =sentences=, there is no =stt-stream= model, or cmacs was built without sherpa (=IS-CMACS-SHERPA= is nil); the first line says so.  They also stop while recognition is far behind.
+- *It keeps falling behind.*  Take a smaller =stt-live= model or give it more threads.  Look at =M-x cmacs-speech-describe=.
+- *"nothing arrives from ..."*  The device was unplugged or another program holds it.  It is tried again until it answers.
+- *Words nobody said in a silence.*  whisper invents text for noise.  Install a =vad= model, or a larger =stt-live= one.
+- *No =audio.ogg=.*  The last line of the transcript says why.  Install ffmpeg with Opus, then run =M-x cmacs-transcribe-realtime-recover=.
+- *Anything else.*  Errors are in the buffer =*cmacs-transcribe-log*=.
+
+* How it works
+
+For whoever changes it.  All of it is in =lisp/cmacs/cmacs-transcribe-realtime.el=, whose commentary says the same in short.
+
+- *Taps.*  Each device is a capture of its own, =cmacs-voice-tap-open= in =cmacs-voice.el=, beside the one of the voice engine.  An output is captured with =:monitor= of =cmacs-audio--capture-open-1= (see [[file:../cmacs-audio.org][Audio]]).  The session also acquires the microphone as an =:external= owner, which is what suspends the voice loop.
+- *One clock.*  A timer reads every tap five times a second.  A source that is more than 0.6 seconds behind the session's clock is padded with silence.  So a byte offset, a time in the transcript and a position in =audio.ogg= are the same for every source.  Paused time, and time the machine was asleep, is taken out of the clock.
+- *Cutting.*  Audio goes to a voice activity detector in frames of 32 ms, on a worker thread.  Three voiced frames in a row start an utterance, with 0.4 seconds from before them.
+- *Recognising.*  Finished utterances wait in one queue and are recognised one at a time, in order.  When more than three wait, live words are no longer computed.  Audio is never dropped.
+- *Entries.*  The transcript is a list of structs, sorted by start time.  The buffer, the Org file, the prompt and the recovery state are all made from it.  Text that is not final is only in an overlay at the end of the buffer.
+- *Stages.*  Stopping goes through draining, speakers and encoding.  Each is asynchronous, and the unpacked audio is deleted only after the last one succeeded.
+- *Tests.*  =test/cmacs/cmacs-transcribe-realtime-tests.el= runs sessions with fake devices, recognizers and a fake clock.  =test/cmacs/cmacs-transcribe-realtime-doc-tests.el= fails when a command, option or key is missing from this page or from the Info manual.

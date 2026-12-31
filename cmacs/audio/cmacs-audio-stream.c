@@ -478,6 +478,10 @@ cmacs_audio__factory_for_kind (CmacsAudioSourceKind k)
 /* cmacs_audio__set_device:
  * @e: a capture source element.
  * @device: (nullable): the device hint.
+ * @monitor: record what an output plays instead of an input.
+ * @strict: @device or nothing.  PipeWire otherwise gives a stream whose
+ *   target is missing the default device, which for a recording is the
+ *   wrong room; with this it waits for the target.
  *
  * Point @e at @device using whichever property the element has.
  * pulsesrc and osxaudiosrc call it "device"; pipewiresrc has no
@@ -485,57 +489,122 @@ cmacs_audio__factory_for_kind (CmacsAudioSourceKind k)
  * e.g. the "cmacs-echo-cancel-source" the voice loop's echo-cancel
  * helper defines), with the deprecated "path" before PipeWire 0.3.64.
  * Setting a property an element lacks only logs a GLib warning, which
- * is how a device hint used to be silently ignored under PipeWire.  */
-static void
-cmacs_audio__set_device (GstElement *e, const char *device)
+ * is how a device hint used to be silently ignored under PipeWire.
+ *
+ * For a monitor @device names the output, with or without PulseAudio's
+ * ".monitor" suffix, and NULL is the default output.  PulseAudio has a
+ * source of that name for every sink.  PipeWire has none: a capture
+ * stream asks for the sink itself with "stream.capture.sink", and with
+ * no target it follows the default sink when that changes.
+ *
+ * Returns: FALSE when @monitor was asked for and @e cannot do it.  */
+static gboolean
+cmacs_audio__set_device (GstElement *e, const char *device, gboolean monitor,
+                         gboolean strict)
 {
   static const char *const props[] = { "target-object", "device", "path" };
   GObjectClass *klass;
+  gboolean pipewire;
+  g_autofree gchar *name = NULL;
 
-  if (!e || !device || !*device)
-    return;
+  if (!e)
+    return TRUE;
   klass = G_OBJECT_GET_CLASS (e);
+  pipewire = g_object_class_find_property (klass, "target-object")
+    || g_object_class_find_property (klass, "path");
+
+  if (monitor)
+    {
+      if (device && *device)
+        {
+          name = g_strdup (device);
+          if (g_str_has_suffix (name, ".monitor"))
+            name[strlen (name) - strlen (".monitor")] = '\0';
+        }
+      if (pipewire)
+        {
+          if (!g_object_class_find_property (klass, "stream-properties"))
+            return FALSE;
+        }
+      else if (g_strcmp0 (G_OBJECT_TYPE_NAME (e), "GstPulseSrc") == 0)
+        {
+          gchar *source = name ? g_strconcat (name, ".monitor", NULL)
+                               : g_strdup ("@DEFAULT_MONITOR@");
+          g_free (name);
+          name = source;
+        }
+      else
+        return FALSE;
+      device = name;
+    }
+  strict = strict && device && *device;
+  if (pipewire && (monitor || strict)
+      && g_object_class_find_property (klass, "stream-properties"))
+    {
+      GstStructure *st = gst_structure_new_empty ("props");
+
+      if (monitor)
+        gst_structure_set (st, "stream.capture.sink", G_TYPE_STRING, "true",
+                           NULL);
+      if (strict)
+        gst_structure_set (st, "node.dont-fallback", G_TYPE_STRING, "true",
+                           NULL);
+      g_object_set (e, "stream-properties", st, NULL);
+      gst_structure_free (st);
+    }
+
+  if (!device || !*device)
+    return TRUE;
   for (gsize i = 0; i < G_N_ELEMENTS (props); i++)
     if (g_object_class_find_property (klass, props[i]))
       {
         g_object_set (e, props[i], device, NULL);
-        return;
+        break;
       }
+  return TRUE;
 }
 
 static GstElement *
 cmacs_audio__make_capture_source (CmacsAudioSourceKind requested,
-                                  const char *device,
+                                  const char *device, gboolean monitor,
+                                  gboolean strict,
                                   CmacsAudioSourceKind *out_chosen)
 {
+  GstElement *e;
+
   /* AUTO: try pipewiresrc, fall back to pulsesrc. */
   if (requested == CMACS_AUDIO_SOURCE_AUTO)
     {
-      GstElement *e = gst_element_factory_make ("pipewiresrc", "cmacs-audio-src");
+      e = gst_element_factory_make ("pipewiresrc", "cmacs-audio-src");
       if (e) { *out_chosen = CMACS_AUDIO_SOURCE_PIPEWIRE; }
       else   { e = gst_element_factory_make ("pulsesrc", "cmacs-audio-src");
                if (e) *out_chosen = CMACS_AUDIO_SOURCE_PULSE; }
-      cmacs_audio__set_device (e, device);
-      return e;
     }
-  const char *fac = cmacs_audio__factory_for_kind (requested);
-  if (!fac) return NULL;
-  GstElement *e = gst_element_factory_make (fac, "cmacs-audio-src");
+  else
+    {
+      const char *fac = cmacs_audio__factory_for_kind (requested);
+      if (!fac) return NULL;
+      e = gst_element_factory_make (fac, "cmacs-audio-src");
+      if (e) *out_chosen = requested;
+    }
   if (!e) return NULL;
-  *out_chosen = requested;
   if (requested == CMACS_AUDIO_SOURCE_AUDIOTESTSRC)
     /* Real-time, like the microphone it stands in for.  Otherwise it runs
        as fast as the CPU allows into a stream that keeps everything. */
     g_object_set (e, "is-live", TRUE, NULL);
-  else
-    cmacs_audio__set_device (e, device);
+  else if (!cmacs_audio__set_device (e, device, monitor, strict))
+    {
+      gst_object_unref (gst_object_ref_sink (e));
+      return NULL;
+    }
   return e;
 }
 
 CmacsAudioStream *
 cmacs_audio_stream_new_capture (CmacsAudioSourceKind kind, const char *device,
-                                int rate, int channels, gboolean enable_level,
-                                GError **error)
+                                gboolean monitor, gboolean strict,
+                                int rate, int channels,
+                                gboolean enable_level, GError **error)
 {
   CmacsAudioStream *s = g_new0 (CmacsAudioStream, 1);
   s->mode = CMACS_AUDIO_MODE_CAPTURE;
@@ -553,11 +622,13 @@ cmacs_audio_stream_new_capture (CmacsAudioSourceKind kind, const char *device,
   s->block_frames = s->sample_rate * 5;
 
   CmacsAudioSourceKind chosen = kind;
-  GstElement *src = cmacs_audio__make_capture_source (kind, device, &chosen);
+  GstElement *src = cmacs_audio__make_capture_source (kind, device, monitor,
+                                                      strict, &chosen);
   if (!src)
     {
       g_set_error (error, GST_CORE_ERROR, GST_CORE_ERROR_FAILED,
-                   "cmacs-audio: no usable capture source factory (tried %s)",
+                   "cmacs-audio: no usable %s source factory (tried %s)",
+                   monitor ? "output monitor" : "capture",
                    cmacs_audio__factory_for_kind (kind) ?: "auto");
       cmacs_audio_stream_destroy (s);
       return NULL;

@@ -584,6 +584,52 @@ the window in progress shows as a partial overlay meanwhile."
           (hear " New line.")
           (should (equal (buffer-string) "bystander")))))))
 
+;;;; Taps
+
+(ert-deftest cmacs-voice-test-sentence-case ()
+  "Text all in capitals is put in sentence case; other text is left alone."
+  (dolist (case-fold-search '(t nil))
+    (should (equal (cmacs-voice-sentence-case "HELLO THE WORLD") "Hello the world"))
+    (should (equal (cmacs-voice-sentence-case "NASA called") "NASA called"))
+    (should (equal (cmacs-voice-sentence-case "") ""))
+    (should (equal (cmacs-voice-sentence-case "42.") "42."))))
+
+(ert-deftest cmacs-voice-test-tap ()
+  "A tap is a stream of its own, on the device asked for or not at all."
+  (cmacs-voice-tests--with-mic
+    (let ((asked nil) (cmacs-voice-device "my-mic") (state 'playing))
+      (cl-letf (((symbol-function 'cmacs-audio--capture-open-1)
+                 (lambda (&rest plist) (push plist asked) (cl-incf opened) opened))
+                ((symbol-function 'cmacs-audio-state) (lambda (_) state)))
+        (cmacs-voice-acquire 'loop :consumer #'ignore)
+        (let ((mic-tap (cmacs-voice-tap-open))
+              (out-tap (cmacs-voice-tap-open nil t)))
+          (cmacs-voice-tap-open "sink" t)
+          (should (= opened 4))
+          ;; The default input is the engine's; the default output is not.
+          (should (equal (mapcar (lambda (p) (list (plist-get p :device)
+                                                   (plist-get p :monitor)
+                                                   (plist-get p :strict)))
+                                 (butlast asked))
+                         '(("sink" t t) (nil t nil) ("my-mic" nil nil))))
+          (should-not (eql mic-tap out-tap))
+          (setq mic (list "abcd"))
+          (should (equal (cmacs-voice-tap-read mic-tap) "abcd"))
+          (should (equal (cmacs-voice-tap-read mic-tap) ""))
+          (setq state 'error)
+          (should-not (cmacs-voice-tap-read mic-tap))
+          ;; It holds nothing: the engine's owner is still the loop.
+          (should (eq (cmacs-voice-owner) 'loop))
+          (cmacs-voice-tap-close mic-tap)
+          (should (= closed 1)))))))
+
+(ert-deftest cmacs-voice-test-tap-that-cannot-start ()
+  "A tap whose device does not start is closed again."
+  (cmacs-voice-tests--with-mic
+    (cl-letf (((symbol-function 'cmacs-audio-start) (lambda (_) (error "Busy"))))
+      (should-error (cmacs-voice-tap-open))
+      (should (= opened closed 1)))))
+
 (provide 'cmacs-voice-tests)
 
 ;;; cmacs-voice-tests.el ends here

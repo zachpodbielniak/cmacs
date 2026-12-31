@@ -283,6 +283,32 @@ The file does not exist, so nothing is played."
                  "file:///m/a%23b%2050%25%20%C3%BC%3F.mp3"))
   (should (equal (cmacs-audio--uri "https://x/y?z#1") "https://x/y?z#1")))
 
+;;;; Output monitors
+
+(ert-deftest cmacs-audio--monitor-capture ()
+  "Capturing a monitor opens, or says that this source has none."
+  (skip-unless (and (fboundp 'cmacs-audio-supported-p) (cmacs-audio-supported-p)))
+  (dolist (source '(pipewire pulse))
+    (dolist (device '(nil "some_sink" "some_sink.monitor"))
+      (let ((h (condition-case err
+                   (cmacs-audio--capture-open-1 :source source :monitor t :strict t
+                                                :device device)
+                 (cmacs-audio-error
+                  ;; The plugin is not installed here.
+                  (should (string-match-p "output monitor" (format "%s" err)))
+                  nil))))
+        (when h
+          ;; Not started: opening alone touches no device.
+          (should-not (cmacs-audio-capturing-p h))
+          (cmacs-audio-close h))))))
+
+(ert-deftest cmacs-audio--asked-from-aside ()
+  "Under an RPC, where nothing may prompt, nobody is asking."
+  (skip-unless (fboundp 'cmacs-audio--asked-from-aside-p))
+  (should-not (cmacs-audio--asked-from-aside-p))
+  (let ((inhibit-interaction t))
+    (should (cmacs-audio--asked-from-aside-p))))
+
 (provide 'cmacs-audio-tests)
 
 ;;; cmacs-audio-tests.el ends here

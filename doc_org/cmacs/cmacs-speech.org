@@ -40,7 +40,7 @@ A *component* is a capability.
 
 ** Features
 
-A *feature* is a consumer: =voice-loop=, =dictate=, =voice-commands=, =ai-voice=, =brigade=, =vr=, =gowl-macro=, =transcribe=, =secondbrain=, =meeting=, =libreclaw=, =audio-org=, =rpc= (MCP, D-Bus, emacsctl) and =reader= (read aloud).  A feature uses its component's choice unless it has one of its own -- "dictation uses Parakeet, but batch transcription uses whisper large-v3".
+A *feature* is a consumer: =voice-loop=, =dictate=, =voice-commands=, =ai-voice=, =brigade=, =vr=, =gowl-macro=, =transcribe=, =transcribe-realtime= ([[file:transcribe/realtime.org][the live transcript]]), =secondbrain=, =meeting=, =libreclaw=, =audio-org=, =rpc= (MCP, D-Bus, emacsctl) and =reader= (read aloud).  A feature uses its component's choice unless it has one of its own -- "dictation uses Parakeet, but batch transcription uses whisper large-v3".
 
 ** Backends
 
@@ -232,7 +232,7 @@ MCP and D-Bus answer a call with its result, on the editor's thread (the composi
 
 ** Events
 
-~cmacs-speech-event-functions~ is called as =(EVENT PLIST)=: =transcription= (=:text :feature :backend :model=), =keyword= (=:keyword :feature=), =speaker= (=:name :score=), =synthesis=.  podomation receives them as =on_transcription_ready=, =on_keyword= and =on_speaker=, and voice commands as =on_voice_command=.
+~cmacs-speech-event-functions~ is called as =(EVENT PLIST)=: =transcription= (=:text :feature :backend :model=), =keyword= (=:keyword :feature=), =speaker= (=:name :score=), =synthesis=.  podomation receives them as =on_transcription_ready=, =on_keyword= and =on_speaker=, and voice commands as =on_voice_command=.  The feature =transcribe-realtime= raises none of them: what it hears is said by whoever is on the call, and events drive your automation.
 
 ** Writing a backend
 

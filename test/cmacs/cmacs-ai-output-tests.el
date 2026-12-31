@@ -524,6 +524,44 @@ The chat's own, which got them on open, is freed."
                 (should (string-search "the answer" (buffer-string)))))
           (when (buffer-live-p buf) (kill-buffer buf)))))))
 
+;;;; Being told when an answer has settled
+
+(ert-deftest cmacs-ai-output-stream-reports-the-answer ()
+  "DONE gets the whole answer once, or what there was of it and the error."
+  (skip-unless (require 'cmacs-ai-textops nil t))
+  (cmacs-ai-output-tests--with-stubs
+    (let ((callback nil) (told nil) (buf nil))
+      (cl-letf (((symbol-function 'cmacs-ai--ensure) #'ignore)
+                ((symbol-function 'cmacs-ai-output-show) #'ignore)
+                ((symbol-function 'cmacs-ai-chat-stream)
+                 (lambda (_s _p cb &rest _) (setq callback cb) t)))
+        (cl-flet ((ask () (setq buf (cmacs-ai-textops-stream
+                                     "done" "s" "system" "q" nil nil
+                                     (lambda (text err) (push (list text err) told))))))
+          (unwind-protect
+              (progn
+                (ask)
+                (funcall callback '(:delta "one "))
+                (funcall callback '(:delta "two"))
+                (should-not told)
+                (funcall callback '(:end :text "one two"))
+                (should (equal told '(("one two" nil))))
+                ;; A provider that does not stream.
+                (ask)
+                (funcall callback '(:end :text "at once"))
+                (should (equal (car told) '("at once" nil)))
+                (ask)
+                (funcall callback '(:delta "hal"))
+                (funcall callback '(:error "gone"))
+                (should (equal (car told) '("hal" "gone")))
+                ;; Replaced by asking again: nobody wants it any more.
+                (ask)
+                (let ((old callback))
+                  (ask)
+                  (funcall old '(:end :text "late")))
+                (should (= (length told) 3)))
+            (when (buffer-live-p buf) (kill-buffer buf))))))))
+
 (provide 'cmacs-ai-output-tests)
 
 ;;; cmacs-ai-output-tests.el ends here

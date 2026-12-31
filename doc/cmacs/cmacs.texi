@@ -78,6 +78,7 @@ interaction.
 * CMacs Vidstudio::             Reel-based video editor (timeline, transitions, export).
 * CMacs Transcode::             Native ffmpeg batch video/audio transcoder.
 * CMacs Transcribe::            Batch speech-to-text (whisper STT + AI summaries).
+* CMacs Transcribe Realtime::   A live transcript of a meeting.
 * CMacs Journal::               Local activity journal with privacy filters.
 * CMacs Journal Restore::       Put me back where I was: checkpoints and restore.
 * CMacs Journal Daily::         The day's note, written from the journal.
@@ -9394,6 +9395,46 @@ that is recording.  Recordings are kept whole, whatever their length.  If
 writing fails the microphone is released and the recording can be saved
 again with @code{cmacs-audio-finish-recording}.
 
+@section Recording what an output plays
+
+@cindex output monitor
+@cindex recording the speakers
+With @code{:monitor t}, @code{cmacs-audio--capture-open-1} records an
+output instead of an input: a copy of what the speakers play, whichever
+program it comes from.  @code{:device} then names the output, with or
+without PulseAudio's @code{.monitor} suffix, and without it the default
+output is recorded, and followed when it changes.  An idle output
+delivers silence.  PipeWire gives a stream whose target is missing the
+default device instead; with @code{:strict t} the stream stays silent
+until the device it names is there.
+
+Lisp uses this through @dfn{taps}, streams beside the one microphone of
+the voice engine:
+
+@table @code
+@item (cmacs-voice-tap-open &optional @var{device} @var{monitor})
+@findex cmacs-voice-tap-open
+Open and start one, and return it.  With @var{monitor}, @var{device} is
+an output.  A @var{device} that is named is recorded or nothing is.
+@item (cmacs-voice-tap-read @var{tap})
+@findex cmacs-voice-tap-read
+Everything captured since the last read, as 16 kHz mono PCM; an empty
+string when there is nothing new, @code{nil} when the device failed.
+@item (cmacs-voice-tap-close @var{tap})
+@findex cmacs-voice-tap-close
+Release the device.
+@end table
+
+A tap does not take the microphone.  A client that should keep the
+always-on voice loop quiet meanwhile also calls
+@code{cmacs-voice-acquire} with @code{:external t} and a @code{:stop}
+function.  The live transcript does both (@pxref{CMacs Transcribe
+Realtime}).
+
+Recording a conversation is started by a person:
+@code{cmacs-audio--asked-from-aside-p} returns @code{t} for an agent, an
+RPC client, a timer or a hook, and the commands that do it refuse then.
+
 @section Build Requirements
 
 System packages (Fedora):
@@ -10205,6 +10246,7 @@ while you speak), @code{wake} (keyword spotting), @code{vad},
 A @dfn{feature} is a consumer: @code{voice-loop}, @code{dictate},
 @code{voice-commands}, @code{ai-voice}, @code{brigade}, @code{vr},
 @code{gowl-macro}, @code{transcribe}, @code{secondbrain},
+@code{transcribe-realtime} (@pxref{CMacs Transcribe Realtime}),
 @code{meeting}, @code{libreclaw}, @code{audio-org}, @code{rpc} (MCP,
 D-Bus, emacsctl) and @code{reader} (read aloud).  A feature uses its
 component's choice unless it has one of its own.
@@ -10431,7 +10473,9 @@ which answer with a result on the editor's thread.
 @code{cmacs-speech-event-functions} receives @code{transcription},
 @code{keyword}, @code{speaker} and @code{synthesis} events; podomation
 sees them as @code{on_transcription_ready}, @code{on_keyword} and
-@code{on_speaker}, and voice commands as @code{on_voice_command}.
+@code{on_speaker}, and voice commands as @code{on_voice_command}.  The
+feature @code{transcribe-realtime} raises none of them: what it hears is
+said by whoever is on the call, and events drive your automation.
 
 A new engine registers with @code{cmacs-speech-define-backend}, giving
 @code{:components}, @code{:available-p}, @code{:models},
@@ -14783,6 +14827,9 @@ viewport; a low-resolution proxy keeps playback near real-time.
 
 @c ===================================================================
 @include transcribe/transcribe.texi
+
+@c ===================================================================
+@include transcribe/realtime.texi
 
 @c ===================================================================
 @include journal.texi

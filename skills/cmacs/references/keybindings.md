@@ -102,6 +102,7 @@ Module keys (only while the opt-in module is loaded):
 | C-c v p / x | `cmacs-audio-play-file` / `cmacs-audio-stop-all` | audio | `lisp/cmacs/cmacs-audio.el` |
 | C-c v d | `cmacs-whisper-dictate` | whisper | `lisp/cmacs/cmacs-whisper-dictate.el` |
 | C-c v s / S | `cmacs-piper-speak-region` / `cmacs-piper-stop` | piper | `lisp/cmacs/cmacs-piper.el` |
+| C-c v t / T | `cmacs-transcribe-realtime` / `-specific` | live transcript | `lisp/cmacs/cmacs-transcribe-realtime.el` |
 | C-c v l / j | `cmacs-voice-loop-mode` / `cmacs-voice-loop-listen-now` | voice loop | `lisp/cmacs/cmacs-voice-loop.el` |
 | C-c v v / ? | `cmacs-voice-command` / `cmacs-voice-commands-help` | voice commands | `lisp/cmacs/cmacs-voice-commands.el` |
 | C-c v , | `cmacs-speech` (after cmacs-audio loads) | sherpa speech | `lisp/cmacs/cmacs-speech-ui.el` |

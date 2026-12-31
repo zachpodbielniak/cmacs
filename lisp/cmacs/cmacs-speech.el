@@ -85,6 +85,7 @@
     (vr             "VR voice"          (stt-live tts))
     (gowl-macro     "Macro voice match" (stt-live))
     (transcribe     "Batch transcribe"  (stt diarize punctuate lang-id denoise))
+    (transcribe-realtime "Live transcript" (stt-live stt-stream vad diarize punctuate))
     (secondbrain    "Second-brain ingest" (stt audio-tag))
     (meeting        "Meeting recorder"  (stt diarize))
     (libreclaw      "libreclaw chat"    (stt-live))
@@ -515,12 +516,19 @@ events are fired from here."
   :type 'hook
   :group 'cmacs-speech)
 
+(defconst cmacs-speech--silent-features '(transcribe-realtime)
+  "Features whose speech raises no events.
+A live transcript hears whoever is on the call, and events drive the
+user's automation: nobody else's words may start it.")
+
 (defun cmacs-speech-emit (event &rest plist)
-  "Run `cmacs-speech-event-functions' with EVENT and PLIST, never signalling."
+  "Run `cmacs-speech-event-functions' with EVENT and PLIST, never signalling.
+Speech of a feature in `cmacs-speech--silent-features' raises none."
   (dolist (fn (if (functionp cmacs-speech-event-functions)
                   (list cmacs-speech-event-functions)
                 cmacs-speech-event-functions))
-    (unless (eq fn t)
+    (unless (or (eq fn t)
+                (memq (plist-get plist :feature) cmacs-speech--silent-features))
       (condition-case err
           (funcall fn event plist)
         (error (message "cmacs-speech: event hook %S: %s" fn
@@ -1048,6 +1056,15 @@ CALLBACK gets ((:stems ((:index . I) (:pcm . S)) ...) (:sample-rate . R))."
     (format "%02d:%02d:%02d,%03d" (/ ms 3600000) (% (/ ms 60000) 60)
             (% (/ ms 1000) 60) (% ms 1000))))
 
+(defun cmacs-speech-turn-speaker (turns start end)
+  "The :speaker of the one of TURNS that overlaps START..END (ms) most.
+Nil when none does."
+  (cl-loop with best = nil and most = 0
+           for tr in turns
+           for ov = (- (min end (alist-get :end tr)) (max start (alist-get :start tr)))
+           when (> ov most) do (setq best tr most ov)
+           finally return (and best (alist-get :speaker best))))
+
 (defun cmacs-speech-label-speakers (turns segments)
   "Lines \"- Speaker N [time]: text\": each transcript SEGMENT gets the
 speaker TURN it overlaps most; consecutive lines by one speaker merge.
@@ -1056,15 +1073,10 @@ cluster ids the diarizer used."
   (let ((lines nil) (last nil) (numbers nil))
     (dolist (s segments)
       (let* ((s0 (alist-get :start s)) (s1 (alist-get :end s))
-             (best (cl-loop with best = nil and most = 0
-                            for tr in turns
-                            for ov = (- (min s1 (alist-get :end tr)) (max s0 (alist-get :start tr)))
-                            when (> ov most) do (setq best tr most ov)
-                            finally return best))
-             (who (if (null best) "?"
-                    (let ((id (alist-get :speaker best)))
-                      (or (alist-get id numbers)
-                          (cdar (push (cons id (1+ (length numbers))) numbers))))))
+             (id (cmacs-speech-turn-speaker turns s0 s1))
+             (who (if (null id) "?"
+                    (or (alist-get id numbers)
+                        (cdar (push (cons id (1+ (length numbers))) numbers)))))
              (text (string-trim (or (alist-get :text s) ""))))
         (if (and last (eql (car last) who))
             (setcdr last (concat (cdr last) " " text))

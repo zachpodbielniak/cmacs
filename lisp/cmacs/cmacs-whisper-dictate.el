@@ -108,15 +108,6 @@ uses the windowed whisper path."
   :type 'boolean
   :group 'cmacs-whisper)
 
-(defun cmacs-whisper-dictate--tidy (text)
-  "TEXT in sentence case when a recognizer gave it in capitals.
-Streaming English models emit upper case without punctuation."
-  (if (and (string-match-p "[[:alpha:]]" text)
-           (not (string-match-p "[[:lower:]]" text)))
-      (let ((s (downcase text)))
-        (concat (upcase (substring s 0 1)) (substring s 1)))
-    text))
-
 (defun cmacs-whisper-dictate--stream-final (alist target)
   "A streamed utterance ended: punctuate if possible, insert it at TARGET."
   (let ((text (cmacs-voice-clean (alist-get :text alist))))
@@ -129,10 +120,10 @@ Streaming English models emit upper case without punctuation."
            (lambda (r)
              (cmacs-whisper-dictate--insert
               (or (and (not (assq :error r)) (alist-get :text r))
-                  (cmacs-whisper-dictate--tidy text))
+                  (cmacs-voice-sentence-case text))
               target))
            :feature 'dictate)
-        (cmacs-whisper-dictate--insert (cmacs-whisper-dictate--tidy text)
+        (cmacs-whisper-dictate--insert (cmacs-voice-sentence-case text)
                                        target)))))
 
 (defun cmacs-whisper-dictate--stream-ingest (pcm)
@@ -323,7 +314,7 @@ run: the command was not meant for any other."
                               (unless (or (string-empty-p p)
                                           (not (eq target cmacs-whisper-dictate--target)))
                                 (cmacs-whisper-dictate--show-partial
-                                 (cmacs-whisper-dictate--tidy p) target)))
+                                 (cmacs-voice-sentence-case p) target)))
                 :on-final (lambda (alist)
                             (cmacs-whisper-dictate--stream-final alist target))
                 :on-error (lambda (e)

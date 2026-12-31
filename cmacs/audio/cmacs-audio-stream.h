@@ -124,6 +124,8 @@ struct _CmacsAudioStream {
 /* --- Lifecycle --- */
 extern CmacsAudioStream *cmacs_audio_stream_new_capture (CmacsAudioSourceKind kind,
                                                          const char *device,
+                                                         gboolean monitor,
+                                                         gboolean strict,
                                                          int rate, int channels,
                                                          gboolean enable_level,
                                                          GError **error);

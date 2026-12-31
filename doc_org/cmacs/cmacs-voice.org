@@ -39,6 +39,20 @@ So holding A in VR while the loop is on pauses the loop for exactly the length o
 
 ~cmacs-voice-owner~, ~cmacs-voice-owners~, ~cmacs-voice-mic-open-p~ report the state; ~cmacs-voice-owner-change-functions~ runs with ~(NEW OLD)~ when the mic changes hands — a bar widget or a VR light can follow it.
 
+* Taps: several devices at once
+
+The engine has one stream and feeds one client.  A live transcript needs several devices at the same time, an output among them, each kept apart.  A /tap/ is such a stream, beside the engine's:
+
+| Function | |
+|----------+-|
+| ~(cmacs-voice-tap-open &optional DEVICE MONITOR)~ | open and start one, and return it; with MONITOR, DEVICE is an output and what it plays is captured |
+| ~(cmacs-voice-tap-read TAP)~ | everything captured since the last read, as 16 kHz mono PCM; an empty string when there is nothing new, nil when the device failed |
+| ~(cmacs-voice-tap-close TAP)~ | release the device |
+
+Without DEVICE an input is ~cmacs-voice-device~, else ~cmacs-audio-default-device~, else the system's default, and an output is the default one.  A DEVICE that is named is recorded or nothing is (~:strict~ in [[file:cmacs-audio.org][Audio]]).
+
+A tap does not take the microphone.  A client that should keep the always-on loop quiet meanwhile also acquires it as an ~:external~ owner, with a ~:stop~ function so that ~C-c v x~ ends it; [[file:transcribe/realtime.org][the live transcript]] does both.  Taps live in ~cmacs-voice.el~ so that the rule above, one file that opens and drains captures, stays true.
+
 * Push to talk
 
 | Function | |

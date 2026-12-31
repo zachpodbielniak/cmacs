@@ -34,6 +34,9 @@
 ;;
 ;; Clients: `cmacs-voice-loop-mode' (streaming), and push-to-talk in
 ;; cmacs-ai-voice.el, cmacs-lrg-vr-voice.el and cmacs-brigade-voice.el.
+;; cmacs-transcribe-realtime.el listens to several devices at once, an
+;; output among them, through taps (`cmacs-voice-tap-open'): streams
+;; beside the engine's own.
 ;; `cmacs-whisper-dictate' keeps its own capture on purpose: it streams
 ;; text into a buffer and predates this engine.
 ;;
@@ -53,6 +56,7 @@
 (declare-function cmacs-audio-start "cmacs-audio-defuns.c" (handle))
 (declare-function cmacs-audio-close "cmacs-audio-defuns.c" (handle))
 (declare-function cmacs-audio-read-pcm "cmacs-audio-defuns.c" (handle n))
+(declare-function cmacs-audio-state "cmacs-audio-defuns.c" (handle))
 (declare-function cmacs-audio-push-pcm "cmacs-audio-defuns.c" (handle pcm))
 (declare-function cmacs-whisper-supported-p "cmacs-whisper-defuns.c")
 (declare-function cmacs-whisper-transcribe-pcm-async "cmacs-whisper-defuns.c"
@@ -413,6 +417,61 @@ asking until it comes back empty (bounded, against a runaway stream)."
     (error (message "Voice: %s" (error-message-string err)))))
 
 
+;;;; Taps: captures beside the engine's own
+;;
+;; The engine has one microphone stream and one client it feeds.  A live
+;; transcript needs something else: several devices at once, an output
+;; among them, each kept apart from the others and none of them the
+;; engine's.  A tap is that stream.  It is opened here because this file
+;; is the only one that opens or drains a capture, so there is one place
+;; to look when asking what in cmacs is listening
+;; (test/cmacs/cmacs-voice-tests.el enforces it).
+;;
+;; A tap does not take the microphone: a client that should keep the
+;; always-on voice loop quiet meanwhile also acquires it as `:external'.
+
+(defun cmacs-voice-tap-open (&optional device monitor)
+  "Open and start a capture of DEVICE beside the engine's; return a tap.
+With MONITOR, DEVICE is an output and what it plays is captured; nil
+is then the default output.  Otherwise nil is the voice engine's
+device: `cmacs-voice-device', else `cmacs-audio-default-device', else
+the default input.  A DEVICE given here is recorded or nothing is: when
+it is missing PipeWire does not substitute the default one.  Signals
+when the device cannot be opened."
+  (require 'cmacs-audio)
+  (let ((h (cmacs-audio--capture-open-1
+            :source cmacs-audio-capture-source
+            :rate cmacs-voice-rate
+            :channels 1
+            :monitor monitor
+            :strict (and device t)
+            :device (or device
+                        (and (not monitor)
+                             (or cmacs-voice-device
+                                 cmacs-audio-default-device))))))
+    (condition-case err
+        (cmacs-audio-start h)
+      (error (ignore-errors (cmacs-audio-close h))
+             (signal (car err) (cdr err))))
+    h))
+
+(defun cmacs-voice-tap-read (tap)
+  "Everything TAP captured since the last read, as one PCM string.
+S16LE mono at `cmacs-voice-rate', \"\" when there is nothing new, and
+nil when TAP is closed or its device failed."
+  (condition-case nil
+      (let ((pcm (cmacs-audio-read-pcm tap (* 600 cmacs-voice-rate))))
+        (if (and (string-empty-p pcm)
+                 (memq (cmacs-audio-state tap) '(error eos closed)))
+            nil
+          pcm))
+    (error nil)))
+
+(defun cmacs-voice-tap-close (tap)
+  "Close TAP, releasing its device.  Closing it twice is harmless."
+  (ignore-errors (cmacs-audio-close tap)))
+
+
 ;;;; Push to talk
 
 (defvar cmacs-voice--ptt nil
@@ -538,6 +597,17 @@ holds on to it until then).  A failure to start reaches CALLBACK as
   (let ((s (replace-regexp-in-string
             "\\[[^]]*\\]\\|([^)]*)\\|\\*[^*]*\\*" " " (or text ""))))
     (string-trim (replace-regexp-in-string "[ \t\n]+" " " s))))
+
+(defun cmacs-voice-sentence-case (text)
+  "TEXT in sentence case when a recognizer gave it all in capitals.
+Streaming English models emit upper case without punctuation."
+  ;; Folding case, [[:lower:]] matches a capital too.
+  (let ((case-fold-search nil))
+    (if (and (string-match-p "[[:upper:]]" text)
+             (not (string-match-p "[[:lower:]]" text)))
+        (let ((s (downcase text)))
+          (concat (upcase (substring s 0 1)) (substring s 1)))
+      text)))
 
 (defun cmacs-voice-norm (token)
   "TOKEN lower-cased with everything but letters, digits and \\=' removed."

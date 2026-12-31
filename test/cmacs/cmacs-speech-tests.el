@@ -489,5 +489,21 @@ and wipes the PCM only once the result is in."
                                 :model)
                      "beta-tts")))))
 
+;;;; Who spoke
+
+(ert-deftest cmacs-speech-test-turn-speaker ()
+  "The speaker of a line is whoever talked most during it."
+  (let ((turns '(((:start . 0) (:end . 1000) (:speaker . 0))
+                 ((:start . 1000) (:end . 5000) (:speaker . 3)))))
+    (should (eql (cmacs-speech-turn-speaker turns 0 900) 0))
+    (should (eql (cmacs-speech-turn-speaker turns 800 3000) 3))
+    (should-not (cmacs-speech-turn-speaker turns 6000 7000))
+    (should (equal (cmacs-speech-label-speakers
+                    turns '(((:start . 1500) (:end . 2000) (:text . "b"))
+                            ((:start . 0) (:end . 900) (:text . "a"))
+                            ((:start . 9000) (:end . 9900) (:text . "c"))))
+                   (concat "- *Speaker 1* [00:00:01] b\n- *Speaker 2* [00:00:00] a\n"
+                           "- *Speaker ?* [00:00:09] c")))))
+
 (provide 'cmacs-speech-tests)
 ;;; cmacs-speech-tests.el ends here

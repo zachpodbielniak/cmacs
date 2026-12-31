@@ -1019,7 +1019,10 @@ Module flags:
   result anywhere — e.g. a full-text database.  Pure Elisp (no C of its own);
   part of the standard flag set; needs =--with-cmacs-whisper= plus podman/docker
   or a host =ffmpeg= at runtime (and =--with-cmacs-ai= for summaries).  See
-  [[file:doc_org/cmacs/transcribe/index.org][the manual]].
+  [[file:doc_org/cmacs/transcribe/index.org][the manual]].  =M-x cmacs-transcribe-realtime= (=C-c v t=) is its live
+  sibling: it transcribes the microphone and the speakers while a meeting goes
+  on, with pause, notes, summaries and an =.ogg=; it also needs
+  =--with-cmacs-audio=.  See [[file:doc_org/cmacs/transcribe/realtime.org][the live transcript]].
 
 - =--with-cmacs-journal= — A local, structured, text-only *activity journal*.
   =M-x cmacs-journal-mode= (off by default: building it in records nothing)

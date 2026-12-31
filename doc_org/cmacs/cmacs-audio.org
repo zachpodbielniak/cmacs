@@ -117,12 +117,28 @@ Voice note 2026-05-23
 ,#+END_AUDIO
 #+end_src
 
+** Recording what an output plays
+
+With ~:monitor t~ a capture records an output instead of an input: a copy of what the speakers play, whichever program it comes from.  ~:device~ then names the output, with or without PulseAudio's ~.monitor~ suffix, and without it the default output is recorded.  PipeWire has no monitor devices of its own; the stream asks for the sink with ~stream.capture.sink~, and with no device named it follows the default sink when that changes.  An idle output delivers silence, not nothing.
+
+PipeWire gives a stream whose target is missing the default device instead.  For a recording that is the wrong room, so with ~:strict t~ the stream stays silent until the device it names is there.
+
+#+begin_src emacs-lisp
+;; Five seconds of whatever is playing, as PCM.
+(let ((tap (cmacs-voice-tap-open nil t)))
+  (unwind-protect (progn (sleep-for 5) (cmacs-voice-tap-read tap))
+    (cmacs-voice-tap-close tap)))
+#+end_src
+
+Lisp uses this through /taps/ ([[file:cmacs-voice.org][the voice engine]]).  [[file:transcribe/realtime.org][The live transcript]] is what it was made for.
+
 * Elisp API
 
 | DEFUN | Purpose |
 |-------+---------|
 | ~cmacs-audio-supported-p~ | t if gst_init succeeded |
-| ~cmacs-audio--capture-open-1~ | Internal capture open (keywords ~:source~, ~:rate~, ~:channels~, ~:device~, ~:level-meter~) |
+| ~cmacs-audio--capture-open-1~ | Internal capture open (keywords ~:source~, ~:rate~, ~:channels~, ~:device~, ~:monitor~, ~:strict~, ~:level-meter~) |
+| ~cmacs-audio--asked-from-aside-p~ | t unless a command the user ran is what asks: agents, RPC clients, timers and hooks may not start recording a conversation |
 | ~cmacs-audio--playback-open-file-1~ | Open file://… for playback |
 | ~cmacs-audio--playback-open-pcm-1~ | Open empty PCM sink for ~cmacs-audio-push-pcm~ |
 | ~cmacs-audio-close~ | Destroy handle |
@@ -181,6 +197,7 @@ conditionally based on which subsystems are built:
 | ~C-c v d~ | ~cmacs-whisper-dictate~ | cmacs-whisper |
 | ~C-c v s~ | ~cmacs-piper-speak-region~ | cmacs-piper |
 | ~C-c v S~ | ~cmacs-piper-stop~ | cmacs-piper |
+| ~C-c v t~ / ~C-c v T~ | ~cmacs-transcribe-realtime~ / ~-specific~ | [[file:transcribe/realtime.org][the live transcript]] |
 | ~C-c v l~ | ~cmacs-voice-loop-mode~ | cmacs-whisper (always-on voice loop) |
 | ~C-c v j~ | ~cmacs-voice-loop-listen-now~ | cmacs-whisper |
 

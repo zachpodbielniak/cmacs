@@ -246,7 +246,7 @@ minibuffer.  Returns the result buffer."
 
 ;;;###autoload
 (defun cmacs-ai-textops-stream (title subtitle system prompt
-                                      &optional retry images)
+                                      &optional retry images done)
   "Stream SYSTEM/PROMPT into a result window called TITLE.
 
 The plumbing every AI action that produces prose shares: make a session,
@@ -263,6 +263,11 @@ IMAGES, a list of image plists (see `cmacs-ai-image-parts'), go with
 PROMPT in the first turn.  The caller asks first whether the provider
 can take them (`cmacs-ai-vision-check'); this only sends.
 
+DONE, a function of (TEXT ERROR), is called once when this answer has
+settled: with the whole answer, or with what arrived and why it failed.
+It runs inside a stream callback, so it must not prompt.  An answer the
+user cancelled, or replaced by asking again, does not reach it.
+
 Public because it is the way to add an action that answers in prose
 without writing this loop again."
   ;; cmacs-ai\='s Elisp loads lazily, and the menu can be the first thing in
@@ -273,7 +278,14 @@ without writing this loop again."
          (pair (cmacs-ai-make-session cmacs-ai-textops-provider
                                       cmacs-ai-textops-model
                                       system))
-         (streamed 0))
+         (streamed 0)
+         (answer nil)
+         (settle (lambda (err)
+                   (when done
+                     (condition-case e
+                         (funcall done (apply #'concat (reverse answer)) err)
+                       (error (message "cmacs-ai: %s"
+                                       (error-message-string e))))))))
     (cmacs-ai-output-attach-session buf pair)
     ;; What the window needs to carry the conversation on: the session
     ;; alone cannot say what was asked, and a promoted chat that showed
@@ -297,6 +309,7 @@ without writing this loop again."
           (let ((chunk (cadr payload)))
             (when chunk
               (setq streamed (+ streamed (length chunk)))
+              (when done (push chunk answer))
               (cmacs-ai-output-append buf chunk))))
          (:tool-use nil)
          (:end
@@ -305,10 +318,14 @@ without writing this loop again."
           ;; provider does not get its answer printed twice.
           (let ((final (plist-get (cdr payload) :text)))
             (when (and final (zerop streamed))
+              (when done (push final answer))
               (cmacs-ai-output-append buf final)))
-          (cmacs-ai-output-finish buf nil))
+          (cmacs-ai-output-finish buf nil)
+          (funcall settle nil))
          (:error
-          (cmacs-ai-output-finish buf (or (cadr payload) "stream error")))))
+          (let ((err (or (cadr payload) "stream error")))
+            (cmacs-ai-output-finish buf err)
+            (funcall settle err)))))
      ;; The image list only when there is one: an older binary's
      ;; primitive takes four arguments.
      (and images (list nil images)))

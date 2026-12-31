@@ -206,6 +206,8 @@ Every action that reaches a result window through
 =cmacs-ai-textops-stream= gets this without knowing about it -- the Ask,
 Mail, Git, Errors, Terminal, Notes and Harness groups, all of them.
 
+Its last argument, DONE, is a function of the answer and an error.  It is called once when the answer has settled, for a caller that keeps it somewhere: [[file:transcribe/realtime.org][the live transcript]] saves its summaries that way.  An answer that was cancelled or replaced by asking again does not reach it.  It runs inside a stream callback, so it must not prompt.
+
 The two producers that render text with no model call behind it -- the
 Tools group and a tool's return value -- have nothing to continue, so a
 follow-up there opens a session and seeds it with the answer already on

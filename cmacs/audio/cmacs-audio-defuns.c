@@ -17,6 +17,7 @@
 #include "cmacs-audio-stream.h"
 #include "cmacs-audio-registry.h"
 #include "cmacs-audio-overlay.h"
+#include "cmacs-eval-dispatch.h"
 
 #include <gst/gst.h>
 #include <cairo.h>
@@ -73,6 +74,13 @@ Keyword arguments:
   :source SYM     One of `auto', `pipewire', `pulse', `test', `coreaudio'
                   (default `auto', which prefers pipewiresrc).
   :device STR     ALSA / PipeWire device name (optional).
+  :monitor BOOL   Record what an output plays instead of an input.
+                  :device then names the output, and without it the
+                  default output is recorded.  PipeWire and PulseAudio
+                  only.
+  :strict BOOL    Record :device or nothing.  PipeWire otherwise uses
+                  the default device when the one named is missing; with
+                  this the stream stays silent until it is there.
   :rate   N       Sample rate in Hz (default 16000, whisper-ready).
   :channels N     1 (mono) or 2 (stereo); default 1.
   :level-meter BOOL  Insert a `level' element to emit RMS / peak msgs.
@@ -91,6 +99,10 @@ usage: (cmacs-audio--capture-open-1 &rest PLIST)  */)
   Lisp_Object rate_arg = ca_plist_get (nargs, args, QCrate,    0);
   Lisp_Object chan_arg = ca_plist_get (nargs, args, QCchannels, 0);
   Lisp_Object lvl_arg  = ca_plist_get (nargs, args, QClevel_meter, 0);
+  /* Interned, not DEFSYM'd: dbusbind.c owns QCmonitor, and only a build
+     with D-Bus has it.  */
+  Lisp_Object mon_arg  = ca_plist_get (nargs, args, intern (":monitor"), 0);
+  Lisp_Object strict_arg = ca_plist_get (nargs, args, intern (":strict"), 0);
 
   CmacsAudioSourceKind kind = cmacs_audio_source_from_symbol (src_sym);
   int rate = INTEGERP (rate_arg) ? (int) XFIXNUM (rate_arg) : 16000;
@@ -99,7 +111,9 @@ usage: (cmacs-audio--capture-open-1 &rest PLIST)  */)
   const char *dev_c = STRINGP (dev) ? SSDATA (dev) : NULL;
 
   GError *err = NULL;
-  CmacsAudioStream *s = cmacs_audio_stream_new_capture (kind, dev_c, rate,
+  CmacsAudioStream *s = cmacs_audio_stream_new_capture (kind, dev_c,
+                                                        !NILP (mon_arg),
+                                                        !NILP (strict_arg), rate,
                                                         chans, lvl, &err);
   if (!s)
     {
@@ -109,6 +123,16 @@ usage: (cmacs-audio--capture-open-1 &rest PLIST)  */)
       xsignal1 (Qcmacs_audio_error, msg);
     }
   return make_int ((EMACS_INT) s->handle);
+}
+
+DEFUN ("cmacs-audio--asked-from-aside-p", Fcmacs_audio__asked_from_aside_p,
+       Scmacs_audio__asked_from_aside_p, 0, 0, 0,
+       doc: /* Return t unless this is a command the user ran.
+Recording a conversation is started by a person, never by an agent, an
+RPC client, a timer or a hook; the commands that do it ask here.  */)
+  (void)
+{
+  return cmacs_dispatch_asked_from_aside_p () ? Qt : Qnil;
 }
 
 DEFUN ("cmacs-audio--playback-open-file-1",
@@ -477,6 +501,7 @@ syms_of_cmacs_audio_defuns (void)
 
   defsubr (&Scmacs_audio_supported_p);
   defsubr (&Scmacs_audio__capture_open_1);
+  defsubr (&Scmacs_audio__asked_from_aside_p);
   defsubr (&Scmacs_audio__playback_open_file_1);
   defsubr (&Scmacs_audio__playback_open_pcm_1);
   defsubr (&Scmacs_audio_close);
