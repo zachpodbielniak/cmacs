@@ -819,13 +819,30 @@ ifeq (${ns_self_contained},no)
 				"$(DESTDIR)${libdir}/cmacs/girepository-1.0/$$(basename $$f)"; \
 		fi; \
 	done
+	## libregnum's own files (materials, measured heads, vehicles, ...),
+	## where the library looks for them from ${bindir}.  Its example
+	## levels and the scripts that make them stay behind.
+	@set -e; lrgdata=$(srcdir)/deps/libregnum/data; \
+	if test -n "@CMACS_LIBREGNUM_OBJ@" && test -d "$$lrgdata/materials"; then \
+		umask 022; ${MKDIR_P} "$(DESTDIR)${datadir}/libregnum"; \
+		(cd "$$lrgdata" && tar -chf - materials changes hrtf creatures \
+			routines vehicles firearms cartridges projectiles armour \
+			hair headwear editor) \
+		  | (cd "$(DESTDIR)${datadir}/libregnum" && tar -xof -); \
+		echo "Installed libregnum's data in ${datadir}/libregnum"; \
+	fi
 	## ${libdir}, the directory configure compiled in as BACON_MODULEDIR
 	## (and podomation's below).  A lib/lib64 guess of our own put them
 	## where the installed Emacs does not look.
+	##
+	## `bacon' is no module: it is the program a copy of a shell runs in
+	## (cmacs_bacon_name_program, and podomation's bacon module).  It goes
+	## beside the modules, not on PATH, where a standalone bacon may be.
 	@set -e; baconmoddir="${libdir}/bacon/modules"; \
 	if test -d $(srcdir)/deps/bacon/build/$(CMACS_DEP_BUILDTYPE)/modules; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)$$baconmoddir"; \
-		for f in $(srcdir)/deps/bacon/build/$(CMACS_DEP_BUILDTYPE)/modules/*.so; do \
+		for f in $(srcdir)/deps/bacon/build/$(CMACS_DEP_BUILDTYPE)/modules/*.so \
+			$(srcdir)/deps/bacon/build/$(CMACS_DEP_BUILDTYPE)/bacon; do \
 			if test -f "$$f"; then \
 				${INSTALL_PROGRAM} "$$f" \
 					"$(DESTDIR)$$baconmoddir/$$(basename $$f)"; \
@@ -911,7 +928,8 @@ ifeq (${ns_self_contained},no)
 	@set -e; podmoddir="${libdir}/podomation/modules"; \
 	if test -d $(srcdir)/deps/podomation/build/$(CMACS_DEP_BUILDTYPE)/modules; then \
 		umask 022; ${MKDIR_P} "$(DESTDIR)$$podmoddir"; \
-		for f in $(srcdir)/deps/podomation/build/$(CMACS_DEP_BUILDTYPE)/modules/*.so; do \
+		for f in $(srcdir)/deps/podomation/build/$(CMACS_DEP_BUILDTYPE)/modules/*.so \
+			$(srcdir)/deps/podomation/build/$(CMACS_DEP_BUILDTYPE)/modules/bacon; do \
 			if test -f "$$f"; then \
 				${INSTALL_PROGRAM} "$$f" \
 					"$(DESTDIR)$$podmoddir/$$(basename $$f)"; \

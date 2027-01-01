@@ -77,6 +77,8 @@ SKIP=(
 	# versions it pins, not ours.  These are what it does not build: the AI
 	# features are off, and it hands its own orm-glib to matrix-glib.
 	"deps/lattice=deps/ai-glib"
+	# only its Android build: elsewhere LuaJIT is the system's
+	"deps/lattice=deps/luajit"
 	"deps/lattice/deps/libre-query-language=deps/yaml-glib"
 	"deps/lattice/deps/matrix-glib=deps/orm-glib"
 	# freetype's meson subproject.  cad-glib builds freetype through

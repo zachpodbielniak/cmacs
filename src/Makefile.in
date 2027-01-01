@@ -1026,12 +1026,17 @@ $(CMACS_BACON_STATIC_LIB): FORCE | cmacs-canonical-deps
 	  CRISPY_DIR=$(CMACS_CANON_CRISPY) \
 	  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) lib-static
 
-## Build bacon module .so files (loaded at runtime, not linked into temacs).
+## Build bacon module .so files (loaded at runtime, not linked into temacs)
+## and the `bacon' program.  bacon >= 0.3 runs a copy of a shell -- $( ),
+## a part of a pipeline, a job -- in that program when its process has
+## threads, since a fork of one may wait for ever on a lock another thread
+## held.  It has to be of the library's own version, so cmacs brings it
+## (cmacs_bacon_name_program in cmacs-bacon.c).
 .PHONY: cmacs-bacon-dep-modules
 cmacs-bacon-dep-modules: $(CMACS_BACON_STATIC_LIB)
 	$(MAKE) $(CMACS_DEP_MAKEFLAGS) -C $(srcdir)/../deps/bacon \
 	  CRISPY_DIR=$(CMACS_CANON_CRISPY) \
-	  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) modules
+	  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) modules bacon
 endif
 
 ## ── One copy of each shared dependency ──────────────────────────
@@ -1195,17 +1200,24 @@ CMACS_PODOMATION_STATIC_LIB = $(srcdir)/../deps/podomation/build/$(CMACS_DEP_BUI
 ## from podomation/.  `../ai-glib' is relative to podomation/ which
 ## sits next to ai-glib/ under deps/.  Only fires when --with-cmacs-ai
 ## is on; otherwise let podomation build its own copy as before.
+##
+## YAMLGLIB_DIR is bacon's spelling of YAML_GLIB_DIR: podomation >= 1.3
+## makes the `bacon' program for its bacon module, and that make inherits
+## this command line.  Without it bacon reaches for its own yaml-glib
+## submodule, which is not cloned.
 ifneq ($(CMACS_AI_OBJ),)
 CMACS_PODOMATION_AI_GLIB_OVERRIDES = AI_GLIB_DIR=../ai-glib \
   BACON_DIR=$(abs_top_srcdir)/deps/bacon \
   CRISPY_DIR=$(CMACS_CANON_CRISPY) \
   YAML_GLIB_DIR=$(CMACS_CANON_YAML_GLIB) \
+  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) \
   MCP_GLIB_DIR=$(CMACS_CANON_MCP_GLIB)
 $(CMACS_PODOMATION_STATIC_LIB): $(CMACS_AI_GLIB_STATIC_LIB) | cmacs-canonical-deps
 else
 CMACS_PODOMATION_AI_GLIB_OVERRIDES = BACON_DIR=$(abs_top_srcdir)/deps/bacon \
   CRISPY_DIR=$(CMACS_CANON_CRISPY) \
   YAML_GLIB_DIR=$(CMACS_CANON_YAML_GLIB) \
+  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) \
   MCP_GLIB_DIR=$(CMACS_CANON_MCP_GLIB)
 endif
 
@@ -1434,6 +1446,7 @@ $(CMACS_LIBRECLAW_STATIC_LIB): $(CMACS_AI_GLIB_STATIC_LIB) FORCE \
 	$(MAKE) $(CMACS_DEP_MAKEFLAGS) -C $(CMACS_LIBRECLAW_DIR) \
 	  AI_GLIB_DIR=$(abs_top_srcdir)/deps/ai-glib \
 	  YAML_GLIB_DIR=$(CMACS_CANON_YAML_GLIB) \
+	  YAMLGLIB_DIR=$(CMACS_CANON_YAML_GLIB) \
 	  MCP_GLIB_DIR=$(CMACS_CANON_MCP_GLIB) \
 	  CRISPY_DIR=$(CMACS_CANON_CRISPY) \
 	  BACON_DIR=$(abs_top_srcdir)/deps/bacon \
@@ -1552,6 +1565,15 @@ $(CMACS_LIBREGNUM_STATIC_LIB): FORCE $(if $(CMACS_CAD_OBJ),$(CMACS_CAD_GLIB_STAT
 	    BUILD_GIR=0 CRISPY=1 OPENXR=$(CMACS_LIBREGNUM_OPENXR) $(CMACS_CAD_LIBREGNUM_FLAGS); \
 	fi
 $(CMACS_LIBREGNUM_OBJ): $(CMACS_LIBREGNUM_STATIC_LIB)
+
+## libregnum >= 0.38 reads files of its own at run time: materials, measured
+## heads, vehicles, firearms, creatures.  It looks for `share/libregnum'
+## beside the program and in the directories above it, which finds the
+## installed ones (/usr/bin/emacs -> /usr/share/libregnum, see Makefile.in);
+## this link makes the same search find the tree's from src/emacs.
+all: share/libregnum
+share/libregnum:
+	@mkdir -p share && ln -s ../../deps/libregnum/data $@
 endif
 
 ## Typelibs for what is linked into Emacs whole.  The ones libregnum and
@@ -1798,7 +1820,10 @@ cmacs-screensaver-render$(EXEEXT): $(CMACS_LIBREGNUM_STATIC_LIB) FORCE
 	    CMACS_CAD_LIBS='$(CMACS_CAD_LIBS)' all
 endif
 
-## Build liborm-glib-0.2.a (database access for the dbexplorer subsystem).
+## Build liborm-glib-MAJOR.MINOR.a (database access for the dbexplorer
+## subsystem).  The version is read from the submodule, never written here:
+## a bump leaves the old archive in build/, and a name spelled out would go
+## on linking it with the build exiting 0.
 ## FORCE because the sub-make decides incrementality, not this one.  The
 ## backend flags come from configure, which probed for libpq and the
 ## MariaDB connector -- so the archive contains exactly the drivers whose
@@ -1807,7 +1832,11 @@ endif
 ## orm-glib vendors no crispy or yaml-glib objects (verified with `ar t`),
 ## so unlike gowl and libreclaw it needs no duplicate-object strip rule.
 ifneq ($(CMACS_DBEXPLORER_OBJ),)
-CMACS_ORM_GLIB_STATIC_LIB = $(srcdir)/../deps/orm-glib/build/$(CMACS_DEP_BUILDTYPE)/liborm-glib-0.2.a
+CMACS_ORM_GLIB_DIR = $(srcdir)/../deps/orm-glib
+CMACS_ORM_GLIB_API := $(shell sed -n \
+    -e 's/^VERSION_MAJOR *:= *//p' -e 's/^VERSION_MINOR *:= *//p' \
+    $(srcdir)/../deps/orm-glib/config.mk 2>/dev/null | paste -sd.)
+CMACS_ORM_GLIB_STATIC_LIB = $(CMACS_ORM_GLIB_DIR)/build/$(CMACS_DEP_BUILDTYPE)/liborm-glib-$(CMACS_ORM_GLIB_API).a
 $(CMACS_ORM_GLIB_STATIC_LIB): FORCE
 	$(MAKE) $(CMACS_DEP_MAKEFLAGS) $(CMACS_DBEXPLORER_ORM_FLAGS) \
 	    -C $(srcdir)/../deps/orm-glib lib

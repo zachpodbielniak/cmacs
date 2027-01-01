@@ -898,9 +898,15 @@ vf_makedb_probe () {
 
 	# SHELL is the refusing wrapper (see vf_write_shell_guard), so even
 	# a makefile remake the -o list missed cannot run.
+	#
+	# make's arguments go through a file: bwrap takes 9000 at most, and
+	# four for each .d file of libregnum is more than that.
+	printf '%s\0' -p -q --no-print-directory "SHELL=${vf_tmp}/shell-guard" \
+		"${protect[@]}" "${args[@]}" Makefile >"${out}.args"
+	# shellcheck disable=SC2016  # expanded by the inner bash
 	(cd -- "${dir}" >/dev/null && VF_REFUSED_LOG="${out}.refused" LC_ALL=C \
-		vf_sandbox make -p -q --no-print-directory "SHELL=${vf_tmp}/shell-guard" \
-		"${protect[@]}" "${args[@]}" Makefile) >"${out}" 2>"${out}.err"
+		vf_sandbox bash -c 'mapfile -d "" -t args <"${1}" && exec make "${args[@]}"' \
+		bash "${out}.args") >"${out}" 2>"${out}.err"
 	return 0
 }
 
@@ -1187,7 +1193,7 @@ vf_edges_makedb () {
 		done
 		if ! grep -q '^# Files' "${vf_tmp}/db-${i}-${n}"
 		then
-			vf_warn "${VF_NAME[i]}: could not read the make database of ${d#"${vf_root}"/}: $(grep -m 1 -E '\*\*\*|rror' "${vf_tmp}/db-${i}-${n}.err" "${vf_tmp}/db-${i}-${n}")"
+			vf_warn "${VF_NAME[i]}: could not read the make database of ${d#"${vf_root}"/}: $(grep -h -m 1 -E '\*\*\*|rror|^bwrap:' "${vf_tmp}/db-${i}-${n}.err" "${vf_tmp}/db-${i}-${n}")"
 			n=$((n + 1))
 			continue
 		fi

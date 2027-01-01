@@ -284,6 +284,7 @@ src/cmacsctl
 src/cmacs-screensaver-render
 lib-src/gowl-sticker
 src/cmacs-typelibs/
+src/share/
 cmacs/emacsctl/emacsctl
 cmacs/emacsctl/cmacsctl
 cmacs/emacsctl/tests/test-ctl

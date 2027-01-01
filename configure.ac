@@ -1501,7 +1501,9 @@ if test "$with_cmacs_dbexplorer" != "no"; then
   CMACS_DBEXPLORER_CFLAGS="-I\$(abs_top_srcdir)/deps/orm-glib/src \
     -I\$(abs_top_srcdir)/deps/orm-glib/build/$cmacs_dep_buildtype \
     $CMACS_DBEXPLORER_DEPS_CFLAGS"
-  CMACS_DBEXPLORER_LIBS="\$(abs_top_srcdir)/deps/orm-glib/build/$cmacs_dep_buildtype/liborm-glib-0.2.a \
+  dnl The archive is named by src/Makefile.in: orm-glib puts its own version
+  dnl in the file name, so only the submodule knows it.
+  CMACS_DBEXPLORER_LIBS="\$(CMACS_ORM_GLIB_STATIC_LIB) \
     $CMACS_DBEXPLORER_BACKEND_LIBS $CMACS_DBEXPLORER_DEPS_LIBS"
   AC_DEFINE([HAVE_CMACS_DBEXPLORER], 1,
             [CMacs database explorer subsystem])
@@ -1902,7 +1904,8 @@ if test "$with_cmacs_gsurf" != "no"; then
   # supported -- one source of truth, one .a on the link line.
   PKG_CHECK_MODULES([CMACS_GSURF_DEPS],
     [glib-2.0 gobject-2.0 gio-2.0 gmodule-2.0 yaml-0.1 json-glib-1.0 \
-     webkit2gtk-4.1 gtk+-3.0 javascriptcoregtk-4.1])
+     webkit2gtk-4.1 gtk+-3.0 javascriptcoregtk-4.1 libsoup-3.0 \
+     gdk-pixbuf-2.0])
   # <gsurf/gsurf.h> resolves through the dev-include symlink that gsurf's
   # own build creates at deps/gsurf/build/include/gsurf -> src
   # (deps/gsurf/rules.mk).  It exists by compile time because the cmacs
