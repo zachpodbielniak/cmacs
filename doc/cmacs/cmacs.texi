@@ -16721,8 +16721,9 @@ resets pins), then update the nested submodules each parent pins by hand.
 
 @multitable @columnfractions .15 .12 .73
 @headitem Dep @tab Pin @tab Build notes
-@item libregnum @tab v0.56.4
-  @tab graylib v0.56.0.  Since 0.38 it reads files of its own at run time
+@item libregnum @tab v0.56.4 + 1
+  @tab The commit after the release builds with kernel headers older than
+  the grip buttons (Ubuntu 24.04).  graylib v0.56.0.  Since 0.38 it reads files of its own at run time
   (materials, measured heads, vehicles, firearms, creatures):
   @command{make install} puts them in @file{$@{datadir@}/libregnum}, and
   @file{src/share/libregnum} is a link to the tree's for
