@@ -5,7 +5,7 @@
 #   admin/cmacs-capability-audit.sh --write-docs
 # test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-349 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
+350 tools.  Each is reachable by its wire name over MCP and =org.cmacs.Editor1.Tools.Call=, and by the CLI words shown, on the surfaces listed.  See [[file:cmacs-capability.org][cmacs-capability.org]] for how the table works.
 
 * action
 
@@ -3018,6 +3018,20 @@ Add a non-primitive node. KIND: 2 mesh-asset,3 sprite,4 tilemap,5 light,6 camera
 | =asset= | string | no | Model, image or tileset file |
 | =name= | string | no | Name for the node (default Object) |
 
+** lrgeditor_bench
+
+Test materials in the embedded lrgeditor, which takes a moment or minutes: METHOD substance.test (pull, press, bend, burn, ... a material; substance.tests, through lrgeditor_query, lists the tests and their options), substance.guesses (which guessed properties of a material matter most) or substance.report (all tests, as text). Returns the result as JSON. Changes nothing.
+
+- CLI :: =emacsctl tool lrgeditor bench=
+- Surfaces :: mcp, dbus, cli, menu, agents
+- Returns :: json
+- Flags :: async (timeout 300s)
+
+| Argument | Type | Required | Description |
+|----------+------+----------+-------------|
+| =method= | string | yes | substance.test, substance.guesses or substance.report |
+| =params= | object | no | Its parameters, e.g. {"test":"pull","material":"mild-steel"} |
+
 ** lrgeditor_delete
 
 Delete node ID from the level.
@@ -3061,7 +3075,7 @@ Show the embedded lrgeditor's jobs (renders, bakes, mesh builds): state, progres
 
 ** lrgeditor_methods
 
-List the methods of libregnum's editor protocol that lrgeditor_query (class read) and lrgeditor_request (all) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; a wrong call answers with what is missing.
+List the methods of libregnum's editor protocol that lrgeditor_query (class read), lrgeditor_bench (class bench) and lrgeditor_request (all others) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; a wrong call answers with what is missing.
 
 - CLI :: =emacsctl tool lrgeditor methods=
 - Surfaces :: mcp, dbus, cli, menu, agents

@@ -12346,7 +12346,11 @@ and its @var{params} to the editor protocol without a socket: the first
 only methods that read, the second also those that change something
 (meshes, sculpting, textures, pixel art, nodes, voxels, stills).
 @code{lrgeditor_methods} lists them, @code{lrgeditor_jobs} and
-@code{lrgeditor_job_cancel} are for the long ones.
+@code{lrgeditor_job_cancel} are for the long ones.  Since libregnum 0.56
+that includes what a level's electricity, ground, vehicles, firearms,
+fighters, fires, explosives, creatures and materials do and what is wrong with
+them.  @code{lrgeditor_bench} tests materials, which can take minutes,
+and answers when it is done.
 @code{cmacs-libregnum-tools-methods} is the allowlist.  What is not in it
 is refused: methods that run code, load files which may carry scripts,
 generate assets or quit the editor.  A change of the level can be undone
@@ -15166,6 +15170,7 @@ the same feature set as clawtilla's GTK client.
 * clawtilla Office::            The office, drawn in a buffer.
 * clawtilla 0.83::              Sessions, forks, reactions, rehearsals, Why?.
 * clawtilla 0.102::             Your screen, Point and Chat, spend charts.
+* clawtilla 0.110::             Calls with an agent.
 * Clawtilla Parity::            How this client is kept honest.
 * Clawtilla Nothing Blocks::    Why there is no synchronous request.
 @end menu
@@ -15481,6 +15486,7 @@ verification status.
 @include clawtilla-080.texi
 @include clawtilla-083.texi
 @include clawtilla-102.texi
+@include clawtilla-110.texi
 
 @node Clawtilla Parity
 @section Parity
@@ -16707,7 +16713,7 @@ system-installed @code{bacon-1.0} via pkg-config instead.
   requires @option{--with-cmacs-audio}
 @end multitable
 
-@subsection Pinned dependency versions (2026-12-24)
+@subsection Pinned dependency versions (2026-12-31)
 
 What each pin requires of the build.  Bump them by checking out the tag
 in the submodule @emph{after} @file{admin/cmacs-submodules.sh} (which
@@ -16715,25 +16721,46 @@ resets pins), then update the nested submodules each parent pins by hand.
 
 @multitable @columnfractions .15 .12 .73
 @headitem Dep @tab Pin @tab Build notes
-@item libregnum @tab v0.33.2
-  @tab graylib v0.33.0.  Colour emoji in paint text @code{dlopen}s
+@item libregnum @tab v0.56.0
+  @tab graylib v0.56.0.  Since 0.38 it reads files of its own at run time
+  (materials, measured heads, vehicles, firearms, creatures):
+  @command{make install} puts them in @file{$@{datadir@}/libregnum}, and
+  @file{src/share/libregnum} is a link to the tree's for
+  @file{src/emacs}.  Colour emoji in paint text @code{dlopen}s
   @file{libcairo.so.2}, @file{libharfbuzz.so.0} and
   @file{libfontconfig.so.1} at run time; nothing new is linked, and
   emoji stay monochrome when one is missing.
-@item ai-glib @tab v0.26.0
+@item ai-glib @tab v0.31.5
   @tab Links onnxruntime when @code{pkg-config libonnxruntime} finds it;
   @command{configure} repeats the probe.  @code{jansson} is optional and
   only for one ai-glib test.
-@item clawtilla @tab v0.102.0
-  @tab Nests libreclaw v0.47.0, whose @file{deps/matrix-glib} is not
+@item clawtilla @tab v0.110.10
+  @tab Nests libreclaw v0.51.7, whose @file{deps/matrix-glib} is not
   cloned: it is opt-in, linked only into libreclaw's own executable, and
   its SQLCipher would shadow the SQLite cmacs links.
-@item podomation @tab v1.2.2 @tab
-@item mcp-glib @tab v1.0.5 @tab
-@item yaml-glib @tab v1.0.4 @tab
-@item crispy @tab v0.2.2 @tab
-@item gsurf @tab v0.7.4
-  @tab The typelib is @file{Gsurf-0.7}
+@item bacon @tab v0.5.0
+  @tab Comes with a program, @command{bacon}, that a shell in a process
+  with threads runs @code{$( )}, pipelines and jobs in.  Built with the
+  library and installed beside its modules, not on @env{PATH}.
+@item podomation @tab v1.7.0
+  @tab Its bacon module runs scripts in that program too, beside itself.
+@item mcp-glib @tab v1.1.0 @tab
+@item yaml-glib @tab v1.0.6 @tab
+@item crispy @tab v0.2.3 @tab
+@item lattice @tab v0.75.1
+  @tab A program of its own, built with the versions it pins.  Its
+  @file{deps/luajit} is only for Android and is not cloned.
+@item LQL @tab v0.40.0 + 1
+  @tab One commit more than the release, on the branch
+  @code{fix/chart-log-axis-0.40} of its repository: without it a bar
+  chart with a log axis can take all the memory there is.
+@item orm-glib @tab v0.6.0 + 2
+  @tab Puts its version in the archive's name, which
+  @file{src/Makefile.in} reads from the submodule's @file{config.mk}.
+@item tallow @tab v0.49.1 @tab
+@item gsurf @tab v0.11.5
+  @tab Needs @code{libsoup-3.0} and @code{gdk-pixbuf-2.0} by name now.
+  Page processes run in bubblewrap where that can start.  The typelib is @file{Gsurf-0.7}
   (@code{(gi-require "Gsurf" "0.7")}).  The @code{frames} module
   builds a WebKit web-process extension against
   @code{webkit2gtk-web-extension-4.1}, which @code{webkit2gtk4.1-devel}

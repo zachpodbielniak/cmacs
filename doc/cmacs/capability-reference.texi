@@ -2,7 +2,7 @@
 @c   admin/cmacs-capability-audit.sh --write-docs
 @c test/cmacs/cmacs-capability-tests.el fails when this is stale.
 
-349 tools.  Each is reachable by its wire name over MCP and
+350 tools.  Each is reachable by its wire name over MCP and
 @code{org.cmacs.Editor1.Tools.Call}, and by the CLI words shown, on the
 surfaces listed.
 
@@ -3460,6 +3460,22 @@ Add a non-primitive node. KIND: 2 mesh-asset,3 sprite,4 tilemap,5 light,6 camera
 @item @code{name} @tab string @tab no @tab Name for the node (default Object)
 @end multitable
 
+@item lrgeditor_bench
+Test materials in the embedded lrgeditor, which takes a moment or minutes: METHOD substance.test (pull, press, bend, burn, ... a material; substance.tests, through lrgeditor_query, lists the tests and their options), substance.guesses (which guessed properties of a material matter most) or substance.report (all tests, as text). Returns the result as JSON. Changes nothing.
+
+@itemize @bullet
+@item CLI: @command{emacsctl tool lrgeditor bench}
+@item Surfaces: mcp, dbus, cli, menu, agents
+@item Returns: json
+@item Flags: async (timeout 300s)
+@end itemize
+
+@multitable @columnfractions .2 .12 .1 .58
+@headitem Argument @tab Type @tab Required @tab Description
+@item @code{method} @tab string @tab yes @tab substance.test, substance.guesses or substance.report
+@item @code{params} @tab object @tab no @tab Its parameters, e.g. @{"test":"pull","material":"mild-steel"@}
+@end multitable
+
 @item lrgeditor_delete
 Delete node ID from the level.
 
@@ -3508,7 +3524,7 @@ Show the embedded lrgeditor's jobs (renders, bakes, mesh builds): state, progres
 @end multitable
 
 @item lrgeditor_methods
-List the methods of libregnum's editor protocol that lrgeditor_query (class read) and lrgeditor_request (all) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; a wrong call answers with what is missing.
+List the methods of libregnum's editor protocol that lrgeditor_query (class read), lrgeditor_bench (class bench) and lrgeditor_request (all others) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; a wrong call answers with what is missing.
 
 @itemize @bullet
 @item CLI: @command{emacsctl tool lrgeditor methods}
