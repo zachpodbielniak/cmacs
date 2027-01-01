@@ -1089,6 +1089,11 @@ the session already has the matching tool_result."
          ;; keeps this text out of the history sent back to a model.
          (cmacs-ai-chat--insert-heading
           buf "error" (cmacs-ai-error-payload-sentence payload))
+         ;; The CLI lost the conversation: every turn would be refused
+         ;; until its id is let go.
+         (when (and (eq (plist-get (cddr payload) :kind) 'session-not-found)
+                    (car cmacs-ai-chat-session-pair))
+           (cmacs-ai-client-forget-session (car cmacs-ai-chat-session-pair)))
          (cmacs-ai-chat--close-turn buf)
          (setq cmacs-ai-chat--pending-tool-uses nil))))))
 

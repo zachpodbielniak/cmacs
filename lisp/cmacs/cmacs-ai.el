@@ -576,7 +576,8 @@ and says today.  NOW is the current time, for tests."
   "A sentence for a failed request, for a person to read.
 
 MESSAGE is the provider's text.  KIND is the :kind of an error payload
--- `session-limit', `rate-limited', `signed-out', `quota' or nil -- and
+-- `session-limit', `rate-limited', `signed-out', `quota',
+`session-not-found' or nil -- and
 RESET its :reset, a Unix timestamp or nil.  NOW is the current time,
 for tests.
 
@@ -605,7 +606,10 @@ resets."))
 the provider again.")
             ('quota
              "Out of quota or credit with this provider; nothing will \
-succeed until the account is topped up or the plan changed."))))
+succeed until the account is topped up or the plan changed.")
+            ('session-not-found
+             "The CLI no longer has this conversation, and nothing was \
+sent; send it again to start a new one."))))
     (cond
      (lead
       (if (string-empty-p (string-trim message))
@@ -701,6 +705,30 @@ server's child, out of any group of ours)."
   :type '(choice (const :tag "No cgroup" nil)
                  (const :tag "Child of Emacs's own cgroup" auto)
                  (directory :tag "Child of this cgroup"))
+  :group 'cmacs-ai)
+
+(defcustom cmacs-ai-cli-keep-process nil
+  "Keep claude running between the turns of a conversation.
+
+By default every turn of claude-code starts the program again, which
+loads the conversation and every MCP server before the model hears a
+word.  Kept, the next turn goes into the same process.  ai-glib starts a
+new one whenever something it was started with has changed, a turn
+failed or was cancelled, or none came for a while, so what a turn does
+is the same.
+
+  nil       a process for each turn (the default).
+  t         keep it, for five minutes without a turn.
+  SECONDS   keep it for that long without a turn.
+
+Worth it where the wait for the first word is what you notice: the voice
+loop, a quick back and forth.  The cost is a claude, and its MCP
+servers, in memory meanwhile; and settings files claude reads when it
+starts are read once.  Only claude-code can do it.  Applied when a
+client is built."
+  :type '(choice (const :tag "A process for each turn" nil)
+                 (const :tag "Keep it for five minutes" t)
+                 (natnum :tag "Keep it for this many seconds"))
   :group 'cmacs-ai)
 
 ;;;; cmacs MCP bridge: exposes cmacs's own MCP tool surface as

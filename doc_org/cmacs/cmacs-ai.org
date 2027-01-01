@@ -167,6 +167,22 @@ without one.  A turn is never broken by this.  claude-tmux is skipped
 silently: its CLI is the tmux server's child, out of any group of ours.
 =(cmacs-ai-client-cgroup HANDLE)= returns a client's directory, or nil.
 
+** Keeping claude running between turns
+
+Every turn of =claude-code= starts the program again, which loads the conversation and every MCP server before the model hears a word. =cmacs-ai-cli-keep-process= keeps it for the next one (ai-glib 0.29, =keep-process=):
+
+| Value | Between two turns |
+|-------+-------------------|
+| nil | nothing runs (the default) |
+| t | claude waits for up to five minutes |
+| a number | it waits for that many seconds |
+
+It is only a faster way to do the same thing. ai-glib starts a new process whenever the model, the tools, the directory or the conversation changed, when a turn failed or was cancelled, and when the old one is gone. The cost is a claude and its MCP servers in memory meanwhile, and that the files it reads at the start (=CLAUDE.md=, settings) are read once. It is for where the wait for the first word is what you notice, such as the voice loop. =(cmacs-ai--client-keep-process HANDLE)= says what a client was given.
+
+** A conversation the CLI has lost
+
+A CLI keeps the conversation itself. When it no longer has the one it was to resume, nothing is sent, and every turn would be refused. Since ai-glib 0.27 that is an error of its own (kind =session-not-found=): the chat says so and lets go of the id, so sending the message again starts a new conversation.
+
 ** Your own OpenAI-compatible servers
 
 =openai-compatible= talks to anything speaking OpenAI's Chat Completions
@@ -1742,6 +1758,7 @@ without the MCP read-only hint.  Default nil = full trust.
 | =cmacs-ai-cli-config-dirs=      | nil (each CLI's default account) |
 | =cmacs-ai-cli-turn-suffix=      | nil (ai-glib's own instruction) |
 | =cmacs-ai-cli-cgroup=           | nil (no cgroup; =auto= or a cgroup v2 directory) |
+| =cmacs-ai-cli-keep-process=     | nil (a process for each turn; t or seconds) |
 | =cmacs-ai-chat-inline-images=   | t                            |
 | =cmacs-ai-chat-image-max-width= | 800 (px)                     |
 | =cmacs-ai-chat-dir=             | =$XDG_DATA_HOME/cmacs-ai/= (archive + resume pool) |

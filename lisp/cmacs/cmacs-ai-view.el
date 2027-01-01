@@ -108,6 +108,8 @@ them."
     cmacs-lattice-rooms-mode
     cmacs-lattice-chat-mode
     cmacs-lattice-page-mode
+    cmacs-clawtilla-call-mode
+    cmacs-clawtilla-reveal-mode
     cmacs-transcribe-realtime-mode
     minibuffer-mode
     minibuffer-inactive-mode)
@@ -120,14 +122,17 @@ exact failure this whole module exists to prevent.
 The Matrix buffers are here for another reason: they show other people's
 messages, decrypted, which nobody agreed to send to a model.  A live
 transcript is the same thing said aloud: it reaches a model when the
-user asks for a summary of it, not because it is on the screen.
+user asks for a summary of it, not because it is on the screen.  So is
+what was said on a call, and what a decision masks is a secret.
 
 Modes are matched with `derived-mode-p', so naming a parent excludes
 its children."
   :type '(repeat symbol))
 
 (defcustom cmacs-ai-view-exclude-name-regexps
-  '("\\` " "\\`\\*Minibuf" "\\`\\*Echo Area" "\\`\\*Backtrace\\*\\'")
+  '("\\` " "\\`\\*Minibuf" "\\`\\*Echo Area" "\\`\\*Backtrace\\*\\'"
+    ;; a picture or a file out of a Matrix room, in an ordinary mode
+    "\\`\\*lattice")
   "Buffer names never reported as something the user is looking at.
 
 Space-prefixed internal buffers, and the odd surface that shares a mode

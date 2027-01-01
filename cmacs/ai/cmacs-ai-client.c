@@ -436,6 +436,29 @@ cmacs_ai__apply_cli_turn_suffix (gpointer prov)
                                    SSDATA (ENCODE_UTF_8 (v)));
 }
 
+/* `cmacs-ai-cli-keep-process': claude stays running between the turns of
+ * a conversation.  Only claude-code can; ai-glib starts a new one whenever
+ * anything it was started with changed, so this is a faster way to do the
+ * same thing and never another thing. */
+static void
+cmacs_ai__apply_cli_keep_process (gpointer prov)
+{
+  Lisp_Object v;
+  guint idle;
+
+  if (!AI_IS_CLAUDE_CODE_CLIENT (prov))
+    return;
+  v = find_symbol_value (intern ("cmacs-ai-cli-keep-process"));
+  if (BASE_EQ (v, Qunbound) || NILP (v))
+    return;
+  g_object_set (prov, "keep-process", TRUE, NULL);
+  if (FIXNUMP (v) && XFIXNUM (v) > 0)
+    {
+      idle = (guint) min (XFIXNUM (v), G_MAXINT / 1000);
+      g_object_set (prov, "keep-process-idle-ms", idle * 1000, NULL);
+    }
+}
+
 void
 cmacs_ai_apply_provider_settings (Lisp_Object sym, gpointer prov)
 {
@@ -463,6 +486,7 @@ cmacs_ai_apply_provider_settings (Lisp_Object sym, gpointer prov)
   /* Every CLI client, whatever it was built from. */
   cmacs_ai__apply_cli_turn_suffix (prov);
   cmacs_ai__apply_cli_cgroup (prov);
+  cmacs_ai__apply_cli_keep_process (prov);
 }
 
 void
@@ -1142,6 +1166,24 @@ provider.  */)
   return (id != NULL && *id != '\0') ? build_string (id) : Qnil;
 }
 
+DEFUN ("cmacs-ai--client-keep-process", Fcmacs_ai__client_keep_process,
+       Scmacs_ai__client_keep_process, 1, 1, 0,
+       doc: /* Return for how many seconds HANDLE keeps its CLI running.
+That is between two turns; 0 is for ever, nil is not at all.  See
+`cmacs-ai-cli-keep-process'.  */)
+  (Lisp_Object handle)
+{
+  gpointer c = cmacs_ai__client_arg (handle);
+  gboolean keep = FALSE;
+  guint idle = 0;
+
+  if (!AI_IS_CLAUDE_CODE_CLIENT (c))
+    return Qnil;
+  g_object_get (c, "keep-process", &keep, "keep-process-idle-ms", &idle,
+                NULL);
+  return keep ? make_uint (idle / 1000) : Qnil;
+}
+
 DEFUN ("cmacs-ai-client-forget-session", Fcmacs_ai_client_forget_session,
        Scmacs_ai_client_forget_session, 1, 1, 0,
        doc: /* Have HANDLE's next turn start a session of its own.
@@ -1301,6 +1343,7 @@ syms_of_cmacs_ai_client_defuns (void)
   defsubr (&Scmacs_ai_client_supports_fork_p);
   defsubr (&Scmacs_ai_client_session_id);
   defsubr (&Scmacs_ai_client_forget_session);
+  defsubr (&Scmacs_ai__client_keep_process);
   defsubr (&Scmacs_ai_client_fork_from);
   defsubr (&Scmacs_ai_client_fork_pending_p);
   defsubr (&Scmacs_ai_client_set_turn_suffix);

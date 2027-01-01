@@ -124,6 +124,7 @@ cmacs_ai_error_classify (const GError *gerr, gint64 *reset_out,
       case AI_ERROR_RATE_LIMITED:       kind = "rate-limited";  break;
       case AI_ERROR_INVALID_API_KEY:    kind = "signed-out";    break;
       case AI_ERROR_INSUFFICIENT_QUOTA: kind = "quota";         break;
+      case AI_ERROR_SESSION_NOT_FOUND:  kind = "session-not-found"; break;
       default: break;
       }
 
@@ -200,8 +201,9 @@ domain.  MESSAGE is its text.
 
 Returns (KIND RESET CLEAN):
 
-  KIND   `session-limit', `rate-limited', `signed-out', `quota', or
-         nil for every other error.
+  KIND   `session-limit', `rate-limited', `signed-out', `quota',
+         `session-not-found' (the conversation a CLI was to resume is
+         gone; nothing was sent), or nil for every other error.
   RESET  when the limit lifts, as a Unix timestamp, or nil if unknown.
   CLEAN  MESSAGE with ai-glib's machine-readable
          `ai-glib-session-limit:' notice removed.

@@ -213,6 +213,32 @@ reset=%d (codex: slow down)" cmacs-ai-v013-tests--reset))))
     (should (equal (nth 2 r) "codex is rate limited (codex: slow down)"))
     (should-not (string-match-p "ai-glib-session-limit" (nth 2 r)))))
 
+(ert-deftest cmacs-ai-v031-classify-a-lost-conversation ()
+  "A conversation the CLI no longer has is a kind, with a way on."
+  (skip-unless (fboundp 'cmacs-ai-error-classify))
+  (should (eq 'session-not-found
+              (nth 0 (cmacs-ai-error-classify 'session-not-found
+                                              "No conversation found"))))
+  (should (string-match-p
+           "send it again"
+           (cmacs-ai-error-sentence "No conversation found"
+                                    'session-not-found))))
+
+(ert-deftest cmacs-ai-v031-keep-process-is-asked-for ()
+  "`cmacs-ai-cli-keep-process' reaches claude-code, and nobody else.
+Nil leaves ai-glib's own default, a process for each turn."
+  (skip-unless (and (fboundp 'cmacs-ai-client-new)
+                    (fboundp 'cmacs-ai--client-keep-process)))
+  (let ((state (lambda (provider value)
+                 (let* ((cmacs-ai-cli-keep-process value)
+                        (client (cmacs-ai-client-new provider)))
+                   (unwind-protect (cmacs-ai--client-keep-process client)
+                     (cmacs-ai-client-free client))))))
+    (should-not (funcall state 'claude-code nil))
+    (should (= 300 (funcall state 'claude-code t)))
+    (should (= 42 (funcall state 'claude-code 42)))
+    (should-not (funcall state 'codex-cli t))))
+
 (ert-deftest cmacs-ai-v013-classify-the-other-kinds ()
   "A 429 without a time, a lapsed login and an empty balance."
   (skip-unless (fboundp 'cmacs-ai-error-classify))

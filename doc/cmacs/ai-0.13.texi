@@ -646,3 +646,17 @@ sentence, and the harness's handling of each steer answer.
 @file{test/cmacs/cmacs-brigade-steer-tests.el} covers the brigade: each
 steer answer against the mailbox, a turn ending mid-steer, and parking
 on a limit.  Neither talks to a model.
+
+@section A claude that stays, and a conversation that is gone
+
+@vindex cmacs-ai-cli-keep-process
+@code{cmacs-ai-cli-keep-process} keeps @code{claude-code}'s process
+between the turns of a conversation: nil (the default) starts one for
+each turn, t keeps it for five minutes without a turn, a number for that
+many seconds.  It saves the start of the program and of its MCP servers,
+and changes nothing else: ai-glib starts a new one whenever something it
+was started with has changed.
+
+When a CLI no longer has the conversation it was to resume, the error's
+kind is @code{session-not-found}.  Nothing was sent.  The chat lets go of
+the conversation's id, so sending the message again starts a new one.
