@@ -411,6 +411,11 @@ A new name makes the group; \"People\" or \"Rooms\" take it out of one."
         (erase-buffer)
         (insert (propertize (cmacs-lattice-status) 'face 'cmacs-lattice-dim)
                 "\n")
+        (when-let* ((held (cmacs-lattice--get 'held (cmacs-lattice--state))))
+          (insert (propertize
+                   (format "Not sent before lattice closed: %d rooms; \
+M-x cmacs-lattice-held\n" (length held))
+                   'face 'cmacs-lattice-warning)))
         (when cmacs-lattice-rooms--space
           (insert (propertize
                    (format "The rooms of %s only\n"

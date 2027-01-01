@@ -35,9 +35,13 @@
 (declare-function cmacs-lattice-open-event "cmacs-lattice-search"
                   (room event &optional account))
 
+(defvar cmacs-lattice-room--for nil
+  "The (ACCOUNT . ROOM) a page runs a command for, or nil.")
+
 (defun cmacs-lattice-room--here ()
   "Return (ACCOUNT . ROOM) of this chat or of the line of the room list."
-  (cond ((derived-mode-p 'cmacs-lattice-chat-mode)
+  (cond (cmacs-lattice-room--for)
+        ((derived-mode-p 'cmacs-lattice-chat-mode)
          (cons cmacs-lattice-chat--account cmacs-lattice-chat--room))
         ((get-text-property (point) 'cmacs-lattice-room)
          (cons (cmacs-lattice-account)
@@ -207,6 +211,16 @@ not get it back.  Change it? "))
                   (query room server))
 (declare-function cmacs-lattice-room-widgets "cmacs-lattice-board"
                   (&optional room))
+(declare-function cmacs-lattice-room-address "cmacs-lattice-more"
+                  (what name))
+(declare-function cmacs-lattice-room-listed "cmacs-lattice-more" ())
+(declare-function cmacs-lattice-room-mute-here "cmacs-lattice-more" ())
+(declare-function cmacs-lattice-room-hide-media "cmacs-lattice-more" ())
+(defun cmacs-lattice-room--with-chat (room account command)
+  "Run COMMAND, which is about the room here, for ROOM of ACCOUNT."
+  (let ((cmacs-lattice-room--for (cons account room)))
+    (call-interactively command)))
+
 (defun cmacs-lattice-room--draw (room)
   "Draw the page of ROOM."
   (let* ((d (cmacs-lattice-page-get :details))
@@ -250,8 +264,18 @@ not get it back.  Change it? "))
            (cmacs-lattice-room--act
             room "set_avatar" "Changed" :text
             (expand-file-name (read-file-name "Picture: " nil nil t))))))
-      (cmacs-lattice-page-field "Address"
-                                (cmacs-lattice--get 'canonical_alias d))
+      (cmacs-lattice-page-field
+       "Address" (cmacs-lattice--get 'canonical_alias d)
+       (lambda () (cmacs-lattice-room--with-chat
+                   room account #'cmacs-lattice-room-address)))
+      (when-let* ((others (cmacs-lattice--get 'other_addresses d)))
+        (cmacs-lattice-page-field
+         "Other addresses" (cmacs-lattice--one-line
+                            (string-join others " "))))
+      (cmacs-lattice-page-button
+       "The public directory"
+       (lambda () (cmacs-lattice-room--with-chat
+                   room account #'cmacs-lattice-room-listed)))
       (cmacs-lattice-page-field "Id" room
                                 (lambda () (kill-new room)
                                   (message "Copied %s" room)))
@@ -325,6 +349,15 @@ not get it back.  Change it? "))
             "notifications.set_room_level" "Changed" :room room :level
             (completing-read "Notify: " '("default" "all" "mentions" "mute")
                              nil t nil nil level)))))
+      (unless space
+        (cmacs-lattice-page-button
+         "Mute it on this device, or let it notify"
+         (lambda () (cmacs-lattice-room--with-chat
+                     room account #'cmacs-lattice-room-mute-here)))
+        (cmacs-lattice-page-button
+         "Hide its pictures on this device, or show them"
+         (lambda () (cmacs-lattice-room--with-chat
+                     room account #'cmacs-lattice-room-hide-media))))
       (dolist (tag '(("Favourite" "favourite" "m.favourite")
                      ("Low priority" "low-priority" "m.lowpriority")))
         (let ((on (member (nth 1 tag) tags)))

@@ -320,7 +320,7 @@ for this; restart it with the lattice of this cmacs"
                          cmacs-lattice--accounts)))
        (when (and cell state)
          ;; these come only when they are new
-         (dolist (key '(notifications data scheduled))
+         (dolist (key '(notifications data scheduled held))
            (when-let* (((not (assq key state)))
                        (old (assq key (cdr cell))))
              (push old state)))

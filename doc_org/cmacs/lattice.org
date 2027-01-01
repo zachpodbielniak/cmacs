@@ -85,6 +85,16 @@ A pasted picture is kept in a private directory until cmacs exits.
 
 Stickers (=SPC m i s=) are the room's packs and your own library (=M-x cmacs-stickers=). A voice message (=SPC m i v=) is recorded until the same command is given again, and then sent or dropped; it goes as Ogg Opus when =ffmpeg= is installed. Polls are =SPC m i o=, places =SPC m i l= (with a prefix argument: shared live), games =SPC m i g=.
 
+A text file somebody sent is read with =SPC m m F= or =/read=, without saving it: as text, in a buffer that runs nothing of it.
+
+** Custom emoji
+
+=SPC m e= in a room: make an emoji of a picture (several at once; for the room, or for you), remove one, give yours to the room, and remove your copies of those the room has too. The pictures are compared first; one that only has the same name stays. Whole packs are =SPC m r p=, as before.
+
+** What was not sent
+
+Messages an earlier run of lattice did not send are held, and not sent by themselves. They are marked in the room, the room list says in how many rooms there are any, and =M-x cmacs-lattice-held= (=SPC m H= in the list) lists them. =SPC m m h= sends those of a room and =SPC m m H= drops them. One that was on its way when lattice closed says so: it may be there already.
+
 ** Every command
 
 =C-c ?= in a room and =?= in the room list (=g?= under Evil) open a menu with every command. Under Doom the same table is the localleader, =SPC m=, so the two are always alike. In a room:
@@ -95,7 +105,8 @@ Stickers (=SPC m i s=) are the room's packs and your own library (=M-x cmacs-sti
 | =i= ... | insert: file, text, clipboard, emoji, sticker, voice, poll, location, game |
 | =m= ... | the message at point: reply, edit, react, delete, thread, forward, pin, play or show, save, copy, link, who read it, translate, report, drop a failed one |
 | =s= ... | search: this room, every room, files, LQL, index this room, pinned, threads, older, summarize |
-| =r= ... | the room: settings and members, invite, notifications, favourite, live locations, export, call |
+| =r= ... | the room: settings and members, invite, addresses, the public directory, notifications, mute or hide its pictures on this device, favourite, live locations, export, call |
+| =e= ... | custom emoji: add, remove, share, clean up |
 
 In the room list =n= makes and joins things (rooms, direct chats, spaces, the public directory), =S= lists the spaces and =a= is the account: settings, security, verifications, QR codes, the lock, signing out.
 
@@ -108,6 +119,10 @@ The room list has the groups of your account, in the order and folded as lattice
 A *smart folder* is a query in the room list: =M-x cmacs-lattice-smart-folder-new= (=SPC m F n=). =RET= runs it, and =cmacs-lattice-smart-folder-watch= notifies of what is new in it.
 
 A dot says whether the other one of a direct chat is online. Pictures of people and rooms are shown unless =cmacs-lattice-show-avatars= is nil.
+
+=SPC m r M= mutes a room and =M= in the list's menu a space, on this device only; =cmacs-lattice-room-notify= is for the whole account. =SPC m r h= hides the pictures of a room on this device: none is downloaded until you ask for it with =SPC m m o=. Until the daemon has said which rooms do, no picture is fetched.
+
+=SPC m r A= adds, removes and publishes the addresses of a room, and =SPC m r D= lists it in the public directory or takes it out. Where somebody is named (invite, a direct chat) the people you share rooms with are offered.
 
 ** The dashboard
 
@@ -136,6 +151,10 @@ A search in one room says how far back it reached, and can fetch and search olde
 =M-x cmacs-lattice-security=: your sessions, verifying them by emoji, recovery and the key backup. A request from the other side shows in the echo area; =M-x cmacs-lattice-verifications= opens it. To verify a person, choose them in the room's member list.
 
 A new recovery key is shown once, in a buffer that is wiped when it is closed; =w= copies it.
+
+When the key of your backup is only in this session, the page says so and offers to store it under the recovery key.
+
+"Send anyway" to sessions nobody verified is for exactly the ones that were named: the daemon names them by a key, since two sets can read the same.
 
 The daemon draws and reads QR codes. One is read from a picture or, when cmacs has =--with-cmacs-camera=, with the camera: the frames stay in memory, and the camera closes as soon as the code is read.
 

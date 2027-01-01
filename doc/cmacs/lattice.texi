@@ -125,3 +125,37 @@ unless @code{cmacs-lattice-save-drafts} is @code{nil}.
 @code{cmacs-lattice-show-avatars} is for the pictures of people and
 rooms, @code{cmacs-lattice-animate-images} for how long animated
 pictures play.
+
+@section Since lattice 0.75
+
+@table @code
+@item cmacs-lattice-emoji-add
+@itemx cmacs-lattice-emoji-remove
+@itemx cmacs-lattice-emoji-share
+@itemx cmacs-lattice-emoji-clean-up
+@findex cmacs-lattice-emoji-add
+Custom emoji one at a time: make one of a picture, remove it, give yours
+to a room, remove your copies of what a room has.
+@item cmacs-lattice-held
+@itemx cmacs-lattice-held-send
+@itemx cmacs-lattice-held-discard
+@findex cmacs-lattice-held
+Messages an earlier run did not send.  They wait until somebody sends or
+drops them.
+@item cmacs-lattice-room-address
+@itemx cmacs-lattice-room-listed
+@findex cmacs-lattice-room-address
+A room's addresses, and its place in the public directory.
+@item cmacs-lattice-room-mute-here
+@itemx cmacs-lattice-space-mute-here
+@itemx cmacs-lattice-room-hide-media
+@findex cmacs-lattice-room-hide-media
+What this device mutes, and a room whose pictures are fetched only when
+asked for.
+@item cmacs-lattice-chat-read-file
+@findex cmacs-lattice-chat-read-file
+Read a text file somebody sent, without saving it or running any of it.
+@item cmacs-lattice-direct-with
+@itemx cmacs-lattice-room-invite-person
+Choose among the people you share rooms with.
+@end table

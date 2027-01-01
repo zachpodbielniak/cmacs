@@ -480,6 +480,16 @@ session.")
        "Open the key backup with the recovery key"
        (lambda () (cmacs-lattice-security--with-secret
                    "security.unlock" "The key backup is open"))))
+    ;; the recovery key would not open the backup on a new session
+    (when (and (equal (cmacs-lattice--get 'backup_key s) "not-stored")
+               (cmacs-lattice--get 'secret_storage s))
+      (cmacs-lattice-page-note
+       "The key of your backup is only in this session: lost with it, your \
+old messages cannot be read.")
+      (cmacs-lattice-page-button
+       "Store it under the recovery key"
+       (lambda () (cmacs-lattice-page-do "security.store_backup_key"
+                                         "Stored"))))
     (when (equal backup "none")
       (cmacs-lattice-page-button
        "Turn on the key backup"

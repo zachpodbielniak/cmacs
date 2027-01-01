@@ -47,6 +47,7 @@
 (defvar cmacs-lattice-test--answers nil "Method to an answer or function.")
 (defvar cmacs-lattice-test--peer nil "The client's end at the daemon.")
 (defvar cmacs-lattice-test--partial "")
+(defvar cmacs-lattice-test--ran nil "Set by code that must not run.")
 
 (defun cmacs-lattice-test--wait (predicate)
   "Run the main loop until PREDICATE holds; fail after ten seconds."
@@ -1173,7 +1174,15 @@ src=\"mxc://x/y\"> \uf8f07\uf8f1 there")))))
     ("ai-describe-image" . cmacs-lattice-ai-describe-image)
     ("ai-call-notes" . cmacs-lattice-ai-call-notes)
     ;; on the page of the call, "Record"
-    ("ai-record-call" . cmacs-lattice-call))
+    ("ai-record-call" . cmacs-lattice-call)
+    ("add-emoji" . cmacs-lattice-emoji-add)
+    ("remove-emoji" . cmacs-lattice-emoji-remove)
+    ("share-emoji" . cmacs-lattice-emoji-share)
+    ("clean-up-emoji" . cmacs-lattice-emoji-clean-up)
+    ("mute-room" . cmacs-lattice-room-mute-here)
+    ("mute-space" . cmacs-lattice-space-mute-here)
+    ("room-address" . cmacs-lattice-room-address)
+    ("toggle-room-media" . cmacs-lattice-room-hide-media))
   "What does here what a named command of lattice does there.")
 
 (defun cmacs-lattice-test--source (file)
@@ -1186,6 +1195,171 @@ src=\"mxc://x/y\"> \uf8f07\uf8f1 there")))))
                                          "test/cmacs/x" source-directory))))))
     (when (file-readable-p path)
       (with-temp-buffer (insert-file-contents path) (buffer-string)))))
+
+(ert-deftest cmacs-lattice-test-gate-names-the-sessions ()
+  "\"Send anyway\" is for the sessions that were named, by their key.
+Two sets can read the same; one whose text is another gets no key."
+  (cmacs-lattice-test--with
+      '(("timeline.open" . ((encrypted . t) (unverified . "Bob: 1 session")
+                            (unverified_key . "K1")))
+        ("chat.react" . (:error (code . -33011) (message . "Bob: 1 session"))))
+    (let ((buffer (cmacs-lattice-test--open)))
+      (with-current-buffer buffer
+        (cmacs-lattice-test--wait
+         (lambda () cmacs-lattice-chat--unverified-key))
+        (let ((asked 0))
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (&rest _)
+                       ;; the sessions change while the question is open
+                       (setq cmacs-lattice-chat--unverified-key "K2")
+                       (= 1 (cl-incf asked)))))
+            (cmacs-lattice-chat--trusted "chat.react" '(:key "x") #'ignore)
+            (cmacs-lattice-test--wait
+             (lambda () (cmacs-lattice-test--params
+                         "chat.accept_unverified"))))
+          (should (equal "K1" (alist-get 'unverified_key
+                                         (cmacs-lattice-test--params
+                                          "chat.accept_unverified")))))))))
+
+(ert-deftest cmacs-lattice-test-held-messages ()
+  "What an earlier run did not send is marked, and goes only when asked."
+  (cmacs-lattice-test--with nil
+    (let ((buffer (cmacs-lattice-test--open)))
+      (cmacs-lattice-test--event
+       "account.changed"
+       '((account . "@me:x")
+         (state (user_id . "@me:x")
+                (held . [((room . "!r:x") (messages . 2) (maybe_sent . 1))]))))
+      (cmacs-lattice-test--wait
+       (lambda () (cmacs-lattice-more--held "@me:x" "!r:x")))
+      ;; the list comes only when it is new
+      (cmacs-lattice-test--event
+       "account.changed" '((account . "@me:x") (state (user_id . "@me:x"))))
+      (cmacs-lattice-test--changes
+       buffer '((op . "echo") (event (txn_id . "t1") (sender . "@me:x")
+                                     (kind . "text") (body . "late")
+                                     (timestamp_ms . 1700000000000)))
+       '((op . "held") (txn_id . "t1") (held . "maybe-sent")))
+      (cmacs-lattice-test--wait
+       (lambda () (string-match-p "or sent when lattice closed"
+                                  (cmacs-lattice-test--shown buffer))))
+      (with-current-buffer buffer
+        (should (string-match-p
+                 "2 messages.*1 of them may"
+                 (cmacs-lattice-more--held-text
+                  (car (cmacs-lattice-more--held "@me:x" "!r:x")))))
+        (cl-letf (((symbol-function 'yes-or-no-p) #'ignore))
+          (cmacs-lattice-held-send))
+        (should-not (cmacs-lattice-test--params "held.send"))
+        (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+          (cmacs-lattice-held-send))
+        (cmacs-lattice-test--wait
+         (lambda () (equal "!r:x" (alist-get 'room
+                                             (cmacs-lattice-test--params
+                                              "held.send")))))))))
+
+(ert-deftest cmacs-lattice-test-hidden-pictures ()
+  "No picture of a room is fetched that hides them, or before it is known."
+  (let ((cmacs-lattice-more--hidden 'unknown))
+    (should (cmacs-lattice-more--media-hidden-p "!r:x")))
+  (cmacs-lattice-test--with
+      '(("config.list"
+         . ((options . [((key . "media.hidden_rooms") (type . "string-list")
+                         (value . ["!other:x"]))]))))
+    (cmacs-lattice-test--wait
+     (lambda () (equal '("!other:x") cmacs-lattice-more--hidden)))
+    (should (cmacs-lattice-more--media-hidden-p "!other:x"))
+    (should-not (cmacs-lattice-more--media-hidden-p "!r:x"))
+    (with-current-buffer (cmacs-lattice-test--open)
+      (cmacs-lattice-room-hide-media)
+      (cmacs-lattice-test--wait
+       (lambda () (cmacs-lattice-test--params "config.set")))
+      (should (equal '("!other:x" "!r:x")
+                     (alist-get 'values (cmacs-lattice-test--params
+                                         "config.set"))))
+      (cmacs-lattice-test--wait
+       (lambda () (cmacs-lattice-more--media-hidden-p "!r:x"))))))
+
+(ert-deftest cmacs-lattice-test-room-addresses ()
+  "What is published is written whole, with what was there."
+  (cmacs-lattice-test--with
+      '(("room.open" . ((canonical_alias . "#a:x")
+                        (other_addresses . ["#b:x"]))))
+    (with-current-buffer (cmacs-lattice-test--open)
+      (cmacs-lattice-room-address "add" "new")
+      (cmacs-lattice-test--wait
+       (lambda () (equal "add_address"
+                         (alist-get 'action (cmacs-lattice-test--params
+                                             "room.action")))))
+      (should (equal "#new:x" (alist-get 'text (cmacs-lattice-test--params
+                                                "room.action"))))
+      (cmacs-lattice-room-address "publish" "#c:y")
+      (cmacs-lattice-test--wait
+       (lambda () (equal "publish_addresses"
+                         (alist-get 'action (cmacs-lattice-test--params
+                                             "room.action")))))
+      (let ((sent (cmacs-lattice-test--params "room.action")))
+        (should (equal "#a:x" (alist-get 'text sent)))
+        (should (equal '("#b:x" "#c:y") (alist-get 'others sent)))))))
+
+(ert-deftest cmacs-lattice-test-emoji-one-at-a-time ()
+  "An emoji is added by an absolute path and removed from its own pack."
+  (let ((picture (make-temp-file "cl" nil ".png" "x")))
+    (unwind-protect
+        (cmacs-lattice-test--with
+            `(("emotes.open"
+               . ((packs . [((state_key . "p") (room . "!r:x")
+                             (content . ,(json-serialize
+                                          '((images (cat (url . "mxc://x/1"))))
+                                          )))
+                            ((state_key . "q") (room . "!other:x")
+                             (content . ,(json-serialize
+                                          '((images (dog (url . "mxc://x/2"))))
+                                          )))]))))
+          (with-current-buffer (cmacs-lattice-test--open)
+            (cl-letf (((symbol-function 'read-string)
+                       (lambda (&rest _) ":wave:")))
+              (cmacs-lattice-emoji-add (list picture) t))
+            (cmacs-lattice-test--wait
+             (lambda () (cmacs-lattice-test--params "emotes.add")))
+            (let ((sent (cmacs-lattice-test--params "emotes.add")))
+              (should (equal '("wave") (alist-get 'shortcodes sent)))
+              (should (equal (list picture) (alist-get 'paths sent)))
+              (should (equal "!r:x" (alist-get 'room sent))))
+            (let ((offered nil))
+              (cl-letf (((symbol-function 'completing-read)
+                         (lambda (_p choices &rest _)
+                           (setq offered (mapcar #'car choices))
+                           (car offered)))
+                        ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+                (cmacs-lattice-emoji-remove)
+                (cmacs-lattice-test--wait
+                 (lambda () (cmacs-lattice-test--params "emotes.remove"))))
+              ;; another room's are not this room's to remove
+              (should (equal '(":cat:  (the room's)") offered)))
+            (let ((sent (cmacs-lattice-test--params "emotes.remove")))
+              (should (equal "cat" (alist-get 'shortcode sent)))
+              (should (equal "p" (alist-get 'state_key sent))))))
+      (delete-file picture))))
+
+(ert-deftest cmacs-lattice-test-read-file-runs-nothing ()
+  "A stranger's file is shown as text; its local variables are not read."
+  (let ((buffer nil) (cmacs-lattice-test--ran nil))
+    (unwind-protect
+        (save-window-excursion
+          (cmacs-lattice-more--show-text
+           "notes.el"
+           (concat ";; -*- eval: (setq cmacs-lattice-test--ran t); -*-\n"
+                   "(car nil)\n;; Local Variables:\n"
+                   ";; eval: (setq cmacs-lattice-test--ran t)\n;; End:\n"))
+          (setq buffer (get-buffer "*lattice: notes.el*"))
+          (should (buffer-local-value 'buffer-read-only buffer))
+          (should-not (buffer-file-name buffer))
+          (should-not cmacs-lattice-test--ran)
+          ;; and no model is told of it as a thing on the screen
+          (require 'cmacs-ai-view)
+          (should (cmacs-ai-view--excluded-p buffer)))
+      (when (buffer-live-p buffer) (kill-buffer buffer)))))
 
 (ert-deftest cmacs-lattice-test-parity-commands ()
   "Every named command of lattice has one here."

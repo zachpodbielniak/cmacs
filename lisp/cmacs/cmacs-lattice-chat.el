@@ -105,6 +105,9 @@ The daemon downloads and decrypts them."
 (defvar-local cmacs-lattice-chat--editing nil "The event being edited.")
 (defvar-local cmacs-lattice-chat--encrypted nil)
 (defvar-local cmacs-lattice-chat--unverified nil)
+(defvar-local cmacs-lattice-chat--unverified-key nil
+  "The daemon's name for the sessions `cmacs-lattice-chat--unverified' is of.
+Two sets of sessions can read the same.  Nil from an older daemon.")
 (defvar-local cmacs-lattice-chat--unread nil
   "Non-nil when something came that was not marked read.")
 (defvar-local cmacs-lattice-chat--told-typing nil
@@ -412,6 +415,15 @@ The daemon downloads and decrypts them."
                                  ""))
                        'face 'cmacs-lattice-warning)
                       marks))
+      ((and state (pred stringp) (guard (string-prefix-p "held-" state)))
+       (push (propertize (if (equal state "held-maybe-sent")
+                             "not sent, or sent when lattice closed"
+                           "not sent before lattice closed")
+                         'face 'cmacs-lattice-warning
+                         'help-echo (substitute-command-keys
+                                     "\\[cmacs-lattice-held-send] sends, \
+\\[cmacs-lattice-held-discard] drops"))
+             marks))
       ((and state (pred stringp) (guard (not (equal state "sent"))))
        (push (concat state "…") marks)))
     ;; what the daemon found out about the sender's session
@@ -749,6 +761,15 @@ Those that are the user's own too are marked."
                  (or (cmacs-lattice--get 'state change) "failed"))
            (setf (cmacs-lattice-row-reason row) reason)
            (cmacs-lattice-chat--redraw node))))
+      ;; what an earlier run of lattice did not send, and waits
+      ("held"
+       (when node
+         (let ((held (cmacs-lattice--get 'held change)))
+           (setf (cmacs-lattice-row-state (ewoc-data node))
+                 (pcase held
+                   ((or 'nil "none") "sending")
+                   (_ (concat "held-" held))))
+           (cmacs-lattice-chat--redraw node))))
       ("remove_echo" (cmacs-lattice-chat--delete node))
       ("remove" (cmacs-lattice-chat--delete
                  (gethash id cmacs-lattice-chat--ids)))
@@ -850,9 +871,15 @@ Those that are the user's own too are marked."
   "The pictures that are shown.
 No SVG and nothing guessed: the bytes are a stranger's.")
 
+(defvar cmacs-lattice-chat-media-hidden-function #'ignore
+  "Called with a room's id; non-nil when its pictures are not to be fetched.
+See `cmacs-lattice-room-hide-media'.")
+
 (defun cmacs-lattice-chat--image (event mxc)
   "Return the picture MXC of EVENT, asking for it when it is not here."
   (when (and cmacs-lattice-show-images (display-graphic-p)
+             (not (funcall cmacs-lattice-chat-media-hidden-function
+                           cmacs-lattice-chat--room))
              (member (cmacs-lattice-chat--kind event) '("image" "sticker")))
     (let ((image (gethash mxc cmacs-lattice-chat--images)))
       (cond
@@ -992,7 +1019,9 @@ CALLBACK is called with the bytes and their type, or with nil and why."
             ("room.unverified"
              (when (equal thread cmacs-lattice-chat--thread)
                (setq cmacs-lattice-chat--unverified
-                     (cmacs-lattice--get 'description params))))
+                     (cmacs-lattice--get 'description params)
+                     cmacs-lattice-chat--unverified-key
+                     (cmacs-lattice--get 'key params))))
             ("room.details"
              (setq cmacs-lattice-chat--details
                    (cmacs-lattice--get 'details params))
@@ -1027,6 +1056,8 @@ CALLBACK is called with the bytes and their type, or with nil and why."
                      (cmacs-lattice--get 'encrypted result)
                      cmacs-lattice-chat--unverified
                      (cmacs-lattice--get 'unverified result)
+                     cmacs-lattice-chat--unverified-key
+                     (cmacs-lattice--get 'unverified_key result)
                      cmacs-lattice-chat--typing
                      (cmacs-lattice--get 'typing result))
                ;; the marks depend on whether the room is encrypted
@@ -1215,7 +1246,15 @@ is asked for again after a yes, for exactly the sessions that were named."
            (funcall callback result error)
          (cmacs-lattice--soon
           (lambda ()
-            (let ((why (plist-get error :message)))
+            (let* ((why (plist-get error :message))
+                   ;; the key as it is now, before the question: a change
+                   ;; while it is open is what the key is there to catch
+                   (key (and (buffer-live-p buffer)
+                             (equal why (buffer-local-value
+                                         'cmacs-lattice-chat--unverified
+                                         buffer))
+                             (buffer-local-value
+                              'cmacs-lattice-chat--unverified-key buffer))))
               (if (not (condition-case nil
                            (yes-or-no-p (concat (cmacs-lattice--one-line why)
                                                 "  Send anyway? "))
@@ -1223,7 +1262,8 @@ is asked for again after a yes, for exactly the sessions that were named."
                   (funcall callback nil '(:code 0 :message "Not sent"))
                 (cmacs-lattice-request
                  "chat.accept_unverified"
-                 (append (list :unverified why) where)
+                 (append (list :unverified why)
+                         (and key (list :unverified_key key)) where)
                  (lambda (_result problem)
                    (if problem (funcall callback nil problem)
                      (if (buffer-live-p buffer)
