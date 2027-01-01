@@ -819,7 +819,16 @@ ifeq (${ns_self_contained},no)
 				"$(DESTDIR)${libdir}/cmacs/girepository-1.0/$$(basename $$f)"; \
 		fi; \
 	done
-	## libregnum's own files (materials, measured heads, vehicles, ...),
+	## libregnum for the system: liblibregnum, lrgldr, lrgeditor and the
+	## other programs, headers, typelibs.  Through libregnum's own install,
+	## with the arguments it was built with (src/Makefile.in).
+	@set -e; if test -n "@CMACS_LIBREGNUM_OBJ@"; then \
+		umask 022; \
+		$(MAKE) -C src install-libregnum DESTDIR="$(DESTDIR)"; \
+		echo "Installed libregnum in ${bindir}, ${libdir} and ${datadir}"; \
+	fi
+	## Its data folders whole (materials, measured heads, vehicles, ...):
+	## libregnum's own install leaves out the editor's shaders.
 	## where the library looks for them from ${bindir}.  Its example
 	## levels and the scripts that make them stay behind.
 	@set -e; lrgdata=$(srcdir)/deps/libregnum/data; \

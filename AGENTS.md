@@ -173,6 +173,7 @@ the env var is the explicit override — see `cmacs_gowl_find_module`).
 - **`make -n` is not a dry run here**: make remakes its Makefiles even under `-n` and `-p`,
   so with a newer `configure.ac` it starts `./configure`. Two at once leave a broken
   `config.h`. When several agents share the tree, every `make` takes the build lock.
+- **`deps/libregnum` is the only libregnum, here and in every project that uses it.** gsurf, screensavers, lattice, clawtilla and gst take a checkout from `LRG_DIR` (default `../libregnum`) when built with `LRG_BACKEND=1`; never vendor it again (`cmacs-packaging-libregnum-is-vendored-once`). cmacs passes `LRG_BUILD=0`, or they would rebuild its archive without CAD. `make install` also installs it for the system (`lrgldr`, `lrgeditor`, `liblibregnum.so`, ...), which is where Immutablue's comes from: `CMACS_LIBREGNUM_ARGS` in `src/Makefile.in` is the one argument list for build and `install-libregnum`, and `admin/cmacs-libregnum-check.sh` checks the result.
 - **A library libregnum probes for itself must also be probed in `configure.ac`** (the loop
   over `luajit python3-embed ... wayland-client`): temacs often links by luck, the
   screensaver renderer does not. `cmacs-packaging-libregnum-probes-are-linked` checks it.

@@ -2,7 +2,7 @@
 
 Drive cmacs's raylib/libregnum-backed buffers safely from MCP, `emacsctl` and Elisp. The display backends (`--lrg`, VR) are in `lrgterm-vr.md`.
 
-Engine internals (LrgLevel/LrgNode, game modules, .rlevel format) belong to the separate **`skill-libregnum`** skill; headset work belongs to **`skill-steam-frame`**. This file covers only the cmacs side.
+Engine internals (LrgLevel/LrgNode, game modules, .rlevel format) belong to the separate **`skill-libregnum`** skill; headset work belongs to **`skill-steam-frame`**. This file covers only the cmacs side. `lrgldr`, `lrgeditor` and the other libregnum programs on `PATH` are installed by cmacs (`build-install.md`).
 
 ## Safety first
 

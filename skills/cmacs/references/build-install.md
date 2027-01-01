@@ -46,7 +46,14 @@ By hand:
 make -j"$(nproc)"
 ```
 
-`cmacs-submodules.sh` writes per-repo skip config for nested copies of deps cmacs already carries (`ai-glib`, `bacon`, `gsurf`, `libregnum`, `podomation`, ...), which a fresh clone lacks. It also deinits a skipped copy cloned before its skip, which otherwise shows as "modified content" after every `just sync`. A copy with uncommitted edits, or with a HEAD no remote branch contains, is kept with a warning.
+`cmacs-submodules.sh` writes per-repo skip config for nested copies of deps cmacs already carries (crispy, yaml-glib, mcp-glib, ...), which a fresh clone lacks. It also deinits a skipped copy cloned before its skip, which otherwise shows as "modified content" after every `just sync`. A copy with uncommitted edits, or with a HEAD no remote branch contains, is kept with a warning.
+
+## libregnum: one checkout, one shipped copy
+
+- `deps/libregnum` is the only libregnum. gsurf, screensavers, lattice, clawtilla and gst do not vendor it: `LRG_BACKEND=1` turns it on, `LRG_DIR` (default `../libregnum`) names the checkout. Never add it to them as a submodule. cmacs passes `LRG_BUILD=0` to gsurf and screensavers so they never rebuild its archive without CAD.
+- `make install` and the container image install it for the system: `lrgldr`, `lrgeditor`, `lrgeditorctl`, `lrgpack`, `lrgmaterial`, `lrghrtf`, `lrgrelay`, `liblibregnum.so.0`, headers, typelibs, data. Immutablue gets them from the cmacs image; its gst and gsurf have no `--lrg`.
+- Build and install use one argument list, `CMACS_LIBREGNUM_ARGS` in `src/Makefile.in`. Other arguments rebuild it.
+- `admin/cmacs-libregnum-check.sh USR` checks an installed or staged tree. The image's script backends are crispy and Lua only.
 
 ## Rebuild rules
 

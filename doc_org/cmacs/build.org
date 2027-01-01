@@ -347,7 +347,7 @@ What each pin requires of the build. Bump them by checking out the tag in the su
 
 | Dep | Pin | Build notes |
 |-----------+----------+-------------|
-| libregnum | v0.56.4 | graylib v0.56.0. Since 0.38 it reads files of its own at run time (materials, measured heads, vehicles, firearms, creatures, hair): =make install= puts them in =${datadir}/libregnum=, where it finds them from =${bindir}=, and =src/share/libregnum= is a link to the tree's for =src/emacs=. Calls =libwayland-client= directly since 0.35.4 (input methods, clipboard pictures) when =wayland-protocols= and =wayland-scanner= are installed; =configure= repeats the probe, because the screensaver renderer links libregnum without gowl. Shapes text with HarfBuzz since 0.36.1 when =harfbuzz= 7 or later is there, probed the same way. The asset cache keeps up to 2 GB in =~/.cache/libregnum/assets=. Colour emoji in paint text =dlopen=s =libcairo.so.2=, =libharfbuzz.so.0= and =libfontconfig.so.1= at run time; and emoji simply stay monochrome when one is missing. |
+| libregnum | v0.56.4 | graylib v0.56.0. Since 0.38 it reads files of its own at run time (materials, measured heads, vehicles, firearms, creatures, hair): =make install= puts them in =${datadir}/libregnum= (with the rest of libregnum, see /libregnum for the system/), where it finds them from =${bindir}=, and =src/share/libregnum= is a link to the tree's for =src/emacs=. Calls =libwayland-client= directly since 0.35.4 (input methods, clipboard pictures) when =wayland-protocols= and =wayland-scanner= are installed; =configure= repeats the probe, because the screensaver renderer links libregnum without gowl. Shapes text with HarfBuzz since 0.36.1 when =harfbuzz= 7 or later is there, probed the same way. The asset cache keeps up to 2 GB in =~/.cache/libregnum/assets=. Colour emoji in paint text =dlopen=s =libcairo.so.2=, =libharfbuzz.so.0= and =libfontconfig.so.1= at run time; and emoji simply stay monochrome when one is missing. |
 | ai-glib | v0.31.5 | Links onnxruntime when =pkg-config libonnxruntime= finds it; =configure= repeats the probe. =jansson= is optional and only for one ai-glib test. |
 | clawtilla | v0.110.10 | Nests libreclaw v0.51.7. Calls use ai-glib's audio transport, so GStreamer's =webrtcdsp= (=gstreamer1-plugins-bad-free=) has to be there at run time for the echo to be taken out. libreclaw's =deps/matrix-glib= is not cloned (see /Then stop cloning what nobody builds/). |
 | bacon | v0.5.0 | Comes with a program, =bacon=, that a shell in a process with threads runs =$( )=, pipelines and jobs in, since a mere fork may wait for ever on a lock another thread held. Built with the library, installed beside its modules (=${libdir}/bacon/modules/bacon=) and not on =PATH=. |
@@ -479,20 +479,48 @@ beats the assignment in the makefile.  So a dep can simply be told where
 the real copy lives:
 
 #+begin_example
-$(MAKE) -C deps/gsurf        LIBREGNUM_DIR=$(abspath deps/libregnum)
-$(MAKE) -C deps/screensavers LIBREGNUM_DIR=$(abspath deps/libregnum)
+$(MAKE) -C deps/gsurf        LRG_BACKEND=1 LRG_BUILD=0 LRG_DIR=$(abspath deps/libregnum)
+$(MAKE) -C deps/screensavers LRG_BACKEND=1 LRG_BUILD=0 LRG_DIR=$(abspath deps/libregnum)
 $(MAKE) -C deps/libregnum    CAD=1 CAD_GLIB_DIR=$(abs_top_srcdir)/deps/cad-glib
 $(MAKE) -C .../libreclaw     AI_GLIB_DIR=$(abs_top_srcdir)/deps/ai-glib
 #+end_example
 
-gsurf's own =config.mk= documents the convention: "An embedder (e.g.
-cmacs) overrides =LIBREGNUM_DIR= ... so only ONE libregnum is ever linked
-into the host."  Prefer this to anything else; it is the difference
-between one library in the binary and two.
+Prefer this to anything else; it is the difference between one library in the binary and two.
 
-=LIBREGNUM_DIR= alone is not always enough.  gsurf >= 0.5.10 links its =--lrg=3d= tab space against =$(LIBREGNUM_DIR)/build/release/lib/liblibregnum.a= unless told otherwise, and with =--enable-cmacs-deps-debug= plus a debug libregnum build type that archive does not exist -- gsurf's makefile then builds a second libregnum of its own.  cmacs therefore also passes =LRG_LIBREGNUM_LIB= naming the archive it links (=CMACS_LIBREGNUM_STATIC_LIB=).
+*** libregnum: one checkout for every project
+
+=deps/libregnum= is the only libregnum there is.  It is too large to keep a copy in each project that can use it, so gsurf, screensavers, lattice, clawtilla and gst (not a dep of cmacs) have no submodule for it.  They share three make variables:
+
+| Variable | Meaning |
+|----------+---------|
+| =LRG_BACKEND= | =1= builds what needs libregnum.  Off by default, except in screensavers, which has nothing else to build. |
+| =LRG_DIR= | The libregnum checkout.  Default =../libregnum=, which for a dep of cmacs *is* =deps/libregnum=.  gsurf and screensavers still accept the older name =LIBREGNUM_DIR=. |
+| =LRG_BUILD= | gst, gsurf and screensavers: =0= never builds anything in =LRG_DIR= and fails when an archive is missing. |
+
+cmacs passes =LRG_BUILD=0=.  Left to themselves those projects build a missing or stale archive with libregnum's default options, which are not cmacs's: an archive without =CAD=1= fails the temacs link.  gsurf also gets =LRG_LIBREGNUM_LIB= and screensavers =LIBREGNUM_STATIC=, naming the archive cmacs links (=CMACS_LIBREGNUM_STATIC_LIB=), since a debug libregnum is not at the default path.  =cmacs-packaging-libregnum-is-vendored-once= fails when a dep brings a libregnum of its own again.
 
 A dep can also pull in a system library cmacs has to link after it.  libregnum >= 0.9 auto-enables =fribidi= when =pkg-config fribidi= succeeds; =configure= repeats that probe for the temacs and =cmacs-screensaver-render= link lines, so the two always agree.  When bumping a dep, diff its =config.mk= for new =?= 1= auto-probes (=git diff OLD NEW -- config.mk rules.mk | grep -E '^\+.*(pkg-config|\?=)'=): every one that adds =-l= flags to an archive cmacs whole-archives needs the same treatment.
+
+** libregnum for the system
+
+=make install= (and with it =just distrobox=, =./build-container= and =install-from-container=) installs libregnum for the whole system, from the same build that is linked into Emacs:
+
+| What | Where |
+|------+-------|
+| =lrgldr=, =lrgpack=, =lrgmaterial=, =lrghrtf=, =lrgrelay=, =lrgeditor=, =lrgeditorctl= | =${bindir}= |
+| =liblibregnum.so.0=, =liblibregnum.a=, =libregnum-1.pc= | =${libdir}= |
+| headers | =${includedir}/libregnum= |
+| =Libregnum-1= and =Graylib-1= typelibs and GIR (when =g-ir-scanner= was there) | =${libdir}/girepository-1.0=, =${datadir}/gir-1.0= |
+| materials, creatures, vehicles, editor themes and shaders, ... | =${datadir}/libregnum= |
+| =libregnum.el=, bash completion | =${datadir}= |
+
+Immutablue copies the image's =/usr=, so this is where its =lrgldr= comes from; its gst and gsurf are built without libregnum.
+
+- *One argument list.*  =CMACS_LIBREGNUM_ARGS= in =src/Makefile.in= is used for the build and for =install-libregnum=.  The library has the data directory compiled in and its options decide what is in it, so an install with other arguments builds all of it again, without CAD.
+- *Emacs never loads it.*  The installed typelib names =liblibregnum.so.0=; opening that in Emacs would register every type a second time.  Lisp finds cmacs's own typelibs first (=cmacs-gi.c=).  A Gjs or Python script inside Emacs would use girepository-2.0, which cannot start there: both GI libraries register a type called =GIRepository=, and =init_cmacs_ai= starts the 1.0 one first.  Such a script therefore cannot import Libregnum in Emacs at all; run it with =lrgldr=.
+- *Checked.*  =admin/cmacs-libregnum-check.sh USR= fails when a program is missing, misses a library or does not answer =--help=.  The image build runs it over the staged tree.
+- *The image's script backends are crispy and Lua.*  Python and JavaScript are left out there on purpose: Emacs links libregnum whole and would not start on a machine without =libgjs= and that very =libpython=.  A build on your own machine has what =install-deps= installs.
+- *Compiling against it* needs graylib's and yaml-glib's headers, which libregnum does not install yet.  Use a checkout (=LRG_DIR=) for that; running games and mods needs nothing more.
 
 ** Keeping a checkout current
 

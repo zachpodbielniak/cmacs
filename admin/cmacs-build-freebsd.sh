@@ -214,6 +214,12 @@ step_install () {
 	mkdir -p "${STAGE}${PREFIX}/libdata/ldconfig"
 	echo "${LIBDIR}/cmacs" > "${STAGE}${PREFIX}/libdata/ldconfig/cmacs"
 
+	# As in the Containerfile: Emacs and liblibregnum.so want the crispy that
+	# the deps step installed on this machine only.
+	cp -L "${LIBDIR}/libcrispy.so.0" "${STAGE}${LIBDIR}/cmacs/libcrispy.so.0"
+	bash admin/cmacs-libregnum-check.sh "${STAGE}${PREFIX}" \
+		|| log "WARNING: the staged libregnum is not complete (above)"
+
 	# The Wayland session file, as the Containerfile installs it on Linux,
 	# where display managers on FreeBSD look (${PREFIX}/share) and with
 	# FreeBSD's bash (run through it: install-wm's #!/bin/bash does not exist

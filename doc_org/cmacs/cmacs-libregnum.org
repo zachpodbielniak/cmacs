@@ -135,9 +135,10 @@ translation unit that includes raylib headers; everything else
 
 * Building
 
-=--with-cmacs-libregnum= turns on the subsystem.  Configure probes
-for a system =libregnum-1.0.pc=, falling back to the bundled
-=deps/libregnum= submodule.  The block requires both
+=--with-cmacs-libregnum= turns on the subsystem.  libregnum always comes from the
+=deps/libregnum= submodule, never from the system: Emacs is linked with it
+whole.  The same build is also installed for the system, =lrgldr= and the
+other programs included (see [[file:build.org::*libregnum for the system][libregnum for the system]]).  The block requires both
 =--with-cmacs-glib= (event loop integration) and =--with-pgtk=
 (the only compositor backend wired through =pgtk_handle_draw=).
 

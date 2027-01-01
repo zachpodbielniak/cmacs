@@ -656,6 +656,43 @@ renderer, which links libregnum alone, does not."
           (ert-info ((format "libregnum needs %s" lib))
             (should (string-match-p (regexp-quote lib) libs))))))))
 
+(ert-deftest cmacs-packaging-libregnum-is-vendored-once ()
+  "deps/libregnum is the only libregnum, and only cmacs builds it.
+gsurf and screensavers brought one each.  Now they take LRG_DIR, and
+without LRG_BUILD=0 would rebuild cmacs's archive, without CAD."
+  (should (string-match-p "path = deps/libregnum$"
+                          (cmacs-packaging-tests--text ".gitmodules")))
+  (dolist (f (file-expand-wildcards
+              (cmacs-packaging-tests--file "deps/*/.gitmodules")))
+    (ert-info (f)
+      (with-temp-buffer
+        (insert-file-contents f)
+        (should-not (re-search-forward "path = .*libregnum$" nil t)))))
+  (let ((mk (cmacs-packaging-tests--text "src/Makefile.in")) (start 0) (n 0))
+    (while (string-match "LRG_BACKEND=1\\([^\n]*\\)" mk start)
+      (cl-incf n)
+      (should (string-search "LRG_BUILD=0" (match-string 1 mk)))
+      (setq start (match-end 0)))
+    (should (= n 2))))
+
+(ert-deftest cmacs-packaging-libregnum-is-installed-as-built ()
+  "The install of libregnum gets the arguments of its build.
+Others make it build the library again, without CAD or for another
+data directory."
+  (let ((mk (cmacs-packaging-tests--text "src/Makefile.in")))
+    (dolist (rule '("^\\$(CMACS_LIBREGNUM_STATIC_LIB): FORCE[^\n]*\n\t@\\$(MAKE) \\$(CMACS_LIBREGNUM_ARGS) -C [^ \n]*$"
+                    "^install-libregnum:\n\t@\\$(MAKE) \\$(CMACS_LIBREGNUM_ARGS) -C [^ \n]* install$"))
+      (should (string-match-p rule mk))))
+  (should (string-search "install-libregnum DESTDIR="
+                         (cmacs-packaging-tests--text "Makefile.in")))
+  ;; A host's own programs never stand in for the image's.
+  (dolist (dir '("deps/libregnum/build" "deps/libregnum/deps/*/build"))
+    (should (member dir (split-string
+                         (cmacs-packaging-tests--text ".containerignore")
+                         "\n" t))))
+  (should (string-search "admin/cmacs-libregnum-check.sh /build/stage/usr"
+                         (cmacs-packaging-tests--text "Containerfile"))))
+
 (ert-deftest cmacs-packaging-dedup-archives-hold-no-duplicates ()
   "crispy and yaml-glib are each defined by one archive of the link."
   (skip-unless (executable-find "nm"))

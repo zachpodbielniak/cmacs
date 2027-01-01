@@ -380,6 +380,12 @@ RUN set -eux; \
 # run with FLAG_WINDOW_HIDDEN because raylib's InitWindow still
 # initialises X11 to construct the offscreen GL context.
 #
+# libregnum's optional script backends: luajit (Lua) is here, python3-devel
+# and gjs-devel are not, on purpose.  Emacs links libregnum whole, so with
+# them it would not start on a machine without libgjs and this very minor
+# version of libpython.  `lrgldr' in the image runs games and mods in C,
+# crispy and Lua; a build on your own machine (install-deps) has all four.
+#
 # Ubuntu's apt lines end in `|| echo NOTE' for the handful of packages
 # that exist on some releases and not others (libdex-dev arrived in
 # 24.10, libgirepository-2.0-dev later still).  A hard failure there
@@ -633,6 +639,23 @@ RUN ./autogen.sh \
     && make -j"${CMACS_JOBS:-$(nproc)}" \
     && make -j"${CMACS_JOBS:-$(nproc)}" install DESTDIR=/build/stage \
     && admin/cmacs-isa-check.sh /build/stage/usr
+
+# What the image needs of a library nothing else on the machine brings.
+#
+# Emacs and liblibregnum.so are linked with libcrispy.so.0, through cad-glib,
+# which takes crispy from pkg-config: the deps step above installed it in the
+# BUILDER's /usr, and without this it stays there.  Immutablue installs a
+# crispy of its own and hid that; a plain machine got an Emacs that does not
+# start.  In cmacs's private directory, which ld.so.conf.d/cmacs.conf names,
+# so that it never replaces a crispy the system has.
+#
+# Then libregnum as installed: every program is there, finds its libraries
+# and runs (cmacs-libregnum-check.sh).
+RUN set -eux; \
+    private="$(dirname "$(find /build/stage/usr -name 'libcmacs-api.so' | head -n 1)")"; \
+    crispy="$(ldconfig -p | sed -n 's/.*libcrispy\.so\.0 .*=> //p' | head -n 1)"; \
+    install -m 0755 "$(readlink -f "${crispy}")" "${private}/libcrispy.so.0"; \
+    admin/cmacs-libregnum-check.sh /build/stage/usr
 
 # ---------------------------------------------------------------------
 # Register the cmacs API library path so bacon modules can find

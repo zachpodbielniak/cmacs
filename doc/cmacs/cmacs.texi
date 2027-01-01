@@ -11542,9 +11542,9 @@ save via @code{before-save-hook} and re-applied on next open.
 
 Pass @option{--with-cmacs-libregnum} to @command{configure}.
 The block requires @option{--with-cmacs-glib} and
-@option{--with-pgtk}.  Configure probes for a system
-@file{libregnum-1.0.pc}; otherwise it falls back to the bundled
-@file{deps/libregnum} submodule.  Emacs links the libregnum static
+@option{--with-pgtk}.  libregnum always comes from the
+@file{deps/libregnum} submodule, never from the system, and the same build
+is installed for the system as well.  Emacs links the libregnum static
 archive with @option{-Wl,--whole-archive}: that lets a buffer host an
 arbitrary game module (a host-agnostic module resolves its libregnum
 symbols from Emacs, so every symbol -- not just the ones cmacs itself
@@ -16788,16 +16788,59 @@ on make's command line beats the assignment in the makefile.  A dep can
 simply be told where the real copy lives:
 
 @example
-$(MAKE) -C deps/gsurf        LIBREGNUM_DIR=$(abspath deps/libregnum)
-$(MAKE) -C deps/screensavers LIBREGNUM_DIR=$(abspath deps/libregnum)
-$(MAKE) -C deps/libregnum    CAD=1 CAD_GLIB_DIR=.../deps/cad-glib
-$(MAKE) -C .../libreclaw     AI_GLIB_DIR=.../deps/ai-glib
+$(MAKE) -C deps/gsurf        LRG_BACKEND=1 LRG_BUILD=0 \
+                             LRG_DIR=$(abspath deps/libregnum)
+$(MAKE) -C deps/screensavers LRG_BACKEND=1 LRG_BUILD=0 \
+                             LRG_DIR=$(abspath deps/libregnum)
+$(MAKE) -C deps/libregnum    CAD=1 CAD_GLIB_DIR=$(abs_top_srcdir)/deps/cad-glib
+$(MAKE) -C .../libreclaw     AI_GLIB_DIR=$(abs_top_srcdir)/deps/ai-glib
 @end example
 
-gsurf's own @file{config.mk} documents the convention: ``An embedder
-(e.g.@: cmacs) overrides @code{LIBREGNUM_DIR} @dots{} so only ONE
-libregnum is ever linked into the host.''  Prefer this to anything else;
-it is the difference between one library in the binary and two.
+Prefer this to anything else; it is the difference between one library in
+the binary and two.
+
+@file{deps/libregnum} is the only libregnum there is.  It is too large to
+keep a copy in each project that can use it, so gsurf, screensavers,
+lattice, clawtilla and gst have no submodule for it.  They share three make
+variables:
+
+@table @code
+@item LRG_BACKEND
+@code{1} builds what needs libregnum.  Off by default, except in
+screensavers, which has nothing else to build.
+@item LRG_DIR
+The libregnum checkout.  The default, @file{../libregnum}, is
+@file{deps/libregnum} for a dep of cmacs.  gsurf and screensavers still
+accept the older name @code{LIBREGNUM_DIR}.
+@item LRG_BUILD
+In gst, gsurf and screensavers, @code{0} never builds anything in
+@code{LRG_DIR} and fails when an archive is missing.  cmacs passes it:
+libregnum's default options are not cmacs's, and an archive without
+@code{CAD=1} fails the temacs link.
+@end table
+
+@command{make install}, and so the container image, installs libregnum for
+the whole system as well, from the build that is linked into Emacs:
+@command{lrgldr}, @command{lrgeditor}, @command{lrgeditorctl},
+@command{lrgpack}, @command{lrgmaterial}, @command{lrghrtf},
+@command{lrgrelay}, @file{liblibregnum.so.0} and the static archive,
+headers, typelibs and data.  Immutablue takes them from the image; its gst
+and gsurf are built without libregnum.  @code{CMACS_LIBREGNUM_ARGS} in
+@file{src/Makefile.in} is the one argument list for the build and for
+@code{install-libregnum}: other arguments would build it again, without CAD.
+@file{admin/cmacs-libregnum-check.sh} checks an installed or staged tree,
+and the image build runs it.
+
+Emacs itself never loads the installed library, which would register every
+type a second time: Lisp finds cmacs's own typelibs first
+(@file{cmacs-gi.c}).  A Gjs or Python script inside Emacs cannot import
+Libregnum at all, since girepository-2.0, which it would use, and the 1.0
+library Lisp uses do not go together in one process; run it with
+@command{lrgldr}.  The image's libregnum has the crispy
+and Lua script backends; Python and JavaScript are left out there, since
+Emacs would then need @file{libgjs} and that very @file{libpython} to start.
+Compiling against the installed library also needs graylib's and yaml-glib's
+headers, which libregnum does not install yet; use a checkout for that.
 
 @subsection Keeping a checkout current
 

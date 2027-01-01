@@ -5,8 +5,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # `git submodule update --init --recursive' clones about 4 GB of nested
-# copies that this tree never builds -- gsurf's and screensavers' own
-# libregnum, libregnum's own cad-glib, and the crispy / yaml-glib /
+# copies that this tree never builds -- libregnum's own cad-glib, and the crispy / yaml-glib /
 # mcp-glib that every dep bundles and src/Makefile.in overrides with a
 # *_DIR pointing at the canonical checkout.
 #
@@ -26,8 +25,6 @@ cd "$(dirname "$0")/.." || exit 1
 
 # "<parent directory>=<submodule NAME as its parent's .gitmodules spells it>"
 SKIP=(
-	"deps/gsurf=deps/libregnum"
-	"deps/screensavers=deps/libregnum"
 	"deps/libregnum=deps/cad-glib"
 	"deps/libregnum/deps/graylib=deps/raudio"
 	"deps/gsurf=deps/crispy"
