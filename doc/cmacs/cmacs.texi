@@ -16754,7 +16754,7 @@ resets pins), then update the nested submodules each parent pins by hand.
   @tab One commit more than the release, on the branch
   @code{fix/chart-log-axis-0.40} of its repository: without it a bar
   chart with a log axis can take all the memory there is.
-@item orm-glib @tab v0.6.0 + 2
+@item orm-glib @tab v0.6.0 + 3
   @tab Puts its version in the archive's name, which
   @file{src/Makefile.in} reads from the submodule's @file{config.mk}.
 @item tallow @tab v0.49.1 @tab
