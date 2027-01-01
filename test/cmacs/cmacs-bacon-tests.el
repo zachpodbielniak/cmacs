@@ -286,6 +286,54 @@ In a child, since each of these used to end or damage it."
           (should (string-match-p "(0 \\. \"alive\n\")" out)))
       (delete-directory home t))))
 
+(ert-deftest cmacs-bacon-test-killed-job-is-not-an-editor ()
+  "A job killed as it starts ends, and never shuts Emacs down in a copy.
+The copy had Emacs's signal handlers until the shell in it let go of
+them; a signal in between hung it for good, with our descriptors."
+  (skip-unless (cmacs-feature-p 'bacon))
+  (skip-unless (file-directory-p "/proc"))
+  (let* ((mark (format "bacon-copy-%d-%d" (emacs-pid) (random 1000000)))
+         (out (cmacs-bacon-tests--in-child
+               `(progn
+                  (ignore ,mark)
+                  (bacon-start)
+                  (dotimes (_ 150) (bacon-eval "sleep 9 & kill %1"))
+                  (sleep-for 0.3)
+                  ;; What is left of this command line, but for this one.
+                  (let ((left 0))
+                    (dolist (pid (directory-files "/proc" nil "\\`[0-9]+\\'"))
+                      (unless (= (string-to-number pid) (emacs-pid))
+                        (with-temp-buffer
+                          (ignore-errors
+                            (insert-file-contents-literally
+                             (format "/proc/%s/cmdline" pid)))
+                          (when (search-forward ,mark nil t)
+                            (setq left (1+ left))
+                            (signal-process (string-to-number pid) 'KILL)))))
+                    (princ (format "left: %d\n" left)))))))
+    (should (string-match-p "left: 0$" out))))
+
+(ert-deftest cmacs-bacon-test-exec-redirections-are-not-the-editors ()
+  "`exec' with redirections alone leaves the editor's descriptors alone.
+bacon 0.5 makes them the shell's own, and there the shell is Emacs:
+closing one could close its display."
+  (skip-unless (cmacs-feature-p 'bacon))
+  (skip-unless (file-directory-p "/proc/self/fd"))
+  (let ((out (cmacs-bacon-tests--in-child
+              '(progn
+                 (bacon-start)
+                 (let* ((fds (lambda () (sort (directory-files
+                                               "/proc/self/fd" nil "^[0-9]")
+                                              #'string<)))
+                        (before (funcall fds)))
+                   (dolist (line '("exec 9>/dev/null" "exec 4<&- 5<&- 6<&-"
+                                   "builtin exec 7<&-" "exec >/dev/null"))
+                     (bacon-eval line))
+                   (princ (format "same: %S\n" (equal before (funcall fds))))
+                   (princ (format "%S\n" (bacon-eval "echo alive"))))))))
+    (should (string-match-p "same: t" out))
+    (should (string-match-p "alive" out))))
+
 (ert-deftest cmacs-bacon-test-shell-keeps-its-cwd-and-umask-to-itself ()
   "`cd' and `umask' last in the shell and do not touch Emacs.
 Both belong to the process: `umask 0' made what Emacs saved afterwards

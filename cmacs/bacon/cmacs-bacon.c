@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include "cmacs-eval-dispatch.h"
@@ -281,6 +282,66 @@ static gchar *cmacs_bacon_cwd = NULL;
 static mode_t cmacs_bacon_umask;
 static bool cmacs_bacon_entered = false;
 
+/* A job or a subshell of this shell starts as a copy of Emacs, with its
+   signal handlers.  `sleep 9 & kill %1' can hit the copy before it has
+   let go of them, and then Emacs's own shutdown ran in it: on locks other
+   threads held, so it hung for good, and on the descriptors it shares
+   with the editor, which under --gowl is the desktop session.  So nothing
+   is delivered while the shell forks, and what the copy gets is what an
+   exec would have left: no handler at all.
+
+   Only for a fork on the thread that is in the shell, while it is.  */
+static __thread int cmacs_bacon_in_shell;
+static __thread bool cmacs_bacon_fork_held;
+static __thread sigset_t cmacs_bacon_fork_mask;
+
+static void
+cmacs_bacon_fork_prepare (void)
+{
+  sigset_t all;
+
+  if (cmacs_bacon_in_shell == 0)
+    return;
+  sigfillset (&all);
+  cmacs_bacon_fork_held
+    = pthread_sigmask (SIG_SETMASK, &all, &cmacs_bacon_fork_mask) == 0;
+}
+
+static void
+cmacs_bacon_fork_parent (void)
+{
+  if (!cmacs_bacon_fork_held)
+    return;
+  cmacs_bacon_fork_held = false;
+  pthread_sigmask (SIG_SETMASK, &cmacs_bacon_fork_mask, NULL);
+}
+
+static void
+cmacs_bacon_fork_child (void)
+{
+  int sig;
+
+  if (!cmacs_bacon_fork_held)
+    return;
+  cmacs_bacon_fork_held = false;
+  /* Async-signal-safe calls only: see bacon's own rule for a child.  */
+  for (sig = 1; sig < NSIG; sig++)
+    {
+      struct sigaction now;
+
+      if (sigaction (sig, NULL, &now) == 0
+          && ((now.sa_flags & SA_SIGINFO) != 0
+              || (now.sa_handler != SIG_DFL && now.sa_handler != SIG_IGN)))
+        {
+          memset (&now, 0, sizeof now);
+          sigemptyset (&now.sa_mask);
+          now.sa_handler = SIG_DFL;
+          sigaction (sig, &now, NULL);
+        }
+    }
+  pthread_sigmask (SIG_SETMASK, &cmacs_bacon_fork_mask, NULL);
+}
+
 typedef struct
 {
   int cwd_fd;
@@ -291,7 +352,14 @@ typedef struct
 static void
 cmacs_bacon_enter (CmacsBaconHostState *host)
 {
+  static bool watched = false;
   int devnull;
+
+  if (!watched)
+    watched = pthread_atfork (cmacs_bacon_fork_prepare,
+                              cmacs_bacon_fork_parent,
+                              cmacs_bacon_fork_child) == 0;
+  cmacs_bacon_in_shell++;
 
   host->cwd_fd = open (".", O_PATH | O_DIRECTORY | O_CLOEXEC);
   host->mask = umask (077);
@@ -315,6 +383,7 @@ cmacs_bacon_enter (CmacsBaconHostState *host)
 static void
 cmacs_bacon_leave (CmacsBaconHostState *host)
 {
+  cmacs_bacon_in_shell--;
   if (host->saved_in >= 0)
     {
       dup2 (host->saved_in, STDIN_FILENO);
@@ -456,6 +525,34 @@ cmacs_bacon_load_module_dir (BaconModuleManager *mm, const gchar *dir,
   g_dir_close (d);
 }
 
+/* Tell bacon which program runs a copy of a shell.  In a process with
+   threads it starts that one for `$( )', a part of a pipeline or a job,
+   since a mere fork may wait for ever on a lock another thread held, and
+   it takes only one of its own version.  cmacs builds one and installs it
+   beside the modules; without it bacon tries the one on PATH.  A shell
+   the host gave commands of its own, as `bacon-start' does, is still
+   forked: they exist in this process only.  */
+static void
+cmacs_bacon_name_program (void)
+{
+  const gchar *places[2] = { NULL, NULL };
+  gsize i;
+
+#ifdef BACON_DEV_MODULE_DIR
+  places[0] = BACON_DEV_MODULE_DIR "/../bacon";
+#endif
+#ifdef BACON_MODULEDIR
+  places[1] = BACON_MODULEDIR "/bacon";
+#endif
+  for (i = 0; i < G_N_ELEMENTS (places); i++)
+    if (places[i] != NULL
+        && g_file_test (places[i], G_FILE_TEST_IS_EXECUTABLE))
+      {
+        bacon_shell_set_program (places[i]);
+        return;
+      }
+}
+
 /* Load the standard module set into MM, most specific directory first:
    the dev build, the installed modules, cmacs's own, $CMACS_MODULE_DIR.
 
@@ -482,6 +579,7 @@ cmacs_bacon_load_standard_modules (BaconModuleManager *mm)
 #endif
   cmacs_bacon_load_module_dir (mm, g_getenv ("CMACS_MODULE_DIR"), seen);
   g_hash_table_unref (seen);
+  cmacs_bacon_name_program ();
 }
 
 /* ──────────────────────────────────────────────────────────────────── */

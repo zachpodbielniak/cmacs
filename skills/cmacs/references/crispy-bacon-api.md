@@ -68,7 +68,7 @@ bacon runs as a forked child of Emacs ("fork-of-self" `--bacon` mode) talking le
 | `(bacon-alias NAME EXPANSION)` | define an alias |
 | `(bacon-get-prompt)` | current prompt |
 
-The shell behind these DEFUNs runs inside Emacs: `exec`, `trap ... SIGNAL` and `kill $$` are refused (status 126; `(exec CMD)` in a subshell is fine), `cd`/`umask` persist in the shell only. `emacs --bacon` and `M-x bacon` are their own processes and have no such limits.
+The shell behind these DEFUNs runs inside Emacs: `exec`, `trap ... SIGNAL` and `kill $$` are refused (status 126; `(exec CMD)` in a subshell is fine), `cd`/`umask` persist in the shell only. `emacs --bacon` and `M-x bacon` are their own processes and have no such limits. bacon 0.5 has `+=`, `declare -i`, `let`, here-documents, `read -a -d -s -u` and commands over several lines as bash has them; `exec >file` moves the shell's own descriptors, and never the editor's.
 
 `M-x bacon` opens an interactive shell (sets `CMACS_MODULE_DIR` itself). `just run` then `M-x bacon` is the dev path.
 
