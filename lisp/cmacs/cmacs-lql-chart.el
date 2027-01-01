@@ -81,7 +81,7 @@ either."
   "Most rows a chart that draws one mark per row may have.
 Past this it is refused, with the advice to summarize: building a chart
 cannot be interrupted, and a screen has fewer pixels than that anyway.
-A histogram, a heatmap or a box plot may have ten times as many."
+A histogram, a heatmap, a box plot or a density may have ten times as many."
   :type 'natnum)
 
 (defcustom cmacs-lql-chart-max-hits 3000
@@ -540,8 +540,12 @@ SELECT non-nil selects its window.  Return the buffer."
 
 (defconst cmacs-lql-chart-kinds
   '("line" "area" "bar" "stacked_bar" "hbar" "scatter" "histogram"
-    "heatmap" "sparkline" "box")
-  "The kinds of chart.")
+    "heatmap" "sparkline" "box" "qq" "density" "errorbar" "residual"
+    "roc" "scree" "survival" "forest")
+  "The kinds of chart.
+Those from \"qq\" on are for statistics: most draw what one command
+returns (residual for regress, roc for logistic, scree for pca and efa,
+survival for survival, forest for meta).")
 
 (defun cmacs-lql-chart--change (&rest spec)
   "Draw this buffer's chart as SPEC changes it, if that can be drawn."

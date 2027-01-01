@@ -46,6 +46,22 @@
     (unless (eq (car p) :ok) (ert-fail (list query p)))
     (cmacs-lql-payload-table p)))
 
+(ert-deftest cmacs-lql-chart-kinds-are-lqls ()
+  "The kinds offered are the ones LQL draws, neither more nor fewer."
+  (let ((file (expand-file-name "deps/libre-query-language/src/chart/lql-chart.c"
+                                source-directory))
+        kinds)
+    (skip-unless (file-readable-p file))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (while (re-search-forward
+              "{ LQL_CHART_[A-Z_]+, \"LQL_CHART_[A-Z_]+\", \"\\([a-z_]+\\)\" }"
+              nil t)
+        (push (match-string 1) kinds)))
+    (should (> (length kinds) 10))
+    (should (equal (sort kinds #'string<)
+                   (sort (copy-sequence cmacs-lql-chart-kinds) #'string<)))))
+
 (ert-deftest cmacs-lql-chart-test-false-and-null-round-trip ()
   "A cell out of a result goes back in as what it was."
   (skip-unless (fboundp 'cmacs-lql--json-value))
@@ -462,7 +478,13 @@ The Babel half is loaded as soon as Org is, and it requires LQL."
                      (format "read %S" (expand-file-name
                                         "deps/libre-query-language/tests/fixtures/metrics.jsonl"
                                         source-directory))
-                     (cdr q)))
+                     (string-replace
+                      "read \"stats/"
+                      (format "read \"%s"
+                              (expand-file-name
+                               "deps/libre-query-language/data/stats/"
+                               source-directory))
+                      (cdr q))))
              (p (cmacs-lql-run-sync query :chart t)))
         (unless (eq (car p) :ok)
           (ert-fail (list 'line (car q) (cdr q) (cadr p))))

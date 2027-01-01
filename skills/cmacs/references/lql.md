@@ -22,7 +22,7 @@ Query files, git, the journal, SQL, Kubernetes and the editor's own state from i
 | Grid mode | `cmacs-lql-results-mode` | Shared with libresearch; `RET` visit, `F` narrow, `R` refine locally (`fetch results \| ...`), `E` export, `C` chart, `f`/`A`/`P` forecast/anomalies/changepoints, `C-c C-k` cancel |
 | `.lql` files | `lql-mode` + eglot | `C-c C-c` `cmacs-lql-run-at-point`, `C-c C-e` `cmacs-lql-explain-at-point`, `C-c C-t` `cmacs-lql-toggle-target` (local/libresearch) |
 | Brigade/MCP | `lql_query`, `lql_sources` | `query`, optional `max_rows` (default 100, max 2000), `chart` |
-| MCP (C) | `lql_chart` | PNG; `query`, `theme`, `width`, `height` |
+| MCP (C) | `lql_chart` | PNG; kinds are `cmacs-lql-chart-kinds`, statistics ones (`qq density errorbar residual roc scree survival forest`) included; `query`, `theme`, `width`, `height` |
 | Brigade | `lql_watch`, `lql_unwatch`, `lql_watches` | Agent-owned watches; see below |
 | D-Bus | `org.cmacs.Editor1.Lql` | `Query`, `QueryJson`, `Chart`, `Explain`, `Sources`; bad query = reply starting `error: ` |
 | CLI | `emacsctl lql query\|json\|chart\|explain\|sources` | Against a running cmacs |

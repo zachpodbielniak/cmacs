@@ -22,6 +22,18 @@ read "metrics.jsonl" | filter host == "web-1"
 | forecast requests, time: time, horizon: 1d | chart line
 @end example
 
+LQL's statistics are stages too (@code{ttest}, @code{anova},
+@code{regress}, @code{logistic}, @code{survival}, @code{pca},
+@code{meta}, @dots{}), and eight kinds of chart draw what they return:
+@code{qq}, @code{density}, @code{errorbar}, @code{residual}, @code{roc},
+@code{scree}, @code{survival} and @code{forest}.  The cookbook has one of
+each.
+
+@example
+read "salaries.csv"
+| regress model: "salary ~ years", output: "fitted" | chart residual
+@end example
+
 @subheading In the results grid
 
 @table @kbd

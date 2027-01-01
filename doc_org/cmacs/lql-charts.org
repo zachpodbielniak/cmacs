@@ -123,7 +123,7 @@ A chart keeps its rows in C and gives them back when nothing refers to it.
 
 * Limits
 
-- A kind that draws a mark per row refuses more than =cmacs-lql-chart-max-points= rows (20000), and tells you to summarize; a histogram, a heatmap or a box plot may have ten times as many. Building a chart cannot be interrupted, so it is refused rather than started.
+- A kind that draws a mark per row refuses more than =cmacs-lql-chart-max-points= rows (20000), and tells you to summarize; a histogram, a heatmap, a box plot or a density may have ten times as many. Building a chart cannot be interrupted, so it is refused rather than started.
 - A heatmap may have 250,000 cells, counted as distinct x times distinct =by:=: the model makes them all, in memory, at once.
 - Over =cmacs-lql-chart-max-hits= points (3000) a chart is a picture with no hover: Emacs looks hot spots up one by one on every movement of the mouse.
 - =cmacs-lql-max-bytes= bounds the bytes of strings and arrays a query may make (liblql's default is 256 MiB); one that makes more fails with an error. Rows only passed through are not counted.
@@ -190,6 +190,56 @@ read "metrics.jsonl" | filter host == "web-1"
 ** A sparkline per host
 #+begin_src lql
 read "metrics.jsonl" | chart sparkline, x: time, y: requests, by: host
+#+end_src
+
+** Statistics
+LQL 0.24 to 0.40 brought statistics: t tests, ANOVA, regression, mixed models, survival, factor analysis and more, each a stage of a query (=deps/libre-query-language/docs/commands/=), and a chart for what most of them return. =stats/= here is =deps/libre-query-language/data/stats/=.
+
+Is it normal? Points on the line say yes:
+#+begin_src lql
+read "stats/survey.csv" | chart qq, y: commute_min
+#+end_src
+
+The shape of two groups, without bins:
+#+begin_src lql
+read "stats/survey.csv" | chart density, y: hours_sleep, by: smoker
+#+end_src
+
+Means with their confidence intervals:
+#+begin_src lql
+read "stats/therapy.csv" | descriptives week_8, by: group
+| chart errorbar, x: group, y: mean, band: [ci_lower, ci_upper]
+#+end_src
+
+What a regression leaves over; a funnel or a curve says the model is wrong:
+#+begin_src lql
+read "stats/salaries.csv"
+| regress model: "salary ~ years + education", output: "fitted" | chart residual
+#+end_src
+
+How well a classifier tells yes from no:
+#+begin_src lql
+read "stats/admissions.csv"
+| logistic model: "admitted ~ gre + gpa + rank", factors: "rank", output: "roc" | chart roc
+#+end_src
+
+How many components are worth keeping:
+#+begin_src lql
+read "stats/personality.csv"
+| pca e1, e2, e3, e4, e5, n1, n2, n3, n4, n5, c1, c2, c3, c4, c5, output: "eigen" | chart scree
+#+end_src
+
+Who is still there after how long:
+#+begin_src lql
+read "stats/oncology.csv" | survival months, event: died, group: arm | chart survival
+#+end_src
+
+Several studies and what they say together:
+#+begin_src lql
+read "stats/bcg.csv" | filter trial <= 6
+| fields study = author, es = log_risk_ratio(tpos, tneg, cpos, cneg)
+| fields study, yi = es.estimate, vi = es.variance
+| meta yi, variance: vi, study: study, output: "studies" | chart forest
 #+end_src
 
 ** Small multiples, with a threshold

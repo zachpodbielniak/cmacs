@@ -512,6 +512,7 @@ model_of (guint id, const CmacsLqlDraw *draw, GError **error)
     case LQL_CHART_HISTOGRAM:
     case LQL_CHART_HEATMAP:
     case LQL_CHART_BOX:
+    case LQL_CHART_DENSITY:
       limit = limit > G_MAXUINT / 10 ? G_MAXUINT : limit * 10;
       break;
     case LQL_CHART_LINE:
@@ -521,6 +522,13 @@ model_of (guint id, const CmacsLqlDraw *draw, GError **error)
     case LQL_CHART_HBAR:
     case LQL_CHART_SCATTER:
     case LQL_CHART_SPARKLINE:
+    case LQL_CHART_QQ:
+    case LQL_CHART_ERRORBAR:
+    case LQL_CHART_RESIDUAL:
+    case LQL_CHART_ROC:
+    case LQL_CHART_SCREE:
+    case LQL_CHART_SURVIVAL:
+    case LQL_CHART_FOREST:
       break;
     }
   if (limit > 0 && n > limit)

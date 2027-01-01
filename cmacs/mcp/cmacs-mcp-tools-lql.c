@@ -104,7 +104,8 @@ cmacs_mcp_tools_lql_register (McpServer *server)
     "Run an LQL query and return its rows drawn as a chart, as a PNG image "
     "you can look at.  End the query in a `chart' stage to say what to draw "
     "(chart line, x: time, y: requests, by: host; kinds: line, area, bar, "
-    "stacked_bar, hbar, scatter, histogram, heatmap, sparkline, box); "
+    "stacked_bar, hbar, scatter, histogram, heatmap, sparkline, box, qq, "
+    "density, errorbar, residual, roc, scree, survival, forest); "
     "without one it is inferred.  forecast, anomalies and changepoints are "
     "drawn with their intervals and marks.");
 

@@ -354,7 +354,7 @@ filter EXPR | fields a, b = EXPR | sort a DESC | limit N
 summarize n = count(), m = avg(x), s = sum(x), p = percentile(x, 95), by: {k, t = bin(time, 1h)}
 forecast F, time: T, horizon: 24 | anomalies F, time: T, by: K | changepoints F, time: T
 chart KIND, x: A, y: B, by: C, title: \"...\"
-KIND is line, area, bar, stacked_bar, hbar, scatter, histogram, heatmap, sparkline or box.
+KIND is one of `cmacs-lql-chart-kinds'.
 The last stage must be chart.  A name with characters other than letters,
 digits and _ goes in backquotes.  Test for absence with is_null(x).")
 
