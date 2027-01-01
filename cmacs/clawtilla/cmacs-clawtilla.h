@@ -274,8 +274,29 @@ extern void cmacs_clawt_point_image (uint64_t capture, const void **data,
 extern void cmacs_clawt_point_set (const char *path, const char *key,
                                    const char *text, uint64_t cookie);
 
+/* Talking to an agent out loud, one call at a time
+   (clawt-call-phone.h), and a whole conversation read back a page at a
+   time (clawt-history-pages.h).
+
+   `open' and `show' answer why not, or NULL when COOKIE will be answered.
+   What happens to a call arrives as the event `client.call'.  */
+extern const char *cmacs_clawt_call_open (uint64_t handle, const char *agent,
+                                          const char *ring,
+                                          const char *input,
+                                          const char *output,
+                                          bool echo_cancel, uint64_t cookie);
+extern char *cmacs_clawt_call_state (void);
+extern bool cmacs_clawt_call_mute (bool muted);
+extern bool cmacs_clawt_call_hang_up (void);
+extern const char *cmacs_clawt_call_show (bool screen, const char *input,
+                                          uint64_t cookie);
+extern bool cmacs_clawt_call_hide (bool screen);
+extern bool cmacs_clawt_history (uint64_t handle, const char *room,
+                                 const char *as, uint64_t cookie);
+
 /* Between the transport files only: CLIENT is going away.  */
 struct _ClawtEvent;
+extern void cmacs_clawt_call_lost (struct _ClawtClient *client, bool gone);
 extern void cmacs_clawt_remote_forget (struct _ClawtClient *client);
 extern void cmacs_clawt_point_forget (struct _ClawtClient *client);
 extern void cmacs_clawt_point_take_event (struct _ClawtClient *client,
@@ -285,5 +306,6 @@ extern void cmacs_clawt_point_take_event (struct _ClawtClient *client,
 extern void syms_of_cmacs_clawtilla_defuns (void);
 extern void syms_of_cmacs_clawtilla_remote (void);
 extern void syms_of_cmacs_clawtilla_point (void);
+extern void syms_of_cmacs_clawtilla_call (void);
 
 #endif /* CMACS_CLAWTILLA_H */

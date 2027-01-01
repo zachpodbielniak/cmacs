@@ -43,9 +43,10 @@
 ;; - Projects (a page): what the work is for, and a monthly budget.
 ;;
 ;; What a state MEANS is libclawt's and asked per state -- the badge's
-;; tone and whether Cancel or Retry is offered (`clawt_task_state_tone',
-;; `_is_retryable', `_nick_is_cancellable') -- so no list of which
-;; states are which lives here.  So are the caption over the list, what
+;; tone and whether Cancel is offered (`clawt_task_state_tone',
+;; `_nick_is_cancellable') -- so no list of which states are which lives
+;; here.  Whether Retry is offered is asked per task
+;; (`clawt_task_json_retryable').  So are the caption over the list, what
 ;; a task is waiting on, and the mark on a consultation.
 
 ;;; Code:
@@ -73,7 +74,7 @@ and a page asks it once per row.")
 (defun cmacs-clawtilla-tasks--state (nick)
   "Return what libclawt says about the task state NICK.
 
-An alist of `tone', `cancellable' and `retryable'."
+An alist of `tone' and `cancellable'."
   (let ((nick (or nick "")))
     (or (gethash nick cmacs-clawtilla-tasks--state-cache)
         (puthash nick
@@ -238,6 +239,9 @@ reads `waiting_on' from."
                                "task-thread"
                                :room (alist-get 'thread_room task)))))
       (push (concat summary " · o opens it") lines))
+    ;; Its assignee is not in the fleet: the daemon's own sentence.
+    (when (alist-get 'missing_note task)
+      (push (alist-get 'missing_note task) lines))
     (nreverse (delq nil lines))))
 
 (defun cmacs-clawtilla-tasks--draw ()
@@ -412,6 +416,7 @@ Who can hear is libclawt's list (the \"incident-recipient\" family)."
 (defun cmacs-clawtilla-tasks--draw-task ()
   "Draw the page for one task."
   (let* ((task (cmacs-clawtilla-page-data 'task 'task))
+         (raw (cmacs-clawtilla-page-member-text 'task 'task))
          (notes (cmacs-clawtilla-page-data 'task 'notes))
          (journal (cmacs-clawtilla-page-data 'task 'journal))
          (venture (cmacs-clawtilla-page-data 'task 'venture))
@@ -423,6 +428,13 @@ Who can hear is libclawt's list (the \"incident-recipient\" family)."
       (insert "  " (cmacs-clawtilla-tasks--badge state) "  "
               (propertize (or (alist-get 'title task) "") 'face 'bold)
               "\n  " (cmacs-clawtilla-dim (cmacs-clawtilla-tasks--who task))
+              (if-let* ((note (alist-get 'missing_note task)))
+                  (concat "\n  " (propertize note 'face 'cmacs-clawtilla-error))
+                "")
+              (if (and raw (cmacs-clawtilla-ask "task-retryable"
+                                                :task (cons :json raw)))
+                  (concat "\n  " (cmacs-clawtilla-dim "r runs it again"))
+                "")
               "\n\n")
       (dolist (line (split-string (or (alist-get 'prompt task) "") "\n"))
         (insert "    " line "\n"))

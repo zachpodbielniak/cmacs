@@ -111,6 +111,20 @@ Rules when driving it:
 - `*clawtilla verify*` (emoji for a Matrix device verification) is answered by the person who can see the other device, never by an agent.
 - An agent whose state is `external` cannot be started, stopped, reset or removed from here.
 
+### Since 0.102 (clawtilla 0.110)
+
+| Command | What |
+|---|---|
+| `cmacs-clawtilla-call` (`D` in a conversation), `cmacs-clawtilla-call-hang-up` (`X`) | Talk to an agent: this Emacs is the telephone; `*clawtilla call*` has the captions, `m` mute, `c` camera, `s` screen, `H` hang up |
+| `cmacs-clawtilla-call-answer` / `-decline` | An agent that rings (`calls.may_call_me`) |
+| `cmacs-clawtilla-call-read-along` | The transcript of a call held in another client |
+| `cmacs-clawtilla-call-check` | Try the daemon's speech services (`calls.hear`, `calls.speak` must be set, else there are no calls) |
+| `cmacs-clawtilla-decision-reveal` (`U` on a decision) | What an approval masks |
+
+- Calling, answering, unmuting and showing the camera or the screen are **human only**, refused in C like remote view. Hanging up and muting are not. Never read `*clawtilla unmasked*`.
+- Options: `cmacs-clawtilla-call-microphone`, `-speaker`, `-camera` (GStreamer descriptions, nil = the desktop's), `-echo-cancel`, `-gowl-toast`. Mode line: `☎MIC` / `☎muted`.
+- `doc_org/cmacs/clawtilla-110.org`.
+
 ### The drawn office
 
 `cmacs-clawtilla-office-view` draws the fleet in a libregnum view (needs `--with-cmacs-libregnum`; otherwise Work's Office page in words). Keys: `wasd`/arrows move, `q`/`e` turn, `f` fit, `m` 2D/3D, `z` zoom, `u` usage board, `o` find, `x` leave, click opens a conversation. Options: `cmacs-clawtilla-office-mode` (`"2d"`), `cmacs-clawtilla-office-fps`, `cmacs-clawtilla-office-slow-ms` (slow 3D falls back to 2D), `cmacs-clawtilla-office-adapter-directory` (nil: never load daemon-named native adapters — leave it nil unless the user sets it). It runs on the main thread, capped at 2/5 of it.

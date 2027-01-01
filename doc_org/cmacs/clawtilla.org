@@ -563,6 +563,7 @@ needed adding to clawtilla for this: =clawt_client_connect_async()= and
 | =lisp/cmacs/cmacs-clawtilla-{tasks,files,devices,pages,events}.el= | what 0.52 added |
 | [[file:clawtilla-083.org][clawtilla-083.org]] | what 0.83 added: sessions, forks, reactions, rehearsals, Why?, best-of, the VNC viewer |
 | [[file:clawtilla-102.org][clawtilla-102.org]] | what 0.102 added: remote view, Point and Chat, spend charts, comparing emoji, confined tools |
+| [[file:clawtilla-110.org][clawtilla-110.org]] | what 0.110 added: calls with an agent, what an approval masks, whole conversations |
 | =test/cmacs/cmacs-clawtilla-tests.el= | the suite |
 | =test/cmacs/cmacs-clawtilla-parity-tests.el= | the suite for what 0.52 added |
 | =admin/cmacs-clawtilla-parity.sh= | the parity check |

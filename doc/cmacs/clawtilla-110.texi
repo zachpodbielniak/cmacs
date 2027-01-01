@@ -1,0 +1,66 @@
+@c clawtilla-110.texi --- what the clawtilla client gained from 0.102 to 0.110
+@c Copyright (C) 2026 Zach Podbielniak
+@c SPDX-License-Identifier: AGPL-3.0-or-later
+@c The Org chapter of the same name is the primary copy.
+
+@node clawtilla 0.110
+@section clawtilla 0.110 in cmacs
+
+@cindex calls, with an agent
+@cindex voice calls
+Agents learned to talk: you can call one, and one may call you.  cmacs is
+a telephone for that, as the GTK client is.
+
+@table @kbd
+@item M-x cmacs-clawtilla-call
+@findex cmacs-clawtilla-call
+Call an agent: the one of the conversation (@kbd{D} there), or one you
+name.  @file{*clawtilla call*} shows what both of you say.  Leaving that
+buffer leaves the call on; killing it hangs up.
+@item M-x cmacs-clawtilla-call-hang-up
+@findex cmacs-clawtilla-call-hang-up
+End the call (@kbd{X} in the conversation, @kbd{H} in the call's buffer),
+or one that is held in another client.
+@item M-x cmacs-clawtilla-call-answer
+@itemx M-x cmacs-clawtilla-call-decline
+@findex cmacs-clawtilla-call-answer
+@findex cmacs-clawtilla-call-decline
+Take the call of an agent that is calling you, or do not.
+@item m
+@itemx c
+@itemx s
+In @file{*clawtilla call*}: the microphone, the camera, a screen.
+@item M-x cmacs-clawtilla-call-read-along
+@findex cmacs-clawtilla-call-read-along
+Open what is said on a call held in another client.
+@item M-x cmacs-clawtilla-call-check
+@findex cmacs-clawtilla-call-check
+Try the speech services the daemon uses, and say where the sound goes.
+@end table
+
+The daemon needs @code{calls.hear} and @code{calls.speak} in clawtilla's
+configuration; without both there are no calls.  Nothing said on a call
+approves anything.
+
+Only a command you ran opens the microphone, the camera or the screen:
+the C primitives refuse a hook, a timer, a process filter, an agent's
+tool, D-Bus and MCP.  Closing them is refused to nobody.  While the
+microphone is open every mode line says so in red, and muted, nothing it
+hears leaves this machine.
+
+@vindex cmacs-clawtilla-call-microphone
+@vindex cmacs-clawtilla-call-speaker
+@vindex cmacs-clawtilla-call-echo-cancel
+@vindex cmacs-clawtilla-call-camera
+@vindex cmacs-clawtilla-call-gowl-toast
+@code{cmacs-clawtilla-call-microphone}, @code{-speaker} and
+@code{-camera} name a device as GStreamer describes it, nil for the
+desktop's own.  Set @code{cmacs-clawtilla-call-echo-cancel} to nil with
+headphones on.  @code{cmacs-clawtilla-call-gowl-toast} is the toast on
+gowl's bar when an agent calls.
+
+@findex cmacs-clawtilla-decision-reveal
+Three smaller things came with it.  @kbd{U} on a decision
+(@code{cmacs-clawtilla-decision-reveal}) shows what an approval masks, in
+a buffer no model is told of.  Exporting a conversation writes all of it,
+however long.  And a task whose agent is missing from the fleet says so.

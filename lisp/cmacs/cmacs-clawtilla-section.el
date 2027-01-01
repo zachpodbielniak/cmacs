@@ -1848,6 +1848,7 @@ Reads the conditions to test; nothing is delivered."
     (define-key map (kbd "X") #'cmacs-clawtilla-section-fleet-stop-idle)
     (define-key map (kbd "o") #'cmacs-clawtilla-section-open)
     (define-key map (kbd "x") #'cmacs-clawtilla-section-delete-decision)
+    (define-key map (kbd "U") #'cmacs-clawtilla-decision-reveal)
     (define-key map (kbd "i") #'cmacs-clawtilla-section-new)
     (define-key map (kbd "R") #'cmacs-clawtilla-grok-routine-prompt)
     (define-key map (kbd "Y") #'cmacs-clawtilla-grok-mint-key)

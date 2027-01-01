@@ -1100,6 +1100,7 @@ if test "$with_cmacs_clawtilla" != "no"; then
     cmacs-clawtilla-view.o cmacs-clawtilla-models.o \
     cmacs-clawtilla-remote.o cmacs-clawtilla-remote-defuns.o \
     cmacs-clawtilla-point.o cmacs-clawtilla-point-defuns.o \
+    cmacs-clawtilla-call.o cmacs-clawtilla-call-defuns.o \
     cmacs-clawtilla-lrg-board.o cmacs-clawtilla-lrg-schedule.o \
     cmacs-clawtilla-lrg-condition.o cmacs-clawtilla-lrg-fleet.o"
   # The drawn office: clawtilla's own scene and feed, hosted in a libregnum

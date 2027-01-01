@@ -323,6 +323,21 @@ declare -A AFFORDANCES=(
     ["remote view context line"]="clawt_view_host_context_async|cmacs-clawtilla--view-context"
     ["remote view off everywhere"]="clawt_view_host_withdraw_all|view-off-everywhere"
     ["point and chat"]="clawt_point_session_new|cmacs-clawtilla--point-open"
+
+    # -- up to clawtilla 0.110: calls, what an approval masks, whole
+    #    conversations, and a task whose agent is missing.
+    ["a call held here"]="clawt_call_phone_pick_up|cmacs-clawtilla--call-open"
+    ["call microphone muted here"]="clawt_call_phone_set_muted|cmacs-clawtilla--call-mute"
+    ["call camera and screen"]="clawt_call_source_new|cmacs-clawtilla--call-show"
+    ["call that is on"]="clawt_call_status_line|\"call-line\""
+    ["an agent that rings"]="clawt_call_ring_line|\"ring-line\""
+    ["read a call along"]="clawt-call-read|call-read-along"
+    ["call captions"]="call.transcript|call--on-transcript"
+    ["reveal what is masked"]="clawt_decision_object_can_reveal|clawtilla-decision-reveal"
+    ["reveal what is masked, inline"]="clawt_decision_can_reveal|'reveal view"
+    ["whole conversation export"]="clawt_history_pages_next|cmacs-clawtilla--history"
+    ["a task whose agent is missing"]="missing_note|'missing_note"
+    ["retry a failed task"]="clawt_task_json_retryable|\"task-retryable\""
     ["point settings"]="clawt_point_settings_set_key_async|defun cmacs-clawtilla-point-set"
 )
 
@@ -352,9 +367,11 @@ grep -ohE '"[a-z_]+\.[a-z_.]+"' "${GTK_DIR}"/*.c "${GTK_DIR}"/*.h 2>/dev/null \
     | tr -d '"' | sort -u | comm -12 - "${work}/daemon" > "${work}/gtk"
 
 # The C half counts too: the schedule's frame is named by the model
-# compiled into cmacs-clawtilla-models.c, which is where it is asked from.
+# compiled into cmacs-clawtilla-models.c, which is where it is asked from,
+# and a call is begun beside its microphone in cmacs-clawtilla-call.c.
 grep -ohE '"[a-z_]+\.[a-z_.]+"' "${LISP_DIR}"/cmacs-clawtilla*.el \
-    "${ROOT}"/cmacs/clawtilla/cmacs-clawtilla-models.c 2>/dev/null \
+    "${ROOT}"/cmacs/clawtilla/cmacs-clawtilla-models.c \
+    "${ROOT}"/cmacs/clawtilla/cmacs-clawtilla-call.c 2>/dev/null \
     | tr -d '"' | sort -u | comm -12 - "${work}/daemon" > "${work}/cmacs"
 
 comm -23 "${work}/gtk" "${work}/cmacs" > "${work}/missing"

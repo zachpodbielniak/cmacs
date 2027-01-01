@@ -119,6 +119,7 @@ cmacs_clawt_conn_free (gpointer data)
          by name here or neither is ever freed.  */
       cmacs_clawt_remote_forget (conn->client);
       cmacs_clawt_point_forget (conn->client);
+      cmacs_clawt_call_lost (conn->client, true);
       clawt_client_set_auto_reconnect (conn->client, FALSE);
       clawt_client_disconnect (conn->client);
       g_clear_object (&conn->client);
@@ -364,15 +365,16 @@ static void
 cmacs_clawt_on_disconnected (ClawtClient *client, gpointer data)
 {
   CmacsClawtConn *conn = data;
-
-  (void) client;
+  uint64_t handle = conn->handle;
 
   /* Before the news of it, so whoever draws the state finds it being
      retried.  An attempt that is out arranges the next one itself.  */
   if (conn->auto_reconnect && conn->attempt == NULL)
     cmacs_clawt_retry_later (conn);
 
-  cmacs_clawt_deliver_state (conn->handle, "disconnected");
+  /* Each of these runs Lisp, which may close the connection.  */
+  cmacs_clawt_call_lost (client, false);
+  cmacs_clawt_deliver_state (handle, "disconnected");
 }
 
 static void

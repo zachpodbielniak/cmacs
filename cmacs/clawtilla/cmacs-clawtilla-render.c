@@ -849,8 +849,20 @@ ask_task_caption (JsonObject *args)
                                   ask_now_seconds (args));
 }
 
-/* What a task state means for its row: the badge's tone and which of
-   Cancel and Retry are offered.  Asked per state so the elisp never
+/* Whether Retry is offered for TASK, a task as the daemon sent it.  Not a
+   question about its state: one attempt of a best-of group is in the same
+   state as a task that may be retried, and may not.  */
+static char *
+ask_task_retryable (JsonObject *args)
+{
+  JsonObject *task = ask_obj (args, "task");
+
+  return task != NULL && clawt_task_json_retryable (task)
+         ? g_strdup ("t") : NULL;
+}
+
+/* What a task state means for its row: the badge's tone and whether
+   Cancel is offered.  Asked per state so the elisp never
    holds a list of which states are which.  */
 static char *
 ask_task_state (JsonObject *args)
@@ -858,19 +870,14 @@ ask_task_state (JsonObject *args)
   g_autoptr (JsonBuilder) builder = json_builder_new ();
   const gchar *nick = ask_str (args, "state");
   const gchar *tone = "neutral";
-  gboolean retryable = FALSE;
   gint value = 0;
 
   if (nick != NULL && clawt_enum_from_nick (CLAWT_TYPE_TASK_STATE, nick,
                                             &value))
-    {
-      tone = clawt_task_state_tone ((ClawtTaskState) value);
-      retryable = clawt_task_state_is_retryable ((ClawtTaskState) value);
-    }
+    tone = clawt_task_state_tone ((ClawtTaskState) value);
 
   json_builder_begin_object (builder);
   ask_put (builder, "tone", tone);
-  ask_put_bool (builder, "retryable", retryable);
   ask_put_bool (builder, "cancellable",
                 nick != NULL && clawt_task_state_nick_is_cancellable (nick));
   json_builder_end_object (builder);
@@ -1401,8 +1408,30 @@ ask_decision_view (JsonObject *args)
   ask_put (builder, "outcome", outcome);
   ask_put (builder, "routed", routed);
   ask_put (builder, "default", fallback);
+  /* Something in the question is masked and the call still waits: what the
+     action that asks for it is called (`decision.reveal').  */
+  ask_put (builder, "reveal", clawt_decision_can_reveal (decision)
+                              ? CLAWT_DECISION_REVEAL_LABEL : NULL);
   json_builder_end_object (builder);
   return ask_finish (builder);
+}
+
+/* -- Calls (clawt-call.h).  -- */
+
+/* The line for a call held somewhere else; CALL is one of `call.status's
+   `calls'.  Nothing for one that is over.  */
+static char *
+ask_call_line (JsonObject *args)
+{
+  return clawt_call_status_line (ask_obj (args, "call"));
+}
+
+/* The line for an agent that is calling the person; RING is one of
+   `call.status's `ringing'.  */
+static char *
+ask_ring_line (JsonObject *args)
+{
+  return clawt_call_ring_line (ask_obj (args, "ring"));
 }
 
 static char *
@@ -1611,6 +1640,9 @@ static const CmacsClawtQuestion cmacs_clawt_questions[] = {
   { "decision-question",     ask_decision_question },
   { "decision-view",         ask_decision_view },
   { "skill-proposal-p",      ask_skill_proposal_p },
+  { "call-line",             ask_call_line },
+  { "ring-line",             ask_ring_line },
+  { "task-retryable",        ask_task_retryable },
   { "attachment-block",      ask_attachment_block },
   { "open-target",           ask_open_target },
   { "qr",                    ask_qr },

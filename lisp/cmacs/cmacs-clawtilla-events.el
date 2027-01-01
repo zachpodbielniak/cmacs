@@ -83,6 +83,10 @@
     ;; was asked in (which listens for itself).
     ("decision.asked"     :sections ("decisions") :pages ("skill-proposals"))
     ("decision.deleted"   :sections ("decisions") :pages ("skill-proposals"))
+    ;; A call began, changed or ended, or an agent rings: the line above
+    ;; that agent's conversation (cmacs-clawtilla-call.el listens).
+    ("call.changed")
+    ("call.ring")
     ;; A device traded its code for a token.
     ("device.paired"      :pages ("devices"))
     ;; A cloud image's download moved, or ended.

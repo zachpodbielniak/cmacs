@@ -53,6 +53,7 @@
 (require 'cmacs-clawtilla-alerts)
 (require 'cmacs-clawtilla-files)
 (require 'cmacs-clawtilla-view)
+(require 'cmacs-clawtilla-call)
 
 (declare-function cmacs-clawtilla--run-is-start "cmacs-clawtilla-defuns.c")
 (declare-function cmacs-clawtilla--time-label "cmacs-clawtilla-defuns.c")
@@ -780,6 +781,10 @@ the daemon sent it."
                 "\n")))
       (when (and (alist-get 'default view) (not outcome))
         (insert "    " (cmacs-clawtilla-dim (alist-get 'default view)) "\n"))
+      (when (alist-get 'reveal view)
+        (insert "    " (cmacs-clawtilla-dim
+                        (format "U: %s" (alist-get 'reveal view)))
+                "\n"))
       (put-text-property start (point) 'cmacs-clawtilla-section
                          (list :type 'decision :value decision
                                :identity (format "decision/%s"
@@ -889,6 +894,45 @@ clients then say about it."
            (message "clawtilla: %s" err)
          (when (buffer-live-p buffer)
            (cmacs-clawtilla-chat--load-decisions buffer)))))))
+
+(define-derived-mode cmacs-clawtilla-reveal-mode special-mode
+  "Clawtilla-Reveal"
+  "Major mode for what a decision masks: a secret, shown until `q'."
+  :group 'cmacs-clawtilla
+  (visual-line-mode 1)
+  (setq buffer-undo-list t)
+  (add-hook 'kill-buffer-hook
+            (lambda ()
+              (let ((inhibit-read-only t)) (erase-buffer)))
+            nil t))
+
+(defun cmacs-clawtilla-decision-reveal ()
+  "Show what the decision at point masks.
+An approval of a call with a secret in it says that something is hidden;
+this asks the daemon for the call as it is, which it keeps only for as
+long as the call waits.  In a conversation with one decision open that
+is the one."
+  (interactive)
+  (let* ((decision (or (cmacs-clawtilla-value-at-point 'decision)
+                       (and (derived-mode-p 'cmacs-clawtilla-chat-mode)
+                            (= 1 (length cmacs-clawtilla-chat--decisions))
+                            (car (car cmacs-clawtilla-chat--decisions)))
+                       (user-error "No decision at point")))
+         (id (alist-get 'id decision)))
+    (cmacs-clawtilla-request
+     (cmacs-clawtilla-current) "decision.reveal" (list (cons 'decision id))
+     (lambda (data err)
+       (if err
+           (message "clawtilla: %s" err)
+         (with-current-buffer (generate-new-buffer "*clawtilla unmasked*")
+           (insert (or (alist-get 'text data) "") "\n")
+           (goto-char (point-min))
+           (cmacs-clawtilla-reveal-mode)
+           (let ((kill (make-sparse-keymap)))
+             (set-keymap-parent kill (current-local-map))
+             (define-key kill (kbd "q") #'kill-current-buffer)
+             (use-local-map kill))
+           (cmacs-clawtilla-display (current-buffer))))))))
 
 (defun cmacs-clawtilla-chat-rescue ()
   "Stop the turn that has gone quiet, or send it again on another model.
@@ -1000,6 +1044,10 @@ background has shown nobody anything."
                       (if lineage
                           (concat "  " (cmacs-clawtilla-dim lineage))
                         ""))))))
+    ;; A call with this agent, here or in another client, and its ringing.
+    (when-let* ((said (cmacs-clawtilla-call-banner
+                       conn cmacs-clawtilla-chat--agent)))
+      (setq header-line-format (concat " " said header-line-format)))
     ;; Being watched is said over everything else, for as long as it is so.
     (when-let* ((said (cmacs-clawtilla-view-banner
                        conn cmacs-clawtilla-chat--room
@@ -1869,25 +1917,46 @@ losing a conversation."
         (user-error "Nothing to copy")))))
 
 (defun cmacs-clawtilla-chat-export ()
-  "Save this conversation to a file."
+  "Save this conversation, all of it, to a file."
   (interactive)
-  (let ((file (read-file-name "Export to: " nil nil nil
-                              (format "%s.org" cmacs-clawtilla-chat--room))))
-    (cmacs-clawtilla-request
-     (cmacs-clawtilla-current) "room.history"
-     (list (cons 'room cmacs-clawtilla-chat--room) (cons 'as "user"))
-     (lambda (data err)
-       (if err
-           (message "clawtilla: %s" err)
-         (with-temp-file file
-           (insert (format "#+title: %s\n\n" cmacs-clawtilla-chat--room))
-           (dolist (message (cmacs-clawtilla-get data 'messages))
-             (insert (format "* %s  %s\n%s\n\n"
-                             (alist-get 'sender message)
-                             (or (cmacs-clawtilla--time-label
-                                  (or (alist-get 'ts message) 0)) "")
-                             (alist-get 'body message)))))
-         (message "clawtilla: exported to %s" file))))))
+  (let* ((room cmacs-clawtilla-chat--room)
+         (conn (cmacs-clawtilla-current))
+         (file (read-file-name "Export to: " nil nil nil
+                               (format "%s.org" room))))
+    ;; One reply holds only the end of a long conversation, so libclawt
+    ;; reads it back a page at a time (clawt_history_pages_next).
+    (message "clawtilla: reading the conversation…")
+    (unless (cmacs-clawtilla--history
+             (cmacs-clawtilla-connection-handle conn) room "user"
+             (lambda (json err)
+               (if err
+                   (message "clawtilla: %s" err)
+                 (cmacs-clawtilla-chat--export-to
+                  file room (cmacs-clawtilla--parse json)))))
+      (user-error "%s" (cmacs-clawtilla-link-notice conn)))))
+
+(defun cmacs-clawtilla-chat--export-to (file room data)
+  "Write the conversation DATA of ROOM to FILE, as Org."
+  (let ((messages (alist-get 'messages data))
+        (caveat (alist-get 'caveat data)))
+    (with-temp-file file
+      (insert (format "#+title: %s\n\n" room))
+      (when caveat (insert caveat "\n\n"))
+      (dolist (message messages)
+        (insert (format "* %s  %s\n%s\n\n"
+                        (alist-get 'sender message)
+                        (let ((ts (or (alist-get 'ts message) 0)))
+                          (if (> ts 0)
+                              (format-time-string "[%F %a %H:%M]"
+                                                  (seconds-to-time ts))
+                            ""))
+                        ;; A line that starts with a star would be a
+                        ;; heading of the export; Org's own escape.
+                        (replace-regexp-in-string
+                         "^\\(,*\\*\\)" ",\\1"
+                         (or (alist-get 'body message) ""))))))
+    (message "clawtilla: exported %d messages to %s%s" (length messages) file
+             (if caveat (concat "; " caveat) ""))))
 
 (defun cmacs-clawtilla-chat-new ()
   "Start a fresh conversation with this agent."
@@ -2205,6 +2274,7 @@ doing."
     ("C" "copy the last" cmacs-clawtilla-chat-copy-last)
     ("x" "export" cmacs-clawtilla-chat-export)]
    [("y" "answer a decision" cmacs-clawtilla-chat-answer)
+    ("U" "show what a decision masks" cmacs-clawtilla-decision-reveal)
     ("u" "rescue a quiet turn" cmacs-clawtilla-chat-rescue)
     ("z" "mute / unmute this agent" cmacs-clawtilla-chat-toggle-mute)]]
   ["Agent"
@@ -2222,6 +2292,12 @@ doing."
     ("m" "memory" cmacs-clawtilla-chat-memory)]
    [("t" "tasks" cmacs-clawtilla-chat-tasks)
     ("F" "flow" cmacs-clawtilla-chat-flow)]]
+  ["Call"
+   [("T" "call this agent" cmacs-clawtilla-call)
+    ("H" "hang up" cmacs-clawtilla-call-hang-up)]
+   [("." "answer its call" cmacs-clawtilla-call-answer)
+    ("," "decline it" cmacs-clawtilla-call-decline)]
+   [("L" "read a call along" cmacs-clawtilla-call-read-along)]]
   ["Your screen"
    [("V" "show it to this agent / stop" cmacs-clawtilla-view-toggle)]
    [("0" "stop showing it to anybody" cmacs-clawtilla-view-off-everywhere)]]
@@ -2258,6 +2334,9 @@ doing."
     (define-key map (kbd "P") #'cmacs-clawtilla-chat-gallery)
     (define-key map (kbd "o") #'cmacs-clawtilla-chat-open-app)
     (define-key map (kbd "V") #'cmacs-clawtilla-view-toggle)
+    (define-key map (kbd "U") #'cmacs-clawtilla-decision-reveal)
+    (define-key map (kbd "D") #'cmacs-clawtilla-call)
+    (define-key map (kbd "X") #'cmacs-clawtilla-call-hang-up)
     (define-key map (kbd "+") #'cmacs-clawtilla-chat-react)
     (define-key map (kbd "-") #'cmacs-clawtilla-chat-unreact)
     (define-key map (kbd "Y") #'cmacs-clawtilla-chat-fork)

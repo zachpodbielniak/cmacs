@@ -41,6 +41,7 @@
 (require 'cmacs-clawtilla-agent)
 (require 'cmacs-clawtilla-chat)
 (require 'cmacs-clawtilla-view)
+(require 'cmacs-clawtilla-call)
 (require 'cmacs-clawtilla-verify)
 (require 'cmacs-clawtilla-point)
 (require 'cmacs-clawtilla-files)
@@ -72,6 +73,8 @@
     ("o" "the office, drawn" cmacs-clawtilla-office-view)
     ("y" "recordings" cmacs-clawtilla-teach)
     ("." "ask about what is under the pointer" cmacs-clawtilla-point)
+    ("t" "call an agent" cmacs-clawtilla-call)
+    ("a" "answer an agent's call" cmacs-clawtilla-call-answer)
     ("," "settings" cmacs-clawtilla-settings)
     ("m" "more: projects, ledger, history, devices…"
      cmacs-clawtilla-more-menu)]]

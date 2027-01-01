@@ -1,0 +1,78 @@
+#+title: clawtilla 0.110 in cmacs
+#+description: What the client gained when clawtilla went from 0.102 to 0.110: calls
+#+authors: Zach Podbielniak
+#+categories: cmacs
+#+created: 2026-12-31T23:30:00-05:00
+#+updated: 2026-12-31T23:30:00-05:00
+#+version: 1
+#+options: toc:2
+
+* clawtilla 0.110 in cmacs
+
+Between clawtilla 0.102 and 0.110 agents learned to talk: you can call one, and one may call you. cmacs is a telephone for that, as the GTK client is. What a call means, and every word shown for it, is libclawt's.
+
+** Where things are
+
+| What | How |
+|---+---|
+| Call an agent | =D= in its conversation, =t= in =cmacs-clawtilla-menu=, or =M-x cmacs-clawtilla-call= |
+| Hang up | =X= in the conversation, =H= in =*clawtilla call*=, or =M-x cmacs-clawtilla-call-hang-up= |
+| Answer or decline an agent that calls | =M-x cmacs-clawtilla-call-answer=, =M-x cmacs-clawtilla-call-decline= |
+| Microphone, camera, screen | =m=, =c=, =s= in =*clawtilla call*= |
+| A call held in another client | said above the conversation; =M-x cmacs-clawtilla-call-read-along= opens what is said |
+| Try the speech services | =M-x cmacs-clawtilla-call-check= |
+| What an approval masks | =U= on the decision, in a conversation or on the Decisions page |
+| A whole conversation as Org | =x= in it, as before; it is now all of it |
+
+** Calling
+
+The daemon's side has to be set up first: what hears and what speaks are =calls.hear= and =calls.speak= in clawtilla's configuration, and there are no calls until both are set (clawtilla's =docs/calls.org=). =cmacs-clawtilla-call-check= says whether they work, and where the sound goes.
+
+=cmacs-clawtilla-call= opens =*clawtilla call*=, which shows what both of you say as it is said. Speak when you like: it goes to the agent once you have been silent for a moment. Talk over it and it stops. Leaving the buffer leaves the call on; killing it hangs up.
+
+One call at a time in this Emacs. It ends when you hang up, when the agent or the daemon ends it, and when the connection is lost.
+
+Nothing you say approves anything. When the agent waits for an approval it says so, and you answer it where you always do.
+
+** The microphone
+
+Only a command you ran opens the microphone, the camera or the screen. The C primitives refuse a hook, a timer, a process filter, an agent's tool, D-Bus and MCP; there is no tool or verb for it. Muting, hiding and hanging up are refused to nobody.
+
+While the microphone is open every mode line says =☎MIC= in red, and =☎muted= while it is muted. Muted, nothing it hears leaves this machine, whatever the daemon knows.
+
+The camera and the screen are off in every call until you turn them on. The agent gets a still with what you say, not a film. For the screen the desktop asks which one, every time.
+
+When the sound goes to another machine, the call's buffer names it.
+
+| Variable | Default | Meaning |
+|---+---+---|
+| =cmacs-clawtilla-call-microphone= | nil | what it listens with, as GStreamer describes it; nil: the desktop's default |
+| =cmacs-clawtilla-call-speaker= | nil | what it is heard on |
+| =cmacs-clawtilla-call-echo-cancel= | t | takes the speaker's sound out of the microphone's; turn it off with headphones |
+| =cmacs-clawtilla-call-camera= | nil | the camera; nil: the first there is |
+| =cmacs-clawtilla-call-gowl-toast= | t | under gowl, a toast on the bar when an agent calls |
+
+** When an agent calls you
+
+An agent may ring you only when its =calls.may_call_me= says so. The echo area and, under gowl, the bar say who and why, and so does the line above its conversation. Every clawtilla client rings; the first to answer has the call.
+
+** What an approval masks
+
+An approval of a call with a secret in it says that something is hidden. =cmacs-clawtilla-decision-reveal= asks the daemon for the call as it is and shows it in a buffer of its own, which no model is told of; =q= ends it. The daemon keeps the text only while the call waits.
+
+** Tasks
+
+A task whose agent is not in the fleet says so, in the daemon's words. Whether a task can be run again is asked per task and not per state: one attempt of a best-of group cannot.
+
+** What is not here
+
+The agent's face does not move its mouth here as it does in the GTK client, and its own screen is not shown in the call's buffer; its Computer page has it. Calls over Matrix are answered by the agent, so they need nothing of cmacs; they are shown like any call held elsewhere.
+
+** Files
+
+| Path | What |
+|---+---|
+| =cmacs/clawtilla/cmacs-clawtilla-call.c= | the call: =ClawtCallPhone=, =ClawtCallSource=, and a conversation read back by pages |
+| =cmacs/clawtilla/cmacs-clawtilla-call-defuns.c= | the primitives, and who may use them |
+| =lisp/cmacs/cmacs-clawtilla-call.el= | commands, the call's buffer, the line above a conversation |
+| =test/cmacs/cmacs-clawtilla-call-tests.el= | what can be held to without a daemon |
