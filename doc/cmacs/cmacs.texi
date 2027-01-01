@@ -16758,7 +16758,7 @@ resets pins), then update the nested submodules each parent pins by hand.
   @tab Puts its version in the archive's name, which
   @file{src/Makefile.in} reads from the submodule's @file{config.mk}.
 @item tallow @tab v0.49.1 @tab
-@item gsurf @tab v0.11.5
+@item gsurf @tab v0.11.6
   @tab Needs @code{libsoup-3.0} and @code{gdk-pixbuf-2.0} by name now.
   Page processes run in bubblewrap where that can start.  The typelib is @file{Gsurf-0.7}
   (@code{(gi-require "Gsurf" "0.7")}).  The @code{frames} module

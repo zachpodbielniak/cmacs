@@ -7,7 +7,7 @@ Drive cmacs's live WebKitGTK browser buffers (and their text-only gsurf-lite twi
 - `--with-cmacs-gsurf` links `libgsurf.a` statically; a `cmacs-gsurf-mode` buffer owns a live `GsurfView` painted over the window body (pgtk). Requires `--with-cmacs-glib` + `--with-pgtk`. **Off by default.**
 - `--with-cmacs-gsurf-lrg` adds a GTK-free backend for `emacs --lrg`: offscreen WebKit rendered to a libregnum texture and composited by lrgterm. Same Elisp surface; `(cmacs-gsurf-lrg-supported-p)` says whether it is built. Only 2D; under `--lrg` page input falls back to untrusted DOM events.
 - surf "patches" are gsurf modules (`.so`) loaded in-process: `modal`, `search_engines`, `history`, `adblock`, `dark_mode`, `containers`, `hardening`, `form_autofill`, ...
-- GIR namespace `Gsurf-0.7`: `(gi-require "Gsurf" "0.7")` (gsurf v0.11.5).
+- GIR namespace `Gsurf-0.7`: `(gi-require "Gsurf" "0.7")` (gsurf v0.11.6).
 - gsurf's own `minibuffer` module and keymap profiles are for standalone windows: cmacs switches `minibuffer` off before activation and never creates a `GsurfWindow`, so Emacs keeps the keys and the minibuffer.
 - Browser events become podomation events: `on_gsurf_navigate`, `on_gsurf_download`, `on_gsurf_permission`, `on_gsurf_crash`.
 
@@ -42,7 +42,7 @@ Drive cmacs's live WebKitGTK browser buffers (and their text-only gsurf-lite twi
 | Site settings | `cmacs-gsurf-sites` (`((PATTERN . PLIST))`, pattern `host` or `*.domain`; `:javascript :images :user_agent :dark_mode :autoplay :muted :reader` ...), `cmacs-gsurf-site-settings-edit` (`C-c ,`), `cmacs-gsurf-site-settings` (HOST), `cmacs-gsurf-site-set` (PATTERN KEY VALUE), `cmacs-gsurf-site-settings-file`. A choice made with `C-c ,` beats the option |
 | Reader / sound / source | `cmacs-gsurf-reader` (`C-c C-e`), `cmacs-gsurf-toggle-mute` (`C-c C-m`), `cmacs-gsurf-muted-p`, `cmacs-gsurf-set-muted`, `cmacs-gsurf-playing-audio-p`, `cmacs-gsurf-view-source` (`C-c C-v`), `cmacs-gsurf-get-source` (BUF CB → `(:source BYTES :mime TYPE)`) |
 | Module commands | `cmacs-gsurf-execute-command` (BUF COMMAND-LINE), e.g. `media-play-pause`; refused under a secret hold |
-| Sandbox / spelling | `cmacs-gsurf-sandbox` (default t; needs a restart; `cmacs-gsurf-sandboxed-p` is nil on ostree systems, where WebKit cannot start it and would end Emacs), `cmacs-gsurf-spell-check`, `cmacs-gsurf-spell-languages` |
+| Sandbox / spelling | `cmacs-gsurf-sandbox` (default t; needs a restart; `cmacs-gsurf-sandboxed-p` is nil where bubblewrap cannot start it, e.g. in many containers, and pages then run without it), `cmacs-gsurf-spell-check`, `cmacs-gsurf-spell-languages` |
 
 Page hooks (abnormal): `cmacs-gsurf-load-changed-functions`, `-uri-changed-functions`, `-title-changed-functions`, `-hovered-uri-changed-functions`, `-progress-changed-functions`, `-crashed-functions`, `-favicon-changed-functions`, `-download-changed-functions` (ID URI DEST RECEIVED TOTAL STATE), `-permission-request-functions` (BUFFER ORIGIN TYPE). Popups follow `cmacs-gsurf-popup-display-function`; new-tab requests `cmacs-gsurf-new-view-display-function`.
 

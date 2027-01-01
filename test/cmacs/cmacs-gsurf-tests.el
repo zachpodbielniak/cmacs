@@ -117,29 +117,46 @@
                            "  \"a.test\":\n    autoplay: \"deny\"\n"
                            "    dark_mode: true\n")))))
 
+(defun cmacs-gsurf-tests--sandboxed-with-bus (address)
+  "Return what `cmacs-gsurf-sandboxed-p' says in an Emacs with bus ADDRESS.
+It is tried once per process, so in a child."
+  (with-temp-buffer
+    (let ((process-environment
+           (cons (concat "DBUS_SESSION_BUS_ADDRESS" (and address "=") address)
+                 process-environment)))
+      (call-process (expand-file-name invocation-name invocation-directory)
+                    nil '(t nil) nil "-Q" "--batch" "--eval"
+                    "(princ (list (cmacs-gsurf-sandboxed-p)))")
+      (car (read (buffer-string))))))
+
 (ert-deftest cmacs-gsurf-sandbox-only-where-it-starts ()
-  "The sandbox stays off where it cannot start, whatever a file says.
-WebKit ends the process it is in when its sandbox fails to start, and it
-fails on every system with a read-only root."
+  "The sandbox stays off where it cannot start, and only there.
+WebKit ends the process it is in when its sandbox fails to start.  It
+mounts the directory of the session bus's socket: the root directory
+there, or a missing one, is the end of it.  A read-only root is not."
   (skip-unless (fboundp 'cmacs-gsurf-sandboxed-p))
+  (should-not (cmacs-gsurf-tests--sandboxed-with-bus "unix:path=/nonexistent"))
   (unwind-protect
-      (let ((can (and (executable-find "bwrap")
-                      (executable-find "xdg-dbus-proxy")
-                      (eq 0 (call-process "bwrap" null-device nil nil
-                                          "--ro-bind" "/" "/"
-                                          "--ro-bind-data" "0" "/.flatpak-info"
-                                          "true")))))
-        (cmacs-gsurf-load-config-data "browser:\n  sandbox: true\n")
-        (should (eq (cmacs-gsurf-sandboxed-p) (and can t)))
+      (progn
         (cmacs-gsurf-load-config-data "browser:\n  sandbox: false\n")
         (should-not (cmacs-gsurf-sandboxed-p)))
     (cmacs-gsurf-load-config-data "browser:\n  sandbox: true\n"))
-  ;; Every way to a new view goes by the check.
-  (let ((init (cmacs-gsurf-tests--source "cmacs/gsurf/cmacs-gsurf-init.c")))
-    (when init
-      (should (string-match-p
-               "^cmacs_gsurf_runtime_ensure (void)\n{\\(?:.\\|\n\\)\\{0,200\\}?settle_sandbox ();\\(?:.\\|\n\\)*?runtime_tried"
-               init)))))
+  (when (and (executable-find "xdg-dbus-proxy")
+             (executable-find "bwrap")
+             (not (file-exists-p "/.flatpak-info"))
+             (eq 0 (call-process "bwrap" null-device nil nil
+                                 "--ro-bind" "/" "/" "--dev" "/dev"
+                                 "--proc" "/proc" "--unshare-pid"
+                                 "--unshare-net" "true")))
+    (let ((dir (make-temp-file "gsurf-bus" t)))
+      (unwind-protect
+          (progn
+            (should (cmacs-gsurf-tests--sandboxed-with-bus nil))
+            (should (cmacs-gsurf-tests--sandboxed-with-bus
+                     (format "unix:path=%s/bus" dir)))
+            (should-not (cmacs-gsurf-tests--sandboxed-with-bus
+                         (format "unix:path=%s/gone/bus" dir))))
+        (delete-directory dir t)))))
 
 (ert-deftest cmacs-gsurf-site-settings-layers ()
   "A site's settings come from the configuration, and a choice wins.

@@ -404,8 +404,8 @@ of Emacs.
 
 Where bubblewrap cannot start the sandbox, pages run without it and a
 message on stderr says so: WebKit would end Emacs otherwise.  That is so
-on an ostree system such as Silverblue, whose root is read-only, and in
-many containers.  `cmacs-gsurf-sandboxed-p' tells."
+in many containers, and when the directory of the D-Bus session socket
+is missing.  `cmacs-gsurf-sandboxed-p' tells."
   :type 'boolean
   :group 'cmacs-gsurf)
 

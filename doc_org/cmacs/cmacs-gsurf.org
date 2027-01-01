@@ -687,7 +687,7 @@ gsurf keeps these in a store its own =main()= makes. cmacs makes it when it appl
 
 Page processes run in WebKit's bubblewrap sandbox: a page that gets out of the browser engine still cannot read your files. =cmacs-gsurf-sandbox= turns it off; it is read when a browser session is made, so a change needs a restart.
 
-*Not on an ostree system.* WebKit starts its D-Bus proxy in bubblewrap with a file =/.flatpak-info= in the root of the host. On Silverblue and Immutablue the root is read-only, so that fails, and WebKit then ends the process it is in: Emacs, and under =--gowl= the session. cmacs tries the same with a harmless program before the first page and leaves the sandbox off where it fails, whichever configuration file asks for it, with a line on stderr. =(cmacs-gsurf-sandboxed-p)= tells. Many containers refuse bubblewrap too.
+*Where it cannot start.* WebKit ends the process it is in when its sandbox fails to start: Emacs, and under =--gowl= the session. gsurf (since 0.11.6) therefore tries it with a harmless program before the first page (=gsurf_web_process_sandbox_can_start()=) and leaves the sandbox off where it fails, with a line on stderr. It fails where bubblewrap may not make namespaces (many containers), without =xdg-dbus-proxy=, and when the directory of the socket in =$DBUS_SESSION_BUS_ADDRESS= is missing or is =/=. It works on Silverblue and Immutablue: a read-only root is no obstacle. =(cmacs-gsurf-sandboxed-p)= tells.
 
 What you type into a page is checked for spelling (=cmacs-gsurf-spell-check=) with the dictionaries of =cmacs-gsurf-spell-languages=, or those of =cmacs-gsurf-languages=, or your locale's.
 
