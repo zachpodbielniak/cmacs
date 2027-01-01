@@ -16721,7 +16721,7 @@ resets pins), then update the nested submodules each parent pins by hand.
 
 @multitable @columnfractions .15 .12 .73
 @headitem Dep @tab Pin @tab Build notes
-@item libregnum @tab v0.56.0
+@item libregnum @tab v0.56.4
   @tab graylib v0.56.0.  Since 0.38 it reads files of its own at run time
   (materials, measured heads, vehicles, firearms, creatures):
   @command{make install} puts them in @file{$@{datadir@}/libregnum}, and
@@ -16758,7 +16758,7 @@ resets pins), then update the nested submodules each parent pins by hand.
   @tab Puts its version in the archive's name, which
   @file{src/Makefile.in} reads from the submodule's @file{config.mk}.
 @item tallow @tab v0.49.1 @tab
-@item gsurf @tab v0.11.6
+@item gsurf @tab v0.12.0
   @tab Needs @code{libsoup-3.0} and @code{gdk-pixbuf-2.0} by name now.
   Page processes run in bubblewrap where that can start.  The typelib is @file{Gsurf-0.7}
   (@code{(gi-require "Gsurf" "0.7")}).  The @code{frames} module

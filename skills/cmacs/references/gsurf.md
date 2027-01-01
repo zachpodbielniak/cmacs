@@ -7,7 +7,7 @@ Drive cmacs's live WebKitGTK browser buffers (and their text-only gsurf-lite twi
 - `--with-cmacs-gsurf` links `libgsurf.a` statically; a `cmacs-gsurf-mode` buffer owns a live `GsurfView` painted over the window body (pgtk). Requires `--with-cmacs-glib` + `--with-pgtk`. **Off by default.**
 - `--with-cmacs-gsurf-lrg` adds a GTK-free backend for `emacs --lrg`: offscreen WebKit rendered to a libregnum texture and composited by lrgterm. Same Elisp surface; `(cmacs-gsurf-lrg-supported-p)` says whether it is built. Only 2D; under `--lrg` page input falls back to untrusted DOM events.
 - surf "patches" are gsurf modules (`.so`) loaded in-process: `modal`, `search_engines`, `history`, `adblock`, `dark_mode`, `containers`, `hardening`, `form_autofill`, ...
-- GIR namespace `Gsurf-0.7`: `(gi-require "Gsurf" "0.7")` (gsurf v0.11.6).
+- GIR namespace `Gsurf-0.7`: `(gi-require "Gsurf" "0.7")` (gsurf v0.12.0).
 - gsurf's own `minibuffer` module and keymap profiles are for standalone windows: cmacs switches `minibuffer` off before activation and never creates a `GsurfWindow`, so Emacs keeps the keys and the minibuffer.
 - Browser events become podomation events: `on_gsurf_navigate`, `on_gsurf_download`, `on_gsurf_permission`, `on_gsurf_crash`.
 
