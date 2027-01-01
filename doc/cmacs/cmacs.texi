@@ -16750,10 +16750,11 @@ resets pins), then update the nested submodules each parent pins by hand.
 @item lattice @tab v0.76.0
   @tab A program of its own, built with the versions it pins.  Its
   @file{deps/luajit} is only for Android and is not cloned.
-@item LQL @tab v0.40.0 + 1
-  @tab One commit more than the release, on the branch
-  @code{fix/chart-log-axis-0.40} of its repository: without it a bar
-  chart with a log axis can take all the memory there is.
+@item LQL @tab v0.40.0 + 2
+  @tab Two commits more than the release, both on its master.  Without the
+  first a bar chart with a log axis can take all the memory there is;
+  without the second nothing linked with liblql builds with a GLib before
+  2.82 (Ubuntu 24.04).
 @item orm-glib @tab v0.6.0 + 3
   @tab Puts its version in the archive's name, which
   @file{src/Makefile.in} reads from the submodule's @file{config.mk}.

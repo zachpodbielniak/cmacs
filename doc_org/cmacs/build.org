@@ -356,7 +356,7 @@ What each pin requires of the build. Bump them by checking out the tag in the su
 | yaml-glib | v1.0.6 | |
 | crispy | v0.2.3 | |
 | lattice | v0.76.0 | A program of its own, built with the versions it pins. Its =deps/luajit= is only for Android and is not cloned. |
-| LQL | v0.40.0 + 1 | One commit more than the release, on the branch =fix/chart-log-axis-0.40= of its repository: without it a bar or stacked bar chart with a log axis makes one tick per unit of y, and takes all the memory there is. Pin the plain release again once that is merged. |
+| LQL | v0.40.0 + 2 | Two commits more than the release, both on its master. Without the first a bar or stacked bar chart with a log axis makes one tick per unit of y, and takes all the memory there is; without the second nothing linked with liblql builds with a GLib before 2.82 (Ubuntu 24.04). |
 | orm-glib | v0.6.0 + 3 | Puts its version in the archive's name (=liborm-glib-0.6.a=), so =src/Makefile.in= reads it from the submodule's =config.mk=; a bump leaves the old archive in =build/=, and a name written out would go on linking it. SQLCipher stays off. |
 | tallow | v0.49.1 | |
 | gsurf | v0.12.0 | Needs =libsoup-3.0= and =gdk-pixbuf-2.0= by name now; WebKitGTK brought both already. Page processes run in bubblewrap where that can start; gsurf tries it first (see /Sandbox and spelling/ in =cmacs-gsurf.org=). The typelib is =Gsurf-0.7= (=(gi-require "Gsurf" "0.7")=). The =frames= module builds a WebKit web-process extension against =webkit2gtk-web-extension-4.1=, which =webkit2gtk4.1-devel= (Fedora) / =libwebkit2gtk-4.1-dev= (Debian) already provide; without it =frames.so= still builds and the frame calls report "not supported". |
