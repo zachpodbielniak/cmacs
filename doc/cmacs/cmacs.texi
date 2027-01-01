@@ -6630,8 +6630,8 @@ configurable under the @code{windowrules:} module config):
 
 CMacs ships an opinionated default rule list covering Zoom,
 Proton Mail Bridge, KeePassXC, pinentry, pavucontrol, GTK/KDE
-file choosers and "Preferences" dialogs, and common image
-viewers.  Override via the @code{cmacs-gowl-float-rules}
+file choosers and "Preferences" dialogs, common image viewers, and
+the swappy screenshot annotator.  Override via the @code{cmacs-gowl-float-rules}
 defcustom or the @code{rules:} YAML section; both surfaces are
 additive.
 
