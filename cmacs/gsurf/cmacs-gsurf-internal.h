@@ -30,6 +30,10 @@ GsurfConfig      *cmacs_gsurf_config (void);
 GsurfView      *cmacs_gsurf_view_gsurf         (CmacsGsurfView *v);
 CmacsGsurfView *cmacs_gsurf_view_from_gsurf    (GsurfView *gv);
 
+/* Load every page of the sites PATTERN matches again; how many there were.
+   gsurf's own call for it looks in its windows, and cmacs has none. */
+guint           cmacs_gsurf_reload_site        (const char *pattern);
+
 #ifdef HAVE_CMACS_GSURF_LRG
 /* LRG-backend view accessors (defined in cmacs-gsurf-view.c, used by
    cmacs-gsurf-lrg.c).  Kept here so cmacs-gsurf.h stays libregnum-free. */

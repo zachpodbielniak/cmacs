@@ -39,6 +39,10 @@ typedef struct CmacsGsurfView CmacsGsurfView;
    could not initialise (e.g. no display / backend init failed). */
 extern bool cmacs_gsurf_runtime_ensure (void);
 
+/* Whether the page processes made from now on are sandboxed: asked for,
+   and possible here. */
+extern bool cmacs_gsurf_sandboxed_p (void);
+
 /* True when the gsurf runtime is up and a backend is available. */
 extern bool cmacs_gsurf_available_p (void);
 

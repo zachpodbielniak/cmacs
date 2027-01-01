@@ -209,3 +209,77 @@ The store, display-free.  Remembering @var{default} forgets the site.
 The zoom commands run @code{cmacs-gsurf-zoom-changed-functions} with
 @code{(@var{buffer} @var{level})}.
 @end defun
+
+@section Settings of one site
+
+@findex cmacs-gsurf-site-settings-edit
+@kbd{C-c ,} shows every setting of the current page's site, with where
+each comes from, and changes one: JavaScript, images, the user agent,
+dark mode, autoplay, sound, reader mode and more.  The page is loaded
+again when the setting needs it.
+
+@defopt cmacs-gsurf-sites
+The same from your configuration: a list of
+@code{(@var{pattern} . @var{plist})}, where @var{pattern} is a host or
+@code{"*.@var{domain}"}.  A choice made with @kbd{C-c ,} wins over it.
+
+@example
+(setq cmacs-gsurf-sites
+      '(("*.example.org" :javascript off)
+        ("news.example.com" :autoplay "deny" :dark_mode t)))
+@end example
+@end defopt
+
+@defopt cmacs-gsurf-site-settings-file
+Where the choices are kept, owner only; @code{nil} keeps them until
+Emacs ends.
+@end defopt
+
+@defun cmacs-gsurf-site-settings host
+@defunx cmacs-gsurf-site-set pattern key value
+The settings of @var{host} as plists, and setting one.  A @var{value} of
+@code{nil} forgets the choice.
+@end defun
+
+@section Reader, sound, source
+
+@findex cmacs-gsurf-reader
+@findex cmacs-gsurf-toggle-mute
+@findex cmacs-gsurf-view-source
+@kbd{C-c C-e} shows the article of a page alone, and the page again.
+@kbd{C-c C-m} mutes the buffer, whatever page it goes to.  @kbd{C-c C-v}
+shows what the server sent, in the major mode of its type.
+
+@defun cmacs-gsurf-get-source buffer callback
+@defunx cmacs-gsurf-execute-command buffer command
+@var{callback} gets @code{(:source @var{bytes} :mime @var{type})} or
+@code{(:error @var{message})}.  The second runs a command line a module
+registered, such as @code{media-play-pause}.  Both refuse a page under a
+secret hold.
+@end defun
+
+@defun cmacs-gsurf-muted-p buffer
+@defunx cmacs-gsurf-set-muted buffer muted
+@defunx cmacs-gsurf-playing-audio-p buffer
+The sound of a page.
+@end defun
+
+@section Sandbox and spelling
+
+@defopt cmacs-gsurf-sandbox
+Page processes run in WebKit's bubblewrap sandbox.  A change needs a
+restart of Emacs.
+@end defopt
+
+@defun cmacs-gsurf-sandboxed-p
+Whether they do.  WebKit ends the process it is in when its sandbox
+cannot start, and it cannot on an ostree system, whose root is
+read-only, nor in many containers.  cmacs tries it with a harmless
+program first and leaves the sandbox off there.
+@end defun
+
+@defopt cmacs-gsurf-spell-check
+@defoptx cmacs-gsurf-spell-languages
+Checking of what is typed into a page, and the dictionaries; @code{nil}
+takes @code{cmacs-gsurf-languages}, else the locale's.
+@end defopt

@@ -100,6 +100,166 @@
       (should (string-match-p "^  tabs:$" y))
       (should (string-match-p "^    enabled: false$" y)))))
 
+(ert-deftest cmacs-gsurf-browser-and-sites-yaml ()
+  "The browser options and `cmacs-gsurf-sites' reach gsurf's configuration."
+  (skip-unless (fboundp 'cmacs-gsurf--config-to-yaml))
+  (let ((cmacs-gsurf-modules nil)
+        (cmacs-gsurf-sandbox nil)
+        (cmacs-gsurf-spell-check nil)
+        (cmacs-gsurf-spell-languages '("en_US"))
+        (cmacs-gsurf-sites '(("*.example.org" :javascript off :images t)
+                             ("a.test" :autoplay "deny" :dark_mode t))))
+    (should (equal (cmacs-gsurf--config-to-yaml)
+                   (concat "browser:\n  sandbox: false\n  spell_check: false\n"
+                           "  spell_languages: [\"en_US\"]\n"
+                           "sites:\n  \"*.example.org\":\n"
+                           "    javascript: false\n    images: true\n"
+                           "  \"a.test\":\n    autoplay: \"deny\"\n"
+                           "    dark_mode: true\n")))))
+
+(ert-deftest cmacs-gsurf-sandbox-only-where-it-starts ()
+  "The sandbox stays off where it cannot start, whatever a file says.
+WebKit ends the process it is in when its sandbox fails to start, and it
+fails on every system with a read-only root."
+  (skip-unless (fboundp 'cmacs-gsurf-sandboxed-p))
+  (unwind-protect
+      (let ((can (and (executable-find "bwrap")
+                      (executable-find "xdg-dbus-proxy")
+                      (eq 0 (call-process "bwrap" null-device nil nil
+                                          "--ro-bind" "/" "/"
+                                          "--ro-bind-data" "0" "/.flatpak-info"
+                                          "true")))))
+        (cmacs-gsurf-load-config-data "browser:\n  sandbox: true\n")
+        (should (eq (cmacs-gsurf-sandboxed-p) (and can t)))
+        (cmacs-gsurf-load-config-data "browser:\n  sandbox: false\n")
+        (should-not (cmacs-gsurf-sandboxed-p)))
+    (cmacs-gsurf-load-config-data "browser:\n  sandbox: true\n"))
+  ;; Every way to a new view goes by the check.
+  (let ((init (cmacs-gsurf-tests--source "cmacs/gsurf/cmacs-gsurf-init.c")))
+    (when init
+      (should (string-match-p
+               "^cmacs_gsurf_runtime_ensure (void)\n{\\(?:.\\|\n\\)\\{0,200\\}?settle_sandbox ();\\(?:.\\|\n\\)*?runtime_tried"
+               init)))))
+
+(ert-deftest cmacs-gsurf-site-settings-layers ()
+  "A site's settings come from the configuration, and a choice wins.
+Without the store that cmacs makes, gsurf would ignore both."
+  (skip-unless (fboundp 'cmacs-gsurf--site-settings-open))
+  (let* ((dir (make-temp-file "gsurf-sites" t))
+         (file (expand-file-name "s.yaml" dir))
+         (get (lambda (host key)
+                (let ((row (seq-find (lambda (r) (equal (plist-get r :key) key))
+                                     (cmacs-gsurf-site-settings host))))
+                  (list (plist-get row :value) (plist-get row :source))))))
+    (unwind-protect
+        (progn
+          (cmacs-gsurf-load-config-data
+           "sites:\n  \"*.layers.test\":\n    javascript: false\n")
+          (cmacs-gsurf--site-settings-open file)
+          (should (equal (funcall get "www.layers.test" "javascript")
+                         '("false" "config")))
+          (should (equal (funcall get "badlayers.test" "javascript")
+                         '("true" "default")))
+          (should (= 0 (cmacs-gsurf-site-set "www.layers.test"
+                                             "javascript" "true")))
+          (should (equal (funcall get "www.layers.test" "javascript")
+                         '("true" "site")))
+          ;; Kept, for the owner only, and read again.
+          (should (= #o600 (logand #o777 (file-modes file))))
+          (cmacs-gsurf--site-settings-open file)
+          (should (equal (funcall get "www.layers.test" "javascript")
+                         '("true" "site")))
+          (cmacs-gsurf-site-set "www.layers.test" "javascript" nil)
+          (should (equal (funcall get "www.layers.test" "javascript")
+                         '("false" "config")))
+          (should-error (cmacs-gsurf-site-set "http://x/" "javascript" "true")
+                        :type 'cmacs-gsurf-error)
+          (should-error (cmacs-gsurf-site-set "x.test" "zoom" "1.5")
+                        :type 'cmacs-gsurf-error)
+          (should-error (cmacs-gsurf-site-set "x.test" "no-such" "true")
+                        :type 'cmacs-gsurf-error)
+          (should-error (cmacs-gsurf-site-set "x.test" "javascript" "maybe")
+                        :type 'cmacs-gsurf-error))
+      (cmacs-gsurf--site-settings-open nil)
+      (delete-directory dir t))))
+
+(defvar html-mode-hook)
+
+(ert-deftest cmacs-gsurf-view-source-shows-text ()
+  "The source is decoded by its charset and shown without running hooks."
+  (skip-unless (fboundp 'cmacs-gsurf-page--show-source))
+  (require 'sgml-mode)
+  (let ((html-mode-hook (list (lambda () (error "A hook ran"))))
+        (name "source.test"))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (cmacs-gsurf-page--show-source
+             name "http://source.test/a%20b"
+             (list :source (encode-coding-string "<p>gr\u00fc\u00dfe</p>" 'latin-1)
+                   :mime "text/html; charset=iso-8859-1"))
+            (with-current-buffer "*gsurf source: source.test*"
+              (should (equal (buffer-string) "<p>gr\u00fc\u00dfe</p>"))
+              (should (derived-mode-p 'html-mode))
+              (should buffer-read-only)
+              ;; Doubled, or the header line would take %20 for a construct.
+              (should (equal header-line-format
+                             "http://source.test/a%%20b"))))
+        (when (get-buffer "*gsurf source: source.test*")
+          (kill-buffer "*gsurf source: source.test*"))))))
+
+(defun cmacs-gsurf-tests--wait (pred)
+  "Wait up to ten seconds for PRED to return non-nil, and return that."
+  (let ((end (+ (float-time) 10)) value)
+    (while (and (not (setq value (funcall pred))) (< (float-time) end))
+      (accept-process-output nil 0.05))
+    value))
+
+(ert-deftest cmacs-gsurf-page-features-live ()
+  "On a live page: its source, its sound, a site without JavaScript.
+The server is this Emacs, on the loopback.  Needs a display."
+  (skip-unless (and (fboundp 'cmacs-gsurf-get-source)
+                    (not noninteractive) (display-graphic-p)))
+  (let* ((body (concat "<title>off</title><p>the original</p>"
+                       "<script>document.title='on'</script>"))
+         (server (make-network-process
+                  :name "gsurf-test-http" :server t :host 'local
+                  :service t :family 'ipv4 :coding 'binary
+                  :filter (lambda (proc _)
+                            (process-send-string
+                             proc (format "HTTP/1.0 200 OK\r\nContent-Type: \
+text/html\r\nContent-Length: %d\r\n\r\n%s" (length body) body))
+                            (process-send-eof proc))))
+         (url (format "http://127.0.0.1:%d/" (process-contact server :service)))
+         (buf (generate-new-buffer " *gsurf-live-test*")))
+    (unwind-protect
+        (progn
+          (cmacs-gsurf--apply-config)
+          (skip-unless (ignore-errors (cmacs-gsurf-attach buf t)))
+          (cmacs-gsurf-load-uri buf url)
+          (should (cmacs-gsurf-tests--wait
+                   (lambda () (equal (cmacs-gsurf-get-title buf) "on"))))
+          (let (got)
+            (cmacs-gsurf-get-source buf (lambda (r) (setq got r)))
+            (should (cmacs-gsurf-tests--wait (lambda () got)))
+            (should (equal (plist-get got :source) body)))
+          (should-not (cmacs-gsurf-muted-p buf))
+          (should (cmacs-gsurf-set-muted buf t))
+          (should (cmacs-gsurf-muted-p buf))
+          (cmacs-gsurf-set-muted buf nil)
+          ;; In memory, so that no choice of the user's is touched.
+          (cmacs-gsurf--site-settings-open nil)
+          (should (= 1 (cmacs-gsurf-site-set "127.0.0.1" "javascript" "false")))
+          (should (cmacs-gsurf-tests--wait
+                   (lambda () (equal (cmacs-gsurf-get-title buf) "off"))))
+          (cmacs-gsurf-set-secret-hold buf)
+          (should-error (cmacs-gsurf-get-source buf #'ignore)
+                        :type 'cmacs-gsurf-secret-hold))
+      (ignore-errors (cmacs-gsurf--open-site-settings))
+      (ignore-errors (cmacs-gsurf-detach buf))
+      (kill-buffer buf)
+      (delete-process server))))
+
 (ert-deftest cmacs-gsurf-config-defuns-present ()
   "The Emacs-driven config DEFUNs + commands exist."
   (skip-unless (fboundp 'cmacs-gsurf-supported-p))
@@ -746,7 +906,10 @@ so this is what keeps a new or edited read primitive from skipping it."
                               "cmacs-gsurf-print-to-pdf")
                      (,control "cmacs-gsurf-frames"
                                "cmacs-gsurf-run-javascript-in-frame"
-                               "cmacs-gsurf-export-page")))
+                               "cmacs-gsurf-export-page"
+                               "cmacs-gsurf-get-source"
+                               "cmacs-gsurf-execute-command"
+                               "cmacs-gsurf-dispatch-action")))
       (dolist (name names)
         (ert-info (name :prefix "DEFUN: ")
           (let ((body (cmacs-gsurf-tests--defun-body text name)))
@@ -806,7 +969,10 @@ Needs a display and a WebKit process; skipped in batch."
                           (cmacs-gsurf-frames ,buf #'ignore)
                           (cmacs-gsurf-run-javascript-in-frame
                            ,buf nil "1" #'ignore)
-                          (cmacs-gsurf-export-page ,buf 'mhtml "/tmp/x.mht")))
+                          (cmacs-gsurf-export-page ,buf 'mhtml "/tmp/x.mht")
+                          (cmacs-gsurf-get-source ,buf #'ignore)
+                          (cmacs-gsurf-execute-command ,buf "reader-toggle")
+                          (cmacs-gsurf-dispatch-action ,buf "print")))
             (ert-info ((symbol-name (car form)) :prefix "refused: ")
               (let ((err (should-error (eval form t)
                                        :type 'cmacs-gsurf-secret-hold)))

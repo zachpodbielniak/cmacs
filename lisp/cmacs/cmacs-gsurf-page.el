@@ -384,5 +384,131 @@ event.  Does nothing unless `cmacs-gsurf-remember-zoom'."
 (add-hook 'cmacs-gsurf-zoom-changed-functions
           #'cmacs-gsurf-page--remember-site-zoom)
 
+
+;;;; Sound, reader mode and the page's source
+
+(declare-function cmacs-gsurf-muted-p "cmacs-gsurf-control.c" (buffer))
+(declare-function cmacs-gsurf-set-muted "cmacs-gsurf-control.c" (buffer muted))
+(declare-function cmacs-gsurf-get-source "cmacs-gsurf-control.c"
+                  (buffer callback))
+(declare-function cmacs-gsurf-execute-command "cmacs-gsurf-control.c"
+                  (buffer command))
+(declare-function cmacs-gsurf-site-settings "cmacs-gsurf-control.c" (host))
+(declare-function cmacs-gsurf-site-set "cmacs-gsurf-control.c"
+                  (pattern key value))
+(declare-function cmacs-gsurf-module-set-enabled "cmacs-gsurf-defuns.c"
+                  (name enabled))
+
+;;;###autoload
+(defun cmacs-gsurf-toggle-mute ()
+  "Mute the current gsurf buffer, or let it be heard again."
+  (interactive)
+  (require 'cmacs-gsurf-control)
+  (let ((buffer (cmacs-gsurf--target-buffer)))
+    (message "gsurf: %s"
+             (if (cmacs-gsurf-set-muted buffer
+                                        (not (cmacs-gsurf-muted-p buffer)))
+                 "muted" "sound on"))))
+
+;;;###autoload
+(defun cmacs-gsurf-reader ()
+  "Show the article of the current page alone, or the page again.
+Turns gsurf's `reader' module on the first time."
+  (interactive)
+  (require 'cmacs-gsurf-control)
+  (cmacs-gsurf-module-set-enabled "reader" t)
+  (cmacs-gsurf-execute-command (cmacs-gsurf--target-buffer) "reader-toggle"))
+
+(defun cmacs-gsurf-page--source-mode (mime)
+  "Turn on the major mode for a page of type MIME.
+Its hooks do not run: they are for files, and may start a server."
+  (delay-mode-hooks
+    (pcase (car (split-string (or mime "") ";"))
+      ((or "text/html" "application/xhtml+xml") (html-mode))
+      ((or "application/json" "application/ld+json") (js-json-mode))
+      ((or "text/javascript" "application/javascript") (js-mode))
+      ("text/css" (css-mode))
+      ((or "text/xml" "application/xml" "application/rss+xml"
+           "application/atom+xml")
+       (nxml-mode))
+      (_ (fundamental-mode)))))
+
+(defun cmacs-gsurf-page--show-source (name uri result)
+  "Show RESULT of `cmacs-gsurf-get-source', of URI, in a buffer for NAME."
+  (if-let* ((problem (plist-get result :error)))
+      (message "gsurf: no source: %s" problem)
+    (let ((bytes (plist-get result :source))
+          (mime (plist-get result :mime)))
+      (with-current-buffer
+          (get-buffer-create (format "*gsurf source: %s*" name))
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert (decode-coding-string
+                   bytes (if (string-match "charset=\\([^; ]+\\)" (or mime ""))
+                             (or (locale-charset-to-coding-system
+                                  (match-string 1 mime))
+                                 'undecided)
+                           'undecided)))
+          (goto-char (point-min))
+          (cmacs-gsurf-page--source-mode mime)
+          (setq header-line-format
+                (and uri (replace-regexp-in-string "%" "%%" uri)))
+          (set-buffer-modified-p nil)
+          (view-mode 1))
+        (pop-to-buffer (current-buffer))))))
+
+;;;###autoload
+(defun cmacs-gsurf-view-source ()
+  "Show the source of the current page, as the server sent it.
+Refused while the page holds a secret."
+  (interactive)
+  (require 'cmacs-gsurf-control)
+  (let* ((buffer (cmacs-gsurf--target-buffer))
+         (uri (cmacs-gsurf-get-uri buffer))
+         (name (or (cmacs-gsurf-page--host buffer) "page")))
+    (cmacs-gsurf-get-source
+     buffer (lambda (result)
+              (cmacs-gsurf-page--show-source name uri result)))))
+
+
+;;;; Settings of one site
+
+(defun cmacs-gsurf-page--read-site-setting (host)
+  "Ask for a setting of HOST and its value; return (KEY VALUE)."
+  (let* ((rows (cmacs-gsurf-site-settings host))
+         (names (mapcar (lambda (r) (plist-get r :key)) rows))
+         (row-of (lambda (key)
+                   (seq-find (lambda (r) (equal (plist-get r :key) key)) rows)))
+         (completion-extra-properties
+          (list :annotation-function
+                (lambda (key)
+                  (let ((r (funcall row-of key)))
+                    (format "  %s (%s)  %s"
+                            (or (plist-get r :value) "?")
+                            (plist-get r :source)
+                            (or (plist-get r :description) ""))))))
+         (key (completing-read (format "Setting of %s: " host) names nil t))
+         (row (funcall row-of key))
+         (choices (plist-get row :choices))
+         (value (completing-read (format "%s (empty: back to the default): " key)
+                                 choices nil (and choices t))))
+    (list key (and (not (string-empty-p value)) value))))
+
+;;;###autoload
+(defun cmacs-gsurf-site-settings-edit (host key value)
+  "Set KEY to VALUE for the site HOST, now and from now on.
+Interactively, HOST is the current page's, and the settings are shown
+with what they are and why.  VALUE nil goes back to what
+`cmacs-gsurf-sites' and the other options say.  Pages of the site are
+loaded again when the setting needs it."
+  (interactive
+   (progn
+     (require 'cmacs-gsurf-control)
+     (let ((host (or (cmacs-gsurf-page--host (cmacs-gsurf--target-buffer))
+                     (user-error "This page is of no site"))))
+       (cons host (cmacs-gsurf-page--read-site-setting host)))))
+  (cmacs-gsurf-site-set host key value)
+  (message "gsurf: %s of %s: %s" key host (or value "the default")))
+
 (provide 'cmacs-gsurf-page)
 ;;; cmacs-gsurf-page.el ends here

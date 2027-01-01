@@ -106,14 +106,73 @@ cmacs_gsurf_config_ensure (void)
   return true;
 }
 
+/* Whether WebKit's sandbox can start here.
+
+   WebKit ends the whole process (g_error) when it cannot, and the process
+   is the editor, under --gowl the desktop.  It starts a D-Bus proxy in
+   bubblewrap with a file /.flatpak-info in the root of the host, which an
+   ostree system (Silverblue, Immutablue) has read-only: every page would
+   be the end of Emacs there.  Containers often refuse bubblewrap itself.
+   So the same is tried with a harmless program first, once.  */
+static bool
+sandbox_can_start (void)
+{
+  static int known = -1;
+  const gchar *argv[] = { "bwrap", "--ro-bind", "/", "/",
+                          "--ro-bind-data", "0", "/.flatpak-info",
+                          "true", NULL };
+  gchar *proxy;
+  gint status = 0;
+
+  if (known >= 0)
+    return known;
+  proxy = g_find_program_in_path ("xdg-dbus-proxy");
+  known = (proxy != NULL
+           && g_spawn_sync (NULL, (gchar **) argv, NULL,
+                            G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL
+                            | G_SPAWN_STDERR_TO_DEV_NULL,
+                            NULL, NULL, NULL, NULL, &status, NULL)
+           && g_spawn_check_wait_status (status, NULL));
+  g_free (proxy);
+  return known;
+}
+
+/* Turn `browser.sandbox' off where it cannot work, whichever
+   configuration file asked for it.  Every way to a new view comes by.  */
+static void
+settle_sandbox (void)
+{
+  static bool said = false;
+
+  if (cmacs_gsurf__config == NULL || !cmacs_gsurf__config->sandbox
+      || sandbox_can_start ())
+    return;
+  cmacs_gsurf__config->sandbox = FALSE;
+  if (said)
+    return;
+  said = true;
+  g_message ("cmacs-gsurf: bubblewrap cannot start WebKit's sandbox on this "
+             "system; pages run without it");
+}
+
+bool
+cmacs_gsurf_sandboxed_p (void)
+{
+  cmacs_gsurf_config_ensure ();
+  settle_sandbox ();
+  return cmacs_gsurf__config->sandbox;
+}
+
 bool
 cmacs_gsurf_runtime_ensure (void)
 {
+  /* Before the early return: the configuration may have been read again. */
+  cmacs_gsurf_config_ensure ();
+  settle_sandbox ();
+
   if (cmacs_gsurf__runtime_tried)
     return cmacs_gsurf__backend_ok;
   cmacs_gsurf__runtime_tried = true;
-
-  cmacs_gsurf_config_ensure ();
 
 #ifdef HAVE_CMACS_GSURF_LRG
   /* Pick the backend by the Emacs display: under `emacs --lrg' there is no

@@ -207,6 +207,10 @@ click another window) and you are back in evil-normal with =C-w= etc.
 | =C-M-d= (evil =gd=) | =cmacs-gsurf-dark-mode-toggle= |
 | =C-M-S-d= (evil =gD=) | =cmacs-gsurf-dark-mode-toggle-site= |
 | =C-M-f= (evil =gF=) | =cmacs-gsurf-form-autofill= |
+| =C-c C-e= | =cmacs-gsurf-reader= (the article alone) |
+| =C-c C-m= | =cmacs-gsurf-toggle-mute= |
+| =C-c C-v= | =cmacs-gsurf-view-source= |
+| =C-c ,= | =cmacs-gsurf-site-settings-edit= (settings of this site) |
 | =q= | =quit-window= |
 
 (Under evil these are bound in normal+motion state so they aren't
@@ -588,7 +592,7 @@ Every cmacs path that reads page content or pixels, and what it does on a held p
 | =cmacs-gsurf-run-javascript-in-frame= | =cmacs-gsurf-eval-in-frame=, =gsurf_eval_js= with =frame= | refused; late answer dropped |
 | gsurf-lite text (=gsurf_extract_text=, D-Bus =ExtractText=, =emacsctl gsurf text=) | agents | refused while the lite page a password was typed into is still shown, or its view is held; password fields always read as bullets.  A password typed inline is not in the buffer at all, which holds bullets, so =get_buffer_content= and the like have nothing to read |
 
-Not reads, so not refused: navigation, reload, zoom, scrolling (=cmacs-gsurf-scroll=, and the scroll keys built on it), clicks (=cmacs-gsurf-click=, =cmacs-gsurf-click-element=, =cmacs-gsurf-click-in-frame=), typing (=cmacs-gsurf-type=, =cmacs-gsurf-type-in-frame=), cookies, actions.  =cmacs-gsurf-send-key= sends typing and movement only: a key with control, meta or super, and shift with a movement or deletion key, can put page text on a clipboard, so on a held page they are refused.  =cmacs-gsurf-add-user-script= only affects later loads, which are new documents.
+Not reads, so not refused: navigation, reload, zoom, scrolling (=cmacs-gsurf-scroll=, and the scroll keys built on it), clicks (=cmacs-gsurf-click=, =cmacs-gsurf-click-element=, =cmacs-gsurf-click-in-frame=), typing (=cmacs-gsurf-type=, =cmacs-gsurf-type-in-frame=), muting, cookies, and actions but those that hand the page over (=print=, =print-pdf=, =save-page=).  =cmacs-gsurf-send-key= sends typing and movement only: a key with control, meta or super, and shift with a movement or deletion key, can put page text on a clipboard, so on a held page they are refused.  =cmacs-gsurf-add-user-script= only affects later loads, which are new documents.
 
 Not covered by this gate: a capture of the whole screen or a window through gowl (=gowl_screenshot=, =desktop_screenshot=, recording) sees the page's pixels like any other window -- those are governed by the redaction rules (=cmacs-redact-capture-refused-p=), not by the view's hold.  gsurf-lite does not put its own view under a real hold, because its fixed scripts push the password and submit the form; its agent read path is gated as above instead.
 
@@ -650,6 +654,42 @@ sites:
 | =cmacs-gsurf-site-zoom-remember= (FILE URI LEVEL DEFAULT) | remember (or, at DEFAULT, forget) the site's level |
 | =cmacs-gsurf-site-for-uri= (URI) | the site a URI is remembered under |
 | =cmacs-gsurf-zoom-changed-functions= | hook =(BUFFER LEVEL)= run by the zoom commands |
+
+* Settings of one site
+
+=C-c ,= (=cmacs-gsurf-site-settings-edit=) shows every setting of the current page's site, what it is and where that comes from, and changes one: JavaScript, images, WebGL, the user agent, dark mode, autoplay, sound, reader mode, notifications and more. A page is loaded again when the setting needs it. An empty answer goes back to the default. The choices are kept in =cmacs-gsurf-site-settings-file= (default =$XDG_STATE_HOME/cmacs/gsurf/site-settings.yaml=, owner only; nil keeps them until Emacs ends).
+
+The same from your configuration, where a pattern can also be a whole domain:
+
+#+begin_src emacs-lisp
+(setq cmacs-gsurf-sites
+      '(("*.example.org" :javascript off)
+        ("news.example.com" :autoplay "deny" :dark_mode t)))
+#+end_src
+
+A choice made with =C-c ,= wins over this, and this over the older per-module rules (=cmacs-gsurf-dark-mode-sites= and the like). =gsurf= documents every key in =deps/gsurf/docs/site-settings.org=. Zoom has its own memory, above.
+
+gsurf keeps these in a store its own =main()= makes. cmacs makes it when it applies the configuration; without one, =sites:= and the modules that ask it see nothing, and nothing says so.
+
+| Function | What it does |
+|----------+--------------|
+| =cmacs-gsurf-site-settings= (HOST) | every setting of HOST: =:key :value :source :choices :reload :description= |
+| =cmacs-gsurf-site-set= (PATTERN KEY VALUE) | set one (VALUE nil: forget), apply it, return how many pages were loaded again |
+
+* Reader, sound, source
+
+- =C-c C-e= (=cmacs-gsurf-reader=) shows the article of a page alone, and the page again. It turns gsurf's =reader= module on; its theme and width are options of that module in =cmacs-gsurf-modules=. For reading as Emacs text there is gsurf-lite.
+- =C-c C-m= (=cmacs-gsurf-toggle-mute=) mutes the buffer, whatever page it goes to. =cmacs-gsurf-muted-p=, =cmacs-gsurf-set-muted= and =cmacs-gsurf-playing-audio-p= are the primitives.
+- =C-c C-v= (=cmacs-gsurf-view-source=) shows what the server sent, in the major mode of its type; =C-c C-i= shows the page as it is now. =cmacs-gsurf-get-source= (BUFFER CALLBACK) is the primitive. It reads the page, so a held one refuses it.
+- =cmacs-gsurf-execute-command= (BUFFER COMMAND) runs a command line a module registered, such as =media-play-pause= (=mpris=) or =userscript-install URL= (=userscripts=). Refused on a held page, whatever the command, since one can be a script.
+
+* Sandbox and spelling
+
+Page processes run in WebKit's bubblewrap sandbox: a page that gets out of the browser engine still cannot read your files. =cmacs-gsurf-sandbox= turns it off; it is read when a browser session is made, so a change needs a restart.
+
+*Not on an ostree system.* WebKit starts its D-Bus proxy in bubblewrap with a file =/.flatpak-info= in the root of the host. On Silverblue and Immutablue the root is read-only, so that fails, and WebKit then ends the process it is in: Emacs, and under =--gowl= the session. cmacs tries the same with a harmless program before the first page and leaves the sandbox off where it fails, whichever configuration file asks for it, with a line on stderr. =(cmacs-gsurf-sandboxed-p)= tells. Many containers refuse bubblewrap too.
+
+What you type into a page is checked for spelling (=cmacs-gsurf-spell-check=) with the dictionaries of =cmacs-gsurf-spell-languages=, or those of =cmacs-gsurf-languages=, or your locale's.
 
 * Cookies & proxy
 

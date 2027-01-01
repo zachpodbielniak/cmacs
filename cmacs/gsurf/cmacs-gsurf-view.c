@@ -891,6 +891,37 @@ cmacs_gsurf_view_from_gsurf (GsurfView *gv)
   return g_hash_table_lookup (cmacs_gsurf__by_view, gv);
 }
 
+guint
+cmacs_gsurf_reload_site (const char *pattern)
+{
+  /* Referenced first: a load runs hooks, and a hook may kill a buffer. */
+  GPtrArray *found = g_ptr_array_new_with_free_func (g_object_unref);
+  gchar *site = gsurf_site_settings_normalize_pattern (pattern);
+  GHashTableIter it;
+  gpointer val;
+  guint n;
+
+  if (cmacs_gsurf__views != NULL && site != NULL)
+    {
+      g_hash_table_iter_init (&it, cmacs_gsurf__views);
+      while (g_hash_table_iter_next (&it, NULL, &val))
+        {
+          GsurfView *gv = cmacs_gsurf_view_gsurf (val);
+          gchar *host = gv == NULL ? NULL
+            : gsurf_site_settings_site_for_uri (gsurf_view_get_uri (gv));
+          if (host != NULL && gsurf_site_settings_pattern_matches (site, host))
+            g_ptr_array_add (found, g_object_ref (gv));
+          g_free (host);
+        }
+    }
+  for (guint i = 0; i < found->len; i++)
+    gsurf_view_reload (g_ptr_array_index (found, i), FALSE);
+  n = found->len;
+  g_ptr_array_unref (found);
+  g_free (site);
+  return n;
+}
+
 #ifdef HAVE_CMACS_GSURF_LRG
 /* ── LRG-backend accessors (used by cmacs-gsurf-lrg.c) ───────────────── */
 

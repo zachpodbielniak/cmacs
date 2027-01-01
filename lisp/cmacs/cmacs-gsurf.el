@@ -394,6 +394,101 @@ also stops top-level navigations.  Nil leaves the module default."
 (declare-function cmacs-gsurf-buffer-for-view-id "cmacs-gsurf-control.c" (id))
 (declare-function cmacs-gsurf--mode-line-input-mode "cmacs-gsurf-control" ())
 
+;;;; Browser options and per-site settings (gsurf 0.9 - 0.11) --------
+
+(defcustom cmacs-gsurf-sandbox t
+  "Whether page processes run in WebKit's sandbox (bubblewrap).
+A page that breaks out of the browser engine then still cannot read your
+files.  Read when a browser session is made, so a change needs a restart
+of Emacs.
+
+Where bubblewrap cannot start the sandbox, pages run without it and a
+message on stderr says so: WebKit would end Emacs otherwise.  That is so
+on an ostree system such as Silverblue, whose root is read-only, and in
+many containers.  `cmacs-gsurf-sandboxed-p' tells."
+  :type 'boolean
+  :group 'cmacs-gsurf)
+
+(defcustom cmacs-gsurf-spell-check t
+  "Whether what is typed into a page's fields is checked for spelling."
+  :type 'boolean
+  :group 'cmacs-gsurf)
+
+(defcustom cmacs-gsurf-spell-languages nil
+  "Dictionaries for `cmacs-gsurf-spell-check', such as (\"en_US\" \"de_DE\").
+Nil takes them from `cmacs-gsurf-languages', else from the locale."
+  :type '(repeat string)
+  :group 'cmacs-gsurf)
+
+(defcustom cmacs-gsurf-sites nil
+  "Settings of single sites: a list of (PATTERN . PLIST).
+PATTERN is a host, or \"*.example.org\" for that domain and everything
+under it.  The keys are gsurf's: :javascript, :images, :webgl,
+:user_agent, :dark_mode, :autoplay, :muted, :reader, ...; `off' and nil
+both mean false.  Example:
+  ((\"*.example.org\" :javascript nil)
+   (\"news.example.com\" :autoplay \"deny\" :dark_mode t))
+`cmacs-gsurf-site-settings-edit' lists them all for the page at hand,
+and what is chosen there wins over this.  For zoom use
+`cmacs-gsurf-remember-zoom'."
+  :type '(alist :key-type string :value-type plist)
+  :group 'cmacs-gsurf)
+
+(defcustom cmacs-gsurf-site-settings-file
+  (expand-file-name "cmacs/gsurf/site-settings.yaml"
+                    (or (getenv "XDG_STATE_HOME") "~/.local/state"))
+  "Where the choices of `cmacs-gsurf-site-settings-edit' are kept.
+Nil keeps them only until Emacs ends."
+  :type '(choice file (const :tag "Do not keep" nil))
+  :group 'cmacs-gsurf)
+
+(declare-function cmacs-gsurf--site-settings-open "cmacs-gsurf-control.c"
+                  (file))
+
+(defun cmacs-gsurf--browser-yaml ()
+  "Render the browser options that differ from gsurf's own, as YAML."
+  (let ((lines
+         (delq nil
+               (list
+                (and cmacs-gsurf-languages
+                     (format "  languages: %s\n"
+                             (cmacs-gsurf--yaml-scalar
+                              (vconcat cmacs-gsurf-languages))))
+                (and (not cmacs-gsurf-sandbox) "  sandbox: false\n")
+                (and (not cmacs-gsurf-spell-check) "  spell_check: false\n")
+                (and cmacs-gsurf-spell-languages
+                     (format "  spell_languages: %s\n"
+                             (cmacs-gsurf--yaml-scalar
+                              (vconcat cmacs-gsurf-spell-languages))))))))
+    (if lines (concat "browser:\n" (apply #'concat lines)) "")))
+
+(defun cmacs-gsurf--sites-yaml ()
+  "Render `cmacs-gsurf-sites' as a `sites:' YAML section."
+  (if (null cmacs-gsurf-sites)
+      ""
+    (concat
+     "sites:\n"
+     (mapconcat
+      (lambda (site)
+        (concat (format "  %S:\n" (car site))
+                (cl-loop for (key value) on (cdr site) by #'cddr
+                         concat (format "    %s: %s\n"
+                                        (cmacs-gsurf--yaml-key key)
+                                        (cmacs-gsurf--yaml-scalar
+                                         (if (eq value 'off) nil value))))))
+      cmacs-gsurf-sites ""))))
+
+(defun cmacs-gsurf--open-site-settings ()
+  "Make gsurf's store of per-site settings.
+Without one, `cmacs-gsurf-sites' and the modules that ask it see nothing."
+  (when (fboundp 'cmacs-gsurf--site-settings-open)
+    (let ((file (and cmacs-gsurf-site-settings-file
+                     (expand-file-name cmacs-gsurf-site-settings-file))))
+      (when file
+        (with-file-modes #o700
+          (make-directory (file-name-directory file) t)))
+      (cmacs-gsurf--site-settings-open file))))
+
 ;;;; Config synthesis + application -----------------------------------
 
 (defvar cmacs-gsurf--config-applied nil
@@ -486,16 +581,12 @@ module; a module with no entry gets one appended."
 (defun cmacs-gsurf--config-to-yaml ()
   "Build a gsurf YAML document from the Emacs-side configuration.
 The `modules:' section comes from `cmacs-gsurf-modules' merged with
-the module knobs (`cmacs-gsurf--effective-modules'); a `browser:'
-section carries `cmacs-gsurf-languages'.  Returns the empty string when
-there is nothing to configure."
-  (let ((mods (cmacs-gsurf--effective-modules))
-        (browser (if cmacs-gsurf-languages
-                     (format "browser:\n  languages: %s\n"
-                             (cmacs-gsurf--yaml-scalar
-                              (vconcat cmacs-gsurf-languages)))
-                   "")))
-    (concat browser (cmacs-gsurf--modules-yaml mods))))
+the module knobs (`cmacs-gsurf--effective-modules'), `browser:' from the
+browser options and `sites:' from `cmacs-gsurf-sites'.  Returns the
+empty string when there is nothing to configure."
+  (concat (cmacs-gsurf--browser-yaml)
+          (cmacs-gsurf--sites-yaml)
+          (cmacs-gsurf--modules-yaml (cmacs-gsurf--effective-modules))))
 
 (defun cmacs-gsurf--modules-yaml (mods)
   "Render MODS, an alist of (MODULE . PLIST), as a `modules:' YAML section.
@@ -555,7 +646,10 @@ config.yaml -> `cmacs-gsurf-config-file' -> C config."
                    (cmacs-gsurf-load-user-config
                     (cmacs-gsurf--user-config-path "config.c")))))
       (when (and c (file-readable-p c))
-        (ignore-errors (cmacs-gsurf-load-config-c-file c))))))
+        (ignore-errors (cmacs-gsurf-load-config-c-file c))))
+    ;; 5. The per-site settings, over the `sites:' just read.
+    (with-demoted-errors "gsurf site settings: %S"
+      (cmacs-gsurf--open-site-settings))))
 
 (defun cmacs-gsurf-reload-config ()
   "Re-apply the Emacs-side gsurf configuration to a running session.
@@ -917,6 +1011,11 @@ moves a small fixed amount while Emacs keeps focus."
     (define-key m (kbd "C-M-d")   #'cmacs-gsurf-dark-mode-toggle)
     (define-key m (kbd "C-M-S-d") #'cmacs-gsurf-dark-mode-toggle-site)
     (define-key m (kbd "C-M-f")   #'cmacs-gsurf-form-autofill)
+    ;; cmacs-gsurf-page.el
+    (define-key m (kbd "C-c C-v") #'cmacs-gsurf-view-source)
+    (define-key m (kbd "C-c C-m") #'cmacs-gsurf-toggle-mute)
+    (define-key m (kbd "C-c C-e") #'cmacs-gsurf-reader)
+    (define-key m (kbd "C-c ,")   #'cmacs-gsurf-site-settings-edit)
     m)
   "Keymap for `cmacs-gsurf-mode'.
 A gsurf buffer starts under Emacs/evil control: the web widget is

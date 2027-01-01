@@ -933,6 +933,10 @@ in kiosk mode.  */)
     xsignal2 (Qcmacs_gsurf_error, build_string ("unknown gsurf action"),
               action);
   require_runtime ();
+  /* print, save-page, ...: an action that hands the page over is a read
+     of it.  gsurf knows which those are.  */
+  if (!gsurf_view_check_secret_hold_run (gv, gsurf_action_to_string (a), NULL))
+    cmacs_gsurf_require_no_secret (require_view (buffer));
   if (gsurf_module_manager_execute_action (gsurf_module_manager_get_default (),
                                            NULL, gv, a, &err))
     return Qt;
@@ -1999,6 +2003,269 @@ URIs.  Display-free.  */)
 
 /* ── Registration ───────────────────────────────────────────────────── */
 
+/* ── gsurf 0.9 - 0.11: sound, source, commands, per-site settings ── */
+
+DEFUN ("cmacs-gsurf-muted-p", Fcmacs_gsurf_muted_p, Scmacs_gsurf_muted_p,
+       1, 1, 0,
+       doc: /* Return non-nil when BUFFER's page is muted.  */)
+  (Lisp_Object buffer)
+{
+  return gsurf_view_get_muted (require_gsurf (buffer)) ? Qt : Qnil;
+}
+
+DEFUN ("cmacs-gsurf-set-muted", Fcmacs_gsurf_set_muted,
+       Scmacs_gsurf_set_muted, 2, 2, 0,
+       doc: /* Mute BUFFER's page when MUTED is non-nil, else unmute it.
+Every sound of the page is meant, and the pages the buffer goes to next
+stay muted too.  Returns MUTED as t or nil.  */)
+  (Lisp_Object buffer, Lisp_Object muted)
+{
+  gsurf_view_set_muted (require_gsurf (buffer), !NILP (muted));
+  return NILP (muted) ? Qnil : Qt;
+}
+
+DEFUN ("cmacs-gsurf-playing-audio-p", Fcmacs_gsurf_playing_audio_p,
+       Scmacs_gsurf_playing_audio_p, 1, 1, 0,
+       doc: /* Return non-nil while BUFFER's page plays sound.
+A muted page that plays counts.  */)
+  (Lisp_Object buffer)
+{
+  return gsurf_view_get_playing_audio (require_gsurf (buffer)) ? Qt : Qnil;
+}
+
+typedef struct
+{
+  GsurfView *gv;          /* reffed for the async gap */
+  uint64_t   cb_cookie;
+  GBytes    *bytes;       /* owned, or NULL */
+  char      *mime;        /* owned, or NULL */
+  char      *error;       /* owned, or NULL */
+} CmacsGsurfSource;
+
+static gboolean
+source_main (gpointer data)
+{
+  CmacsGsurfSource *c = data;
+  Lisp_Object result;
+
+  /* A secret typed while the bytes were on their way.  The source is what
+     the server sent and would not have it, but a held page is not read.  */
+  if (c->bytes != NULL
+      && cmacs_gsurf_view_secret_held (cmacs_gsurf_view_from_gsurf (c->gv)))
+    result = error_result ("the page holds a secret");
+  else if (c->bytes != NULL)
+    {
+      gsize n = 0;
+      const char *p = g_bytes_get_data (c->bytes, &n);
+      result = list4 (intern (":source"),
+                      make_unibyte_string (p ? p : "", (ptrdiff_t) n),
+                      intern (":mime"), string_or_nil (c->mime));
+    }
+  else
+    result = error_result (c->error);
+  cmacs_dispatch_callback_invoke1 (c->cb_cookie, result);
+  g_clear_pointer (&c->bytes, g_bytes_unref);
+  g_free (c->mime);
+  g_free (c->error);
+  g_object_unref (c->gv);
+  g_free (c);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+source_done (GObject *source, GAsyncResult *res, gpointer user)
+{
+  CmacsGsurfSource *c = user;
+  GError *err = NULL;
+  (void) source;
+  c->bytes = gsurf_view_get_source_finish (c->gv, res, &c->mime, &err);
+  if (c->bytes == NULL)
+    c->error = g_strdup (err ? err->message : "no source");
+  g_clear_error (&err);
+  g_main_context_invoke (cmacs_glib_get_context (), source_main, c);
+}
+
+DEFUN ("cmacs-gsurf-get-source", Fcmacs_gsurf_get_source,
+       Scmacs_gsurf_get_source, 2, 2, 0,
+       doc: /* Get the source of BUFFER's page as the server sent it.
+Not the page as its scripts changed it.  Asynchronous: CALLBACK gets
+(:source BYTES :mime TYPE), BYTES being a unibyte string and TYPE a
+string or nil, or (:error MESSAGE).  Reads the page: signals
+`cmacs-gsurf-secret-hold' while it holds a secret.  */)
+  (Lisp_Object buffer, Lisp_Object callback)
+{
+  CmacsGsurfView *v = require_view (buffer);
+  GsurfView *gv = require_gsurf (buffer);
+
+  cmacs_gsurf_require_no_secret (v);
+  CmacsGsurfSource *c = g_new0 (CmacsGsurfSource, 1);
+  c->gv = g_object_ref (gv);
+  c->cb_cookie = cmacs_dispatch_callback_register (callback);
+  gsurf_view_get_source_async (gv, NULL, source_done, c);
+  return Qt;
+}
+
+DEFUN ("cmacs-gsurf-execute-command", Fcmacs_gsurf_execute_command,
+       Scmacs_gsurf_execute_command, 2, 2, 0,
+       doc: /* Run COMMAND, a gsurf command line, on BUFFER's page.
+A module registers its commands when it is on: "reader-toggle" and
+"reader-theme-next" (reader), "media-play-pause" (mpris),
+"userscript-install URL" (userscripts).  Returns t.  Signals
+`cmacs-gsurf-error' for a command nothing registered or one that failed,
+and `cmacs-gsurf-secret-hold' while the page holds a secret, whatever
+the command: a command can be a script.  */)
+  (Lisp_Object buffer, Lisp_Object command)
+{
+  CmacsGsurfView *v = require_view (buffer);
+  GsurfView *gv = require_gsurf (buffer);
+  GError *err = NULL;
+
+  CHECK_STRING (command);
+  require_runtime ();
+  cmacs_gsurf_require_no_secret (v);
+  if (gsurf_module_manager_execute_command (gsurf_module_manager_get_default (),
+                                            NULL, gv, utf8 (command), &err))
+    return Qt;
+  Lisp_Object msg = build_string (err ? err->message : "the command failed");
+  g_clear_error (&err);
+  xsignal2 (Qcmacs_gsurf_error, msg, command);
+}
+
+DEFUN ("cmacs-gsurf-sandboxed-p", Fcmacs_gsurf_sandboxed_p,
+       Scmacs_gsurf_sandboxed_p, 0, 0, 0,
+       doc: /* Return non-nil when page processes run in WebKit's sandbox.
+Nil when `cmacs-gsurf-sandbox' is off, and where bubblewrap cannot start
+the sandbox, which is tried once.  Display-free.  */)
+  (void)
+{
+  return cmacs_gsurf_sandboxed_p () ? Qt : Qnil;
+}
+
+/* The store of per-site settings, or signal.  gsurf's own main() makes
+   it; an embedder has to, or `sites:' and every module that asks it see
+   nothing at all.  */
+static GsurfSiteSettings *
+require_site_settings (void)
+{
+  GsurfSiteSettings *store = gsurf_site_settings_get_default ();
+  if (store == NULL)
+    xsignal1 (Qcmacs_gsurf_error,
+              build_string ("no per-site settings (open a gsurf buffer first)"));
+  return store;
+}
+
+DEFUN ("cmacs-gsurf--site-settings-open", Fcmacs_gsurf__site_settings_open,
+       Scmacs_gsurf__site_settings_open, 1, 1, 0,
+       doc: /* Make the store of per-site settings, kept in FILE.
+FILE nil keeps choices in memory only.  The `sites:' section of the
+configuration is the layer below.  Display-free.  */)
+  (Lisp_Object file)
+{
+  GsurfSiteSettings *store;
+  GError *err = NULL;
+  Lisp_Object path = Qnil;
+
+  if (!NILP (file))
+    {
+      CHECK_STRING (file);
+      path = ENCODE_FILE (Fexpand_file_name (file, Qnil));
+    }
+  cmacs_gsurf_config_ensure ();
+  store = gsurf_site_settings_new (NILP (path) ? NULL : SSDATA (path));
+  gsurf_site_settings_set_config (store, gsurf_config_get_default ());
+  if (!NILP (path) && !gsurf_site_settings_load (store, &err))
+    g_warning ("gsurf site settings: %s", err ? err->message : "load failed");
+  g_clear_error (&err);
+  gsurf_site_settings_set_default (store);
+  g_object_unref (store);
+  return Qt;
+}
+
+DEFUN ("cmacs-gsurf-site-settings", Fcmacs_gsurf_site_settings,
+       Scmacs_gsurf_site_settings, 1, 1, 0,
+       doc: /* Return the settings of the site HOST.
+A list of plists, one per setting: :key, :value (a string, or nil when
+only a module that is off knows it; zoom is not among them, see
+`cmacs-gsurf-remember-zoom'), :source ("session", "site",
+"config", "module" or "default"), :choices (a list, or nil for a free
+value), :reload (non-nil when a page has to be loaded again for it) and
+:description.  */)
+  (Lisp_Object host)
+{
+  GsurfSiteSettings *store = require_site_settings ();
+  const gchar *const *keys = gsurf_site_settings_list_keys ();
+  Lisp_Object out = Qnil;
+
+  CHECK_STRING (host);
+  char *name = g_strdup (utf8 (host));
+  for (guint i = 0; keys[i] != NULL; i++)
+    {
+      GsurfSiteSettingSource from = GSURF_SITE_SETTING_SOURCE_DEFAULT;
+      if (!strcmp (keys[i], "zoom"))
+        continue;
+      gchar *value = gsurf_site_settings_describe (store, name, keys[i], &from);
+      const gchar *const *c = gsurf_site_settings_key_get_choices (keys[i]);
+      Lisp_Object choices = Qnil;
+      for (guint j = 0; c != NULL && c[j] != NULL; j++)
+        choices = Fcons (build_string (c[j]), choices);
+      out = Fcons (CALLN (Flist, intern (":key"), build_string (keys[i]),
+                          intern (":value"), string_or_nil (value),
+                          intern (":source"),
+                          string_or_nil (gsurf_site_setting_source_to_string (from)),
+                          intern (":choices"), Fnreverse (choices),
+                          intern (":reload"),
+                          gsurf_site_settings_key_needs_reload (keys[i])
+                          ? Qt : Qnil,
+                          intern (":description"),
+                          string_or_nil (gsurf_site_settings_key_get_description
+                                         (keys[i]))),
+                   out);
+      g_free (value);
+    }
+  g_free (name);
+  return Fnreverse (out);
+}
+
+DEFUN ("cmacs-gsurf-site-set", Fcmacs_gsurf_site_set, Scmacs_gsurf_site_set,
+       3, 3, 0,
+       doc: /* Set KEY to VALUE for the site PATTERN and apply it at once.
+PATTERN is a host, or "*.domain" for a domain and everything under it.
+VALUE is a string; nil forgets the choice.  Pages of the site are loaded
+again when the setting needs it.  Returns how many were.  Signals
+`cmacs-gsurf-error' for a wrong pattern, key or value.  */)
+  (Lisp_Object pattern, Lisp_Object key, Lisp_Object value)
+{
+  GsurfSiteSettings *store = require_site_settings ();
+  GError *err = NULL;
+  guint n = 0;
+
+  CHECK_STRING (pattern);
+  CHECK_STRING (key);
+  if (!NILP (value))
+    CHECK_STRING (value);
+  if (!strcmp (SSDATA (key), "zoom"))
+    xsignal2 (Qcmacs_gsurf_error,
+              build_string ("zoom has a memory of its own: "
+                            "`cmacs-gsurf-remember-zoom'"), key);
+  char *p = g_strdup (utf8 (pattern));
+  char *k = g_strdup (utf8 (key));
+  char *val = NILP (value) ? NULL : g_strdup (utf8 (value));
+  gboolean ok = gsurf_site_settings_set (store, p, k, val, &err);
+  /* What a module decides (dark mode, sound, ...) follows by itself. */
+  if (ok && gsurf_site_settings_key_needs_reload (k))
+    n = cmacs_gsurf_reload_site (p);
+  g_free (p);
+  g_free (k);
+  g_free (val);
+  if (!ok)
+    {
+      Lisp_Object msg = build_string (err ? err->message : "not set");
+      g_clear_error (&err);
+      xsignal2 (Qcmacs_gsurf_error, msg, key);
+    }
+  return make_fixnum (n);
+}
+
 void
 syms_of_cmacs_gsurf_control (void)
 {
@@ -2053,6 +2320,16 @@ syms_of_cmacs_gsurf_control (void)
   defsubr (&Scmacs_gsurf_site_zoom_lookup);
   defsubr (&Scmacs_gsurf_site_zoom_remember);
   defsubr (&Scmacs_gsurf_site_for_uri);
+  /* gsurf 0.9 - 0.11: sound, source, commands, per-site settings */
+  defsubr (&Scmacs_gsurf_muted_p);
+  defsubr (&Scmacs_gsurf_set_muted);
+  defsubr (&Scmacs_gsurf_playing_audio_p);
+  defsubr (&Scmacs_gsurf_get_source);
+  defsubr (&Scmacs_gsurf_execute_command);
+  defsubr (&Scmacs_gsurf_sandboxed_p);
+  defsubr (&Scmacs_gsurf__site_settings_open);
+  defsubr (&Scmacs_gsurf_site_settings);
+  defsubr (&Scmacs_gsurf_site_set);
 }
 
 #endif /* HAVE_CMACS_GSURF */
