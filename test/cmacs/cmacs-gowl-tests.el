@@ -1240,16 +1240,16 @@ stop."
   (dolist (r cmacs-gowl-float-rules)
     (should (or (plist-get r :app-id) (plist-get r :title)))))
 
-(ert-deftest cmacs-gowl-test-float-rules-swappy-natural-size ()
-  "The screenshot annotator floats by default, at the size it asks for."
+(ert-deftest cmacs-gowl-test-float-rules-annotators-natural-size ()
+  "The screenshot annotators float by default, at the size they ask for."
   (require 'cmacs-gowl)
-  (let ((rule (seq-find (lambda (r) (equal (plist-get r :app-id) "swappy"))
-                        (eval (car (get 'cmacs-gowl-float-rules
-                                        'standard-value))
-                              t))))
-    (should (plist-get rule :floating))
-    (should-not (plist-get rule :width))
-    (should-not (plist-get rule :height))))
+  (let ((rules (eval (car (get 'cmacs-gowl-float-rules 'standard-value)) t)))
+    (dolist (app-id '("swappy" "com.gabm.satty"))
+      (let ((rule (seq-find (lambda (r) (equal (plist-get r :app-id) app-id))
+                            rules)))
+        (should (plist-get rule :floating))
+        (should-not (plist-get rule :width))
+        (should-not (plist-get rule :height))))))
 
 (ert-deftest cmacs-gowl-test-dropdowns-defaults-valid ()
   "Every shipped default dropdown has a :name and either a spawn-cmd

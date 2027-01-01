@@ -6016,8 +6016,8 @@ gowl config at mode-enable time.
 Shipped defaults under =cmacs-gowl-float-rules= cover common
 modal/popup windows: Zoom "Join Meeting", Proton Mail Bridge,
 KeePassXC unlock, pavucontrol, pinentry, GTK/KDE "Open File" /
-"Save As" / "Print" dialogs, the swappy screenshot annotator, and
-similar one-shot UI windows.
+"Save As" / "Print" dialogs, the swappy and satty screenshot
+annotators, and similar one-shot UI windows.
 =cmacs-gowl-default-dropdown-terminal= lets you override the
 default terminal used when a dropdown entry's =:spawn-cmd= is
 nil.

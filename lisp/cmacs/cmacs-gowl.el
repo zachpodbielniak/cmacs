@@ -1066,9 +1066,11 @@ Example:
     (:app-id "feh"                   :floating t)
     (:app-id "org.gnome.Loupe"       :floating t)
     ;; Screenshot annotation (the bar's screenshot widget).  swappy
-    ;; fixes its window to one size, so a tile can only fit it badly;
-    ;; with no :width/:height it floats at the size it asks for.
-    (:app-id "swappy"                :floating t))
+    ;; fixes its window to one size and satty sizes its own to the
+    ;; picture, so a tile can only fit them badly; with no
+    ;; :width/:height they float at the size they ask for.
+    (:app-id "swappy"                :floating t)
+    (:app-id "com.gabm.satty"        :floating t))
   "Window rules applied by `cmacs-gowl-mode' on enable.
 Each element is a plist with the following keys:
 
@@ -1087,8 +1089,8 @@ Each element is a plist with the following keys:
 The shipped defaults cover common modal/popup windows that
 should float above the tiled Emacs frame: Zoom \"Join Meeting\",
 Proton Mail Bridge, KeePassXC unlock, pinentry, pavucontrol,
-file chooser dialogs, the swappy screenshot annotator, and
-similar one-shot UI windows."
+file chooser dialogs, the swappy and satty screenshot
+annotators, and similar one-shot UI windows."
   :type '(repeat plist)
   :group 'cmacs-gowl)
 
