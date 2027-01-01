@@ -1446,20 +1446,28 @@ The protocol's sources are created with cmacs's GLib context pushed as the threa
 | =cmacs-lrgeditor-unsaved= (=BUFFER &optional LEVEL-ONLY=) | Names of what is in no file |
 | =cmacs-lrgeditor--key=, =--text=, =--release-all= | Input primitives (keys are raylib =KEY_*= codes) |
 | =cmacs-lrgeditor--dispatch= (=BUFFER LINE=) | One request of the editor protocol, answered in-process |
+| =cmacs-lrgeditor--dispatch-async= (=BUFFER LINE CALLBACK=) | The same for a method that works for a while |
 
 MCP tools are named =lrgeditor_*= (=open=, =save=, =play=, =stop=, =object_tree=, =add_primitive=, =add_visual=, =move=, =select=, =delete=, plus =action=, =actions= and =socket= for the shell).  They prefer the shell's buffer, =*lrgeditor*=, when it is open, and fall back to the Emacs-panel editor below.  The old =lrg_editor_*= names are still registered for one release.  =org.cmacs.Editor1.Lrg= mirrors them, with =Action=, =Actions= and =Socket= added.
 
-The protocol itself is open to agents through five more, without a socket:
+The protocol itself is open to agents through six more, without a socket:
 
 | Tool | What |
 |------+------|
-| =lrgeditor_methods= | The methods the next two accept, by class |
+| =lrgeditor_methods= | The methods the next three accept, by class |
 | =lrgeditor_query= (=method=, =params=) | A method that only reads: =node.tree=, =level.serialize=, =mesh.info=, ... |
 | =lrgeditor_request= (=method=, =params=) | Any allowed method: meshes, sculpting, textures, pixel art, nodes, timelines, tilemaps, voxels, stills |
+| =lrgeditor_bench= (=method=, =params=) | Tests of materials (=substance.test=, =.guesses=, =.report=). They can take minutes, so this one answers when they are done |
 | =lrgeditor_jobs= (=id=) | Renders, bakes and builds: state, progress, result |
 | =lrgeditor_job_cancel= (=id=) | Cancel one |
 
 =cmacs-libregnum-tools-methods= is the allowlist, name by name; anything not in it is refused, also a method a later libregnum adds.  Left out are methods that run code (=script.*=, =play.start=, =run.*=, =export.run=, =action.run=, =vcs.*=), that load something which may carry scripts that run in the editor (=project.open=, =level.open=, =edit.paste=, =prefab.instantiate=), =generate.start= and =editor.quit=.  =force= is dropped from the parameters.  A change of the level made through =lrgeditor_request= can be undone from the action log: it goes back in the editor's own history, and is refused when the level was edited since.
+
+libregnum 0.55 added what the things of a level /do/, and all of it is on the list: =power.*= (electricity), =ground.*= (ground that gives), =vehicle.*=, =firearm.*=, =fire.*=, =blast.*=, =foot.*=, =life.*= (creatures), =hair.*= and =substance.*= (materials). The reading ones include trials that change nothing: =vehicle.crash=, =vehicle.bench=, =firearm.fire=. =X.problems= says what is wrong with a level, the worst first, and =fire.run= and =blast.run= answer with a job. Left out are =substance.show= and =hair.show=, which wait until something is drawn.
+
+libregnum 0.56 added =fight.*=: who fights in a level, on which team and with what (=fight.list=, =fight.info=), what is wrong with them (=fight.problems=), and half a minute of the fight played out without touching the level (=fight.run=, a job). =fight.give= makes a node a fighter and can be undone. The shell shows the same on the page /Fighters/ of its Life panel.
+
+These read files of libregnum's own (materials, vehicles, cartridges). =make install= brings them; when they are missing, =vehicle.list= and its like have nothing to offer. =LRG_VEHICLE_PATH=, =LRG_FIREARM_PATH= and so on name other folders.
 
 =lrgeditor_action= presses the shell's own buttons, some of which do what those methods would: =run.start= starts the command a =project.ryaml= names.  =cmacs-libregnum-tools-actions= is its allowlist, by the same rule: saving, undo, selection, the camera, panels, tools in hand and edits of the level, but not =run.*=, =script.*=, =debug.*=, =code.*=, =play.start= (use =lrgeditor_play=), opening, importing, pasting, reloading or quitting.  =file.new-level= is refused while the level has unsaved changes, and =lrgeditor_actions= lists only what is allowed.  The shell's menus and keys and =M-x cmacs-lrgeditor-run-action= take every action.
 

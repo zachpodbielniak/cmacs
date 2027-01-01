@@ -142,7 +142,7 @@ Returns the result string; a failure is a string starting \"Error: \"."
     ("gnuseye" "cmacs-mcp-tools-gnuseye.c" 11 nil 0)
     ("libregnum" "cmacs-mcp-tools-libregnum.c" 13 nil 0
      ("lrgeditor_methods" "lrgeditor_query" "lrgeditor_request"
-      "lrgeditor_jobs" "lrgeditor_job_cancel"))
+      "lrgeditor_jobs" "lrgeditor_job_cancel" "lrgeditor_bench"))
     ("lrgterm" "cmacs-mcp-tools-lrgterm.c" 11 ("lrgterm_dump_screen") 0)
     ("cad" "cmacs-mcp-tools-cad.c" 18 ("cad_snapshot") 0
      ("cad_render_still"))
@@ -257,8 +257,8 @@ that is one tool with the `lrg_editor_*' name as an alias."
               (should-not (cmacs-capability-describe-tool old))))))
       (should (= legacy 10))
       ;; Thirteen entries that were C tools, not twenty-three, and the
-      ;; five over the editor's protocol.
-      (should (= (length (cmacs-capability-describe)) 18)))))
+      ;; six over the editor's protocol.
+      (should (= (length (cmacs-capability-describe)) 19)))))
 
 
 ;;;; gsurf: the redaction contract
@@ -753,6 +753,12 @@ helper and primitive the tools reach."
     (should (string-match-p "media_submit"
                             (cmacs-ftools-tests--call
                              "lrgeditor_request" "method" "generate.start")))
+    ;; What works for a while does so beside the main thread only, and the
+    ;; tool for it takes nothing else and writes no file.
+    (dolist (tool '("lrgeditor_query" "lrgeditor_request"))
+      (should (string-match-p
+               "use lrgeditor_bench"
+               (cmacs-ftools-tests--call tool "method" "substance.test"))))
     ;; Each name once, or its class would depend on the order.
     (let ((all (apply #'append (mapcar #'cdr cmacs-libregnum-tools-methods))))
       (should (= (length all) (length (delete-dups (copy-sequence all))))))))
@@ -771,6 +777,36 @@ helper and primitive the tools reach."
           (ert-info (m)
             (goto-char (point-min))
             (should (search-forward (format "\"%s\"" m) nil t))))))))
+
+(ert-deftest cmacs-ftools-test-lrgeditor-bench ()
+  "`lrgeditor_bench' answers later, and refuses files and other methods."
+  (cmacs-ftools-tests--with-family "libregnum" '(cmacs-lrgeditor)
+    (let ((answer nil) (sent nil)
+          (handler (cmacs-brigade-tool-handler
+                    (cmacs-brigade-registry-get (quote tool) (quote lrgeditor-bench)))))
+      (cl-letf (((symbol-function 'cmacs-libregnum-tools--shell)
+                 (lambda () (current-buffer)))
+                ((symbol-function 'cmacs-lrgeditor--dispatch-async)
+                 (lambda (_b line callback) (setq sent (cons line callback)))))
+        (let ((call (lambda (method params)
+                      (funcall handler (lambda (text) (setq answer text))
+                               method params))))
+          (should-error (funcall call "node.create" nil))
+          (should-error (funcall call "substance.test"
+                                 '((output . "/tmp/x.org"))))
+          (should-not sent)
+          (funcall call "substance.test" '((test . "pull")))
+          (should (equal "pull"
+                         (alist-get 'test
+                                    (alist-get 'params
+                                               (json-parse-string
+                                                (car sent)
+                                                :object-type 'alist)))))
+          (should-not answer)
+          (funcall (cdr sent) "{\"id\":1,\"result\":{\"results\":[1]}}" nil)
+          (should (equal answer "{\"results\":[1]}"))
+          (funcall (cdr sent) nil "stopped")
+          (should (equal answer "Error: substance.test: stopped")))))))
 
 (ert-deftest cmacs-ftools-test-lrgeditor-request-undo ()
   "A level change is undone by a jump in the editor's history."

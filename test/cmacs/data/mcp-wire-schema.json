@@ -4203,6 +4203,31 @@
       }
     },
     {
+      "name": "lrgeditor_bench",
+      "source": "registry",
+      "order": 0,
+      "ifdef": [],
+      "description": "Test materials in the embedded lrgeditor, which takes a moment or minutes: METHOD substance.test (pull, press, bend, burn, ... a material; substance.tests, through lrgeditor_query, lists the tests and their options), substance.guesses (which guessed properties of a material matter most) or substance.report (all tests, as text). Returns the result as JSON. Changes nothing.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "method": {
+            "type": "string",
+            "description": "substance.test, substance.guesses or substance.report"
+          },
+          "params": {
+            "type": "object",
+            "description": "Its parameters, e.g. {\"test\":\"pull\",\"material\":\"mild-steel\"}"
+          }
+        },
+        "required": ["method"]
+      }
+    },
+    {
       "name": "lrgeditor_delete",
       "source": "cmacs-mcp-tools-libregnum.c",
       "order": 12,
@@ -4261,7 +4286,7 @@
       "source": "registry",
       "order": 0,
       "ifdef": [],
-      "description": "List the methods of libregnum's editor protocol that lrgeditor_query (class read) and lrgeditor_request (all) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; a wrong call answers with what is missing.",
+      "description": "List the methods of libregnum's editor protocol that lrgeditor_query (class read), lrgeditor_bench (class bench) and lrgeditor_request (all others) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; a wrong call answers with what is missing.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false

@@ -57,7 +57,10 @@ MCP tools `lrgeditor_*` (the old `lrg_editor_*` names are aliases). They act on 
 | `lrgeditor_methods` | none. Protocol methods allowed below, by class |
 | `lrgeditor_query` | `method*`, `params` (object). Read-only methods: `node.tree`, `level.serialize`, `mesh.info`, `pixel.info`, ... |
 | `lrgeditor_request` | `method*`, `params` (object). Meshes, sculpt, textures, pixel art, nodes, voxels, `render.still`, ... Long work returns a job |
+| `lrgeditor_bench` | `method*` (`substance.test`, `.guesses`, `.report`), `params`. Material tests; asynchronous, up to minutes; writes no file |
 | `lrgeditor_jobs` / `_job_cancel` | `id` / `id*` |
+
+The families of libregnum 0.55 and 0.56 are on the allowlist: `power.*`, `ground.*`, `vehicle.*`, `firearm.*`, `fight.*`, `fire.*`, `blast.*`, `foot.*`, `life.*`, `hair.*`, `substance.*`. Start with `X.problems` and `X.list` through `lrgeditor_query`; `fire.run` / `blast.run` / `fight.run` return a job. Empty lists of vehicles, firearms or materials mean libregnum's data is missing (`${datadir}/libregnum`, in the tree `src/share/libregnum`).
 
 `lrgeditor_request` refuses what runs code (`script.*`, `play.start`, `run.start`, `export.run`, `action.run`), what loads projects or levels (use `lrgeditor_open`), `generate.start` and `editor.quit`. The allowlist is `cmacs-libregnum-tools-methods`. `lrgeditor_action` has its own, `cmacs-libregnum-tools-actions`: no `run.*`, `script.*`, `debug.*`, `code.*`, opening, importing, pasting, reloading or quitting; play with `lrgeditor_play`. Level edits can be undone with `action_undo`.
 

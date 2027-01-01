@@ -17,6 +17,7 @@
 #include "cmacs-libregnum.h"
 #include "cmacs-libregnum-render.h"
 #include "cmacs-libregnum-lrgeditor.h"
+#include "cmacs-eval-dispatch.h"
 
 /* The view attached to BUFFER, or signal. */
 static CmacsLibregnumView *
@@ -231,6 +232,45 @@ narrower (see `cmacs-libregnum-tools-methods').  */)
                                            Qutf_8, false);
   g_free (reply);
   return result;
+}
+
+static Lisp_Object
+lrgeditor_text (const char *text)
+{
+  return text == NULL ? Qnil
+         : code_convert_string_norecord (build_unibyte_string (text),
+                                         Qutf_8, false);
+}
+
+static void
+lrgeditor_reply (guint64 cookie, const char *line, const char *error)
+{
+  Lisp_Object answer = lrgeditor_text (line);
+
+  cmacs_dispatch_callback_invokeN (cookie, 2,
+                                   ((Lisp_Object[]) { answer,
+                                                      lrgeditor_text (error) }));
+  cmacs_dispatch_callback_drop (cookie);
+}
+
+DEFUN ("cmacs-lrgeditor--dispatch-async", Fcmacs_lrgeditor__dispatch_async,
+       Scmacs_lrgeditor__dispatch_async, 3, 3, 0,
+       doc: /* Like `cmacs-lrgeditor--dispatch' with LINE in BUFFER's shell.
+The reply goes to CALLBACK, called with (REPLY ERROR): one of them is
+nil.  A method that works for a while, such as substance.test, does so
+between other things; `cmacs-lrgeditor--dispatch' would wait for it.  */)
+  (Lisp_Object buffer, Lisp_Object line, Lisp_Object callback)
+{
+  CmacsLrgeditorHost *host = lrgeditor_host (buffer);
+  uint64_t cookie;
+
+  CHECK_STRING (line);
+  line = ENCODE_UTF_8 (line);
+  cookie = cmacs_dispatch_callback_register (callback);
+  if (!cmacs_lrgeditor_host_dispatch_async (host, SSDATA (line),
+                                            lrgeditor_reply, cookie))
+    cmacs_dispatch_callback_drop (cookie);
+  return Qnil;
 }
 
 DEFUN ("cmacs-lrgeditor--asset-cache", Fcmacs_lrgeditor__asset_cache,
@@ -452,6 +492,7 @@ syms_of_cmacs_libregnum_lrgeditor (void)
   defsubr (&Scmacs_lrgeditor__needs_frame_p);
   defsubr (&Scmacs_lrgeditor__idle);
   defsubr (&Scmacs_lrgeditor__dispatch);
+  defsubr (&Scmacs_lrgeditor__dispatch_async);
   defsubr (&Scmacs_lrgeditor__asset_cache);
   defsubr (&Scmacs_lrgeditor__start_server);
   defsubr (&Scmacs_lrgeditor_socket);

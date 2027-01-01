@@ -100,6 +100,16 @@ extern const char *cmacs_lrgeditor_host_socket_path (CmacsLrgeditorHost *self);
 extern char *cmacs_lrgeditor_host_dispatch (CmacsLrgeditorHost *self,
                                             const char *line);
 
+/* The same for a method that works for a while (substance.test): REPLY is
+ * called once, on the main thread, with COOKIE and the reply line, or
+ * with NULL and why there is none.  Maybe before this returns. */
+typedef void (*CmacsLrgeditorReply) (guint64 cookie, const char *line,
+                                     const char *error);
+extern gboolean cmacs_lrgeditor_host_dispatch_async (CmacsLrgeditorHost *self,
+                                                     const char *line,
+                                                     CmacsLrgeditorReply reply,
+                                                     guint64 cookie);
+
 /* Input, in view (framebuffer) pixels.  Everything accumulates into the
  * next frame's LrgCanvasInput, so a press and release faster than a frame
  * are both seen. */

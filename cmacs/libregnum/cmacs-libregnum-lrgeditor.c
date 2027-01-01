@@ -510,6 +510,46 @@ cmacs_lrgeditor_host_dispatch (CmacsLrgeditorHost *self, const char *line)
   return reply;
 }
 
+typedef struct
+{
+  CmacsLrgeditorReply reply;
+  guint64             cookie;
+} HostAsked;
+
+static void
+host_on_dispatched (GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autofree HostAsked *asked = data;
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *line
+    = lrg_editor_server_dispatch_finish (LRG_EDITOR_SERVER (source), result,
+                                         &error);
+
+  asked->reply (asked->cookie, line,
+                line != NULL ? NULL
+                : error != NULL ? error->message : "no answer");
+}
+
+gboolean
+cmacs_lrgeditor_host_dispatch_async (CmacsLrgeditorHost *self,
+                                     const char *line,
+                                     CmacsLrgeditorReply reply,
+                                     guint64 cookie)
+{
+  HostAsked *asked;
+
+  if (self == NULL || line == NULL)
+    return FALSE;
+  asked = g_new0 (HostAsked, 1);
+  asked->reply = reply;
+  asked->cookie = cookie;
+  g_main_context_push_thread_default (cmacs_glib_get_context ());
+  lrg_editor_server_dispatch_async (lrg_editor_app_get_server (self->app),
+                                    line, NULL, host_on_dispatched, asked);
+  g_main_context_pop_thread_default (cmacs_glib_get_context ());
+  return TRUE;
+}
+
 /* ── Input ─────────────────────────────────────────────────────────── */
 
 void

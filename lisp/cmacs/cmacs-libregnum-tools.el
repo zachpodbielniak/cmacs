@@ -41,7 +41,15 @@
 ;;     prefab.instantiate and its kin, edit.paste, collab.*;
 ;;   - generate.start, which can reach a service that charges -- the
 ;;     shell refuses it in C as well -- and editor.quit;
-;;   - source.*, file.open: other programs and other people's servers.
+;;   - source.*, file.open: other programs and other people's servers;
+;;   - substance.show and hair.show, which wait until something is drawn.
+;;
+;; libregnum 0.55 tests materials on a bench (substance.test and two
+;; more), which takes from a moment to minutes.  Those are
+;; `lrgeditor_bench', an asynchronous tool: the other two answer on the
+;; main thread, which under gowl is the desktop's.  What else simulates
+;; there -- a crash, a series of shots, a lap of the vehicle bench -- was
+;; measured at well under a second.
 ;;
 ;; `lrgeditor_action' presses the shell's buttons, and an action can do
 ;; what a refused method does: run.start starts the command a
@@ -365,6 +373,16 @@ it."
     "profiler.view-compare" "profiler.view-flame" "profiler.view-table"
     "profiler.view-timeline" "render.show" "sculpt.show" "sequence.show"
     "terrain.show" "tilemap.show-panel" "timeline.show-panel" "voxel.show"
+    "bench.show-panel" "bench.show-switches" "blast.events"
+    "blast.problems" "blast.show-panel" "blast.things" "fight.show-page"
+    "fight.show-problems" "fire.events"
+    "fire.fires" "fire.problems" "fire.show-panel" "firearm.show-panel"
+    "firearm.targets" "foot.show-panel" "ground.check" "ground.lines"
+    "ground.show" "hair.show-panel" "life.check" "life.overlay-land"
+    "life.overlay-scent" "life.overlay-senses" "life.overlay-wants"
+    "life.show" "power.check" "power.overlay-amps" "power.overlay-heat"
+    "power.overlay-volts" "power.show" "vehicle.check" "vehicle.lines"
+    "vehicle.show" "weight.show-panel"
     ;; Which tool is in hand.
     "terrain.tool-fill" "terrain.tool-flatten"
     "terrain.tool-foliage-erase" "terrain.tool-foliage-paint"
@@ -392,6 +410,12 @@ it."
     "timeline.delete-key" "timeline.key" "timeline.new"
     "timeline.next-key" "timeline.prev-key" "timeline.rename"
     "timeline.stop" "voxel.save"
+    ;; What the selected thing is, and a simulation of it.
+    "blast.run" "fight.run" "fire.give-armchair" "fire.give-candle" "fire.give-car"
+    "fire.give-dustbin" "fire.give-log" "fire.give-sofa" "fire.give-torch"
+    "fire.run" "ground.clear" "ground.drop" "vehicle.systems-full"
+    "vehicle.systems-simple" "vehicle.systems-standard"
+    "vehicle.systems-unsaid"
     ;; A play that already runs.  Starting one is lrgeditor_play.
     "play.pause" "play.step" "play.stop"
     "tools.rebuild-thumbnails" "tools.refresh-assets" "tools.validate")
@@ -479,7 +503,21 @@ them."
      "pixel.list" "play.state" "prefab.overrides" "project.info"
      "scenes.list" "selection.get" "texture.presets" "tilemap.get"
      "timeline.get" "timeline.list" "timeline.sample" "timeline.state"
-     "ui.state" "view.get" "voxel.get" "voxel.info" "voxel.raycast")
+     "ui.state" "view.get" "voxel.get" "voxel.info" "voxel.raycast"
+     ;; What a level's parts do and what is wrong with them.  The ones
+     ;; that try something (firearm.fire, vehicle.crash) change nothing;
+     ;; fire.run, blast.run and fight.run answer with a job.
+     "air.heads" "blast.info" "blast.list" "blast.problems" "blast.run"
+     "fight.info" "fight.list" "fight.problems" "fight.run" "fire.info" "fire.list" "fire.problems" "fire.run" "firearm.fire"
+     "firearm.info" "firearm.list" "firearm.problems" "firearm.strike"
+     "foot.info" "foot.list" "foot.problems" "ground.info" "ground.items"
+     "ground.presets" "ground.probe" "ground.problems" "hair.get"
+     "hair.list" "life.info" "life.items" "life.presets" "life.read"
+     "power.cable" "power.info" "power.items" "power.presets"
+     "power.read" "substance.compare" "substance.get" "substance.list"
+     "substance.parts" "substance.tests" "substance.users"
+     "vehicle.bench" "vehicle.crash" "vehicle.info" "vehicle.list"
+     "vehicle.presets" "vehicle.problems" "vehicle.state")
     ;; Changes of the level, steps of the editor's own undo history.
     (level
      "component.add" "component.remove" "component.set" "edit.cut"
@@ -490,7 +528,11 @@ them."
      "timeline.add" "timeline.ease" "timeline.key" "timeline.remove"
      "timeline.set" "timeline.tangent" "timeline.unkey" "voxel.apply"
      "voxel.box" "voxel.carve" "voxel.extrude" "voxel.fill" "voxel.line"
-     "voxel.set" "voxel.sphere")
+     "voxel.set" "voxel.sphere"
+     "blast.give" "fight.give" "fire.give" "firearm.give" "foot.wear" "ground.clear"
+     "ground.create" "ground.stroke" "life.create" "life.time"
+     "power.connect" "power.create" "power.switch" "substance.give"
+     "vehicle.systems")
     ;; What is shown and picked, and previews.
     (view
      "destruction.anchor" "destruction.detonate" "destruction.make"
@@ -498,7 +540,12 @@ them."
      "destruction.stop" "destruction.view" "gizmo.cursor" "selection.clear"
      "selection.set" "sculpt.brush" "tilemap.pick" "tilemap.tool"
      "timeline.seek" "timeline.stop" "tool.set" "ui.notify" "view.focus"
-     "view.letterbox" "view.set" "voxel.brush" "voxel.pick")
+     "view.letterbox" "view.set" "voxel.brush" "voxel.pick"
+     ;; What is tried on the ground, and what happens in a level that
+     ;; plays already.
+     "ground.drop" "ground.show" "ground.try" "life.need" "life.send"
+     "life.show" "power.show" "vehicle.drive" "vehicle.fault"
+     "vehicle.show")
     ;; Documents with an undo of their own, or none.
     (document
      "level.new" "pixel.close" "pixel.convert" "pixel.draw" "pixel.fix"
@@ -514,7 +561,13 @@ them."
      "mesh.profile" "mesh.remesh" "mesh.rig" "mesh.sculpt" "pixel.cleanup"
      "pixel.export" "pixel.save" "prefab.save" "render.sequence"
      "render.still" "sculpt.save" "sprite.bake" "texture.bake"
-     "view.screenshot" "voxel.export" "voxel.import" "voxel.save"))
+     "view.screenshot" "voxel.export" "voxel.import" "voxel.save"
+     ;; a car's files, materials and hair styles of the project
+     "hair.make" "hair.set" "hair.use" "substance.make" "substance.set"
+     "substance.switch" "vehicle.create" "vehicle.setup")
+    ;; Works for a while: `lrgeditor_bench' only.
+    (bench
+     "substance.guesses" "substance.report" "substance.test"))
   "Methods of libregnum's editor protocol the lrgeditor tools pass on.
 An alist of class to method names; `read' is what `lrgeditor_query' may
 call.  Everything that is not here is refused, a method that does not
@@ -558,6 +611,8 @@ charges.  Use media_submit, which asks first"))
      ((null class)
       (error "The method %s is not available here; lrgeditor_methods \
 lists the ones that are" method))
+     ((eq class 'bench)
+      (error "%s works for a while: use lrgeditor_bench" method))
      ((and read-only (not (eq class 'read)))
       (error "%s changes something: use lrgeditor_request" method)))
     (let ((buf (cmacs-libregnum-tools--shell)))
@@ -611,8 +666,8 @@ step it was at before the call."
 
 (cmacs-brigade-deftool lrgeditor-methods
     "List the methods of libregnum's editor protocol that \
-lrgeditor_query (class read) and lrgeditor_request (all) accept, by \
-class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; \
+lrgeditor_query (class read), lrgeditor_bench (class bench) and \
+lrgeditor_request (all others) accept, by class. Their parameters are in libregnum's docs/editor/ipc-protocol.org; \
 a wrong call answers with what is missing."
     ()
   :group 'lrgeditor
@@ -648,6 +703,47 @@ code, open other projects or cost money are refused."
   :undo 'cmacs-libregnum-tools--undo-request
   :returns 'json
   (cmacs-libregnum-tools--request method params))
+
+(defun cmacs-libregnum-tools--bench-answer (done method)
+  "Return a callback that gives DONE what METHOD of the bench answered."
+  (lambda (reply problem)
+    (funcall
+     done
+     (condition-case err
+         (let* ((data (and reply
+                           (json-parse-string reply :object-type 'alist)))
+                (wrong (alist-get 'error data)))
+           (cond (problem (format "Error: %s: %s" method problem))
+                 (wrong (format "Error: %s: %s" method
+                                (alist-get 'message wrong)))
+                 (t (cmacs-libregnum-tools--json (alist-get 'result data)))))
+       (error (format "Error: %s: %s" method (error-message-string err)))))))
+
+(cmacs-brigade-deftool lrgeditor-bench
+    "Test materials in the embedded lrgeditor, which takes a moment or \
+minutes: METHOD substance.test (pull, press, bend, burn, ... a \
+material; substance.tests, through lrgeditor_query, lists the tests and \
+their options), substance.guesses (which guessed properties of a \
+material matter most) or substance.report (all tests, as text). Returns \
+the result as JSON. Changes nothing."
+    ((method string "substance.test, substance.guesses or substance.report")
+     (params object "Its parameters, e.g. {\"test\":\"pull\",\
+\"material\":\"mild-steel\"}" :optional t))
+  :group 'lrgeditor
+  :returns 'json
+  :async t
+  :timeout 300
+  (unless (eq (cmacs-libregnum-tools--method-class method) 'bench)
+    (error "%s is no test of materials; lrgeditor_methods lists them" method))
+  ;; With a file name these two write one.
+  (when (or (assq 'wav params) (assq 'output params))
+    (error "%s writes no file from here" method))
+  (cmacs-lrgeditor--dispatch-async
+   (cmacs-libregnum-tools--shell)
+   (format "{\"id\":1,\"method\":%s,\"params\":%s}"
+           (cmacs-libregnum-tools--json method)
+           (cmacs-brigade-structured-json params '(:type "object")))
+   (cmacs-libregnum-tools--bench-answer done method)))
 
 (cmacs-brigade-deftool lrgeditor-jobs
     "Show the embedded lrgeditor's jobs (renders, bakes, mesh builds): \
