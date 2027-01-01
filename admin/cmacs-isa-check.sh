@@ -61,6 +61,10 @@ CMACS_ISA_ALLOW_FUNCTIONS=(
 #                 cpufeatures::new! ("avx2" / "vaes" / "avx512f"), a
 #                 token tested before each call; portable code otherwise.
 #   memchr        std::is_x86_feature_detected! ("avx2") on first use.
+#                 Its One, Two and Three searchers are made only after
+#                 the same test (is_available), and their private
+#                 *_raw_avx2 methods stay functions of their own with
+#                 some compilers (Fedora 44's).
 #   core_arch     the _mm256_* intrinsics themselves, when the compiler
 #                 did not inline them into one of the above.
 CMACS_ISA_ALLOW_RUST=(
@@ -70,6 +74,7 @@ CMACS_ISA_ALLOW_RUST=(
 	'8poly13057backend4avx2'
 	'4sha26sha5128x86_avx2'
 	'6memchr4arch6x86_646memchr[0-9]+[a-z0-9_]+_raw9find_avx2$'
+	'6memchr4arch6x86_644avx26memchr[A-Za-z0-9_]*[35](One|Two|Three)[0-9]+(r?find|count)_raw_avx2$'
 	'4core9core_arch3x864avx2'
 )
 

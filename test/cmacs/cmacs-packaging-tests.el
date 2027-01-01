@@ -553,7 +553,12 @@ the bug: the right password did not unlock the screen on Debian."
                        ;; The same crate outside that module, and a C
                        ;; function that only looks like it.
                        ("_RNvMNtNtCs6Xr2vaS6cdc_8poly13057backend4softNtB2_5State8finalize" . 1)
-                       (,(concat "my" backend) . 1)))
+                       (,(concat "my" backend) . 1)
+                       ;; memchr's searchers, as Fedora 44's compiler
+                       ;; leaves them; and the same module's other code.
+                       ("_RNvMs2_NtNtNtNtCscfJKIYkmkzb_6memchr4arch6x86_644avx26memchrNtB5_3Two13find_raw_avx2" . 0)
+                       ("_RNvMNtNtNtNtCscfJKIYkmkzb_6memchr4arch6x86_644avx26memchrNtB2_3One14rfind_raw_avx2" . 0)
+                       ("_RNvMNtNtNtNtCscfJKIYkmkzb_6memchr4arch6x86_644avx26memchrNtB2_3One13new_unchecked" . 1)))
         (let ((src (expand-file-name "t.c" scratch))
               (obj (expand-file-name "t.o" scratch)))
           (with-temp-file src
