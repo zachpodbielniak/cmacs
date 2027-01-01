@@ -16747,7 +16747,7 @@ resets pins), then update the nested submodules each parent pins by hand.
 @item mcp-glib @tab v1.1.0 @tab
 @item yaml-glib @tab v1.0.6 @tab
 @item crispy @tab v0.2.3 @tab
-@item lattice @tab v0.75.1
+@item lattice @tab v0.76.0
   @tab A program of its own, built with the versions it pins.  Its
   @file{deps/luajit} is only for Android and is not cloned.
 @item LQL @tab v0.40.0 + 1

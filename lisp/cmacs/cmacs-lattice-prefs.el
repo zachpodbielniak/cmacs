@@ -313,13 +313,45 @@ What the user has to agree to is asked, and sent again after a yes."
              (cmacs-lattice-page--later buffer)))))
       nil))))
 
+(defun cmacs-lattice-prefs--draw-card (picker group item position)
+  "Draw ITEM at POSITION in GROUP of PICKER: something to act on.
+A film to ask for, say.  Nothing of it is sent to the room."
+  (let ((image (and (cmacs-lattice--get 'preview item)
+                    (cmacs-lattice-prefs--preview picker group position)))
+        (note (if (cmacs-lattice--get 'busy item) "Asking…"
+                (cmacs-lattice--get 'note item)))
+        (detail (cmacs-lattice--get 'detail item)))
+    (cmacs-lattice-page-heading
+     (concat (if image (concat (propertize "x" 'display image) " ") "")
+             (cmacs-lattice--one-line (cmacs-lattice--get 'title item))))
+    (when (and note (not (equal note "")))
+      (cmacs-lattice-page-note (cmacs-lattice--one-line note)))
+    (when (and detail (not (equal detail "")))
+      (cmacs-lattice-page-note (cmacs-lattice--one-line detail)))
+    (unless (cmacs-lattice--get 'busy item)
+      (dolist (name (cmacs-lattice--get 'actions item))
+        (cmacs-lattice-page-button
+         (cmacs-lattice--one-line name)
+         (lambda ()
+           ;; By its name: the card may have changed since it was drawn.
+           (cmacs-lattice-request
+            "picker.act"
+            (list :id picker :group group :position position :name name)
+            (lambda (_result error)
+              (when error
+                (message "lattice: %s" (plist-get error :message)))))))))))
+
 (defun cmacs-lattice-prefs--draw-picker ()
   "Draw the picker of this page."
   (let* ((picker (cmacs-lattice-page-get :picker))
          (id (cmacs-lattice--get 'id picker)))
     (cmacs-lattice-page-heading (cmacs-lattice--one-line
                                  (cmacs-lattice--get 'title picker)))
-    (cmacs-lattice-page-note "RET sends one to the room.")
+    (unless (seq-some (lambda (group)
+                        (seq-some (lambda (item) (cmacs-lattice--get 'card item))
+                                  (cmacs-lattice--get 'items group)))
+                      (cmacs-lattice--get 'groups picker))
+      (cmacs-lattice-page-note "RET sends one to the room."))
     (dolist (group (cmacs-lattice--get 'groups picker))
       (let ((name (cmacs-lattice--get 'name group)))
         (cmacs-lattice-page-heading (cmacs-lattice--one-line name))
@@ -327,22 +359,24 @@ What the user has to agree to is asked, and sent again after a yes."
           (cmacs-lattice-page-note (cmacs-lattice--one-line status)))
         (seq-do-indexed
          (lambda (item position)
-           (let ((image (cmacs-lattice-prefs--preview id name position)))
-             (cmacs-lattice-page-item
-              (concat (if image (concat (propertize "x" 'display image) " ")
-                        "")
-                      (cmacs-lattice--one-line
-                       (cmacs-lattice--get 'title item)))
-              (lambda ()
-                (let ((buffer (current-buffer)))
-                  (cmacs-lattice-request
-                   "picker.choose"
-                   (list :id id :group name :position position)
-                   (lambda (_result error)
-                     (if error (message "lattice: %s"
-                                        (plist-get error :message))
-                       (when (buffer-live-p buffer)
-                         (kill-buffer buffer))))))))))
+           (if (cmacs-lattice--get 'card item)
+               (cmacs-lattice-prefs--draw-card id name item position)
+             (let ((image (cmacs-lattice-prefs--preview id name position)))
+               (cmacs-lattice-page-item
+                (concat (if image (concat (propertize "x" 'display image) " ")
+                          "")
+                        (cmacs-lattice--one-line
+                         (cmacs-lattice--get 'title item)))
+                (lambda ()
+                  (let ((buffer (current-buffer)))
+                    (cmacs-lattice-request
+                     "picker.choose"
+                     (list :id id :group name :position position)
+                     (lambda (_result error)
+                       (if error (message "lattice: %s"
+                                          (plist-get error :message))
+                         (when (buffer-live-p buffer)
+                           (kill-buffer buffer)))))))))))
          (cmacs-lattice--get 'items group))
         (cond ((cmacs-lattice--get 'loading group)
                (cmacs-lattice-page-note "Loading…"))

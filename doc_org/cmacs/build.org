@@ -355,7 +355,7 @@ What each pin requires of the build. Bump them by checking out the tag in the su
 | mcp-glib | v1.1.0 | |
 | yaml-glib | v1.0.6 | |
 | crispy | v0.2.3 | |
-| lattice | v0.75.1 | A program of its own, built with the versions it pins. Its =deps/luajit= is only for Android and is not cloned. |
+| lattice | v0.76.0 | A program of its own, built with the versions it pins. Its =deps/luajit= is only for Android and is not cloned. |
 | LQL | v0.40.0 + 1 | One commit more than the release, on the branch =fix/chart-log-axis-0.40= of its repository: without it a bar or stacked bar chart with a log axis makes one tick per unit of y, and takes all the memory there is. Pin the plain release again once that is merged. |
 | orm-glib | v0.6.0 + 2 | Puts its version in the archive's name (=liborm-glib-0.6.a=), so =src/Makefile.in= reads it from the submodule's =config.mk=; a bump leaves the old archive in =build/=, and a name written out would go on linking it. SQLCipher stays off. |
 | tallow | v0.49.1 | |

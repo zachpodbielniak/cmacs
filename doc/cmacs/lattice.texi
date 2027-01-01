@@ -106,6 +106,9 @@ A query that is a row of the room list.
 @item M-x cmacs-lattice-preferences
 @itemx M-x cmacs-lattice-plugins
 The options of lattice and its plugins, for its other windows too.
+A plugin's command can open a list: pictures to send, or since lattice
+0.76 things to act on, such as the films @code{/jellyseerr} finds, whose
+lines ask for them without sending anything to the room.
 @item M-x cmacs-lattice-rooms-move
 Move a room to a group; a new name makes the group.
 @item M-x cmacs-lattice-ai-catch-up

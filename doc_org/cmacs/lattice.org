@@ -136,6 +136,8 @@ A dot says whether the other one of a direct chat is online. Pictures of people 
 
 =M-x cmacs-lattice-preferences= has every option of lattice with its documentation, and =M-x cmacs-lattice-plugins= the plugins, what each may do and its settings. They are kept in lattice's configuration and count for its other windows. What lowers a protection is asked first, and sending messages to a model is asked for in lattice's own words, once or twice. A plugin's commands complete after =/=.
 
+A plugin's command can open a list. =/giphy= shows pictures, and =RET= sends one to the room. =/jellyseerr dune= (lattice 0.76) shows films and shows of your own Jellyseerr with what it has of them, and the lines under each ask for it; nothing of that is sent to the room.
+
 ** AI
 
 =SPC m a= in a room: summarize, what did I miss, ask your history (the model writes a query, which you see before it runs, and gets none of your messages), to-dos as Org, describe a picture, translate, rephrase, and notes of audio, video or a recorded call. Every command that gives messages away asks first.
